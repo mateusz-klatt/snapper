@@ -12,7 +12,7 @@ https://docs.kraken.com/api-reference/account-history/get-account-log
 https://docs.kraken.com/exchange/api-reference/futures-websocket/account_log
 
 The history connection sends no nonce, which Kraken documents as optional. Its
-limited GET requests use neither the keeper's client nor the derivatives budget.
+limited GET requests use a separate private egress transport and history budget.
 https://docs.kraken.com/exchange/guides/futures/rest
 https://docs.kraken.com/exchange/guides/futures/ratelimits
 """
@@ -22,6 +22,7 @@ import json
 from base64 import b64decode
 from base64 import b64encode
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import timedelta
 from decimal import Decimal
 from decimal import DecimalException
@@ -33,15 +34,16 @@ from typing import cast
 from urllib.parse import quote
 from urllib.parse import urlencode
 
-from aiohttp import ClientError
-from aiohttp import ClientSession
-from yarl import URL
+from httpx import HTTPError
+from httpx import Request
 
 from snapper.core.futures_target_keeper import MAX_CLOCK_GAP
 from snapper.core.futures_target_keeper import SETTLE_TIME
 from snapper.core.futures_target_keeper import KeeperOrderState
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
+from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
 
 _HOST = {"production": "futures.kraken.com", "demo": "demo-futures.kraken.com"}
 _SYMBOL = {"BTC-USD-PERP": "PF_XBTUSD", "ETH-USD-PERP": "PF_ETHUSD"}
@@ -59,6 +61,19 @@ class KrakenHistoryEnvironment(StrEnum):
 
     PRODUCTION = "production"
     DEMO = "demo"
+
+
+@dataclass(frozen=True, slots=True)
+class KrakenHistoryCredential:
+    """The wallet's credential with its key and secret excluded from representations."""
+
+    environment: KrakenHistoryEnvironment
+    key: str = field(repr=False)
+    secret: str = field(repr=False)
+
+
+class HistoryAccessDeniedError(Exception):
+    """Kraken refused authentication or permission to read account history."""
 
 
 class _IncompleteHistoryError(ValueError):
@@ -131,14 +146,14 @@ class _History:
 
     def __init__(
         self,
-        session: ClientSession,
+        transport: PooledAsyncTransport,
         environment: KrakenHistoryEnvironment,
         api_key: str,
         secret: bytes,
         account_digest: str,
     ) -> None:
         """Keep credentials and the expected account binding inside the read."""
-        self.session = session
+        self.transport = transport
         self.environment = environment
         self.api_key = api_key
         self.secret = secret
@@ -152,23 +167,28 @@ class _History:
         query = urlencode(params, quote_via=quote)
         checksum = sha256(f"{query}{path}".encode()).digest()
         signature = b64encode(digest(self.secret, checksum, "sha512")).decode()
-        url = URL(f"https://{_HOST[self.environment]}{path}?{query}", encoded=True)
+        url = f"https://{_HOST[self.environment]}{path}?{query}"
         headers = {"APIKey": self.api_key, "Authent": signature}
-        async with self.session.get(url, headers=headers, allow_redirects=False) as response:
-            if response.status != HTTPStatus.OK:
+        response = await self.transport.handle_async_request(Request("GET", url, headers=headers))
+        try:
+            if response.status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
+                raise HistoryAccessDeniedError
+            if response.status_code not in {HTTPStatus.OK, HTTPStatus.BAD_REQUEST}:
                 raise _IncompleteHistoryError
-            raw: object = await response.json(loads=_decode)
-            page = _object(raw)
+            page = _object(
+                json.loads(await response.aread(), parse_float=Decimal, parse_constant=Decimal)
+            )
+            if page.get("error") == "authenticationError":
+                raise HistoryAccessDeniedError
+            if response.status_code != HTTPStatus.OK:
+                raise _IncompleteHistoryError
             account = _text(page.get("accountUid"))
             if keeper_account_digest(account, self.environment) != self.account_digest:
                 raise _IncompleteHistoryError
             token = _continuation(page, response.headers.get("Next-Continuation-Token"))
+        finally:
+            await response.aclose()
         return page, account, token
-
-
-def _decode(raw: str) -> object:
-    """Decode the booking log's JSON numbers as decimals at the HTTP boundary."""
-    return json.loads(raw, parse_float=Decimal, parse_constant=Decimal)
 
 
 def _matching_execution(
@@ -285,21 +305,20 @@ async def _usd_fees(history: _History, window: _Window, found: dict[str, _Execut
 async def read_round_fee(
     round_: KeeperRound,
     account_digest: str,
-    environment: KrakenHistoryEnvironment,
-    api_key: str,
-    api_secret: str,
+    credential: KrakenHistoryCredential,
 ) -> Decimal | None:
     """Return a proven USD fee for a finished live keeper round.
 
     Args:
         round_: The journal snapshot for one finished live round.
         account_digest: Existing binding for the round's Kraken account and environment.
-        environment: Explicitly selected history host.
-        api_key: Kraken Futures history key.
-        api_secret: Base64-encoded Kraken Futures history secret.
+        credential: Stored Kraken Futures credential and its selected environment.
 
     Returns:
         The signed fee total in USD, or None when complete evidence is unavailable.
+
+    Raises:
+        HistoryAccessDeniedError: Kraken rejected authentication or access to history.
     """
     finished = round_.finished_at
     if finished is None or round_.first.scope.mode != "live":
@@ -314,12 +333,19 @@ async def read_round_fee(
     symbol = _SYMBOL[round_.first.scope.instrument]
     window = _Window(int(since.timestamp() * 1000), int(before.timestamp() * 1000) + 1, symbol)
     try:
-        secret = b64decode(api_secret, validate=True)
-        async with asyncio.timeout(_LOOKUP_TIMEOUT), ClientSession() as session:
-            history = _History(session, environment, api_key, secret, account_digest)
+        secret = b64decode(credential.secret, validate=True)
+        async with (
+            asyncio.timeout(_LOOKUP_TIMEOUT),
+            PooledAsyncTransport(
+                default_exchange_tag="kraken_futures", traffic_class="private"
+            ) as transport,
+        ):
+            history = _History(
+                transport, credential.environment, credential.key, secret, account_digest
+            )
             found = await _executions(history, window, orders)
             return (
                 await _usd_fees(history, window, found) if _covers_orders(found, orders) else None
             )
-    except ClientError, DecimalException, TimeoutError, ValueError:
+    except AllRoutesQuarantinedError, HTTPError, DecimalException, TimeoutError, ValueError:
         return None

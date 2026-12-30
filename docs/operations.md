@@ -1929,27 +1929,33 @@ from memory. All other reasons name the contract, the mode and one of these code
 Run the fee comparison for one finished live round.
 
 ```bash
-snapper futures-keeper round-fee --wallet WALLET_UUID --instrument BTC-USD-PERP --day YYYY-MM-DD --environment production
+snapper futures-keeper round-fee --wallet WALLET_UUID --instrument BTC-USD-PERP --day YYYY-MM-DD
 ```
 
 Use the plan's trading date and add `--round-number N` for a manual round.
-Choose `--environment demo` for rounds that traded on Kraken Futures demo.
-Supply a Kraken Futures read-only key for that account in the process environment
-as `SNAPPER_KEEPER_HISTORY_API_KEY` and `SNAPPER_KEEPER_HISTORY_API_SECRET`.
+The command resolves the wallet's active Kraken Futures credential the way the
+executor does. It uses the credential's demo or production environment and
+defaults to production for credentials that omit the environment.
 
 The JSON output shows `estimated_fee_usd` beside `real_fee_usd`. The estimate
 uses 0.05% of the executed value recorded by the keeper. A zero or negative real
 fee represents a verified zero charge or rebate. `null` means the real USD fee
-is unknown. The command needs the round's saved account binding, complete
-execution quantities for each order, and corroborating USD currency evidence.
+is unknown. `history_access_denied` means Kraken refused authentication or
+history access with the stored key. The command needs the round's saved account
+binding, complete execution quantities for each order, and corroborating USD
+currency evidence.
 It excludes funding and leaves unknown and non-USD currencies unconverted.
 
-The lookup uses a separate HTTPS connection without a nonce. It covers up to
-48 hours around the round, up to four execution pages, and one account-log
-page. Rate limiting or a full account-log page leaves the real fee unknown.
+The lookup follows executor egress policy in the CLI process. It uses the private
+route by default, or tries the configured executor VPN path first when opted in.
+The history connection has no nonce and is separate from the keeper's clients.
+The lookup covers up to 48 hours around the round, up to four execution pages,
+and one account-log page. Rate limiting or a full account-log page leaves the
+real fee unknown.
 The lookup can delay other readers that use Kraken's [history request budget][kraken-history-budget].
 Keeper order requests and fill recovery use the separate derivatives budget.
-The fee comparison is read-only and available on demand.
+The fee comparison is read-only and serves operator review. Trading and loss
+accounting continue to use their existing journal evidence.
 
 [kraken-history-budget]: https://docs.kraken.com/exchange/guides/futures/ratelimits
 

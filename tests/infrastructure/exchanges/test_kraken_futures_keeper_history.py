@@ -1,9 +1,6 @@
 """Verify finished-round fee evidence with invented Kraken Futures responses."""
 
 import json
-from collections.abc import AsyncIterator
-from collections.abc import Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -14,8 +11,9 @@ from decimal import Decimal
 from typing import Self
 
 import pytest
-from aiohttp import ClientConnectionError
-from yarl import URL
+from httpx import ConnectError
+from httpx import Request
+from httpx import Response
 
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FINISHED
@@ -28,6 +26,8 @@ from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
 from snapper.infrastructure.exchanges import kraken_futures_keeper_history as history
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import HistoryAccessDeniedError
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryCredential
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
 
 _WALLET = "12345678-1000-4000-8000-000000000001"
@@ -65,17 +65,13 @@ class _Page:
     status: int = 200
     headers: dict[str, str] = field(default_factory=dict)
 
-    async def json(self, *, loads: Callable[[str], object]) -> object:
-        """Apply the real decimal-aware decoder to the invented wire response."""
-        return loads(self.body)
-
 
 @dataclass(slots=True)
 class _Session:
     """Script authenticated GET responses and record the outgoing requests offline."""
 
     pages: list[_Page | BaseException]
-    calls: list[tuple[URL, dict[str, str]]] = field(default_factory=list)
+    calls: list[Request] = field(default_factory=list)
 
     async def __aenter__(self) -> Self:
         """Enter the fake client session."""
@@ -84,17 +80,25 @@ class _Session:
     async def __aexit__(self, *_error: object) -> None:
         """Close the fake client session."""
 
-    @asynccontextmanager
-    async def get(
-        self, url: URL, *, headers: dict[str, str], allow_redirects: bool
-    ) -> AsyncIterator[_Page]:
+    async def handle_async_request(self, request: Request) -> Response:
         """Return the next response or raise the prescribed transport error."""
-        assert not allow_redirects
-        self.calls.append((url, headers))
+        assert request.method == "GET"
+        self.calls.append(request)
         page = self.pages.pop(0)
         if isinstance(page, BaseException):
             raise page
-        yield page
+        return Response(page.status, headers=page.headers, content=page.body, request=request)
+
+
+def _install_transport(monkeypatch: pytest.MonkeyPatch, session: _Session) -> None:
+    """Require a dedicated private route and install the offline transport."""
+
+    def make_transport(*, default_exchange_tag: str, traffic_class: str) -> _Session:
+        """Check the route classification on every lookup."""
+        assert (default_exchange_tag, traffic_class) == ("kraken_futures", "private")
+        return session
+
+    monkeypatch.setattr(history, "PooledAsyncTransport", make_transport)
 
 
 def _wire(fill: dict[str, object]) -> dict[str, object]:
@@ -158,7 +162,9 @@ async def _lookup(
 ) -> Decimal | None:
     """Read with a fake key and a demo-bound account digest."""
     binding = keeper_account_digest(_ACCOUNT, "demo")
-    return await history.read_round_fee(round_, binding, environment, _KEY, _SECRET)
+    return await history.read_round_fee(
+        round_, binding, KrakenHistoryCredential(environment, _KEY, _SECRET)
+    )
 
 
 @pytest.mark.parametrize("fees", [(0.074, -0.109), (0, 0)])
@@ -220,19 +226,19 @@ async def test_history_deduplicates_and_preserves_signed_fees(
             ),
         ]
     )
-    monkeypatch.setattr(history, "ClientSession", lambda: session)
+    _install_transport(monkeypatch, session)
     assert await _lookup(round_) == Decimal(str(first_fee)) + Decimal(str(last_fee))
-    url, headers = session.calls[0]
+    url, headers = session.calls[0].url, session.calls[0].headers
     assert url.host == "demo-futures.kraken.com"
     assert url.path == "/api/history/v3/executions"
-    assert int(url.query["since"]) < _TIME < int(url.query["before"])
-    assert headers.keys() == {"APIKey", "Authent"}
+    assert int(url.params["since"]) < _TIME < int(url.params["before"])
+    assert "Nonce" not in headers
     assert headers["APIKey"] == _KEY
     assert headers["Authent"] == (
         "p8dqOCbMPA62TUdvSjHfaua7LO08z6z+A4swwTrsefhjdUu8dJj1806mk14vlZevZuwspQRKNjLqJow6tTcYjw=="
     )
-    assert session.calls[1][0].raw_query_string.endswith("continuation_token=next%2B%2F%3D")
-    assert session.calls[3][0].path == "/api/history/v3/account-log"
+    assert session.calls[1].url.query.endswith(b"continuation_token=next%2B%2F%3D")
+    assert session.calls[3].url.path == "/api/history/v3/account-log"
 
 
 @pytest.mark.parametrize(
@@ -257,6 +263,7 @@ async def test_history_deduplicates_and_preserves_signed_fees(
         "bad-page",
         "bad-rows",
         "http",
+        "bad-request",
         "network",
         "timeout",
         "body-token",
@@ -292,13 +299,14 @@ async def test_history_falls_back_when_execution_evidence_is_incomplete(
     """
     pages, round_, environment = _execution_problem(monkeypatch, round_, fills, problem)
     session = _Session(pages)
-    monkeypatch.setattr(history, "ClientSession", lambda: session)
+    _install_transport(monkeypatch, session)
     if problem == "secret":
-        found = await history.read_round_fee(round_, "unused", environment, _KEY, "invalid base64!")
+        invalid = KrakenHistoryCredential(environment, _KEY, "invalid base64!")
+        found = await history.read_round_fee(round_, "unused", invalid)
     else:
         found = await _lookup(round_, environment)
     assert found is None
-    assert all(url.path.endswith("/executions") for url, _ in session.calls)
+    assert all(request.url.path.endswith("/executions") for request in session.calls)
 
 
 def _execution_problem(
@@ -367,7 +375,8 @@ def _bad_pages(
         "bad-page": [_Page("[]")],
         "bad-rows": [_events(fills, elements={})],
         "http": [_Page("private-error", status=429)],
-        "network": [ClientConnectionError()],
+        "bad-request": [_Page('{"error":"requiredArgumentMissing"}', status=400)],
+        "network": [ConnectError("invented connection failure")],
         "timeout": [TimeoutError()],
         "body-token": [_events(fills, continuationToken=1)],
         "fee-text": [_events([fills[0] | {"orderData": {"fee": "?"}}, *fills[1:]])],
@@ -416,6 +425,37 @@ async def test_history_requires_complete_usd_bookings(
         "bad-fee": _log(alpha | {"fee": True}, beta, gamma),
     }
     session = _Session([_events(fills), logs[problem]])
-    monkeypatch.setattr(history, "ClientSession", lambda: session)
+    _install_transport(monkeypatch, session)
     assert await _lookup(round_) is None
     assert len(session.calls) == 2
+
+
+@pytest.mark.parametrize("status", [200, 400, 401, 403])
+async def test_history_denial_has_no_private_details(
+    monkeypatch: pytest.MonkeyPatch,
+    round_: KeeperRound,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+) -> None:
+    """Treat authentication failures as a distinct, redacted outcome.
+
+    Given: Kraken refuses history and includes private data in its error body.
+    When: The read checks the HTTP status or Kraken error code.
+    Then: The exception carries no payload and the credential is absent from logs and reprs.
+
+    Args:
+        monkeypatch: Installs the offline HTTP transport.
+        round_: Journal round selected for reconciliation.
+        caplog: Records logging from the history read.
+        status: HTTP status of the invented denial response.
+    """
+    body = json.dumps({"error": "authenticationError", "details": _SECRET})
+    session = _Session([_Page(body, status)])
+    _install_transport(monkeypatch, session)
+    credential = KrakenHistoryCredential(KrakenHistoryEnvironment.DEMO, _KEY, _SECRET)
+    with pytest.raises(HistoryAccessDeniedError) as error:
+        await history.read_round_fee(round_, keeper_account_digest(_ACCOUNT, "demo"), credential)
+    assert not error.value.args
+    assert error.value.__cause__ is None
+    assert _SECRET not in caplog.text + repr(credential) + repr(error.value) + repr(session.calls)
+    assert _KEY not in repr(credential)

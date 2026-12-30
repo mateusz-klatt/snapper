@@ -12,12 +12,15 @@ from unittest.mock import AsyncMock
 import pytest
 from typer.testing import CliRunner
 
+from snapper.application.futures_keeper import fees
 from snapper.cli import futures_keeper
 from snapper.cli.app import app
+from snapper.config import credentials
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
@@ -26,7 +29,12 @@ from snapper.data.models import Base
 from snapper.data.models import FuturesKeeperLossRound
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import HistoryAccessDeniedError
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryCredential
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
+from snapper.infrastructure.network.egress_context import current_egress_identity
+from snapper.infrastructure.network.egress_context import executor_prefers_vpn
+from snapper.infrastructure.security.encryption import SettingsEncryptionService
 
 _WALLET = "12345678-1000-4000-8000-000000000004"
 _ACCOUNT = "12345678-1000-4000-8000-000000000005"
@@ -37,12 +45,12 @@ _ARGS = [
     "round-fee",
     "--wallet",
     _WALLET,
-    "--environment",
-    "demo",
     "--day",
     "2026-08-24",
 ]
 _BINDING = keeper_account_digest(_ACCOUNT, "demo")
+_KEY = "invented-wallet-key"
+_SECRET = "invented-wallet-secret"
 
 
 async def _prepare(repository: SQLAlchemyRepository) -> None:
@@ -58,13 +66,16 @@ def repository(monkeypatch: pytest.MonkeyPatch) -> Iterator[SQLAlchemyRepository
     repo = SQLAlchemyRepository(_URL)
     asyncio.run(_prepare(repo))
     monkeypatch.setattr(
-        futures_keeper, "get_bootstrap_settings", lambda: SimpleNamespace(db_url=_URL)
+        futures_keeper,
+        "get_bootstrap_settings",
+        lambda: SimpleNamespace(db_url=_URL, zmq_broker_xsub="tcp://127.0.0.1:9"),
     )
     monkeypatch.setattr(futures_keeper, "get_repository", lambda _url: repo)
     monkeypatch.setattr(futures_keeper, "dispose_repositories", AsyncMock())
-    monkeypatch.setattr(futures_keeper, "read_round_fee", AsyncMock(return_value=None))
-    monkeypatch.setenv("SNAPPER_KEEPER_HISTORY_API_KEY", "invented-key")
-    monkeypatch.setenv("SNAPPER_KEEPER_HISTORY_API_SECRET", "invented-secret")
+    monkeypatch.setattr(fees, "read_round_fee", AsyncMock(return_value=None))
+    monkeypatch.setattr(fees.SettingsService, "initialize", AsyncMock())
+    monkeypatch.setattr(fees.SettingsService, "shutdown", AsyncMock())
+    monkeypatch.setattr(fees, "initialize_executor_egress", AsyncMock(return_value=True))
     try:
         yield repo
     finally:
@@ -101,14 +112,17 @@ async def _seed(repository: SQLAlchemyRepository, *, finished: bool, bound: bool
 
 
 @pytest.mark.parametrize(
-    ("status", "real", "missing"),
+    ("status", "real", "scenario"),
     [
-        ("verified", Decimal("0"), ""),
-        ("verified", Decimal("-0.017"), ""),
-        ("unknown", None, ""),
-        ("missing_account_binding", None, ""),
-        ("missing_history_credentials", None, "API_KEY"),
-        ("missing_history_credentials", None, "API_SECRET"),
+        ("verified", Decimal("0"), "demo"),
+        ("verified", Decimal("-0.017"), "default"),
+        ("unknown", None, "demo"),
+        ("missing_account_binding", None, "demo"),
+        ("wallet_credential_unavailable", None, "no-key"),
+        ("wallet_credential_unavailable", None, "no-secret"),
+        ("wallet_credential_unavailable", None, "no-row"),
+        ("wallet_credential_unavailable", None, "invalid-environment"),
+        ("history_access_denied", None, "denied"),
     ],
 )
 def test_round_fee_cli_reports_only_the_fee_comparison(
@@ -116,7 +130,7 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
     monkeypatch: pytest.MonkeyPatch,
     status: str,
     real: Decimal | None,
-    missing: str,
+    scenario: str,
 ) -> None:
     """Select one finished round and print exact JSON fee amounts.
 
@@ -129,14 +143,35 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
         monkeypatch: Supplies credentials and records any history lookup.
         status: Expected public verification status.
         real: Fee returned by the mock history lookup if it runs.
-        missing: Credential environment variable suffix to remove, if any.
+        scenario: Stored credential or upstream refusal scenario.
     """
     bound = status != "missing_account_binding"
     asyncio.run(_seed(repository, finished=True, bound=bound))
-    reader = AsyncMock(return_value=real)
-    monkeypatch.setattr(futures_keeper, "read_round_fee", reader)
-    if missing:
-        monkeypatch.delenv(f"SNAPPER_KEEPER_HISTORY_{missing}")
+    resolver_read = _install_wallet_credential(repository, monkeypatch, scenario)
+
+    async def scoped_read(
+        round_: KeeperRound, digest: str, credential: KrakenHistoryCredential
+    ) -> Decimal | None:
+        """Check that credential resolution is followed by a private executor route."""
+        assert round_.first.round_number == 8
+        assert digest == _BINDING
+        identity = current_egress_identity()
+        assert identity is not None
+        assert (identity.exchange, identity.traffic_class) == ("kraken_futures", "private")
+        assert executor_prefers_vpn()
+        assert credential.environment == (
+            KrakenHistoryEnvironment.PRODUCTION
+            if scenario == "default"
+            else KrakenHistoryEnvironment.DEMO
+        )
+        assert credential.key == _KEY and credential.secret == _SECRET
+        assert _SECRET not in repr(credential) and _KEY not in repr(credential)
+        if scenario == "denied":
+            raise HistoryAccessDeniedError(_SECRET)
+        return real
+
+    reader = AsyncMock(side_effect=scoped_read)
+    monkeypatch.setattr(fees, "read_round_fee", reader)
     result = CliRunner().invoke(
         app, [*_ARGS, "--instrument", "ETH-USD-PERP", "--round-number", "8"]
     )
@@ -147,18 +182,41 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
         "real_fee_status": status,
     }
     assert not result.stderr
-    if bound and not missing:
-        assert reader.await_args is not None
-        compared, digest, environment, key, secret = reader.await_args.args
-        assert compared.first.round_number == 8
-        assert (digest, environment, key, secret) == (
-            _BINDING,
-            KrakenHistoryEnvironment.DEMO,
-            "invented-key",
-            "invented-secret",
-        )
+    assert _SECRET not in result.output + repr(result.exception)
+    if bound:
+        assert resolver_read.await_args is not None
+        assert resolver_read.await_args.kwargs["wallet_public_id"] == _WALLET
+        assert resolver_read.await_args.kwargs["exchange"] == "kraken_futures"
     else:
+        resolver_read.assert_not_awaited()
+    if status in {"wallet_credential_unavailable", "missing_account_binding"}:
         reader.assert_not_awaited()
+    else:
+        reader.assert_awaited_once()
+
+
+def _install_wallet_credential(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> AsyncMock:
+    """Give the actual resolver an encrypted invented row or a missing credential."""
+    encryption = SettingsEncryptionService("invented master password for keeper history")
+    monkeypatch.setattr(credentials, "get_encryption_service", lambda: encryption)
+    envelope = {"api_key": _KEY, "api_secret": _SECRET, "environment": "demo"}
+    omitted = {"no-key": "api_key", "no-secret": "api_secret", "default": "environment"}
+    envelope.pop(omitted.get(scenario, ""), None)
+    if scenario == "invalid-environment":
+        envelope["environment"] = _SECRET
+    row = {
+        "public_id": "12345678-1000-4000-8000-000000000006",
+        "wallet_public_id": _WALLET,
+        "exchange": "kraken_futures",
+        "credential_type": "api_key_secret",
+        "timestamp": _AT,
+        "encrypted_payload": encryption.encrypt(json.dumps(envelope)),
+    }
+    selected = AsyncMock(return_value=None if scenario == "no-row" else row)
+    monkeypatch.setattr(repository, "get_active_credential", selected)
+    return selected
 
 
 @pytest.mark.parametrize(
@@ -190,7 +248,9 @@ def test_round_fee_cli_refuses_missing_or_open_rounds(
     assert message in result.stderr
 
 
-def test_round_fee_cli_hides_exception_details(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_round_fee_cli_hides_exception_details(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Keep unexpected database errors free of private payloads.
 
     Given: A database error containing an invented private identifier.
@@ -199,10 +259,11 @@ def test_round_fee_cli_hides_exception_details(monkeypatch: pytest.MonkeyPatch) 
 
     Args:
         monkeypatch: Installs the failing database read.
+        caplog: Captures logging during the call.
     """
-    broken = AsyncMock(side_effect=RuntimeError("invented private identifier"))
+    broken = AsyncMock(side_effect=RuntimeError(_SECRET))
     monkeypatch.setattr(futures_keeper, "_round_fee_report", broken)
     result = CliRunner().invoke(app, [*_ARGS, "--instrument", "ETH-USD-PERP"])
     assert result.exit_code != 0
     assert "RuntimeError" in result.stderr
-    assert "invented private identifier" not in result.output
+    assert _SECRET not in result.output + repr(result.exception) + caplog.text
