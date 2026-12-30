@@ -48,6 +48,7 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
+from snapper.core.types import AllExchange
 from snapper.data import repository as repo_module
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
@@ -1847,6 +1848,17 @@ class DummyRepository(Repository):
         del username, as_of
         return None
 
+    async def get_latest_fresh_tick_price(
+        self,
+        instrument: str,
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> float | None:
+        """Return no fresh tick mark for dummy repository tests."""
+        del instrument, exchange, as_of, max_age
+        return None
+
     async def ensure_instrument(
         self,
         symbol_public_id: str,
@@ -3127,6 +3139,16 @@ class _MinimalRepository(Repository):
         self, as_of: datetime
     ) -> dict[tuple[str, str], tuple[datetime, str]]:
         return {}
+
+    async def get_latest_fresh_tick_price(
+        self,
+        instrument: str,
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> float | None:
+        del instrument, exchange, as_of, max_age
+        return None
 
     async def filter_missing_candles(self, rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
         """Return the original candidates for the nonpersistent repository stub."""
@@ -4877,6 +4899,55 @@ async def test_get_ticks_returns_rows_when_instrument_found(
     assert result[0]["last"] == 100.5
     assert result[0]["volume"] == 5.0
     assert result[0]["public_id"] == "tick-pub-1"
+
+
+@pytest.mark.asyncio
+async def test_get_latest_fresh_tick_price_handles_missing_and_valid_marks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify get_latest_fresh_tick_price resolves last, midpoint, and absent ticks safely."""
+    with patch("snapper.data.repository.create_async_engine"):
+        repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    ts = datetime(2026, 12, 30, 1, 17, tzinfo=UTC)
+    max_age = timedelta(seconds=300)
+    mock_inst = SimpleNamespace(public_id="00000000-0000-4000-8000-0000000f0002")
+
+    class _Ctx:
+        async def __aenter__(self) -> Any:
+            return mock_session
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+    mock_session = AsyncMock()
+    monkeypatch.setattr(repo, "session", lambda: _Ctx())
+
+    async def _no_inst(*_: object, **__: object) -> SimpleNamespace:
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: None))
+
+    mock_session.execute.side_effect = _no_inst
+    assert (
+        await repo.get_latest_fresh_tick_price("ETH-USD-PERP", "kraken_futures", ts, max_age)
+        is None
+    )
+
+    inst_ok = SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: mock_inst))
+    cases: list[tuple[SimpleNamespace | None, float | None]] = [
+        (None, None),
+        (SimpleNamespace(last=1540.25, bid=1540.0, ask=1540.5), 1540.25),
+        (SimpleNamespace(last=None, bid=1540.0, ask=1541.0), 1540.5),
+        (SimpleNamespace(last=None, bid=1e308, ask=1e308), None),
+        (SimpleNamespace(last=None, bid=None, ask=1541.0), None),
+    ]
+    for tick_row, expected in cases:
+        mock_session.execute.side_effect = [
+            inst_ok,
+            SimpleNamespace(first=lambda r=tick_row: r),
+        ]
+        observed = await repo.get_latest_fresh_tick_price(
+            "ETH-USD-PERP", "kraken_futures", ts, max_age
+        )
+        assert observed == expected
 
 
 @pytest.mark.asyncio

@@ -247,6 +247,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.market_snapshot_freshness import MAX_REFRESH_TARGETS
+from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
@@ -6860,6 +6861,28 @@ class Repository(ABC):
         """Stream market snapshots in time order without materialising.
 
         Research replay over long windows. Implementations yield in timestamp order.
+        """
+        ...
+
+    @abstractmethod
+    async def get_latest_fresh_tick_price(
+        self,
+        instrument: str,
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> float | None:
+        """Return latest usable tick mark price within ``[as_of - max_age, as_of]``, else ``None``.
+
+        Args:
+            instrument: Canonical native symbol (e.g. ``ETH-USD-PERP``).
+            exchange: Venue exchange identifier (e.g. ``kraken_futures``).
+            as_of: Upper timezone-aware timestamp bound for tick freshness.
+            max_age: Maximum age window relative to ``as_of``.
+
+        Returns:
+            Positive finite ``last`` price, positive finite ``(bid + ask) / 2``
+            midpoint, or ``None`` when no fresh usable tick exists.
         """
         ...
 
@@ -17942,6 +17965,53 @@ class SQLAlchemyRepository(Repository):
             )
         )
         return q_inst.scalars().first()
+
+    async def get_latest_fresh_tick_price(
+        self,
+        instrument: str,
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> float | None:
+        """Return latest usable tick mark price within ``[as_of - max_age, as_of]``, else ``None``.
+
+        Args:
+            instrument: Canonical native symbol (e.g. ``ETH-USD-PERP``).
+            exchange: Venue exchange identifier (e.g. ``kraken_futures``).
+            as_of: Upper timezone-aware timestamp bound for tick freshness.
+            max_age: Maximum age window relative to ``as_of``.
+
+        Returns:
+            Positive finite ``last`` price, positive finite ``(bid + ask) / 2``
+            midpoint, or ``None`` when no fresh usable tick exists.
+        """
+        upper = self._aware_missing_candle_time(as_of)
+        lower = upper - max_age
+        async with self.session() as session:
+            inst = await self._resolve_active_instrument(session, instrument, exchange, upper)
+            if inst is None:
+                return None
+            stmt = (
+                select(Tick.last, Tick.bid, Tick.ask)
+                .where(
+                    Tick.instrument_public_id == inst.public_id,
+                    Tick.timestamp >= lower,
+                    Tick.timestamp <= upper,
+                    *where_active(Tick, upper),
+                )
+                .order_by(Tick.timestamp.desc(), Tick.id.desc())
+                .limit(1)
+            )
+            row = (await session.execute(stmt)).first()
+        if row is None:
+            return None
+        if is_positive_finite(row.last):
+            return float(row.last)
+        if is_positive_finite(row.bid) and is_positive_finite(row.ask):
+            midpoint = (float(row.bid) + float(row.ask)) / 2.0
+            if is_positive_finite(midpoint):
+                return midpoint
+        return None
 
     async def get_candles(
         self,

@@ -233,6 +233,9 @@ _POSITIONS_STRICT_CORRUPT = [
     pytest.param(_positions_json(size=float("inf")), id="size_infinity"),
     pytest.param(_positions_json(size=True), id="size_bool"),
     pytest.param(_positions_json(entry_price="5"), id="entry_price_numeric_string"),
+    pytest.param(_positions_json(mark_price="5"), id="mark_price_numeric_string"),
+    pytest.param(_positions_json(mark_source=""), id="mark_source_empty"),
+    pytest.param(_positions_json(mark_source=123), id="mark_source_non_string"),
 ]
 
 _INCOHERENT_ROWS = [
@@ -910,6 +913,54 @@ def test_positions_parse_both_sides_by_value() -> None:
     assert short_pos.side == "sell"
     assert short_pos.size == 3.0
     assert short_pos.timestamp == datetime.fromisoformat(_POS2_TS)
+
+
+def test_positions_accept_nullable_mark_and_funding_with_source() -> None:
+    """Explicit null mark_price/unrealized_funding and mark_source preserve observed positions.
+
+    Given: A coherent observed account row whose open positions contain one entry
+        with explicit JSON null ``mark_price``, ``mark_source``, and
+        ``unrealized_funding`` plus another with a ``futures_ticker`` mark.
+    When: The mapper parses ``open_positions_json``.
+    Then: Both positions remain ``observed`` and authoritative with ``None``
+        optional numeric operands and preserved ``mark_source`` values.
+    """
+    payload = json.dumps(
+        [
+            {
+                "symbol": "ETH-USD-PERP",
+                "side": "sell",
+                "size": 0.001,
+                "entry_price": 1536.1,
+                "mark_price": None,
+                "mark_source": None,
+                "unrealized_pnl": -0.0012,
+                "unrealized_funding": None,
+                "timestamp": _POS1_TS,
+            },
+            {
+                "symbol": "BTC-USD-PERP",
+                "side": "buy",
+                "size": 0.5,
+                "entry_price": 60000.0,
+                "mark_price": 60500.0,
+                "mark_source": "futures_ticker",
+                "unrealized_pnl": 250.0,
+                "unrealized_funding": 0.0,
+                "timestamp": _POS2_TS,
+            },
+        ]
+    )
+    result = build_portfolio_account_state(_make_row(open_positions_json=payload), _NOW)
+    assert result.effective_status == "observed"
+    assert result.is_authoritative is True
+    assert result.open_positions is not None
+    assert len(result.open_positions) == 2
+    assert result.open_positions[0].mark_price is None
+    assert result.open_positions[0].mark_source is None
+    assert result.open_positions[0].unrealized_funding is None
+    assert result.open_positions[1].mark_price == 60500.0
+    assert result.open_positions[1].mark_source == "futures_ticker"
 
 
 def test_empty_payload_lists_map_to_empty_not_none() -> None:

@@ -5,11 +5,15 @@ import base64
 import json
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 
 import pytest
+from loguru import logger
 
+from snapper.application.trade.futures_inventory_consumer import FuturesInventoryPresentationError
 from snapper.application.trade.futures_inventory_consumer import observe_futures_recovery_order
 from snapper.application.trade.futures_inventory_consumer import (
     serialize_futures_inventory_positions,
@@ -37,6 +41,12 @@ _NOW = datetime(2026, 10, 26, 10, tzinfo=UTC)
 _VENUE_ID = "59302619-41d2-4f0b-941f-7e7914760ad3"
 _EMPTY_ORDERS = b'{"result":"success","serverTime":"2026-10-26T10:00:00Z","openOrders":[]}'
 _EMPTY_POSITIONS = b'{"result":"success","serverTime":"2026-10-26T10:00:00Z","openPositions":[]}'
+_LIVE_NO_MARK_POSITION_WIRE = (
+    b'{"result":"success","serverTime":"2026-12-30T01:17:00Z","openPositions":[{'
+    b'"side":"short","symbol":"PF_ETHUSD","price":1536.1,'
+    b'"fillTime":"2026-12-30T01:16:58Z","size":0.001,'
+    b'"unrealizedPnl":-0.0012,"unrealizedFunding":0.0,"pnlCurrency":"USD"}]}'
+)
 
 
 @pytest.fixture(autouse=True)
@@ -47,6 +57,7 @@ def _position_symbol_mapping(
     mapper = SymbolMapperService.get_instance()
     mapper.load_cache_if_needed()
     monkeypatch.setitem(mapper.kraken_futures_ws_to_native, "PF_XBTUSD", "BTC-USD-PERP")
+    monkeypatch.setitem(mapper.kraken_futures_ws_to_native, "PF_ETHUSD", "ETH-USD-PERP")
 
 
 class _NativeInventoryExecutor(ExchangeExecutorService[KrakenFuturesExchangeClient]):
@@ -239,6 +250,7 @@ def test_positions_project_actual_operands_at_the_display_boundary(
             "size": 1.1234567890123457,
             "entry_price": 100.25,
             "mark_price": 110.5,
+            "mark_source": "venue",
             "unrealized_pnl": 0.125,
             "unrealized_funding": 0.25,
             "timestamp": _NOW.isoformat(),
@@ -247,31 +259,69 @@ def test_positions_project_actual_operands_at_the_display_boundary(
     assert str(snapshot.positions[0].size) == "1.12345678901234567890123456789"
 
 
-@pytest.mark.parametrize("mark", (None, b"null", b"true", b'"110.5"', b"1e999", b"1e-999"))
-def test_missing_or_unrepresentable_mark_is_not_fabricated(mark: bytes | None) -> None:
-    """Given an unrepresentable mark, when projecting, then unavailable is explicit.
+@pytest.mark.parametrize("mark", (None, b"null"))
+def test_missing_or_null_mark_is_preserved_without_fabrication(mark: bytes | None) -> None:
+    """Absent or null markPrice preserves open positions with optional ticker fallback.
 
-    Given: Valid retained inventory whose narrower display mark is absent or invalid.
-    When: The observer projection requests its required legacy fields.
-    Then: It refuses instead of inventing a mark, a finite zero or an empty book.
+    Given: Valid retained Futures position inventory whose ``markPrice`` is absent
+        or explicit JSON ``null``.
+    When: Projected directly without fallback marks, with a valid futures ticker
+        fallback, and with a non-finite ticker fallback.
+    Then: Missing venue marks map to ``None`` without invention, finite positive
+        ticker fallbacks produce ``mark_source="futures_ticker"``, and non-finite
+        fallbacks leave ``mark_price`` and ``mark_source`` as ``None``.
     """
     wire = _position_wire(mark=mark)
     snapshot = parse_futures_open_positions(wire)
-    with pytest.raises(ValueError, match="futures_inventory_display_numeric_"):
+    payload = json.loads(serialize_futures_inventory_positions(snapshot, wire, _NOW))
+    assert payload[0]["mark_price"] is None
+    assert payload[0]["mark_source"] is None
+
+    with_ticker = json.loads(
+        serialize_futures_inventory_positions(
+            snapshot, wire, _NOW, fallback_marks={"BTC-USD-PERP": 111.25}
+        )
+    )
+    assert with_ticker[0]["mark_price"] == 111.25
+    assert with_ticker[0]["mark_source"] == "futures_ticker"
+
+    invalid_fallback = json.loads(
+        serialize_futures_inventory_positions(
+            snapshot, wire, _NOW, fallback_marks={"BTC-USD-PERP": float("nan")}
+        )
+    )
+    assert invalid_fallback[0]["mark_price"] is None
+    assert invalid_fallback[0]["mark_source"] is None
+
+
+@pytest.mark.parametrize("mark", (b"true", b'"110.5"', b"1e999", b"1e-999"))
+def test_unrepresentable_non_null_mark_refuses_projection(mark: bytes) -> None:
+    """Malformed or unrepresentable non-null marks still refuse position projection.
+
+    Given: Valid retained inventory holding a boolean, string, overflowing, or
+        underflowing non-null ``markPrice``.
+    When: The legacy display serializer converts the mark operand.
+    Then: Projection raises ``FuturesInventoryPresentationError`` at conversion.
+    """
+    wire = _position_wire(mark=mark)
+    snapshot = parse_futures_open_positions(wire)
+    with pytest.raises(
+        FuturesInventoryPresentationError, match="futures_inventory_display_numeric_"
+    ):
         serialize_futures_inventory_positions(snapshot, wire, _NOW)
 
 
 def test_explicit_null_funding_does_not_become_zero() -> None:
-    """Given documented null funding, when projecting, then the missing display operand is explicit.
+    """Documented null funding preserves ``None`` instead of coercing to zero.
 
-    Given: A real-shaped position whose original funding is null.
-    When: The narrower legacy account display is requested.
-    Then: A missing operand refuses projection without changing retained inventory.
+    Given: A real-shaped Futures position whose ``unrealizedFunding`` is JSON ``null``.
+    When: Legacy account display serialization projects the position.
+    Then: Both the projected ``unrealized_funding`` and retained snapshot remain ``None``.
     """
     wire = _position_wire(funding=b"null")
     snapshot = parse_futures_open_positions(wire)
-    with pytest.raises(ValueError, match="futures_inventory_display_numeric_unavailable"):
-        serialize_futures_inventory_positions(snapshot, wire, _NOW)
+    payload = json.loads(serialize_futures_inventory_positions(snapshot, wire, _NOW))
+    assert payload[0]["unrealized_funding"] is None
     assert snapshot.positions[0].unrealized_funding is None
 
 
@@ -531,18 +581,18 @@ async def test_unavailable_positions_remain_an_explicit_component_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ("wrong_endpoint", "missing_source", "missing_mark"))
+@pytest.mark.parametrize("case", ("wrong_endpoint", "missing_source", "invalid_mark"))
 async def test_unrepresentable_position_view_does_not_become_an_observed_empty_book(
     monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """Given unusable display evidence, when observed, then the component explicitly refuses it.
 
-    Given: A mismatched endpoint, absent original source or genuinely missing required display mark.
+    Given: A mismatched endpoint, absent original source or invalid non-null display mark.
     When: The actual observer requests a legacy position presentation.
     Then: It reports a fixed unavailable presentation code without SDK fallback or empty success.
     """
     executor, client, _repository = _executor()
-    wire = _position_wire(mark=None if case == "missing_mark" else b"110.5")
+    wire = _position_wire(mark=b"true" if case == "invalid_mark" else b"110.5")
     snapshot = (
         parse_futures_open_orders(_EMPTY_ORDERS)
         if case == "wrong_endpoint"
@@ -601,3 +651,173 @@ async def test_native_inventory_consumer_preserves_caller_cancellation(
     with pytest.raises(asyncio.CancelledError):
         await executor._read_account_positions(client, _NOW)
     client.read_native_positions.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live openpositions payloads lacking markPrice fall back to a fresh futures ticker mark.
+
+    Given: An active Kraken Futures ``openpositions`` payload matching live wire
+        shape (omitting ``markPrice``) and a fresh local ticker tick within 300s.
+    When: The executor's account position observer reads native inventory.
+    Then: The component returns ``observed`` with the ticker price and
+        ``mark_source="futures_ticker"``.
+    """
+    executor, client, repository = _executor()
+    repository.get_latest_fresh_tick_price = AsyncMock(return_value=1540.25)
+    observed_at = datetime(2026, 12, 30, 1, 17, tzinfo=UTC)
+    snapshot = parse_futures_open_positions(_LIVE_NO_MARK_POSITION_WIRE)
+    current = CurrentFuturesInventoryRead(
+        snapshot, _positions_outcome(_LIVE_NO_MARK_POSITION_WIRE), "available"
+    )
+    monkeypatch.setattr(
+        base_module, "refresh_current_futures_inventory", AsyncMock(return_value=current)
+    )
+
+    status, payload_json, observed_ts, reason = await executor._read_account_positions(
+        client, observed_at
+    )
+    assert status == "observed"
+    assert observed_ts == observed_at
+    assert reason is None
+    assert payload_json is not None
+    assert json.loads(payload_json) == [
+        {
+            "symbol": "ETH-USD-PERP",
+            "side": "sell",
+            "size": 0.001,
+            "entry_price": 1536.1,
+            "mark_price": 1540.25,
+            "mark_source": "futures_ticker",
+            "unrealized_pnl": -0.0012,
+            "unrealized_funding": 0.0,
+            "timestamp": observed_at.isoformat(),
+        }
+    ]
+    assert repository.get_latest_fresh_tick_price.await_args == call(
+        "ETH-USD-PERP", "kraken_futures", observed_at, timedelta(seconds=300)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ticker_outcome", "funding_bytes", "expected_funding"),
+    (
+        (None, b"0.0", 0.0),
+        (RuntimeError("db unavailable"), b"0.0", 0.0),
+        (MagicMock(), b"null", None),
+        (True, b"0.0", 0.0),
+    ),
+)
+async def test_live_open_position_without_mark_price_survives_unavailable_ticker(
+    monkeypatch: pytest.MonkeyPatch,
+    ticker_outcome: object,
+    funding_bytes: bytes,
+    expected_funding: float | None,
+) -> None:
+    """Unavailable, failing, mock, or bool ticker lookups never drop an open position.
+
+    Given: An observed live Futures position lacking ``markPrice`` and either
+        missing, raising, unconfigured-mock, or boolean ticker repository output.
+    When: The executor's account position observer projects the position.
+    Then: The row remains ``observed`` with ``mark_price=None``,
+        ``mark_source=None``, and explicit optional ``unrealized_funding``.
+    """
+    executor, client, repository = _executor()
+    if isinstance(ticker_outcome, Exception):
+        repository.get_latest_fresh_tick_price = AsyncMock(side_effect=ticker_outcome)
+    else:
+        repository.get_latest_fresh_tick_price = AsyncMock(return_value=ticker_outcome)
+    wire = _LIVE_NO_MARK_POSITION_WIRE.replace(
+        b'"unrealizedFunding":0.0', b'"unrealizedFunding":' + funding_bytes
+    )
+    snapshot = parse_futures_open_positions(wire)
+    current = CurrentFuturesInventoryRead(snapshot, _positions_outcome(wire), "available")
+    monkeypatch.setattr(
+        base_module, "refresh_current_futures_inventory", AsyncMock(return_value=current)
+    )
+
+    status, payload_json, observed_ts, reason = await executor._read_account_positions(client, _NOW)
+    assert status == "observed"
+    assert observed_ts == _NOW
+    assert reason is None
+    assert payload_json is not None
+    rows = json.loads(payload_json)
+    assert len(rows) == 1
+    assert rows[0]["symbol"] == "ETH-USD-PERP"
+    assert rows[0]["mark_price"] is None
+    assert rows[0]["mark_source"] is None
+    assert rows[0]["unrealized_funding"] == expected_funding
+
+
+@pytest.mark.asyncio
+async def test_resolve_native_inventory_ticker_marks_handles_missing_repository() -> None:
+    """Direct ticker mark lookup fails open to an empty mapping without a repository.
+
+    Given: An executor whose ``repository`` attribute is ``None``.
+    When: ``_resolve_native_inventory_ticker_marks`` runs on a live snapshot.
+    Then: It returns ``{}`` instead of raising ``AttributeError``.
+    """
+    executor, _client, _repository = _executor()
+    executor.repository = None
+    snapshot = parse_futures_open_positions(_LIVE_NO_MARK_POSITION_WIRE)
+    assert (
+        await executor._resolve_native_inventory_ticker_marks(
+            snapshot, _LIVE_NO_MARK_POSITION_WIRE, _NOW
+        )
+        == {}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wire", "expected_stage", "expected_exc"),
+    (
+        (
+            _position_wire(symbol="UNMAPPED", mark=None),
+            "stage=symbol_alias",
+            "FuturesInventoryPresentationError",
+        ),
+        (
+            _position_wire(symbol="UNMAPPED", mark=b"110.5"),
+            "stage=symbol_alias",
+            "FuturesInventoryPresentationError",
+        ),
+        (
+            _position_wire(mark=b'"bad"'),
+            "stage=numeric_conversion",
+            "FuturesInventoryPresentationError",
+        ),
+    ),
+)
+async def test_presentation_failure_logs_exception_class_and_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    wire: bytes,
+    expected_stage: str,
+    expected_exc: str,
+) -> None:
+    """Position presentation failures log both exception class and failing pipeline stage.
+
+    Given: Retained position payloads with an unmapped wire symbol or invalid
+        numeric mark value.
+    When: ``_read_account_positions`` catches the presentation failure.
+    Then: It logs a warning containing the exact ``stage=...`` and exception class
+        while returning ``inventory_positions_presentation_unavailable``.
+    """
+    executor, client, _repository = _executor()
+    snapshot = parse_futures_open_positions(wire)
+    current = CurrentFuturesInventoryRead(snapshot, _positions_outcome(wire), "available")
+    monkeypatch.setattr(
+        base_module, "refresh_current_futures_inventory", AsyncMock(return_value=current)
+    )
+    warnings: list[str] = []
+    sink_id = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        result = await executor._read_account_positions(client, _NOW)
+    finally:
+        logger.remove(sink_id)
+
+    assert result == ("error", None, None, "inventory_positions_presentation_unavailable")
+    assert any(expected_stage in msg and expected_exc in msg for msg in warnings)

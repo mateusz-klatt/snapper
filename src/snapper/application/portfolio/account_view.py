@@ -137,6 +137,16 @@ def _balance_decimal(value: object, companion: float | None) -> str | None:
     return value
 
 
+def _optional_finite_number(item: dict[str, object], key: str) -> float | None:
+    """Require explicit key presence while permitting explicit JSON ``null``."""
+    if key not in item:
+        raise ValueError(_NOT_FINITE_NUMBER_MSG)
+    value = item[key]
+    if value is None:
+        return None
+    return _finite_number(value)
+
+
 def _parse_positions(raw: str) -> list[AccountPositionEntry]:
     """Strictly parse the stored positions JSON into typed entries.
 
@@ -168,15 +178,19 @@ def _parse_positions(raw: str) -> list[AccountPositionEntry]:
         timestamp = item.get("timestamp")
         if not isinstance(timestamp, str):
             raise ValueError(_BAD_TIMESTAMP_MSG)
+        mark_source = item.get("mark_source")
+        if mark_source is not None and (not isinstance(mark_source, str) or not mark_source):
+            raise ValueError("account position mark_source must be a non-empty string or null")
         entries.append(
             AccountPositionEntry(
                 symbol=symbol,
                 side=side,
                 size=_finite_number(item.get("size")),
                 entry_price=_finite_number(item.get("entry_price")),
-                mark_price=_finite_number(item.get("mark_price")),
+                mark_price=_optional_finite_number(item, "mark_price"),
+                mark_source=mark_source,
                 unrealized_pnl=_finite_number(item.get("unrealized_pnl")),
-                unrealized_funding=_finite_number(item.get("unrealized_funding")),
+                unrealized_funding=_optional_finite_number(item, "unrealized_funding"),
                 timestamp=datetime.fromisoformat(timestamp),
             )
         )

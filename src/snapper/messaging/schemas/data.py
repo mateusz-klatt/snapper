@@ -815,9 +815,10 @@ class AccountPositionEntry(StrictBody):
     side: str
     size: float
     entry_price: float
-    mark_price: float
+    mark_price: float | None = None
+    mark_source: str | None = None
     unrealized_pnl: float
-    unrealized_funding: float
+    unrealized_funding: float | None = None
     timestamp: datetime
 
 

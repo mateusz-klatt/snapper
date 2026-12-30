@@ -20,6 +20,7 @@ from snapper.application.trade.futures_open_inventory import FuturesOpenPosition
 from snapper.application.trade.futures_open_inventory import FuturesOpenPositionsSnapshot
 from snapper.application.trade.futures_open_inventory import parse_futures_open_positions
 from snapper.core.json_types import JsonObject
+from snapper.core.numeric import is_positive_finite
 from snapper.data.repository_types import OrderRow
 from snapper.infrastructure.exchanges.execution_wire_receipts import (
     decode_private_execution_receipt,
@@ -78,37 +79,98 @@ def observe_futures_recovery_order(
     )
 
 
+class FuturesInventoryPresentationError(ValueError):
+    """Value error annotated with the failing position presentation stage."""
+
+    def __init__(self, stage: str, message: str) -> None:
+        """Store both the diagnostic stage name and legacy message code.
+
+        Args:
+            stage: Pipeline stage where presentation failed.
+            message: Stable error code matching legacy display errors.
+        """
+        super().__init__(message)
+        self.stage = stage
+
+
 def _display_number(value: object) -> float:
     """Convert an original finite numeric operand only at the legacy display boundary."""
     if isinstance(value, bool) or not isinstance(value, int | Decimal):
-        raise ValueError("futures_inventory_display_numeric_unavailable")
+        raise FuturesInventoryPresentationError(
+            "numeric_conversion", "futures_inventory_display_numeric_unavailable"
+        )
     exact = Decimal(value)
     displayed = float(exact)
     if not math.isfinite(displayed) or (exact and displayed == 0):
-        raise ValueError("futures_inventory_display_numeric_unrepresentable")
+        raise FuturesInventoryPresentationError(
+            "numeric_conversion", "futures_inventory_display_numeric_unrepresentable"
+        )
     return displayed
 
 
+def _optional_display_number(value: object) -> float | None:
+    """Convert an optional numeric operand at the display boundary, keeping ``None``."""
+    if value is None:
+        return None
+    return _display_number(value)
+
+
+def _resolve_native_position_symbol(wire_symbol: str) -> str:
+    """Translate a Kraken Futures wire symbol to native, flagging alias stage errors."""
+    try:
+        return kraken_futures_ws_to_native(wire_symbol.upper())
+    except ValueError as exc:
+        raise FuturesInventoryPresentationError("symbol_alias", str(exc)) from exc
+
+
+def _resolve_mark_price(
+    native_symbol: str,
+    original: Mapping[str, object],
+    fallback_marks: Mapping[str, float] | None,
+) -> tuple[float | None, str | None]:
+    """Resolve mark price from original venue payload first, else a fresh ticker mark."""
+    venue_mark = _optional_display_number(original.get("markPrice"))
+    if venue_mark is not None:
+        return venue_mark, "venue"
+    if fallback_marks is not None:
+        ticker_mark = fallback_marks.get(native_symbol)
+        if is_positive_finite(ticker_mark):
+            return float(ticker_mark), "futures_ticker"
+    return None, None
+
+
 def _position_presentation(
-    position: FuturesOpenPosition, original: Mapping[str, object], observed_at: datetime
+    position: FuturesOpenPosition,
+    original: Mapping[str, object],
+    observed_at: datetime,
+    fallback_marks: Mapping[str, float] | None = None,
 ) -> JsonObject:
-    """Retain genuine mark/funding operands without deriving a mark or defaulting funding."""
+    """Project one open position with optional venue or fresh-ticker mark price."""
     if position.side not in ("long", "short"):
-        raise ValueError("futures_inventory_display_side_unavailable")
+        raise FuturesInventoryPresentationError(
+            "side_validation", "futures_inventory_display_side_unavailable"
+        )
+    native_symbol = _resolve_native_position_symbol(position.wire_symbol)
+    mark_price, mark_source = _resolve_mark_price(native_symbol, original, fallback_marks)
     return {
-        "symbol": kraken_futures_ws_to_native(position.wire_symbol.upper()),
+        "symbol": native_symbol,
         "side": "buy" if position.side == "long" else "sell",
         "size": _display_number(position.size),
         "entry_price": _display_number(position.average_entry_price),
-        "mark_price": _display_number(original.get("markPrice")),
+        "mark_price": mark_price,
+        "mark_source": mark_source,
         "unrealized_pnl": _display_number(position.unrealized_pnl),
-        "unrealized_funding": _display_number(position.unrealized_funding),
+        "unrealized_funding": _optional_display_number(position.unrealized_funding),
         "timestamp": observed_at.isoformat(),
     }
 
 
 def serialize_futures_inventory_positions(
-    inventory: FuturesOpenPositionsSnapshot, original_entity: bytes, observed_at: datetime
+    inventory: FuturesOpenPositionsSnapshot,
+    original_entity: bytes,
+    observed_at: datetime,
+    *,
+    fallback_marks: Mapping[str, float] | None = None,
 ) -> str:
     """Project one qualified original position response into the narrower legacy display.
 
@@ -116,6 +178,7 @@ def serialize_futures_inventory_positions(
         inventory: Actual current reader's fully parsed original inventory observation.
         original_entity: The same qualified retained entity, never a fresh unretained SDK response.
         observed_at: Original source observation instant, without renewing the source age.
+        fallback_marks: Optional fresh native ticker mark prices keyed by canonical symbol.
 
     Returns:
         A complete legacy presentation, including an honestly observed empty array.
@@ -124,13 +187,15 @@ def serialize_futures_inventory_positions(
         ValueError: If original bytes differ or a required display operand cannot be represented.
     """
     if parse_futures_open_positions(original_entity) != inventory:
-        raise ValueError("futures_inventory_display_source_mismatch")
+        raise FuturesInventoryPresentationError(
+            "source_mismatch", "futures_inventory_display_source_mismatch"
+        )
     originals = cast(
         list[dict[str, object]], decode_private_execution_receipt(original_entity)["openPositions"]
     )
     return json.dumps(
         [
-            _position_presentation(position, original, observed_at)
+            _position_presentation(position, original, observed_at, fallback_marks)
             for position, original in zip(inventory.positions, originals, strict=True)
         ],
         allow_nan=False,
