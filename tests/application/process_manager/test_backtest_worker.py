@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -568,6 +569,58 @@ async def test_worker_limit_stops_child_then_settles_failure(
     assert repo.record_worker_exit.await_args.args[0].public_id == "run-1"
     assert repo.record_worker_exit.await_args.args[-1] == failure
     assert repo.record_worker_exit.await_args.kwargs["worker_name"] == worker.name
+
+
+@pytest.mark.asyncio
+async def test_worker_limit_ignores_replaced_occurrence(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Discard an over-limit result for a superseded worker.
+
+    Given: The sampler observes a running worker that exceeds its memory limit.
+    When: A different worker takes the same name before the sample returns.
+    Then: Neither occurrence receives a limit status or a stop request.
+
+    Args:
+        monkeypatch: Fixture for the delayed resource sample and stop spy.
+    """
+    launcher = ProcessLauncherService(Mock())
+    worker = ProcessInstanceInfo(
+        "worker-occurrence", 1234, datetime.now(UTC), {}, Mock(poll=Mock(return_value=None))
+    )
+    replacement = replace(worker, pid=1235, config={}, process=Mock())
+    launcher.started_processes[worker.name] = worker
+    sampled, resume = asyncio.Event(), asyncio.Event()
+    limit = Mock(return_value="Backtest worker exceeded its memory limit")
+    stop = Mock()
+    monkeypatch.setattr(launcher, "_backtest_worker_limit", limit)
+    monkeypatch.setattr(launcher.spawner, "stop_backtest", stop)
+
+    async def delayed_thread_result(
+        function: Callable[[object], object], argument: object
+    ) -> object:
+        """Pause delivery of the completed sample until the replacement is visible."""
+        result = function(argument)
+        sampled.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(launcher_module.asyncio, "to_thread", delayed_thread_result)
+    launcher._poll_backtest_worker(worker)
+    pending = launcher._backtest_limit_tasks[worker.name]
+    try:
+        async with asyncio.timeout(2):
+            await sampled.wait()
+            launcher.started_processes[worker.name] = replacement
+            resume.set()
+            await pending
+    finally:
+        resume.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    limit.assert_called_once_with(worker)
+    assert launcher.started_processes[worker.name] is replacement
+    assert "backtest_limit_reason" not in worker.config
+    assert "backtest_limit_reason" not in replacement.config
+    stop.assert_not_called()
 
 
 @pytest.mark.asyncio
