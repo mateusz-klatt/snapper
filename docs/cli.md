@@ -2258,8 +2258,10 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, and open positions and results per contract.
-    `loss_scopes` contains active trip timestamps and finished round IDs with missing
-    P&L. Keeper results exclude funding.
+    `loss_scopes` contains active trip timestamps, outside-position onset times,
+    and finished round IDs with missing P&L. Keeper results exclude funding.
+    While Kraken's fill is absent from the journal, the keeper estimates the
+    execution fee at 0.05% of the executed value. The stored fill fee replaces the estimate.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
 - **`reset-loss`** records an audited reset for one wallet and mode. The mode

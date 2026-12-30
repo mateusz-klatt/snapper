@@ -150,6 +150,7 @@ def _parse(document: JsonObject) -> KeeperRequest:
 def status() -> None:
     """Show switch, targets, last request, open positions and results as JSON.
 
+    Execution fees are estimated at 0.05% until Kraken's fill is stored.
     It reads only the database. What troubles the loop stands in the heartbeat of the
     futures executor.
     """

@@ -1910,6 +1910,7 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `opening_failed` | No opening order of this round was executed. |
 | `result_unknown` | The round is over, but the records don't say what it traded. |
 | `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two breaching reads within two minutes latch the guard. |
+| `loss_foreign_position` | A futures position was opened outside the keeper. The combined loss is unknown and new live openings are blocked. The owner gets one page per episode, even on a contract without a keeper target. |
 | `loss_result_unreadable` | The combined risk has been unknown for five minutes. The owner gets an alert, and unknown risk blocks new openings from the first unreadable observation. |
 | `loss_guard_failed` | Loss accounting failed unexpectedly. The pass blocks openings and the loop retries on the next pass. |
 | `loss_guard_timeout` | Loss accounting exceeded the shared five-second budget for both modes. Openings wait for fresh evidence. |
@@ -1927,8 +1928,10 @@ from memory. All other reasons name the contract, the mode and one of these code
 
 The guard applies one limit across all keeper contracts in each wallet and mode.
 It adds finished P&L, realized partial P&L, open P&L at Kraken marks, and paid
-and estimated exit fees. Funding is excluded. It uses the strictest configured
-USD limit and an owner ceiling of EUR 10 at Snapper's conservative fresh rate.
+and estimated exit fees. While Kraken's fill is absent from the journal, the
+guard estimates the execution fee at 0.05% of the executed value. The stored
+fill fee replaces that estimate. Funding is excluded. The guard uses the strictest
+configured USD limit and an owner ceiling of EUR 10 at Snapper's conservative fresh rate.
 Without fresh FX the owner ceiling is USD 8. Large price moves, slippage and
 downtime can make the eventual loss exceed the threshold.
 
@@ -1948,8 +1951,42 @@ is reconciled. A reset targets the exact active trip and audits the operator,
 reason and settled baseline. The selected mode must be disabled and stays
 disabled after the reset.
 
-Before switching the keeper on after an upgrade, run
-`snapper futures-keeper status` with the switch off. Check
+### Release check
+
+After releasing the keeper update and before the next opening time, run
+`snapper futures-keeper status`. If the switch was turned off for the upgrade,
+check status before re-enabling it and again after restoring the intended mode.
+For a healthy, enabled wallet with no keeper history, the relevant fields
+look like this example with a made-up wallet ID.
+
+```json
+{
+  "switch": "on",
+  "live_obstacle": null,
+  "contracts": [],
+  "loss_scopes": [
+    {
+      "wallet_public_id": "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
+      "mode": "live",
+      "active_trip_at": null,
+      "account_mismatch": false,
+      "foreign_position_since": null,
+      "unknown_rounds": []
+    },
+    {
+      "wallet_public_id": "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
+      "mode": "dry_run",
+      "active_trip_at": null,
+      "account_mismatch": false,
+      "foreign_position_since": null,
+      "unknown_rounds": []
+    }
+  ]
+}
+```
+
+Check the executor heartbeat after a keeper pass. The status command reads the
+database, and the heartbeat reports the outcome of the latest venue check. Check
 `loss_scopes[].unknown_rounds` for finished round IDs with missing P&L,
 including rounds recorded by an earlier image. If the keeper has no recorded
 open loss for one of those rounds, it blocks openings. Reconcile the missing
