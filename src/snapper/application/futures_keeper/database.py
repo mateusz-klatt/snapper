@@ -1080,6 +1080,7 @@ class KeeperTables:
                 Candle.instrument_public_id.in_(instrument_ids),
                 where_current_revision(Candle.known_to),
                 Candle.open_at >= now - _MANUAL_REFERENCE_MAX_AGE,
+                Candle.open_at <= now,
             )
             .order_by(Candle.open_at.desc(), Candle.id.desc())
             .limit(1)

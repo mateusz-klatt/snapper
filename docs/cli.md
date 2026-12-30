@@ -2316,8 +2316,9 @@ snapper futures-keeper round-fee --wallet WALLET_ID --instrument ETH-USD-PERP --
     `--idempotency-key KEY` makes retries idempotent (explicit blank keys are
     refused before touching the database; omitting the flag generates a fresh
     key). To check the 25 USD cap, a new live request uses the latest stored
-    candle close with an opening time at most 48 hours old. If that close is
-    missing or nonpositive, the request requires `--reference-price USD`.
+    candle close with an opening time between 48 hours before the request and
+    the request time, inclusive. If that close is missing or nonpositive, the
+    request requires `--reference-price USD`.
     A keyed replay can reuse the reference already stored on the request.
     The switch has to be `dry_run` for a played test and `on` for a real one.
     The command refuses at once if the switch, the stop, the target, the loss

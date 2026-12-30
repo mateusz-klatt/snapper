@@ -674,7 +674,7 @@ async def test_manual_reference_price_accepts_paper_candle_at_window_floor(
 ) -> None:
     """Price a manual open from one hourly Paper candle exactly 48 hours old.
 
-    Given: A verified wallet and a Paper candle at the inclusive price cutoff.
+    Given: A verified wallet, a Paper candle at the cutoff, and a future candle.
     When: A manual request omits its reference price.
     Then: One time-bounded query supplies the candle close and opening time.
     """
@@ -683,6 +683,7 @@ async def test_manual_reference_price_accepts_paper_candle_at_window_floor(
     instrument_id = await _seed_candle_instrument(repo, ETH, ExchangeEnum.PAPER)
     now = at("09:30")
     newest_open = now - timedelta(hours=48)
+    await _insert_candle(repo, instrument_id, now + timedelta(hours=1), float(PRICE) + 1)
     await _insert_candle(repo, instrument_id, now - timedelta(days=4), float(PRICE) - 1)
     await _insert_candle(repo, instrument_id, newest_open, float(PRICE), timeframe="1h")
 
@@ -702,17 +703,17 @@ async def test_manual_reference_price_accepts_paper_candle_at_window_floor(
 
 @pytest.mark.parametrize(
     ("age_hours", "close"),
-    [(1, 0.0), (1, -1.0), (49, float(PRICE))],
-    ids=["recent-zero", "recent-negative", "stale-positive"],
+    [(1, 0.0), (1, -1.0), (49, float(PRICE)), (-2, float(PRICE))],
+    ids=["recent-zero", "recent-negative", "stale-positive", "future-positive"],
 )
-async def test_manual_reference_price_refuses_stale_or_nonpositive_close_and_preserves_override(
+async def test_manual_reference_price_refuses_unusable_close_and_preserves_override(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
     age_hours: int,
     close: float,
 ) -> None:
-    """Refuse a stale or nonpositive latest close and keep an explicit price on replay.
+    """Refuse an unusable latest close and keep an explicit price on replay.
 
-    Given: Stored candles whose latest close is stale or nonpositive.
+    Given: Stored candles with only stale, future or nonpositive closes to select from.
     When: A request omits its price, then a different keyed request supplies one.
     Then: The first request leaves no row, and the keyed replay keeps its explicit price.
     """
