@@ -1,12 +1,16 @@
 """Unit tests for WalutomatOrderExecutor and its read-only opening history scan."""
 
 import asyncio
+import json
+import os
 import time
 from collections import deque
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
@@ -591,6 +595,121 @@ async def test_boundary_reads_are_bracketed_and_repeated_at_the_same_tip(
     assert verified.first.refusals == ()
     assert verified.repeat_digest_matched
     assert verified.verified_clean
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_opening_scan_receipt_contains_the_exact_clean_pair_input(
+    mocked_settings: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    enabled: bool,
+) -> None:
+    """Publish the verified canonical input only when private capture is enabled.
+
+    Given: Two matching scans with wider history for an old exchange and fee.
+    When: The executor runs with or without a private receipt directory.
+    Then: Opt-in writes one private file whose exact bytes match both digests.
+    """
+    executor, client, primary, evidence = _boundary_scan()
+    client.read_account_history_back_to.side_effect = [primary, evidence.history] * 4
+    client.read_closed_boundary_order.return_value = evidence.order
+    monkeypatch.setattr(
+        "snapper.messaging.executors.walutomat.get_bootstrap_settings",
+        lambda: SimpleNamespace(
+            walutomat_private_scan_receipt_dir=str(tmp_path) if enabled else ""
+        ),
+    )
+
+    verified = await executor.run_verified_opening_history_scan()
+    assert verified.verified_clean
+    task = executor._opening_scan_receipt_task
+    if not enabled:
+        assert task is None and not list(tmp_path.iterdir())
+        return
+
+    assert task is not None
+    await task
+    if os.name != "posix":
+        assert not list(tmp_path.iterdir())
+        return
+    (receipt,) = tmp_path.iterdir()
+    canonical = receipt.read_bytes()
+    assert (
+        sha256(canonical).hexdigest() == verified.first.scan_digest == verified.second.scan_digest
+    )
+    assert receipt.name == f"{verified.first.scan_digest}.json"
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert json.loads(canonical)["boundary_evidence"] is not None
+    assert "boundary_evidence" not in verified.first.to_public_log_summary()
+
+    duplicate = await executor.run_verified_opening_history_scan()
+    assert duplicate.verified_clean
+    second_task = executor._opening_scan_receipt_task
+    assert second_task is not None and second_task is not task
+    await second_task
+    assert list(tmp_path.iterdir()) == [receipt]
+
+
+@pytest.mark.parametrize("failure", ["different", "filesystem", "busy"])
+async def test_opening_scan_receipt_refusal_and_io_do_not_disturb_the_scan(
+    mocked_settings: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure: str,
+) -> None:
+    """Isolate the observer from an ineligible receipt or an unavailable writer.
+
+    Given: An opted-in executor with differing evidence or unavailable storage.
+    When: The scan compares its inputs and schedules a write if eligible.
+    Then: The receipt path neither changes the verdict nor leaks private data.
+    """
+    executor, client, primary, evidence = _boundary_scan()
+    client.read_account_history_back_to.side_effect = [primary, evidence.history] * 2
+    client.read_closed_boundary_order.return_value = evidence.order
+    monkeypatch.setattr(
+        "snapper.messaging.executors.walutomat.get_bootstrap_settings",
+        lambda: SimpleNamespace(walutomat_private_scan_receipt_dir=str(tmp_path)),
+    )
+    writer = MagicMock(side_effect=OSError("sensitive-receipt-error"))
+    monkeypatch.setattr(
+        "snapper.messaging.executors.walutomat.write_walutomat_scan_receipt", writer
+    )
+    if failure == "different":
+        client.read_closed_boundary_order.side_effect = [
+            evidence.order,
+            replace(evidence.order, updated_at=evidence.order.updated_at.replace(minute=1)),
+        ]
+    release = asyncio.Event()
+    active = None
+    if failure == "busy":
+
+        async def hold_writer() -> None:
+            """Keep the outgoing file slot occupied for this scan."""
+            await release.wait()
+
+        active = asyncio.create_task(hold_writer())
+        executor._opening_scan_receipt_task = active
+
+    logs: list[str] = []
+    sink = logger.add(logs.append, format="{message}")
+    try:
+        verified = await executor.run_verified_opening_history_scan()
+        task = executor._opening_scan_receipt_task
+        if failure == "filesystem":
+            assert task is not None
+            await task
+            writer.assert_called_once()
+        else:
+            assert task is active
+            writer.assert_not_called()
+    finally:
+        if active is not None:
+            release.set()
+            await active
+        logger.remove(sink)
+    assert verified.verified_clean is (failure != "different")
+    assert "sensitive-receipt-error" not in "".join(logs)
+    assert not list(tmp_path.iterdir())
 
 
 async def test_second_pass_boundary_order_drift_invalidates_verification(

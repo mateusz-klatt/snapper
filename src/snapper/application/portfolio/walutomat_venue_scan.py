@@ -2010,11 +2010,11 @@ def _opening_binding(
     )
 
 
-def _canonical_scan_digest(
+def _canonical_scan_bytes(
     scan_input: WalutomatVenueScanInput,
     context: _DigestContext,
-) -> str:
-    """Compute the deterministic SHA-256 digest binding all proof rows, balances, and population."""
+) -> bytes:
+    """Serialize the exact bytes that bind all proof rows, balances, and population."""
     history = scan_input.history
     proof_rows: list[JsonValue] = (
         []
@@ -2095,7 +2095,7 @@ def _canonical_scan_digest(
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     )
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return encoded.encode("utf-8")
 
 
 def _evaluate_history_and_balances(
@@ -2170,6 +2170,21 @@ def evaluate_walutomat_venue_scan(
     Returns:
         Deterministic scan report with named refusals and SHA-256 digest.
     """
+    report, _ = evaluate_walutomat_venue_scan_with_receipt(scan_input)
+    return report
+
+
+def evaluate_walutomat_venue_scan_with_receipt(
+    scan_input: WalutomatVenueScanInput,
+) -> tuple[WalutomatVenueScanReport, bytes]:
+    """Evaluate one opening scan and keep the canonical input separate from its report.
+
+    Args:
+        scan_input: Pure bracketed venue reads and atomic owned-order population.
+
+    Returns:
+        Deterministic report and the sensitive canonical bytes covered by its digest.
+    """
     well_formed = _payload_is_well_formed(scan_input)
     since_utc = (
         scan_input.since.astimezone(UTC)
@@ -2218,7 +2233,7 @@ def evaluate_walutomat_venue_scan(
     )
     history = scan_input.history
     end_item_id = None if history is None else history.end_item_id
-    digest = _canonical_scan_digest(
+    canonical = _canonical_scan_bytes(
         scan_input,
         _DigestContext(
             verdict=verdict,
@@ -2229,7 +2244,8 @@ def evaluate_walutomat_venue_scan(
             inspection=inspection,
         ),
     )
-    return WalutomatVenueScanReport(
+    digest = hashlib.sha256(canonical).hexdigest()
+    report = WalutomatVenueScanReport(
         verified_boundary_row_count=inspection.verified_boundary_row_count,
         verdict=verdict,
         refusals=ordered_refusals,
@@ -2264,6 +2280,7 @@ def evaluate_walutomat_venue_scan(
             else None
         ),
     )
+    return report, canonical
 
 
 def verify_two_walutomat_venue_scans(

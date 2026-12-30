@@ -129,6 +129,7 @@ BOOTSTRAP_ENV_VARS: frozenset[str] = frozenset(
         "RETENTION_WALLET_OBSERVATIONS_ENABLED",
         "RETENTION_DRY_RUN",
         "RETENTION_DISABLED",
+        "WALUTOMAT_PRIVATE_SCAN_RECEIPT_DIR",
     }
 )
 """Aliases of every field on :class:`BootstrapSettingsLoader`.
