@@ -59,6 +59,9 @@ from snapper.infrastructure.exchanges._subscription_request import SubscriptionR
 from snapper.infrastructure.exchanges._trade_candle_builder import QueuedCandleStream
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_drop_oldest_candle
+from snapper.infrastructure.exchanges._ws_queue import attach_connector_wake_hooks
+from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _ORDER_TYPE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _SIDE_MAP
 from snapper.infrastructure.exchanges.adapters.kraken_futures import _STATUS_MAP
@@ -1433,12 +1436,24 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             sync_call=self._ccxt_client.load_markets,
         )
 
+    def _wake_public_ws_queues(self) -> None:
+        """Wake public market-data queue consumers on disconnect or close."""
+        for attr in ("_tick_queue", "_trade_queue"):
+            queue = getattr(self, attr, None)
+            if queue is not None:
+                wake_ws_queue(queue)
+
+    def _public_ws_lost(self) -> bool:
+        """Return whether the public Futures WebSocket client reports failure."""
+        return bool(self._ws_client and getattr(self._ws_client, "exception_occur", False))
+
     async def disconnect_websocket(self) -> None:
         """Close only the public WebSocket client while keeping REST catchup usable."""
         client = self._ws_client
         if client and await self._bounded_ws_close(client, "WS"):
             if self._ws_client is client:
                 self._ws_client = None
+        self._wake_public_ws_queues()
 
     def trade_live_since(self, ws_symbol: str) -> float | None:
         """Return when ``ws_symbol``'s trade subscription entered its current live stretch.
@@ -1495,6 +1510,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             if client and await self._bounded_ws_close(client, "WS"):
                 if self._ws_client is client:
                     self._ws_client = None
+            self._wake_public_ws_queues()
             private_client = self._private_ws_client
             if private_client and await self._bounded_ws_close(private_client, "private WS"):
                 if self._private_ws_client is private_client:
@@ -1915,6 +1931,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 await start_kraken_ws(
                     client.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
                 )
+                attach_connector_wake_hooks(client, self._wake_public_ws_queues)
                 logger.info("Kraken Futures WebSocket connected")
                 if self._subscription_cache:
                     await self._replay_subscriptions()
@@ -3956,16 +3973,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             f"Subscribed to Kraken Futures tickers: {len(symbols)} symbols (per-product mode)"
         )
         try:
-            while True:
-                if self._ws_client and getattr(self._ws_client, "exception_occur", False):
-                    raise ConnectionError("Kraken Futures WS connection lost (tickers)")
-                try:
-                    message = await asyncio.wait_for(
-                        self._tick_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT
-                    )
-                    yield message
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+            async for message in iter_ws_queue(self._tick_queue, self._public_ws_lost):
+                yield message
+            raise ConnectionError("Kraken Futures WS connection lost (tickers)")
         finally:
             current = self._ws_client
             if current is not None and current is subscribed_client:
@@ -4066,16 +4076,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             f"Subscribed to Kraken Futures trades: {len(symbols)} symbols (per-product mode)"
         )
         try:
-            while True:
-                if self._ws_client and getattr(self._ws_client, "exception_occur", False):
-                    raise ConnectionError("Kraken Futures WS connection lost (trades)")
-                try:
-                    message = await asyncio.wait_for(
-                        self._trade_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT
-                    )
-                    yield message
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+            async for message in iter_ws_queue(self._trade_queue, self._public_ws_lost):
+                yield message
+            raise ConnectionError("Kraken Futures WS connection lost (trades)")
         finally:
             current = self._ws_client
             if current is not None and current is subscribed_client:

@@ -73,6 +73,8 @@ from snapper.infrastructure.exchanges._subscription_request import canonicalise_
 from snapper.infrastructure.exchanges._trade_candle_builder import QueuedCandleStream
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import enqueue_or_drop_oldest_candle
+from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.adapters.kraken_equities import (
     parse_kraken_equities_instrument,
 )
@@ -107,7 +109,6 @@ from snapper.infrastructure.symbols.functions import native_to_kraken_equities_w
 apply_kraken_ws_teardown_hardening()
 
 _NOT_IMPLEMENTED_MSG = "Order execution not available for Kraken Equities (market data only)"
-_QUEUE_DRAIN_TIMEOUT = 0.1
 _TICK_QUEUE_MAX_SIZE = 30000
 """Tick (ticker) producer queue cap.
 
@@ -558,6 +559,8 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             await force_close_ws_client(client)
         if self._ws_client is client:
             self._ws_client = None
+        wake_ws_queue(self._tick_queue)
+        wake_ws_queue(self._trade_queue)
 
     async def _on_ws_message(self, message: dict[str, Any] | list[Any]) -> None:
         """Route incoming WS messages to the appropriate queue.
@@ -1797,14 +1800,8 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         subscribed_client = self._ws_client
         logger.info(f"Subscribed to Kraken Equities tickers: {symbols} -> {ws_symbols}")
         try:
-            while True:
-                try:
-                    message = await asyncio.wait_for(
-                        self._tick_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT
-                    )
-                    yield message
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+            async for message in iter_ws_queue(self._tick_queue, lambda: self._ws_closing):
+                yield message
         finally:
             await self._unsubscribe_reader(req, subscribed_client)
 
@@ -1951,14 +1948,8 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         subscribed_client = self._ws_client
         logger.info(f"Subscribed to Kraken Equities trades: {symbols} -> {ws_symbols}")
         try:
-            while True:
-                try:
-                    message = await asyncio.wait_for(
-                        self._trade_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT
-                    )
-                    yield message
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+            async for message in iter_ws_queue(self._trade_queue, lambda: self._ws_closing):
+                yield message
         finally:
             await self._unsubscribe_reader(req, subscribed_client)
 
