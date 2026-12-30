@@ -438,6 +438,12 @@ def _order_form(
     return form | {"reduceOnly": "true"}
 
 
+def _evidence_expired(now: datetime, evidence: OpeningEvidence) -> bool:
+    """Apply the strict browser deadline and the ordinary observation windows."""
+    manual = evidence.request_expires_at
+    return now > evidence.valid_until or (manual is not None and now >= manual)
+
+
 def _expired_opening(
     record: KeeperRecord, evidence: OpeningEvidence, now: datetime
 ) -> KeeperAnswer:
@@ -749,12 +755,26 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         *,
         evidence: OpeningEvidence | None,
     ) -> KeeperAnswer:
-        """Revalidate the guarded request on the event loop for every egress attempt."""
+        """Revalidate the guarded request on the event loop for every egress attempt.
+
+        Args:
+            record: The order already recorded by the keeper.
+            authorize: Async check run on the owning event loop before every transport attempt.
+            evidence: Opening-read evidence and deadlines, if applicable.
+
+        Returns:
+            The current state of the attempt, including an unknown outcome after a lost reply.
+        """
         loop = asyncio.get_running_loop()
 
         def validate() -> bool:
             """Check async executable authority on the owning event loop from the route thread."""
-            future = asyncio.run_coroutine_threadsafe(authorize(), loop)
+            check = authorize()
+            try:
+                future = asyncio.run_coroutine_threadsafe(check, loop)
+            except RuntimeError:
+                check.close()
+                return False
             try:
                 return future.result(timeout=5.0)
             except Exception:
@@ -796,7 +816,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
                 response.cancelled_in_queue
                 and record.order.purpose == "open"
                 and evidence is not None
-                and now > evidence.valid_until
+                and _evidence_expired(now, evidence)
             ):
                 return _expired_opening(record, evidence, now)
             logger.warning("sendorder: no reply, {}", response.error)
@@ -834,7 +854,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         if record.order.purpose == "close":
             return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
         deadline = evidence.valid_until if evidence is not None else None
-        if evidence is not None and deadline is not None and now > deadline:
+        if evidence is not None and _evidence_expired(now, evidence):
             return _expired_opening(record, evidence, now)
         if now - record.happened_at > SEND_WINDOW:
             return None

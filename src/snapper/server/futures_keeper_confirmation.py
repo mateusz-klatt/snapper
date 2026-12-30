@@ -46,7 +46,17 @@ def issue_confirmation(
     terms: FuturesKeeperLiveOpenTerms | FuturesKeeperLiveCloseTerms,
     now: datetime,
 ) -> FuturesKeeperConfirmation:
-    """Mint a signed two-minute confirmation and its durable receipt key."""
+    """Mint a signed two-minute confirmation and its durable receipt key.
+
+    Args:
+        secret: Deployment secret used for purpose-specific signing key derivation.
+        actor: Active owner's public identity.
+        terms: Exact wallet and opening or closing terms the owner will confirm.
+        now: UTC time when the confirmation is issued.
+
+    Returns:
+        The short-lived proof, expiry and durable request key.
+    """
     claims = _Claims(
         aud=_AUDIENCE,
         jti=str(uuid7()),
@@ -75,8 +85,18 @@ def confirmation_expiry(
 ) -> datetime | None:
     """Verify the signature, actor, action, key and terms before checking durable state.
 
-    The caller checks the returned expiry under the write lock for new requests;
-    committed receipts may be recovered after expiry.
+    The caller checks the returned expiry under the write lock for new requests.
+    Committed receipts can be recovered after expiry.
+
+    Args:
+        secret: Deployment secret used for purpose-specific signing key derivation.
+        actor: Public identity from the current browser session.
+        terms: Exact wallet and opening or closing terms being confirmed.
+        idempotency_key: Receipt key supplied with the proof.
+        proof: Signed confirmation supplied by the caller.
+
+    Returns:
+        The expiry of the matching confirmation, or None when it does not verify.
     """
     try:
         payload = jwt.decode(

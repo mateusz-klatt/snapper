@@ -1126,7 +1126,14 @@ class KeeperTables:
         return binding
 
     async def manual_close_is_current(self, request: ManualKeeperRequest) -> bool:
-        """Only observe or reduce a durable round with the loaded original native account."""
+        """Only observe or reduce a durable round with the loaded original native account.
+
+        Args:
+            request: Active close or browser opening carrying the durable account identity.
+
+        Returns:
+            Whether the active credential and most recent proof permit the close.
+        """
         async with asyncio.timeout(DATABASE_PATIENCE):
             async with self._repository.session() as session:
                 current = await self._binding_for_loaded_keeper(session, request) is not None
@@ -1141,7 +1148,15 @@ class KeeperTables:
     async def browser_open_is_current(
         self, request: ManualKeeperRequest, record: KeeperRecord
     ) -> bool:
-        """Admit the exact claimed open only while the owner and current proof still agree."""
+        """Admit the exact claimed open only while the owner and current proof still agree.
+
+        Args:
+            request: Durable request selected for this live browser opening.
+            record: Opening claim already stored in the keeper journal.
+
+        Returns:
+            Whether the owner, claim, switches and loaded account still permit the opening.
+        """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await get_request_by_id(session, request.public_id)
             if row is None or (

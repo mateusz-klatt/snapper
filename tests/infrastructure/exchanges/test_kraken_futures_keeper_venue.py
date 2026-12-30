@@ -2264,3 +2264,40 @@ async def test_guarded_transport_rereads_before_native_fallback(
     assert scene.kraken.paths == ["sendorder"]
     assert outcome == KeeperAnswer(None, NO_REPLY)
     assert "released" in vpn.events
+
+
+@pytest.mark.parametrize("loop_closed", [True, False])
+async def test_guarded_transport_refuses_when_its_authority_check_cannot_run(
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    loop_closed: bool,
+) -> None:
+    """Drop the guarded close before the transport when authorization is unavailable.
+
+    Given: An inability to schedule the check or a failure inside its coroutine.
+    When: The guarded venue evaluates the first route.
+    Then: The attempt is locally refused and never reaches Kraken's transport.
+    """
+    if loop_closed:
+
+        def reject_schedule(
+            check: Coroutine[None, None, bool],
+            loop: asyncio.AbstractEventLoop,
+        ) -> None:
+            """Simulate the event loop closing before the proof check can start."""
+            raise RuntimeError("event loop closed")
+
+        monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", reject_schedule)
+
+    async def authorize() -> bool:
+        """Fail while reading the current synthetic credential authority."""
+        raise TimeoutError("authority unavailable")
+
+    with egress_identity(
+        exchange="kraken_futures", traffic_class="private", owner="test", operation="keeper"
+    ):
+        outcome = await scene.venue.send_guarded(_sent(_CLOSE), authorize, evidence=None)
+
+    assert outcome.record is not None and outcome.problem == "manual_dispatch_refused"
+    assert outcome.record.event == EXPIRED
+    assert not scene.kraken.paths

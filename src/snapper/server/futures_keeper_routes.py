@@ -426,6 +426,8 @@ async def _check_open_readiness(
         records_by_scope = await tables.load("live")
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
+    if instructions.input_unreadable:
+        raise _unavailable(TimeoutError("Keeper instructions are unavailable"))
     if instructions.obstacle == "the stop is set":
         raise _conflict(LIVE_HALT_LATCHED, "Live trading halt is currently latched")
     if not instructions.allows("live"):
@@ -739,7 +741,17 @@ def _same_active_receipt(
 async def prepare_futures_keeper_live_open(
     terms: FuturesKeeperLiveOpenTerms, request: Request, repo: _Repository, owner: _OwnerPrincipal
 ) -> FuturesKeeperConfirmation:
-    """Issue a short-lived real-money confirmation for the specified opening terms."""
+    """Issue a short-lived real-money confirmation for the specified opening terms.
+
+    Args:
+        terms: The exact opening terms and pinned preview binding.
+        request: Browser request carrying the app's settings service.
+        repo: Configured database repository.
+        owner: Authenticated active human owner.
+
+    Returns:
+        The server-issued confirmation and its two-minute expiry.
+    """
     assert owner.user_public_id is not None
     settings = _settings_service(request)
     await _require_web_enabled(settings)
@@ -754,7 +766,17 @@ async def prepare_futures_keeper_live_open(
 async def prepare_futures_keeper_live_close(
     terms: FuturesKeeperLiveCloseTerms, request: Request, repo: _Repository, owner: _OwnerPrincipal
 ) -> FuturesKeeperConfirmation:
-    """Issue a confirmation for a single owned reduce-only close, including while openings are off."""
+    """Issue a confirmation for a single owned reduce-only close, including while openings are off.
+
+    Args:
+        terms: The wallet and exact originating opening UUID.
+        request: Browser request carrying the app's settings service.
+        repo: Configured database repository.
+        owner: Authenticated active human owner.
+
+    Returns:
+        The server-issued confirmation and its two-minute expiry.
+    """
     assert owner.user_public_id is not None
     try:
         await _prepare_close(
@@ -769,7 +791,17 @@ async def prepare_futures_keeper_live_close(
 async def submit_futures_keeper_live_open(
     body: FuturesKeeperLiveOpenBody, request: Request, repo: _Repository, owner: _OwnerPrincipal
 ) -> FuturesKeeperRequestReceiptResponse:
-    """Commit one opening with verified owner consent, or return its existing durable receipt."""
+    """Commit one opening with verified owner consent, or return its existing durable receipt.
+
+    Args:
+        body: Opening terms, signed confirmation and explicit real-money consent.
+        request: Browser request carrying the app's settings service.
+        repo: Configured database repository.
+        owner: Authenticated active human owner.
+
+    Returns:
+        The durable opening receipt, including replay of an existing request.
+    """
     assert owner.user_public_id is not None
     settings = _settings_service(request)
     terms = FuturesKeeperLiveOpenTerms.model_validate(
@@ -804,7 +836,17 @@ async def submit_futures_keeper_live_open(
 async def submit_futures_keeper_live_close(
     body: FuturesKeeperLiveCloseBody, request: Request, repo: _Repository, owner: _OwnerPrincipal
 ) -> FuturesKeeperRequestReceiptResponse:
-    """Commit one scoped reduce-only close with verified owner consent."""
+    """Commit one scoped reduce-only close with verified owner consent.
+
+    Args:
+        body: Owned opening handle, signed confirmation and explicit close consent.
+        request: Browser request carrying the app's settings service.
+        repo: Configured database repository.
+        owner: Authenticated active human owner.
+
+    Returns:
+        The durable close receipt, including replay of an existing request.
+    """
     assert owner.user_public_id is not None
     terms = FuturesKeeperLiveCloseTerms(
         wallet_public_id=body.wallet_public_id, parent_open_public_id=body.parent_open_public_id
@@ -844,7 +886,18 @@ async def recover_futures_keeper_live_receipt(
         str, Header(alias="Idempotency-Key", min_length=1, max_length=MAX_REQUEST_KEY_LENGTH)
     ],
 ) -> FuturesKeeperRequestReceiptResponse:
-    """Read the exact existing live receipt without running admission or changing state."""
+    """Read the exact existing live receipt without running admission or changing state.
+
+    Args:
+        request: Browser request carrying the app's settings service.
+        repo: Configured database repository.
+        owner: Authenticated active human owner.
+        wallet_public_id: Wallet the caller used for the original submission.
+        idempotency_key: Exact key originally issued for the submission.
+
+    Returns:
+        Latest durable receipt for the matching request.
+    """
     assert owner.user_public_id is not None
     tables = KeeperTables(repo, _settings_service(request))
     try:

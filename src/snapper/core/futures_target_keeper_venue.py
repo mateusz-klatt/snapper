@@ -205,4 +205,13 @@ class KeeperGuardedVenue(Protocol):
         *,
         evidence: OpeningEvidence | None,
     ) -> KeeperAnswer:
-        """Send a manual order only after authorizing each native transport attempt."""
+        """Send a manual order only after authorizing each native transport attempt.
+
+        Args:
+            record: The keeper's journal record for the order to send.
+            authorize: Callback validating durable authority immediately before a send.
+            evidence: Opening-read evidence and deadlines, if applicable.
+
+        Returns:
+            The known result of the guarded attempt.
+        """
