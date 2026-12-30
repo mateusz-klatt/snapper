@@ -1678,6 +1678,10 @@ GET /api/portfolio/accounts
 | --------- | ---- | -------- | ----------- |
 | `operator_public_id` | string | no | Scope to a single operator (403 if foreign) |
 | `wallet_public_id` | string | no | Scope to a single wallet (403 if inaccessible) |
+| `include_optional_position_marks` | boolean | no | Defaults to `false` and preserves the legacy response |
+
+Set `include_optional_position_marks=true` to receive nullable Futures marks and funding alongside available mark provenance.
+Before rolling back to a release older than #1358, verify Futures positions are flat, then check balances, positions, and reconciliation after a fresh account observation on the old release.
 
 **Response (200):**
 
