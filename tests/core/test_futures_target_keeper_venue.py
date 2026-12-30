@@ -18,6 +18,7 @@ from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.types import TradeSideEnum
 
 _NOW = datetime(2026, 1, 5, 17, 0, tzinfo=UTC)
@@ -37,11 +38,17 @@ class _SilentVenue:
         """Fail like a broken reply."""
         raise KeeperVenueError(f"accounts: no portfolio value for {instrument}")
 
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Fail like a broken public ticker reply."""
+        raise KeeperVenueError(f"tickers: no mark for {instrument}")
+
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Know nothing about any order."""
         return tuple(_SENT for order in orders if order != _ORDER)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Lose the reply."""
         return KeeperAnswer(None, f"{NO_REPLY} to {record.event}")
 
@@ -59,6 +66,8 @@ async def test_a_venue_that_knows_nothing_says_so() -> None:
         await venue.read_position(_SCOPE.instrument)
     with pytest.raises(KeeperVenueError, match="no portfolio value"):
         await venue.read_account(_SCOPE.instrument)
+    with pytest.raises(KeeperVenueError, match="no mark"):
+        await venue.read_mark(_SCOPE.instrument)
     assert await venue.read_fills([_ORDER]) == ()
     assert await venue.send(_SENT) == KeeperAnswer(None, "no_reply to sent")
 

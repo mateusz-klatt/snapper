@@ -2252,12 +2252,25 @@ became of it. The operator must be an active administrator.
 snapper futures-keeper status
 snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator NAME
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --expected-trip TRIPPED_AT --reason "Reviewed all keeper rounds"
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, and open positions and results per contract.
+    `loss_scopes` contains active trip timestamps, outside-position onset times,
+    and finished round IDs with missing P&L. Keeper results exclude funding.
+    While Kraken's fill is absent from the journal, the keeper estimates the
+    execution fee at 0.05% of the executed value. The stored fill fee replaces the estimate.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
+- **`reset-loss`** records an audited reset for one wallet and mode. The mode
+    must be disabled. Copy `active_trip_at` from status into `--expected-trip`.
+    A replay aimed at an older trip cannot clear a newer one. Use `--accept-round`
+    to accept a specific finished round with missing P&L after reviewing it.
+    Repeat the option for multiple rounds, or combine it with `--expected-trip`
+    when resetting an active trip. The audit records the reason and the trip's
+    settled baseline. The selected mode stays disabled.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
     `off`. With `--mode live` it sends a closing order. It waits up to five and a
     half minutes and fails if the position is still open by then. The loop goes on

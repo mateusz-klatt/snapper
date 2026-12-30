@@ -33,6 +33,7 @@ nothing and sends nothing.
 """
 
 import asyncio
+import contextlib
 from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
@@ -151,10 +152,38 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
                 credentials["api_secret"],
                 sandbox=_credential_environment(credentials) == "demo",
             )
-            tables = KeeperTables(repository, settings)
+            client = self.exchange_client
+            selection = (
+                client.execution_client_selection()
+                if isinstance(client, KrakenFuturesExchangeClient)
+                else None
+            )
+            tables = KeeperTables(repository, settings, selection=selection)
             self._futures_keeper = FuturesTargetKeeper(tables, venue, wallet, _our_clock)
             tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
         return tasks
+
+    async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
+        """Page for a changed account even when the existing native startup guard refuses it."""
+        try:
+            await super()._prepare_connected_execution_source(exchange_name)
+        except Exception:
+            repository, settings, client = (
+                self.repository,
+                self._settings_service,
+                self.exchange_client,
+            )
+            if (
+                repository is not None
+                and settings is not None
+                and isinstance(client, KrakenFuturesExchangeClient)
+            ):
+                with contextlib.suppress(Exception):
+                    tables = KeeperTables(
+                        repository, settings, selection=client.execution_client_selection()
+                    )
+                    await tables.note_startup_account_mismatch(_our_clock())
+            raise
 
     async def stop(self) -> None:
         """End the futures loop first, then the executor.
