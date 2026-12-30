@@ -4678,6 +4678,7 @@ class FuturesKeeperLossTrip(Base):
     wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
     mode: Mapped[str] = mapped_column(String(8), primary_key=True)
     tripped_at: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    account_digest: Mapped[str] = mapped_column(String(64))
     result_usd: Mapped[str] = mapped_column(Text)
     limit_usd: Mapped[str] = mapped_column(Text)
     reset_at: Mapped[datetime | None] = mapped_column(TZDateTime())
@@ -4697,6 +4698,27 @@ class FuturesKeeperLossUnknown(Base):
     wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
     mode: Mapped[str] = mapped_column(String(8), primary_key=True)
     since: Mapped[datetime] = mapped_column(TZDateTime())
+    account_mismatch: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class FuturesKeeperLossRound(Base):
+    """Last open loss and explicit acceptance of missing finished-round P&L."""
+
+    __tablename__ = "futures_keeper_loss_rounds"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_rounds_mode"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    round_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    account_digest: Mapped[str] = mapped_column(String(64))
+    marked_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    last_loss_usd: Mapped[str | None] = mapped_column(Text)
+    unknown_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    accepted_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    accepted_by: Mapped[str | None] = mapped_column(UUIDColumn())
+    acceptance_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class FuturesKeeperRequest(Base):

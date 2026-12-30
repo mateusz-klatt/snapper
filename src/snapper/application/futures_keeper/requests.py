@@ -21,10 +21,10 @@ from snapper.application.futures_keeper.database import KeeperLossResetError
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
-from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_keeper_loss import keeper_loss_limit
 from snapper.core.futures_target_keeper import ALARM_AFTER
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
 from snapper.core.futures_target_keeper import TEST_DURATION
@@ -35,6 +35,8 @@ from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper import total_result
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 
 KEEPER_MODES: Final[tuple[KeeperMode, ...]] = ("live", "dry_run")
 POLL_SECONDS: Final[float] = 5.0
@@ -331,16 +333,52 @@ class KeeperDesk:
         }
         return KeeperState(instructions, rounds)
 
+    async def loss_status(self, state: KeeperState) -> list[JsonValue]:
+        """Show the trip timestamps and unknown round IDs needed for an audited reset.
+
+        Args:
+            state: Current keeper ledger and settings.
+
+        Returns:
+            Public loss scope information for each discovered wallet and mode.
+        """
+        wallets = set(await self.tables.active_keeper_wallets(self.clock()))
+        wallets.update(scope.wallet_public_id for scope in state.rounds)
+        scopes: list[JsonValue] = [
+            await self._loss_status_for(state, wallet, mode)
+            for wallet in sorted(wallets)
+            for mode in KEEPER_MODES
+        ]
+        return scopes
+
+    async def _loss_status_for(
+        self, state: KeeperState, wallet: str, mode: KeeperMode
+    ) -> JsonObject:
+        """Project one wallet and mode without exposing the account binding."""
+        loss = await self.tables.read_loss_state(wallet, mode)
+        return {
+            "wallet_public_id": wallet,
+            "mode": mode,
+            "active_trip_at": None if loss.trip is None else loss.trip.tripped_at.isoformat(),
+            "account_mismatch": loss.account_mismatch,
+            "unknown_rounds": [
+                item.first.client_order_id
+                for scope, rounds in state.rounds.items()
+                if (scope.wallet_public_id, scope.mode) == (wallet, mode)
+                for item in rounds
+                if item.has_unknown_result
+            ],
+        }
+
     async def reset_loss(
-        self, wallet_public_id: str, mode: KeeperMode, *, operator_public_id: str, reason: str
+        self, wallet_public_id: str, mode: KeeperMode, request: KeeperLossResetRequest
     ) -> str:
         """Audit a reset of one wallet and mode, using the settled ledger baseline.
 
         Args:
             wallet_public_id: Canonical public ID of the keeper wallet.
             mode: Exact mode being reset.
-            operator_public_id: Authorized administrator recorded in the audit.
-            reason: Nonempty explanation recorded with the reset.
+            request: Exact trip, optional finished rounds, actor and audit reason.
 
         Returns:
             Confirmation of the reset scope and its baseline.
@@ -352,8 +390,7 @@ class KeeperDesk:
             reset = await self.tables.reset_loss(
                 wallet_public_id,
                 mode,
-                operator_public_id=operator_public_id,
-                reason=reason,
+                request,
                 now=self.clock(),
             )
         except KeeperLossResetError as error:
@@ -538,14 +575,14 @@ class KeeperDesk:
         wallets = await self.tables.active_keeper_wallets(self.clock())
         first_obstacle = None
         for wallet in wallets:
-            wallet_obstacle = await self._wallet_obstacle(state, request, target, wallet)
+            wallet_obstacle = await self._wallet_obstacle(state, request, wallet)
             if wallet_obstacle is None:
                 return None
             first_obstacle = first_obstacle or wallet_obstacle
         return first_obstacle
 
     async def _wallet_obstacle(
-        self, state: KeeperState, request: KeeperRequest, target: KeeperTarget, wallet: str
+        self, state: KeeperState, request: KeeperRequest, wallet: str
     ) -> str | None:
         """Apply the existing test precheck to just one eligible keeper wallet."""
         mode = request.mode
@@ -554,12 +591,26 @@ class KeeperDesk:
             return "the loop already has a position in this contract"
         try:
             loss = await self.tables.read_loss_state(wallet, mode)
+            rate = await self.tables.read_loss_usd_rate(self.clock())
+            limits = _configured_keeper_limits(state.instructions, mode)
         except Exception:
             return "the wallet's loss guard could not be read"
         result = state.result_usd(wallet, mode) - loss.baseline_usd
-        if loss.trip is not None or result <= -target.plan.loss_limit_usd:
+        if loss.trip is not None or result <= -keeper_loss_limit(limits, rate):
             return "the loss limit is reached"
+        if loss.unknown_since is not None:
+            return "the wallet's loss result is unknown"
         return None
+
+
+def _configured_keeper_limits(instructions: KeeperInstructions, mode: KeeperMode) -> list[Decimal]:
+    """Collect every valid configured contract's loss limit for test admission."""
+    return [
+        target.plan.loss_limit_usd
+        for instrument in KEEPER_CONTRACTS
+        if (target := read_target(instructions.targets, _settings_scope(mode, instrument)))
+        is not None
+    ]
 
 
 def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | None:

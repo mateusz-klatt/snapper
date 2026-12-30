@@ -19,16 +19,11 @@ from snapper.core.futures_target_keeper import MAX_LOOK_AGE
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import NEWS_TIME
 from snapper.core.futures_target_keeper import SENT
-from snapper.core.futures_target_keeper import KeeperAccount
-from snapper.core.futures_target_keeper import KeeperLook
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPlan
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
-from snapper.core.futures_target_keeper import KeeperWait
-from snapper.core.futures_target_keeper import KeeperWish
-from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
@@ -43,7 +38,6 @@ _BTC = KeeperScope(_WALLET, "live", "BTC-USD-PERP")
 _BUY = TradeSideEnum.BUY
 _SELL = TradeSideEnum.SELL
 _ZERO = Decimal(0)
-_REASON = "the futures loss limit is reached"
 _PLAN = KeeperPlan(
     scope=_ETH,
     value_usd=Decimal("25"),
@@ -220,19 +214,24 @@ def test_freshness_limits_are_inclusive() -> None:
     )
 
 
-def test_late_missing_execution_uses_existing_finished_round_news_window() -> None:
+def test_missing_finished_result_never_ages_into_certainty() -> None:
     """Fail closed while a recent finished round may still have missing fills.
 
     Given: A round was marked finished without reliable execution evidence and the venue is flat.
     When: It is marked inside the news window, then again at the existing cutoff.
-    Then: The recent result is unknown and the old ledger contributes only what was recorded.
+    Then: The result stays unknown at either time, and falls back to fees plus the last loss if known.
     """
     records = _closed(_opened(), size="0.004", price="1800", finished_at=_CLOSE_SENT)
     rounds = read_rounds(records)
     assert marked_keeper_result([KeeperLossLeg(rounds, _position("0"))], _NOW) is None
     after = _CLOSE_SENT + NEWS_TIME
     flat = replace(_position("0"), read_at=after, server_time=after)
-    assert marked_keeper_result([KeeperLossLeg(rounds, flat)], after) == Decimal("-0.813600")
+    leg = KeeperLossLeg(rounds, flat)
+    assert marked_keeper_result([leg], after) is None
+    [round_] = rounds
+    assert marked_keeper_result([leg], after, {round_.first.client_order_id: Decimal("-2")}) == (
+        Decimal("-2") - round_.fees_usd
+    )
 
 
 def test_unknown_finished_result_with_naive_time_is_incomplete() -> None:
@@ -258,10 +257,6 @@ def test_unanswered_opening_cannot_imply_a_venue_position() -> None:
     position = _position("0.01", "1800")
     rounds = read_rounds([sent])
     assert marked_keeper_result([KeeperLossLeg(rounds, position)], _NOW) is None
-    look = KeeperLook(_NOW, position=position, force_close_reason=_REASON)
-    assert decide(None, rounds, look) == KeeperWait(
-        f"{_REASON}, own position could not be confirmed"
-    )
 
 
 def test_no_legs_is_incomplete() -> None:
@@ -274,195 +269,12 @@ def test_no_legs_is_incomplete() -> None:
     assert marked_keeper_result([], _NOW) is None
 
 
-def test_a_forced_close_uses_the_confirmed_owned_size() -> None:
-    """Close the keeper's exact known remainder even though the round is not due.
+def test_untracked_contract_makes_wallet_loss_unknown() -> None:
+    """Fail closed on authenticated exposure outside the keeper contract inventory.
 
-    Given: An open own position that is freshly confirmed and a latched loss reason.
-    When: The plan would otherwise hold the position.
-    Then: The normal closing order is returned for the owned short size.
+    Given: Flat keeper contracts and a position in an untracked venue contract.
+    When: The guard computes the joint result.
+    Then: The unsupported exposure makes it unknown.
     """
-    records = _opened(side=_SELL)
-    look = KeeperLook(_NOW, position=_position("-0.01"), force_close_reason=_REASON)
-    chosen = decide(None, read_rounds(records), look)
-    assert isinstance(chosen, KeeperRecord)
-    assert chosen.order.purpose == "close"
-    assert chosen.event == SENT
-    assert (chosen.side, chosen.size, chosen.reason) == (_BUY, Decimal("0.01"), _REASON)
-
-
-@pytest.mark.parametrize(
-    "position",
-    [
-        None,
-        _position("0"),
-        _position("0.009"),
-        _position("0.011"),
-        _position("-0.01"),
-        replace(_position("0.01"), read_at=_NOW - MAX_LOOK_AGE - timedelta(seconds=1)),
-    ],
-)
-def test_a_forced_close_never_uses_unconfirmed_or_mixed_size(
-    position: KeeperPosition | None,
-) -> None:
-    """Use no blind close or guessed own share for a marked loss.
-
-    Given: A latched loss reason and a missing, stale, or mismatched position.
-    When: The keeper asks for a force close even after several blind looks.
-    Then: No order is sent for that contract.
-    """
-    look = KeeperLook(_NOW, position=position, blind_looks=3, force_close_reason=_REASON)
-    result = decide(None, read_rounds(_opened()), look)
-    assert result == KeeperWait(f"{_REASON}, own position could not be confirmed")
-
-
-def test_a_forced_close_rejects_offsetting_keeper_rounds() -> None:
-    """Require one consistent sign for ownership of a venue net position.
-
-    Given: A long and short own round on the same contract with a venue net matching their sum.
-    When: The keeper evaluates its loss and a latched force-close decision.
-    Then: The accounting remains incomplete and no force close is sent.
-    """
-    opposing = tuple(
-        replace(item, order=replace(item.order, round_number=1))
-        for item in _opened(side=_SELL, size="0.005")
-    )
-    rounds = read_rounds((*_opened(), *opposing))
-    position = _position("0.005", "1800")
-    assert marked_keeper_result([KeeperLossLeg(rounds, position)], _NOW) is None
-    look = KeeperLook(_NOW, position=position, force_close_reason=_REASON)
-    assert decide(None, rounds, look) == KeeperWait(
-        f"{_REASON}, own position could not be confirmed"
-    )
-
-
-@pytest.mark.parametrize("executed", ["0", "0.003"])
-def test_unanswered_close_prevents_same_looking_force_attribution(executed: str) -> None:
-    """Keep ambiguous pending close executions out of new risk decisions.
-
-    Given: A sent reduce-only close without its answer, with either no fill or a partial fill.
-    When: The venue shows the same remaining size as the keeper's records.
-    Then: The risk mark remains incomplete and the loss latch sends no duplicate close.
-    """
-    opening = _opened()
-    _, _, sent, accepted = _closed(opening)
-    fills = (
-        (replace(accepted, event=f"{FILL_PREFIX}partial", size=Decimal(executed)),)
-        if Decimal(executed)
-        else ()
-    )
-    rounds = read_rounds((*opening, sent, *fills))
-    remaining = str(Decimal("0.01") - Decimal(executed))
-    position = _position(remaining, "1800")
-    assert marked_keeper_result([KeeperLossLeg(rounds, position)], _NOW) is None
-    look = KeeperLook(_NOW, position=position, force_close_reason=_REASON)
-    assert decide(None, rounds, look) == KeeperWait(
-        f"{_REASON}, own position could not be confirmed"
-    )
-
-
-def test_full_execution_proves_close_despite_missing_order_answer() -> None:
-    """Accept an exact complete execution as proof without requiring a redundant response.
-
-    Given: A sent reduce-only close and its full known fill, without an order response.
-    When: The venue shows a steady flat position under a loss latch.
-    Then: Marking is possible and the close flow records finality without sending another order.
-    """
-    opened, entry, sent, accepted = _closed(_opened())
-    fill = replace(accepted, event=f"{FILL_PREFIX}full")
-    rounds = read_rounds((opened, entry, sent, fill))
-    position = replace(_position("0"), repeats=2)
-    assert marked_keeper_result([KeeperLossLeg(rounds, position)], _NOW) == Decimal("-2.019")
-    look = KeeperLook(_NOW, position=position, force_close_reason=_REASON)
-    result = decide(None, rounds, look)
-    assert isinstance(result, KeeperRecord)
-    assert result.event == FINISHED
-
-
-def test_recently_finished_rounds_fence_unanswered_closes_until_reconciliation_cutoff() -> None:
-    """Keep a recent unanswered close visible even after another attempt finished its round.
-
-    Given: A finished round with an unanswered close and a later round holding the same contract.
-    When: The risk checks see matching known size inside the reconciliation window and at its end.
-    Then: The outstanding close initially bars risk actions, and the old round releases the fence.
-    """
-    opened, entry, sent, accepted, finished = _closed(_opened(), finished_at=_CLOSE_SENT)
-    second = replace(sent.order, attempt=2)
-    older = (
-        opened,
-        entry,
-        sent,
-        replace(sent, order=second),
-        replace(accepted, order=second),
-        finished,
-    )
-    later = tuple(replace(item, order=replace(item.order, round_number=1)) for item in _opened())
-    rounds = read_rounds((*older, *later))
-    position = _position("0.01", "1800")
-    assert marked_keeper_result([KeeperLossLeg(rounds, position)], _NOW) is None
-    look = KeeperLook(_NOW, position=position, force_close_reason=_REASON)
-    assert decide(None, rounds, look) == KeeperWait(
-        f"{_REASON}, own position could not be confirmed"
-    )
-
-    after = _CLOSE_SENT + NEWS_TIME
-    observed = replace(position, read_at=after, server_time=after, mark_at=after)
-    assert marked_keeper_result([KeeperLossLeg(rounds, observed)], after) == Decimal("-4.038")
-    resumed = decide(None, rounds, replace(look, now=after, position=observed))
-    assert isinstance(resumed, KeeperRecord)
-    assert resumed.event == SENT and resumed.order.round_number == 1
-
-
-@pytest.mark.parametrize(
-    "look",
-    [
-        KeeperLook(_END, blind_looks=3),
-        KeeperLook(
-            _NOW,
-            wish=KeeperWish(None, _NOW, "operator requested a close"),
-            position=_position("0.015"),
-        ),
-    ],
-)
-def test_loss_guard_preserves_independent_normal_closes(look: KeeperLook) -> None:
-    """Keep normal close semantics when the separate loss guard cannot attribute the position.
-
-    Given: Either a due round during a blind venue read or a close wish against a mixed position.
-    When: The keeper compares the normal decision and the same decision with a loss latch.
-    Then: The existing deadline or wish still yields exactly the same closing order.
-    """
-    rounds = read_rounds(_opened())
-    normal = decide(None, rounds, look)
-    assert isinstance(normal, KeeperRecord)
-    assert normal.order.purpose == "close"
-    assert decide(None, rounds, replace(look, force_close_reason=_REASON)) == normal
-
-
-def test_a_latched_loss_blocks_opening_on_a_flat_contract() -> None:
-    """Prevent otherwise eligible wishes from opening while a loss latch is present.
-
-    Given: A flat contract, a current opening wish and a valid plan.
-    When: The keeper checks the contract with a latched loss reason.
-    Then: The latch prevents opening despite all ordinary conditions being met.
-    """
-    look = KeeperLook(
-        _NOW,
-        wish=KeeperWish(_BUY, _NOW, "opening is valid"),
-        position=_position("0"),
-        account=KeeperAccount(_NOW, 0, Decimal("100"), Decimal("2000"), _NOW),
-    )
-    assert isinstance(decide(_PLAN, (), look), KeeperRecord)
-    assert decide(_PLAN, (), replace(look, force_close_reason=_REASON)) == KeeperWait(_REASON)
-
-
-def test_latched_loss_can_finish_an_already_closed_round() -> None:
-    """Let the close flow record finality without sending another order.
-
-    Given: A fully filled close, a still-unfinished round and a steady flat venue reading.
-    When: The common loss remains latched.
-    Then: The next decision is a final record rather than a new closing or opening order.
-    """
-    position = replace(_position("0"), repeats=2)
-    look = KeeperLook(_NOW, position=position, force_close_reason=_REASON)
-    result = decide(_PLAN, read_rounds(_closed(_opened())), look)
-    assert isinstance(result, KeeperRecord)
-    assert result.event == FINISHED
+    position = replace(_position("0"), other_contract_present=True)
+    assert marked_keeper_result([KeeperLossLeg((), position)], _NOW) is None

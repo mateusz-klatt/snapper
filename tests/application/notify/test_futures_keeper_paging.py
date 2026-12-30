@@ -42,8 +42,10 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
+from snapper.data.futures_keeper_loss_store import record_keeper_loss_rounds
 from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import AlertEvent
@@ -55,6 +57,7 @@ from snapper.data.repository_types import AlertEventInsertRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
+from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 from tests.helpers.live_halt import SYSTEM_ACTOR
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
@@ -145,7 +148,9 @@ class _Case:
 
     async def add_loss_trip(self, mode: KeeperMode = "live") -> None:
         """Store the chosen mode's first loss trip in the fixture."""
-        trip = KeeperLossTrip(self.wallet, mode, END, Decimal("-19.8754"), Decimal("10.125"))
+        trip = KeeperLossTrip(
+            self.wallet, mode, END, Decimal("-19.8754"), Decimal("10.125"), ACCOUNT_DIGEST
+        )
         async with self.repo.session() as session:
             await insert_keeper_loss_trip(session, trip)
             await session.commit()
@@ -271,7 +276,7 @@ async def test_page_tells_the_right_people_what_to_do(case: _Case) -> None:
 async def test_live_loss_trip_pages_only_authorized_owners_once(case: _Case) -> None:
     """Page once about the live trip without disclosing portfolio amounts.
 
-    Given: A live trip, a rehearsal trip, and users with different wallet access,
+    Given: A live trip and users with different wallet access,
     When: The notifier scans before the live trip and after it across a restart,
     Then: Only the live wallet's owners and resetters get one privacy-safe page each.
     """
@@ -279,10 +284,8 @@ async def test_live_loss_trip_pages_only_authorized_owners_once(case: _Case) -> 
     both = await case.add_user("admin", case.wallet)
     await case.add_user("viewer", str(uuid7()))
     await case.add_user("viewer")
-    await case.add_loss_trip("dry_run")
-
     first = case.notifier()
-    await first.scanner.run_once(END)
+    await first.scanner.run_once(END - timedelta(microseconds=1))
     assert await case.pages() == []
     await case.add_loss_trip()
     await first.scanner.run_once(END)
@@ -296,13 +299,13 @@ async def test_live_loss_trip_pages_only_authorized_owners_once(case: _Case) -> 
         case.admin: False,
     }
     assert {page.dedup_key for page in pages.values()} == {
-        f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.trip.{case.wallet}.{END.isoformat()}"
+        f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.trip.{case.wallet}.live.{END.isoformat()}.0"
     }
     for page in pages.values():
         assert page.title == "Futures keeper loss limit reached"
         assert page.body == (
-            "The futures keeper has stopped opening positions and will try to close the "
-            "positions it owns. Check the Kraken account for positions that remain open."
+            "New live keeper openings are blocked. Check the Kraken account for open "
+            "positions. This page repeats every five minutes while a position may still be open."
         )
         assert page.payload == {"live_wallet_public_id": case.wallet, "body_suppressed": False}
         assert (page.alert_type, page.priority, page.is_safety_critical) == (
@@ -325,12 +328,11 @@ async def test_live_loss_trip_pages_only_authorized_owners_once(case: _Case) -> 
 async def test_unknown_loss_episode_pages_after_five_minutes_then_rearms(case: _Case) -> None:
     """Notify each unresolved live risk episode once after the five-minute boundary.
 
-    Given: Both live and rehearsal episodes of unreadable combined risk,
+    Given: A live episode of unreadable combined risk,
     When: The live episode lasts five minutes, clears and later starts again,
     Then: The owner's notifications are timely and distinct, with no claim of a close.
     """
     await case.set_loss_unknown("live", END)
-    await case.set_loss_unknown("dry_run", END - timedelta(hours=1))
     due = END + timedelta(minutes=5)
     initial = case.notifier()
     await initial.scanner.run_once(due - timedelta(microseconds=1))
@@ -349,7 +351,7 @@ async def test_unknown_loss_episode_pages_after_five_minutes_then_rearms(case: _
     pages = await case.pages()
     assert len(pages) == 2
     assert [page.dedup_key for page in pages] == [
-        f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.unknown.{case.wallet}.{since.isoformat()}"
+        f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.unknown.{case.wallet}.live.{since.isoformat()}.0"
         for since in (END, next_episode)
     ]
     assert {page.user_public_id for page in pages} == {case.admin}
@@ -357,9 +359,8 @@ async def test_unknown_loss_episode_pages_after_five_minutes_then_rearms(case: _
     assert all(
         page.body
         == (
-            "The futures keeper could not calculate the combined risk for its open positions. "
-            "New keeper openings are blocked while the result is unknown. Check the Kraken "
-            "account and the keeper's status."
+            "New live keeper openings are blocked while the combined result is unknown. "
+            "Check the Kraken account and keeper status."
         )
         for page in pages
     )
@@ -569,7 +570,7 @@ async def test_unreadable_table_is_reported_and_stops_no_other_scanner(
         await latch_live_halt(session, "because of a test", SYSTEM_ACTOR)
         await session.execute(text("ALTER TABLE futures_keeper_records RENAME TO away"))
         await session.commit()
-    assert paging.FUTURES_KEEPER_SCAN_INTERVAL_SECONDS == 60
+    assert paging.FUTURES_KEEPER_SCAN_INTERVAL_SECONDS == 15
     monkeypatch.setattr(paging, "FUTURES_KEEPER_SCAN_INTERVAL_SECONDS", 0.02)
     notifier = case.notifier()
     sidecar, scanner = notifier.sidecar, notifier.scanner
@@ -612,3 +613,50 @@ async def test_scanner_that_never_started_can_be_stopped(case: _Case) -> None:
     await scanner.stop()
     await scanner.stop()
     assert scanner._loop_task is not None and scanner._loop_task.cancelled()
+
+
+@pytest.mark.parametrize("mode", ["live", "dry_run"])
+async def test_loss_trip_repeats_every_five_minutes_while_position_is_open(
+    case: _Case, mode: KeeperMode
+) -> None:
+    """Page on the first scan, repeat at five minutes and stop repeats when flat.
+
+    Given: A durable loss trip and an open round in its own mode.
+    When: Independent notifier instances scan before and at the repeat deadline, then after close.
+    Then: The owner gets precisely two pages for that trip.
+    """
+    opening = _opening(case.wallet, mode=mode)
+    await store_records(case.repo, [opening, _executed(opening)])
+    await case.add_loss_trip(mode)
+    for offset in (0, 15, 299, 300, 301):
+        await case.notifier().scanner.run_once(END + timedelta(seconds=offset))
+    await store_records(case.repo, [_finished(opening)])
+    await case.notifier().scanner.run_once(END + timedelta(minutes=10))
+    assert [page.timestamp for page in await case.pages()] == [END, END + timedelta(minutes=5)]
+
+
+async def test_missing_round_pages_once_and_changed_account_pages_immediately(case: _Case) -> None:
+    """Give round uncertainty and an account swap their own persistent notices.
+
+    Given: A cached open loss, a finished unknown round, and a different verified account.
+    When: The notifier scans the durable evidence twice.
+    Then: Both notices arrive on the first scan without repeat or raw account data.
+    """
+    opening = _opening(case.wallet)
+    round_id = opening.order.client_order_id
+    mark = KeeperLossObservation(
+        case.wallet, "live", ACCOUNT_DIGEST, END, {round_id: Decimal(-3)}, ()
+    )
+    lost = replace(mark, open_losses={}, unknown_rounds=(round_id,))
+    async with case.repo.session() as session:
+        await record_keeper_loss_rounds(session, mark)
+        await session.flush()
+        assert await record_keeper_loss_rounds(session, lost) == {round_id: Decimal(-3)}
+        await write_keeper_loss_unknown(session, case.wallet, "live", END, account_mismatch=True)
+        await session.commit()
+    await case.notifier().scanner.run_once(END)
+    await case.notifier().scanner.run_once(END + timedelta(minutes=5))
+    assert {page.title for page in await case.pages()} == {
+        "Futures keeper account identity changed",
+        "Futures keeper round result is unknown",
+    }

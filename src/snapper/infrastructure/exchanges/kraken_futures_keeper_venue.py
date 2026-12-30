@@ -331,21 +331,6 @@ def _mark_observation(
     return mark, min(server_time, read_at)
 
 
-def _position_from_rows(
-    rows: list[_Part], read_at: datetime, server_time: datetime
-) -> KeeperPosition:
-    """Read the unique position belonging to a requested contract."""
-    if len(rows) > 1:
-        raise rows[0].error("the contract has more than one position")
-    row = rows[0] if rows else None
-    size = _signed_size(row) if row is not None else _NOTHING
-    mark = _mark_observation(row, read_at, server_time)
-    mark_price, mark_at = mark if mark is not None else (None, None)
-    return KeeperPosition(
-        size, read_at, server_time, repeats=1, mark_price=mark_price, mark_at=mark_at
-    )
-
-
 def _read_fill(row: _Part, order: KeeperOrder) -> KeeperRecord:
     """Return the record of one fill. Kraken's list doesn't name the fee."""
     if not row.is_about(_SYMBOLS[order.scope.instrument]):
@@ -586,45 +571,26 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         """
         symbol = _symbol_of("openpositions", instrument)
         read_at, reply = await self._read("openpositions")
-        rows = reply.rows_of("openPositions", symbol)
-        return _position_from_rows(rows, read_at, reply.time("serverTime"))
-
-    async def read_positions(
-        self, instruments: Collection[str]
-    ) -> dict[str, KeeperPosition | None]:
-        """Share one authenticated position response across all requested contracts.
-
-        Args:
-            instruments: Canonical names of the requested contracts.
-
-        Returns:
-            Each requested position from this response, or ``None`` for an invalid contract row.
-
-        Raises:
-            KeeperVenueError: A contract was unrecognized or the response shape was unidentified.
-        """
-        symbols = {
-            instrument: _symbol_of("openpositions", instrument) for instrument in instruments
-        }
-        if not symbols:
-            return {}
-        read_at, reply = await self._read("openpositions")
+        wallet_rows = reply.rows("openPositions")
+        rows = [row for row in wallet_rows if row.is_about(symbol)]
+        if len(rows) > 1:
+            raise reply.error("the contract has more than one position")
+        row = rows[0] if rows else None
+        size = _signed_size(row) if row is not None else _NOTHING
         server_time = reply.time("serverTime")
-        rows_by_symbol: dict[str, list[_Part]] = {}
-        for row in reply.rows("openPositions"):
-            symbol = row.text("symbol")
-            if symbol != symbol.strip():
-                raise row.error("symbol has surrounding whitespace")
-            rows_by_symbol.setdefault(symbol.upper(), []).append(row)
-        positions: dict[str, KeeperPosition | None] = {}
-        for instrument, symbol in symbols.items():
-            try:
-                positions[instrument] = _position_from_rows(
-                    rows_by_symbol.get(symbol, []), read_at, server_time
-                )
-            except KeeperVenueError:
-                positions[instrument] = None
-        return positions
+        mark = _mark_observation(row, read_at, server_time)
+        mark_price, mark_at = mark if mark is not None else (None, None)
+        return KeeperPosition(
+            size,
+            read_at,
+            server_time,
+            repeats=1,
+            mark_price=mark_price,
+            mark_at=mark_at,
+            other_contract_present=any(
+                row.text("symbol").upper() not in _SYMBOLS.values() for row in wallet_rows
+            ),
+        )
 
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Read open orders, the value of the account and the last price.
@@ -642,16 +608,16 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         symbol = _symbol_of("openorders", instrument)
         read_at, orders = await self._read("openorders")
         _, accounts = await self._read("accounts")
-        ticker, mark = await self._read_ticker_with_mark(symbol)
-        mark_price, mark_at = mark if mark is not None else (None, None)
+        _, tickers = await self._read("tickers", symbol)
+        ticker = tickers.part("ticker")
+        if not ticker.is_about(symbol):
+            raise ticker.error("the price belongs to another contract")
         return KeeperAccount(
             read_at=read_at,
             open_orders=len(orders.rows_of("openOrders", symbol)),
             equity_usd=accounts.part("accounts").part("flex").number("portfolioValue"),
             last_price=ticker.amount("last"),
             price_at=ticker.time("lastTime"),
-            mark_price=mark_price,
-            mark_at=mark_at,
         )
 
     async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
@@ -700,19 +666,16 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             if isinstance(name, str) and name in wanted
         )
 
-    async def send(
-        self, record: KeeperRecord, *, send_before: datetime | None = None
-    ) -> KeeperAnswer:
+    async def send(self, record: KeeperRecord) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
         An opening order that couldn't leave within the send window is dropped. If a first try
-        failed before that, the order doesn't count as dropped but as unknown. Ordinary closes
-        may leave at any age. A loss-driven close expires when its ownership evidence expires.
-        After the venue wait limit or a cancellation nobody knows whether the order has left.
+        failed before that, the order doesn't count as dropped but as unknown. A closing order
+        leaves at any age, as long as its turn comes within the time limit. After that limit or
+        a cancellation nobody knows whether the order has left.
 
         Args:
             record: The ``sent`` record of the order.
-            send_before: Latest dispatch time allowed by the confirmed position snapshot.
 
         Returns:
             What Kraken did with the order, as far as that is certain.
@@ -729,7 +692,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         def post(client: FuturesClient) -> Response | None:
             """Count the try and send the order."""
             tries.append(self._clock())
-            return self._post_order(client, record, symbol, send_before=send_before)
+            return self._post_order(client, record, symbol)
 
         response = await self._call("sendorder", "private_mutation", post)
         if isinstance(response, _NoReply):
@@ -752,12 +715,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             return KeeperAnswer(None, UNCLEAR_REPLY)
 
     def _post_order(
-        self,
-        client: FuturesClient,
-        record: KeeperRecord,
-        symbol: str,
-        *,
-        send_before: datetime | None,
+        self, client: FuturesClient, record: KeeperRecord, symbol: str
     ) -> Response | None:
         """Send an order now, or return None if its turn came too late.
 
@@ -765,8 +723,6 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         is checked for every try and each one gets its own deadline.
         """
         now = self._clock()
-        if send_before is not None and now > send_before:
-            return None
         if record.order.purpose == "open" and now - record.happened_at > SEND_WINDOW:
             return None
         return _request(client, "POST", "sendorder", _order_form(record, symbol, now))

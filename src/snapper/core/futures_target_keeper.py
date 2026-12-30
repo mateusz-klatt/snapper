@@ -9,9 +9,7 @@ Every doubt is resolved on the side that holds less:
 
 - An opening order needs proof: fresh numbers from Kraken, no position, no open order and
   no earlier order that may still change something.
-- A scheduled or requested closing order may use the keeper's own records when Kraken
-  has no position reading. A loss-limit close also requires a fresh, attributable
-  position. Every closing order is reduce-only.
+- A closing order needs no proof. It is reduce-only, so one too many does no harm.
 - A position counts as closed only when its closing orders were executed, or when Kraken
   refuses a reduce-only order because there is nothing to reduce. A reply without a
   position is not enough, because a broken reply looks the same.
@@ -210,7 +208,7 @@ class KeeperPlan:
         close_at: Moment from which the position is closed.
         equity_floor_usd: Value of the futures account that an opening order needs. It has
             to pay for all contracts at once, so that the keeper never uses leverage.
-        loss_limit_usd: Own loss that blocks openings and triggers risk-based closing.
+        loss_limit_usd: Own loss after which nothing is opened any more.
     """
 
     scope: KeeperScope
@@ -438,6 +436,7 @@ class KeeperPosition:
         repeats: Looks in a row that showed this size, including this one.
         mark_price: Venue mark price when available.
         mark_at: Time of the mark when available.
+        other_contract_present: Wallet exposure in a contract the keeper cannot value.
     """
 
     size: Decimal
@@ -446,6 +445,7 @@ class KeeperPosition:
     repeats: int
     mark_price: Decimal | None = None
     mark_at: datetime | None = None
+    other_contract_present: bool = False
 
     def __post_init__(self) -> None:
         """Refuse a size that is no number.
@@ -458,7 +458,7 @@ class KeeperPosition:
 
 @dataclass(frozen=True, slots=True)
 class KeeperAccount:
-    """Account values used for opening and optional venue marking.
+    """What only an opening order has to know.
 
     Attributes:
         read_at: Our clock when the first of these requests was sent.
@@ -466,8 +466,6 @@ class KeeperAccount:
         equity_usd: Value of the futures account.
         last_price: Last price of the contract.
         price_at: When that price was made.
-        mark_price: Venue mark price, independent of the last trade price.
-        mark_at: Time of the mark when available.
     """
 
     read_at: datetime
@@ -475,8 +473,6 @@ class KeeperAccount:
     equity_usd: Decimal
     last_price: Decimal
     price_at: datetime
-    mark_price: Decimal | None = None
-    mark_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """Refuse an amount that is no number.
@@ -499,7 +495,6 @@ class KeeperLook:
         position: Kraken's position, or None if it could not be read.
         blind_looks: Looks in a row without a position, including this one.
         account: The other numbers, or None if one of them could not be read.
-        force_close_reason: Latched risk decision that blocks openings and closes proven inventory.
     """
 
     now: datetime
@@ -509,7 +504,6 @@ class KeeperLook:
     position: KeeperPosition | None = None
     blind_looks: int = 0
     account: KeeperAccount | None = None
-    force_close_reason: str | None = None
 
     @property
     def clock(self) -> datetime:
@@ -668,8 +662,7 @@ class KeeperRound:
         Returns:
             USD. A size that somebody else closed counts only with its fees.
         """
-        orders = (*self.openings, *self.closings)
-        fees = sum((state.fee_usd for state in orders), _NOTHING)
+        fees = self.fees_usd
         opened, closed = _executed(self.openings), _executed(self.closings)
         matched = min(opened, closed)
         if not matched:
@@ -678,6 +671,15 @@ class KeeperRound:
         received = sum((state.value_usd for state in self.closings), _NOTHING) / closed
         gain = (received - paid) * matched
         return (gain if self.side == TradeSideEnum.BUY else -gain) - fees
+
+    @property
+    def fees_usd(self) -> Decimal:
+        """Sum execution fees already incurred by the round.
+
+        Returns:
+            Recorded or estimated paid fees in USD.
+        """
+        return sum((state.fee_usd for state in (*self.openings, *self.closings)), _NOTHING)
 
     @property
     def has_unknown_result(self) -> bool:
@@ -805,18 +807,6 @@ def fresh_keeper_timestamp(at: datetime, now: datetime, max_age: timedelta) -> b
     )
 
 
-def _has_unresolved_close(item: KeeperRound, now: datetime) -> bool:
-    """Keep unknown reduce-only executions in the active reconciliation window."""
-    finished_at = item.finished_at
-    if (
-        finished_at is not None
-        and finished_at.utcoffset() is not None
-        and now - finished_at >= NEWS_TIME
-    ):
-        return False
-    return any(state.outcome is None and state.executed < state.size for state in item.closings)
-
-
 def confirmed_keeper_rounds(
     rounds: Sequence[KeeperRound], position: KeeperPosition | None, now: datetime
 ) -> tuple[KeeperRound, ...] | None:
@@ -836,9 +826,13 @@ def confirmed_keeper_rounds(
         return None
     if position.server_time.utcoffset() is None or _clock_gap(position) > MAX_CLOCK_GAP:
         return None
-    if any(_has_unresolved_close(item, now) for item in rounds):
-        return None
     unfinished = tuple(item for item in rounds if not item.is_over)
+    if any(
+        state.outcome is None and state.executed < state.size
+        for item in unfinished
+        for state in item.closings
+    ):
+        return None
     if any(item.held != item.possible for item in unfinished):
         return None
     held = tuple(item for item in unfinished if item.held)
@@ -880,11 +874,6 @@ def decide(
         A record to store, or the reason to do nothing.
     """
     unfinished = [item for item in rounds if not item.is_over]
-    guarded_step = None
-    if look.force_close_reason is not None:
-        guarded_step = _close_for_loss_limit(unfinished, rounds, look, look.force_close_reason)
-        if not unfinished or isinstance(guarded_step, KeeperRecord):
-            return guarded_step
     if not unfinished:
         return KeeperWait("there is no plan") if plan is None else _open(plan, rounds, look)
     steps = [
@@ -893,27 +882,9 @@ def decide(
         if (reason := _reason_to_close(item, look)) is not None
     ]
     if not steps:
-        if guarded_step is not None:
-            return guarded_step
         ends_at = min(item.ends_at for item in unfinished)
         return KeeperWait(f"holding until {ends_at:%Y-%m-%d %H:%M %Z}")
     return next((step for step in steps if isinstance(step, KeeperRecord)), steps[0])
-
-
-def _close_for_loss_limit(
-    unfinished: Sequence[KeeperRound],
-    rounds: Sequence[KeeperRound],
-    look: KeeperLook,
-    reason: str,
-) -> KeeperRecord | KeeperWait:
-    """Use the ordinary closing path only for confirmed keeper inventory."""
-    if not unfinished:
-        return KeeperWait(reason)
-    confirmed = confirmed_keeper_rounds(rounds, look.position, look.now)
-    if confirmed is None:
-        return KeeperWait(f"{reason}, own position could not be confirmed")
-    current = confirmed[0] if confirmed else unfinished[0]
-    return _close(current, rounds, look, reason)
 
 
 def _reason_to_close(current: KeeperRound, look: KeeperLook) -> str | None:

@@ -15,6 +15,7 @@ depends_on: str | Sequence[str] | None = None
 
 _TRIPS = "futures_keeper_loss_trips"
 _UNKNOWN = "futures_keeper_loss_unknown"
+_ROUNDS = "futures_keeper_loss_rounds"
 
 
 def upgrade() -> None:
@@ -24,6 +25,7 @@ def upgrade() -> None:
         sa.Column("wallet_public_id", UUIDColumn(), primary_key=True),
         sa.Column("mode", sa.String(8), primary_key=True),
         sa.Column("tripped_at", TZDateTime(), primary_key=True),
+        sa.Column("account_digest", sa.String(64), nullable=False),
         sa.Column("result_usd", sa.Text(), nullable=False),
         sa.Column("limit_usd", sa.Text(), nullable=False),
         sa.Column("reset_at", TZDateTime(), nullable=True),
@@ -52,8 +54,26 @@ def upgrade() -> None:
         sa.Column("wallet_public_id", UUIDColumn(), primary_key=True),
         sa.Column("mode", sa.String(8), primary_key=True),
         sa.Column("since", TZDateTime(), nullable=False),
+        sa.Column("account_mismatch", sa.Boolean(), nullable=False),
         sa.CheckConstraint(
             "mode IN ('live', 'dry_run')", name="ck_futures_keeper_loss_unknown_mode"
+        ),
+    )
+
+    op.create_table(
+        _ROUNDS,
+        sa.Column("wallet_public_id", UUIDColumn(), primary_key=True),
+        sa.Column("mode", sa.String(8), primary_key=True),
+        sa.Column("round_public_id", UUIDColumn(), primary_key=True),
+        sa.Column("account_digest", sa.String(64), nullable=False),
+        sa.Column("marked_at", TZDateTime(), nullable=True),
+        sa.Column("last_loss_usd", sa.Text(), nullable=True),
+        sa.Column("unknown_at", TZDateTime(), nullable=True),
+        sa.Column("accepted_at", TZDateTime(), nullable=True),
+        sa.Column("accepted_by", UUIDColumn(), nullable=True),
+        sa.Column("acceptance_reason", sa.Text(), nullable=True),
+        sa.CheckConstraint(
+            "mode IN ('live', 'dry_run')", name="ck_futures_keeper_loss_rounds_mode"
         ),
     )
 
@@ -66,10 +86,13 @@ def downgrade() -> None:
     """
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
-        bind.execute(sa.text(f"LOCK TABLE {_TRIPS}, {_UNKNOWN} IN ACCESS EXCLUSIVE MODE"))
-    for name in (_TRIPS, _UNKNOWN):
+        bind.execute(
+            sa.text(f"LOCK TABLE {_TRIPS}, {_UNKNOWN}, {_ROUNDS} IN ACCESS EXCLUSIVE MODE")
+        )
+    for name in (_TRIPS, _UNKNOWN, _ROUNDS):
         table = sa.table(name, sa.column("wallet_public_id"))
         if bind.scalar(sa.select(table.c.wallet_public_id).limit(1)) is not None:
             raise RuntimeError(f"Cannot downgrade while {name} has rows")
+    op.drop_table(_ROUNDS)
     op.drop_table(_UNKNOWN)
     op.drop_table(_TRIPS)

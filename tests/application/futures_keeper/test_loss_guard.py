@@ -20,15 +20,17 @@ from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import MAX_LOOK_AGE
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
-from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.types import TradeSideEnum
+from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
@@ -158,66 +160,38 @@ def _saved_live_trip(harness: _Harness) -> KeeperLossTrip:
     Returns:
         The recorded first trip.
     """
-    trip = KeeperLossTrip(WALLET, "live", at("09:09"), Decimal("-12.038"), _LOSS_CEILING)
+    trip = KeeperLossTrip(
+        WALLET, "live", at("09:09"), Decimal("-12.038"), _LOSS_CEILING, ACCOUNT_DIGEST
+    )
     harness.tables.loss_trips[WALLET, "live"] = trip
     return trip
 
 
-async def test_joint_loss_waits_for_confirmation_then_closes_both_books(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Trip on the joint open loss only after two observations.
+async def test_joint_loss_latches_both_contracts_without_closing(harness: _Harness) -> None:
+    """Latch the wallet-wide loss after two reads without placing any order.
 
-    Given two owned rounds that each lose less than the USD limit,
-    When two complete looks see their joint marked loss exceed the limit,
-    Then the first holds both books and the second closes both after observing both contracts.
+    Given: Two owned rounds that each lose less than the USD limit.
+    When: Two complete looks see their joint marked loss exceed the limit.
+    Then: The common latch and switch block openings and both positions stay held.
     """
     _live_btc(harness)
     _live_eth(harness)
-    calls: list[tuple[str, str]] = []
-    read_position = harness.kraken.read_position
-    send = harness.kraken.send
-
-    async def observe(instrument: str) -> KeeperPosition:
-        """Observe one contract and preserve the call order."""
-        calls.append(("look", instrument))
-        return await read_position(instrument)
-
-    async def send_with_receipt(
-        record: KeeperRecord, *, send_before: datetime | None = None
-    ) -> KeeperAnswer:
-        """Record an order solely after the preceding venue reads."""
-        calls.append((record.order.purpose, record.order.scope.instrument))
-        return await send(record, send_before=send_before)
-
-    monkeypatch.setattr(harness.kraken, "read_position", observe)
-    monkeypatch.setattr(harness.kraken, "send", send_with_receipt)
     await harness.step("09:10")
-    assert set(calls) == {("look", BTC), ("look", ETH)}
     assert not harness.kraken.sent
     assert not harness.tables.loss_trips
     assert all(LOSS_LIMIT_REACHED in status.troubles for status in harness.reports().values())
 
-    calls.clear()
     await harness.step("09:11")
-    assert set(calls[:2]) == {("look", BTC), ("look", ETH)}
-    assert set(calls[2:]) == {("close", BTC), ("close", ETH)}
-    assert {
-        (item.order.scope.instrument, item.side, item.size) for item in harness.kraken.sent
-    } == {
-        (BTC, _SELL, _BTC_SIZE),
-        (ETH, _SELL, LOT),
-    }
     trip = harness.tables.loss_trips[WALLET, "live"]
     assert (trip.tripped_at, trip.result_usd, trip.limit_usd) == (
         at("09:11"),
         Decimal("-12.038"),
         _LOSS_CEILING,
     )
-    assert harness.kraken.sizes == {ETH: NOTHING, BTC: NOTHING}
+    assert harness.kraken.sizes == {ETH: LOT, BTC: _BTC_SIZE}
+    assert not harness.kraken.sent
     assert harness.tables.is_turned_off
     assert all(LOSS_LIMIT_REACHED in status.troubles for status in harness.reports().values())
-    assert any(LOSS_LIMIT_REACHED in reason for reason in harness.keeper.problems)
 
 
 async def test_first_breach_blocks_a_flat_contract_from_opening(harness: _Harness) -> None:
@@ -248,44 +222,6 @@ async def test_first_breach_blocks_a_flat_contract_from_opening(harness: _Harnes
     assert not harness.tables.loss_trips
     assert harness.tables.records == stored_before
     assert "confirmation" in harness.reports()[ETH].note
-    assert LOSS_LIMIT_REACHED in harness.reports()[ETH].troubles
-
-
-async def test_restarted_latched_keeper_finishes_the_owned_remainder_off(
-    harness: _Harness,
-) -> None:
-    """Recover a latched partial close even when opening is switched off.
-
-    Given a persisted live trip and a journal with an outstanding owned remainder,
-    When a cold keeper starts with the switch off and no target,
-    Then it closes only the remainder and retains the loss indication after the round finishes.
-    """
-    _live_eth(harness)
-    trip = _saved_live_trip(harness)
-    original = harness.tables.records[0]
-    size = Decimal("0.005")
-    prior = KeeperRecord(replace(original.order, purpose="close"), SENT, _SELL, size, at("09:09"))
-    harness.tables.records.extend([prior, replace(prior, event=ACCEPTED, price=PRICE)])
-    harness.kraken.sizes[ETH] = LOT - size
-    harness.kraken.marks[ETH] = None
-    harness.tables.instructions = replace(harness.tables.instructions, switch="off", targets=None)
-    harness.restart()
-
-    for moment in ("09:10", "09:11", "09:12", "09:13"):
-        await harness.step(moment)
-
-    [close] = harness.kraken.sent
-    assert (close.order.scope, close.order.purpose, close.size) == (
-        scope_of(ETH),
-        "close",
-        LOT - size,
-    )
-    assert close.order.attempt == 2
-    assert harness.kraken.sizes[ETH] == NOTHING
-    assert any(
-        row.order == original.order and row.event == FINISHED for row in harness.tables.records
-    )
-    assert harness.tables.loss_trips[WALLET, "live"] == trip
     assert LOSS_LIMIT_REACHED in harness.reports()[ETH].troubles
 
 
@@ -353,7 +289,7 @@ async def test_unstored_loss_trip_survives_database_outage_and_retries(
 
     Given: A confirmed ETH breach and a database that cannot save the trip or turn the switch off.
     When: The database later recovers.
-    Then: The keeper never opens BTC, and closes ETH after persisting the original trip.
+    Then: The keeper blocks opening orders and persists the original trip when it can.
     """
     _live_eth(harness)
     harness.kraken.marks[ETH] = Decimal(600)
@@ -376,8 +312,7 @@ async def test_unstored_loss_trip_survives_database_outage_and_retries(
     assert trip.tripped_at == at("09:11")
     assert trip.result_usd < -_LOSS_CEILING
     assert harness.tables.is_turned_off
-    [only_close] = harness.kraken.sent
-    assert (only_close.order.scope, only_close.order.purpose) == (scope_of(ETH), "close")
+    assert not harness.kraken.sent
 
 
 async def test_unreadable_baseline_cannot_trip_an_open_position(harness: _Harness) -> None:
@@ -402,66 +337,13 @@ async def test_unreadable_baseline_cannot_trip_an_open_position(harness: _Harnes
     assert harness.tables.loss_trips[(WALLET, "live")].tripped_at == at("09:13")
 
 
-async def test_loss_close_waits_for_a_current_durable_claim(harness: _Harness) -> None:
-    """Apply the loss latch without sending an unclaimed close.
-
-    Given: A confirmed loss trip and an open keeper position.
-    When: Claim persistence times out and then recovers.
-    Then: Only the successful later claim sends a close.
-    """
-    _live_eth(harness)
-    harness.kraken.marks[ETH] = Decimal(600)
-    harness.tables.failures.add("claim_loss_close")
-    await harness.step("09:10")
-    await harness.step("09:11")
-    assert harness.tables.loss_trips[(WALLET, "live")].tripped_at == at("09:11")
-    assert not harness.kraken.sent
-    harness.tables.failures.clear()
-    await harness.step("09:12")
-    [close] = harness.kraken.sent
-    assert (close.order.scope, close.order.purpose) == (scope_of(ETH), "close")
-
-
-async def test_loss_close_expires_when_its_claim_takes_too_long(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Use a fresh wallet position for the next loss-only close attempt.
-
-    Given: A valid loss close and a slow journal claim that outlives the position snapshot.
-    When: The claim finishes and another pass gets a new snapshot.
-    Then: The first attempt is marked unsent and exactly one later close reaches the venue.
-    """
-    _live_eth(harness)
-    harness.kraken.marks[ETH] = Decimal(600)
-    claim = harness.tables.claim_loss_close
-
-    async def slow_claim(trip: KeeperLossTrip, record: KeeperRecord) -> bool:
-        """Advance the clock only after the durable claim."""
-        answer = await claim(trip, record)
-        harness.clock.move_to("09:11:12")
-        return answer
-
-    await harness.step("09:10")
-    monkeypatch.setattr(harness.tables, "claim_loss_close", slow_claim)
-    await harness.step("09:11")
-    assert not harness.kraken.sent
-    assert [item.event for item in harness.tables.records if item.order.purpose == "close"] == [
-        SENT,
-        EXPIRED,
-    ]
-    monkeypatch.setattr(harness.tables, "claim_loss_close", claim)
-    await harness.step("09:12")
-    [close] = harness.kraken.sent
-    assert close.order.attempt == 2
-
-
 async def test_rehearsal_loss_latches_only_rehearsal_while_live_switch_stays_on(
     harness: _Harness,
 ) -> None:
     """Keep a dry-run trip and all its effects within rehearsal.
 
     Given an existing dry-run ETH round losing money and the live switch selected,
-    When the rehearsal confirms its loss and closes,
+    When the rehearsal confirms its loss,
     Then only dry-run records change, the live switch stays on, and no order reaches the venue.
     """
     scope = scope_of(ETH, "dry_run")
@@ -471,43 +353,174 @@ async def test_rehearsal_loss_latches_only_rehearsal_while_live_switch_stays_on(
     await harness.step("09:11")
 
     assert set(harness.tables.loss_trips) == {(WALLET, "dry_run")}
-    record = next(
-        item
-        for item in harness.tables.records
-        if item.order.purpose == "close" and item.event == ACCEPTED
-    )
-    assert (record.order.scope, record.size) == (scope, LOT)
+    assert all(item.order.purpose == "open" for item in harness.tables.records)
     assert not harness.kraken.sent
     assert not harness.tables.is_turned_off
     assert harness.tables.instructions.switch == "on"
     assert LOSS_LIMIT_REACHED in harness.reports("dry_run")[ETH].troubles
 
 
-async def test_latched_guard_never_liquidates_a_mixed_book(
-    harness: _Harness,
+@pytest.mark.parametrize("breached", [False, True])
+async def test_timed_close_preserves_master_send_during_database_outage(
+    harness: _Harness, breached: bool
 ) -> None:
-    """Refuse a guard close when the venue position includes foreign inventory.
+    """Send the same scheduled reduction from memory even while the database is down.
 
-    Given one owned BTC lot mixed with foreign BTC and unambiguous keeper ETH,
-    When a latched guard tries to close both contract books,
-    Then it closes the unambiguous ETH and protects all BTC until the ordinary scheduled exit.
+    Given: An open keeper position and a clear or already latched loss guard.
+    When: Settings, records and all writes fail at the end of the trade.
+    Then: The ordinary reduce-only close leaves with the original quantity and scheduling reason.
+    """
+    _live_eth(harness)
+    if breached:
+        _saved_live_trip(harness)
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    harness.tables.failures.update({"load", "read_instructions", "save", "read_loss_state"})
+    await harness.step("15:00")
+    [sent] = harness.kraken.sent
+    assert sent.happened_at == at("15:00")
+    assert (sent.order.scope, sent.order.purpose, sent.side, sent.size) == (
+        scope_of(ETH),
+        "close",
+        _SELL,
+        LOT,
+    )
+    assert "time of the position is over" in sent.reason
+    assert harness.kraken.sizes[ETH] == NOTHING
+
+
+@pytest.mark.parametrize(("next_time", "tripped"), [("09:12", True), ("09:12:01", False)])
+async def test_failed_read_does_not_restart_the_two_minute_breach_window(
+    harness: _Harness, next_time: str, tripped: bool
+) -> None:
+    """Track a breach across failed reads while bounding its confirmation window.
+
+    Given: A first complete breaching read followed by a failed guard read.
+    When: The next complete read still breaches at or after the two-minute boundary.
+    Then: Only the read within the original window confirms the trip.
+    """
+    _live_eth(harness)
+    harness.kraken.marks[ETH] = Decimal(600)
+    await harness.step("09:10")
+    harness.tables.failures.add("read_loss_state")
+    await harness.step("09:11")
+    assert not harness.tables.loss_trips
+    harness.tables.failures.clear()
+    await harness.step(next_time)
+    assert bool(harness.tables.loss_trips) is tripped
+    assert not harness.kraken.sent
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+async def test_unusable_sibling_plan_blocks_openings(harness: _Harness, invalid: bool) -> None:
+    """Keep unknown target evidence from widening the wallet-wide limit.
+
+    Given: A flat ETH with a valid entry and a held BTC with an invalid or absent target.
+    When: Both venue reads are current and the signal calls for an opening.
+    Then: The common risk is unknown and ETH stays flat.
     """
     _live_btc(harness)
-    _live_eth(harness)
-    _saved_live_trip(harness)
-    foreign = Decimal("0.0001")
-    harness.kraken.sizes[BTC] += foreign
-
+    targets = {ETH: _LOSS_TARGET}
+    if invalid:
+        targets[BTC] = {**_LOSS_TARGET, "loss_limit_usd": "invalid"}
+    harness.tables.instructions = replace(harness.tables.instructions, targets=targets)
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
     await harness.step("09:10")
-    await harness.step("09:11")
-    [eth_close] = harness.kraken.sent
-    assert (eth_close.order.scope, eth_close.size) == (scope_of(ETH), LOT)
-    assert harness.kraken.sizes[BTC] == _BTC_SIZE + foreign
-    assert "foreign_position" in harness.reports()[BTC].troubles
-    assert "own position could not be confirmed" in harness.reports()[BTC].note
+    assert not harness.kraken.sent
+    assert "unknown" in harness.reports()[ETH].note
 
-    await harness.step("15:00")
-    [_, scheduled] = harness.kraken.sent
-    assert (scheduled.order.scope, scheduled.size) == (scope_of(BTC), _BTC_SIZE)
-    assert "time of the position is over" in scheduled.reason
-    assert harness.kraken.sizes[BTC] == foreign
+
+async def test_stale_fx_uses_eight_dollar_ceiling(harness: _Harness) -> None:
+    """Latch a breach between eight and ten USD when conversion is unavailable.
+
+    Given: No usable euro rate and a marked loss between eight and ten dollars.
+    When: The loss is observed twice.
+    Then: The owner ceiling used for the latch is exactly eight USD.
+    """
+    _live_eth(harness)
+    harness.kraken.marks[ETH] = Decimal(1000)
+    harness.tables.loss_usd_rate = None
+    await harness.step("09:10")
+    assert Decimal(-10) < harness.reports()[ETH].result_usd < Decimal(-8)
+    await harness.step("09:11")
+    assert harness.tables.loss_trips[WALLET, "live"].limit_usd == Decimal(8)
+
+
+@pytest.mark.parametrize("answer_unknown", [True, False])
+async def test_an_opening_that_may_change_position_ends_openings_for_that_pass(
+    harness: _Harness, answer_unknown: bool
+) -> None:
+    """Stop using the original wallet snapshot after a send may change the account.
+
+    Given: Simultaneous signals and valid opening evidence for two flat contracts.
+    When: The first opening executes or its answer is lost.
+    Then: The second waits for another pass and another account read.
+    """
+    harness.kraken.problem = NO_REPLY if answer_unknown else None
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open both targets")
+    await harness.step("09:10")
+    assert len(harness.kraken.sent) == 1
+    assert harness.kraken.accounts_read == 1
+    harness.kraken.problem = None
+    await harness.step("09:11")
+    assert harness.kraken.accounts_read == 2
+    assert {record.order.scope.instrument for record in harness.kraken.sent} == {BTC, ETH}
+
+
+@pytest.mark.parametrize("slow", ["claim", "account"])
+async def test_opening_rechecks_wallet_freshness_after_slow_reads(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, slow: str
+) -> None:
+    """Discard a wallet observation that expires before an opening leaves.
+
+    Given: A fresh position snapshot at first and a delayed account read or durable claim.
+    When: That delay exceeds the wallet observation window.
+    Then: The venue sees no order and any successful claim is expired in the journal.
+    """
+    claim = harness.tables.claim_live_opening
+    read_account = harness.kraken.read_account
+
+    async def slow_claim(record: KeeperRecord) -> bool:
+        """Advance the clock after the claim commits."""
+        accepted = await claim(record)
+        harness.clock.now += MAX_LOOK_AGE + timedelta(seconds=1)
+        return accepted
+
+    async def slow_account(instrument: str) -> KeeperAccount:
+        """Advance the clock after the account has been read."""
+        result = await read_account(instrument)
+        harness.clock.now += MAX_LOOK_AGE + timedelta(seconds=1)
+        return result
+
+    if slow == "claim":
+        monkeypatch.setattr(harness.tables, "claim_live_opening", slow_claim)
+    else:
+        monkeypatch.setattr(harness.kraken, "read_account", slow_account)
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: _LOSS_TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    assert [record.event for record in harness.tables.records] == (
+        [SENT, EXPIRED] if slow == "claim" else []
+    )
+
+
+async def test_healthy_eth_only_uses_the_existing_order(harness: _Harness) -> None:
+    """Open ETH as before with the existing ETH-only configuration and healthy evidence.
+
+    Given: Today's ETH target, a healthy wallet and no loss latch.
+    When: The existing strategy wishes to buy during the opening window.
+    Then: The same ETH order leaves at the same price and size.
+    """
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:02"), "open ETH")
+    await harness.step("09:03")
+    [sent] = harness.kraken.sent
+    assert (sent.order.scope, sent.order.purpose, sent.side, sent.size, sent.price) == (
+        scope_of(ETH),
+        "open",
+        _BUY,
+        LOT,
+        PRICE,
+    )
+    assert sent.happened_at == at("09:03")

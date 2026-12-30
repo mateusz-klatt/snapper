@@ -5,9 +5,9 @@ implementation talks to Kraken. Another one plays Kraken in memory, for ``dry_ru
 
 Two rules hold for every implementation:
 
-- A reading is complete or it fails. An invalid position in an otherwise identifiable
-  snapshot has no value for its own contract. A failed or unidentifiable snapshot raises
-  :class:`KeeperVenueError`. Neither case establishes a flat account.
+- A reading is complete or it fails. A missing or strange value raises
+  :class:`KeeperVenueError`. It never turns into zero or into an empty list, because that
+  would look like a flat account.
 - An answer to an order is certain or it is missing. Nothing may count as "not executed"
   unless Kraken's reply rules an execution out. After a timeout, a broken reply or an
   unknown word nobody knows what happened, so the answer has no record.
@@ -73,22 +73,6 @@ class KeeperVenue(Protocol):
             because only the loop knows what it saw before.
         """
 
-    async def read_positions(
-        self, instruments: Collection[str]
-    ) -> dict[str, KeeperPosition | None]:
-        """Read the requested contracts in one wallet-wide venue snapshot.
-
-        Args:
-            instruments: Canonical names of the requested contracts.
-
-        Returns:
-            Every requested contract. A nonconforming position has a ``None`` value.
-            An absent row in an identifiable snapshot confirms a zero position.
-
-        Raises:
-            KeeperVenueError: The snapshot failed or a row cannot be assigned to a contract.
-        """
-
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Read what only an opening order has to know.
 
@@ -120,9 +104,7 @@ class KeeperVenue(Protocol):
             is no proof that nothing was executed, because the list may be late.
         """
 
-    async def send(
-        self, record: KeeperRecord, *, send_before: datetime | None = None
-    ) -> KeeperAnswer:
+    async def send(self, record: KeeperRecord) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
         Every problem on the way ends in the answer, never in an exception. The caller has
@@ -130,7 +112,6 @@ class KeeperVenue(Protocol):
 
         Args:
             record: The ``sent`` record of the order.
-            send_before: Optional local dispatch deadline for a loss-driven close.
 
         Returns:
             What Kraken did with the order, as far as that is certain.

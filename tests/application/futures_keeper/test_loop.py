@@ -40,7 +40,6 @@ from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
-from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
@@ -377,14 +376,14 @@ async def test_order_stays_here_if_the_records_cannot_be_read_again(
     assert [item.order.attempt for item in world.kraken.sent] == [2]
 
 
-@pytest.mark.parametrize(("wait", "attempts"), [("09:03:20", [1]), ("09:03:21", [])])
+@pytest.mark.parametrize(("wait", "attempts"), [("09:03:10", [1]), ("09:03:11", [])])
 async def test_order_that_waited_too_long_stays_here(
     world: _World, monkeypatch: pytest.MonkeyPatch, wait: str, attempts: list[int]
 ) -> None:
-    """Drop an opening order that could not leave within 20 seconds.
+    """Drop an opening order whose position observation expires.
 
     Given: A database that needs a long time to store the order.
-    When: The order could leave after 20 or 21 seconds.
+    When: The order can leave after ten or eleven seconds.
     Then: It leaves in the first case only.
     """
     _after_save(monkeypatch, world, lambda: world.clock.move_to(wait))
@@ -902,7 +901,7 @@ async def test_loss_trip_is_rearmed_by_a_later_audited_reset(
 
 @pytest.mark.parametrize(
     ("eur_usd", "trip_limit"),
-    [(None, Decimal(10)), (Decimal("1.2"), None), (Decimal("0.8"), Decimal(8))],
+    [(None, Decimal(8)), (Decimal("1.2"), None), (Decimal("0.8"), Decimal(8))],
 )
 async def test_loss_guard_uses_the_owner_converted_ceiling(
     world: _World, eur_usd: Decimal | None, trip_limit: Decimal | None
@@ -910,7 +909,7 @@ async def test_loss_guard_uses_the_owner_converted_ceiling(
     """Use the stored conversion or the conservative USD fallback.
 
     Given: The configured USD cap is above the owner ceiling and own marked losses are between $10 and $12.
-    When: Two successive looks use a stored EUR/USD rate or the USD 10 fallback.
+    When: Two successive looks use a stored EUR/USD rate or the USD 8 fallback.
     Then: The converted owner ceiling or the fallback governs the trip.
     """
     await world.passes("09:03")
@@ -919,7 +918,7 @@ async def test_loss_guard_uses_the_owner_converted_ceiling(
     await world.passes("09:03:15", "09:03:30")
     trip = world.tables.loss_trips.get((WALLET, "live"))
     assert (trip is not None) is (trip_limit is not None)
-    assert len(world.kraken.sent) == 1 + (trip_limit is not None)
+    assert len(world.kraken.sent) == 1
     if trip is not None:
         assert trip.limit_usd == trip_limit
 
@@ -957,72 +956,17 @@ async def test_owned_book_uses_a_fresh_ticker_mark_when_position_has_none(
     Then: The pass appraises the open risk and leaves the round in place.
     """
     await world.passes("09:03")
-    read_positions = world.kraken.read_positions
+    read_position = world.kraken.read_position
 
-    async def without_mark(instruments: Sequence[str]) -> dict[str, KeeperPosition | None]:
-        """Simulate a valid position row with no published mark."""
-        shown = await read_positions(instruments)
-        eth = shown[ETH]
-        assert eth is not None
-        shown[ETH] = replace(eth, mark_price=None, mark_at=None)
-        return shown
+    async def without_mark(instrument: str) -> KeeperPosition:
+        """Return a position with no embedded mark."""
+        shown = await read_position(instrument)
+        return replace(shown, mark_price=None, mark_at=None)
 
-    mark = AsyncMock(wraps=world.kraken.read_mark)
-    monkeypatch.setattr(world.kraken, "read_positions", without_mark)
-    monkeypatch.setattr(world.kraken, "read_mark", mark)
+    monkeypatch.setattr(world.kraken, "read_position", without_mark)
     await world.passes("09:04")
-    mark.assert_awaited_once_with(ETH)
     assert world.kraken.sizes[ETH] == LOT
     assert len(world.kraken.sent) == 1
-
-
-async def test_loss_trip_survives_slow_reduce_only_reply_and_restart(
-    world: _World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Recover a latched close even when the exchange reply never reaches the old loop.
-
-    Given: Two fresh over-limit looks on an owned position and a venue that executes the close,
-    When: The process stops while awaiting the close reply and restarts with the switch off,
-    Then: It reconciles the recorded fill, holds the durable latch, and sends exactly one close.
-    """
-    await world.passes("09:03")
-    world.tables.loss_usd_rate = None
-    world.kraken.marks[ETH] = Decimal(600)
-    await world.passes("09:03:15")
-    sent = asyncio.Event()
-    waiting = asyncio.Event()
-    send = world.kraken.send
-
-    async def delayed_reply(
-        record: KeeperRecord, *, send_before: datetime | None = None
-    ) -> KeeperAnswer:
-        """Capture a genuine fill before blocking venue response delivery."""
-        reply = await send(record, send_before=send_before)
-        if record.order.purpose == "close":
-            sent.set()
-            await waiting.wait()
-        return reply
-
-    world.kraken.problem = NO_REPLY
-    monkeypatch.setattr(world.kraken, "send", delayed_reply)
-    interrupted = asyncio.create_task(world.passes("09:03:30"))
-    try:
-        async with asyncio.timeout(2):
-            await sent.wait()
-        assert world.tables.loss_trips[(WALLET, "live")].limit_usd == Decimal(10)
-    finally:
-        interrupted.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await interrupted
-    world.tables.instructions = replace(world.tables.instructions, switch="off")
-    world.kraken.problem = None
-    monkeypatch.setattr(world.kraken, "send", send)
-    world.restart()
-    await world.passes("09:04", "09:04:15", "09:04:30")
-    closes = [record for record in world.kraken.sent if record.order.purpose == "close"]
-    assert len(closes) == 1
-    assert world.kraken.sizes[ETH] == NOTHING
-    assert loop.LOSS_LIMIT_REACHED in world.troubles()
 
 
 async def test_loss_limit_counts_to_the_cent(world: _World) -> None:
@@ -1044,14 +988,14 @@ async def test_loss_limit_counts_to_the_cent(world: _World) -> None:
     assert len(world.kraken.sent) == 1
 
 
-async def test_error_in_one_contract_leaves_the_other_alone(
+async def test_error_in_one_contract_blocks_other_openings(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Handle ETH although the step for BTC fails.
+    """Block ETH openings when the step for BTC fails.
 
     Given: Rules that fail for every contract without a plan.
     When: The loop makes a pass.
-    Then: The error is reported for BTC, and ETH is opened.
+    Then: BTC reports the error and the common evidence blocks the ETH opening.
     """
 
     def decide_or_fail(
@@ -1062,9 +1006,9 @@ async def test_error_in_one_contract_leaves_the_other_alone(
         return decide(plan, rounds, look)
 
     monkeypatch.setattr(loop, "decide", decide_or_fail)
-    assert await world.passes("09:03") == [LONG.reason]
+    assert await world.passes("09:03") == ["the futures loss result is unknown"]
     assert world.troubles(BTC) == (loop.STEP_FAILED,)
-    assert world.kraken.sizes[ETH] == LOT
+    assert world.kraken.sizes[ETH] == NOTHING
 
 
 async def test_bad_ledger_preparation_does_not_block_another_contract_close(
@@ -1094,7 +1038,7 @@ async def test_bad_ledger_preparation_does_not_block_another_contract_close(
 async def test_bad_position_observation_does_not_block_another_contract_close(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Isolate a failed observation after the shared wallet snapshot.
+    """Isolate a failed contract observation.
 
     Given: ETH is held and the per-contract observation code cannot read the BTC entry.
     When: ETH reaches its scheduled close.
@@ -1105,14 +1049,14 @@ async def test_bad_position_observation_does_not_block_another_contract_close(
 
     async def broken_look(
         desk: loop._Desk,
-        prepared: loop._PreparedBook,
-        shown: KeeperPosition | None,
+        book: loop._Book,
         instructions: KeeperInstructions,
-    ) -> loop._ObservedBook:
-        """Raise when applying the BTC entry in the shared wallet snapshot."""
-        if prepared.book.scope.instrument == BTC:
+        brief: loop._Brief,
+    ) -> tuple[tuple[KeeperRound, ...], KeeperLook]:
+        """Raise when reading the BTC position."""
+        if book.scope.instrument == BTC:
             raise ValueError("unreadable BTC position")
-        return await observe(desk, prepared, shown, instructions)
+        return await observe(desk, book, instructions, brief)
 
     monkeypatch.setattr(world.keeper, "_look", broken_look)
     await world.passes("15:00")

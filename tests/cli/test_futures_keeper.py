@@ -28,6 +28,7 @@ from snapper.data.repository import SQLAlchemyRepository
 
 _FLAT = ["futures-keeper", "flat", "--instrument", "ETH-USD-PERP", "--mode", "dry_run"]
 _TEST = ["futures-keeper", "test-target", "--instrument", "ETH-USD-PERP", "--side", "buy"]
+_TRIP_TIMESTAMP = "2026-12-30T09:00:00+00:00"
 _RESET = ["futures-keeper", "reset-loss"]
 _WALLET = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 
@@ -148,14 +149,18 @@ def test_reset_loss_audits_the_one_requested_scope(
             " admin ",
             "--reason",
             "  verified flat  ",
+            "--expected-trip",
+            _TRIP_TIMESTAMP,
         ],
     )
     assert (result.exit_code, result.stdout) == (0, "Loss guard reset.\n")
     call = reset.await_args
     assert call is not None
-    assert call.args == (_WALLET, mode)
-    assert call.kwargs["reason"] == "verified flat"
-    operator = call.kwargs["operator_public_id"]
+    wallet, passed_mode, request = call.args
+    assert (wallet, passed_mode) == (_WALLET, mode)
+    assert request.reason == "verified flat"
+    assert request.expected_trip_at.isoformat() == _TRIP_TIMESTAMP
+    operator = request.operator_public_id
     assert str(UUID(operator)) == operator
     assert "Target database dialect=sqlite" in result.stderr
 
@@ -184,6 +189,8 @@ def test_reset_loss_requires_existing_authorized_admin(
             operator,
             "--reason",
             "verified flat",
+            "--expected-trip",
+            _TRIP_TIMESTAMP,
         ],
     )
     assert result.exit_code == 1

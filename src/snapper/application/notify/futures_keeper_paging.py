@@ -4,7 +4,7 @@ The loop of the keeper may be the very thing that failed. So this scanner runs i
 notifier and uses nothing but the stored records. The first page goes out 15 minutes after
 the end of a live round. Another one follows every 15 minutes, until the records say that
 nothing is left. A live loss trip or overdue unreadable risk episode gets one
-page per recipient when its durable evidence is eligible.
+page per recipient when its durable evidence is eligible, with repeated trip pages while a round remains open.
 
 The stored pages are the only memory, so a restart neither loses nor repeats a page.
 """
@@ -33,8 +33,10 @@ from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 
-FUTURES_KEEPER_SCAN_INTERVAL_SECONDS: Final[float] = 60.0
-"""Pause between two scans. An alarm that is due after 15 minutes needs no faster one."""
+FUTURES_KEEPER_SCAN_INTERVAL_SECONDS: Final[float] = 15.0
+"""Maximum polling delay before a newly persisted loss trip can be paged."""
+
+LOSS_PAGE_SPACING: Final[timedelta] = timedelta(minutes=5)
 
 PAGE_SPACING: Final[timedelta] = timedelta(minutes=15)
 """Shortest time between two pages about one round, and length of a slot.
@@ -88,24 +90,12 @@ def _page(
 
 
 def _loss_notice_page(
-    notice: KeeperLossNotice, user_id: str, operator_id: str | None
+    notice: KeeperLossNotice, user_id: str, operator_id: str | None, slot: int = 0
 ) -> AlertEventInsertRow:
     """Build a safety-critical page scoped to one durable loss guard event."""
     wallet = notice.wallet_public_id
-    if notice.kind == "trip":
-        title = "Futures keeper loss limit reached"
-        body = (
-            "The futures keeper has stopped opening positions and will try to close the "
-            "positions it owns. Check the Kraken account for positions that remain open."
-        )
-    else:
-        title = "Futures keeper risk is unknown"
-        body = (
-            "The futures keeper could not calculate the combined risk for its open positions. "
-            "New keeper openings are blocked while the result is unknown. Check the Kraken "
-            "account and the keeper's status."
-        )
-    key = f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.{notice.kind}.{wallet}.{notice.since.isoformat()}"
+    title, body = _loss_notice_text(notice)
+    key = _loss_notice_key(notice, slot)
     return AlertEventInsertRow(
         user_public_id=user_id,
         operator_public_id=operator_id,
@@ -119,6 +109,47 @@ def _loss_notice_page(
         dedup_key=key,
         thread_key=f"snapper.futures_keeper.loss.{wallet}",
         source_topic=None,
+    )
+
+
+def _loss_notice_key(notice: KeeperLossNotice, slot: int) -> str:
+    """Name one durable episode, mode and repeat slot."""
+    kind = notice.kind if notice.round_public_id is None else f"round.{notice.round_public_id}"
+    return f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.{kind}.{notice.wallet_public_id}.{notice.mode}.{notice.since.isoformat()}.{slot}"
+
+
+def _loss_notice_text(notice: KeeperLossNotice) -> tuple[str, str]:
+    """Describe the action appropriate to the durable evidence."""
+    if notice.kind == "trip":
+        return (
+            "Futures keeper loss limit reached",
+            (
+                f"New {notice.mode} keeper openings are blocked. Check the Kraken account for open "
+                "positions. This page repeats every five minutes while a position may still be open."
+            ),
+        )
+    if notice.kind == "account":
+        return (
+            "Futures keeper account identity changed",
+            (
+                f"New {notice.mode} keeper openings are blocked. Check which Kraken account and "
+                "environment the executor is using."
+            ),
+        )
+    if notice.kind == "round":
+        return (
+            "Futures keeper round result is unknown",
+            (
+                f"Round {notice.round_public_id} is finished with missing P&L. Check the trade history "
+                "and audit the missing result if needed."
+            ),
+        )
+    return (
+        "Futures keeper risk is unknown",
+        (
+            f"New {notice.mode} keeper openings are blocked while the combined result is unknown. "
+            "Check the Kraken account and keeper status."
+        ),
     )
 
 
@@ -165,12 +196,27 @@ class FuturesKeeperPagingScanner:
         """
         reference = now if now is not None else datetime.now(UTC)
         records = await load_records(self._repo, "live")
-        for scope_records in records.values():
-            for item in read_rounds(scope_records):
+        notices = await list_keeper_loss_notices(self._repo, reference)
+        played = (
+            await load_records(self._repo, "dry_run")
+            if any(notice.mode == "dry_run" and notice.kind == "trip" for notice in notices)
+            else {}
+        )
+        rounds = {scope: read_rounds(rows) for scope, rows in (records | played).items()}
+        open_scopes = {
+            (scope.wallet_public_id, scope.mode)
+            for scope, scope_rounds in rounds.items()
+            if any(not item.is_over for item in scope_rounds)
+        }
+        for notice in notices:
+            repeating = (
+                notice.kind == "trip" and (notice.wallet_public_id, notice.mode) in open_scopes
+            )
+            await self._page_loss_notice(notice, reference, repeating=repeating)
+        for scope in records:
+            for item in rounds[scope]:
                 if item.is_overdue(reference):
                     await self._page_round(item, reference)
-        for notice in await list_keeper_loss_notices(self._repo, reference):
-            await self._page_loss_notice(notice, reference)
 
     async def _recipients(self, wallet: str, now: datetime) -> dict[str, str | None]:
         """Resolve existing authorization for one wallet-scoped futures page."""
@@ -189,23 +235,48 @@ class FuturesKeeperPagingScanner:
         for user, operator in sorted(recipients.items()):
             await self._send(item, user, operator, now)
 
-    async def _page_loss_notice(self, notice: KeeperLossNotice, now: datetime) -> None:
+    async def _page_loss_notice(
+        self, notice: KeeperLossNotice, now: datetime, *, repeating: bool
+    ) -> None:
         """Page each authorized recipient once, including across notifier restarts."""
         recipients = await self._recipients(notice.wallet_public_id, now)
         if not recipients:
             logger.critical("futures_keeper_paging: nobody to page about a futures loss notice")
         for user, operator in sorted(recipients.items()):
             try:
-                row = _loss_notice_page(notice, user, operator)
-                if not await check_dedup_since(
-                    repo=self._repo,
-                    user_public_id=user,
-                    dedup_key=str(row["dedup_key"]),
-                    since=notice.since,
-                ):
-                    await self._emit_alert_row(row, now)
+                await self._send_loss_notice(notice, user, operator, now, repeating=repeating)
             except Exception:
                 logger.exception("futures_keeper_paging: recipient {} failed, will retry", user)
+
+    async def _send_loss_notice(
+        self,
+        notice: KeeperLossNotice,
+        user: str,
+        operator: str | None,
+        now: datetime,
+        *,
+        repeating: bool,
+    ) -> None:
+        """Send the first page or the next eligible repeat without duplicates across restarts."""
+        first_key = _loss_notice_key(notice, 0)
+        first_sent = await check_dedup_since(
+            repo=self._repo, user_public_id=user, dedup_key=first_key, since=notice.since
+        )
+        if not first_sent:
+            await self._emit_alert_row(_loss_notice_page(notice, user, operator), now)
+            return
+        if not repeating:
+            return
+        slot = (now - notice.since) // LOSS_PAGE_SPACING
+        for number in {slot, slot - 1, 0}:
+            if await check_dedup_since(
+                repo=self._repo,
+                user_public_id=user,
+                dedup_key=_loss_notice_key(notice, number),
+                since=now - LOSS_PAGE_SPACING + timedelta(microseconds=1),
+            ):
+                return
+        await self._emit_alert_row(_loss_notice_page(notice, user, operator, slot), now)
 
     async def _send(
         self, item: KeeperRound, user_id: str, operator_id: str | None, now: datetime

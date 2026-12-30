@@ -35,6 +35,7 @@ from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.json_types import JsonObject
+from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
@@ -46,6 +47,15 @@ _Mode = Annotated[str, typer.Option(help="dry_run or live")]
 _Operator = Annotated[str, typer.Option(help="Public id or username of an admin")]
 _Wallet = Annotated[UUID, typer.Option(help="Keeper wallet public UUID")]
 _Reason = Annotated[str, typer.Option(help="Nonempty reason recorded in the reset audit")]
+_ResetTargets = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--expected",
+        "--expected-trip",
+        "--accept-round",
+        help="Trip timestamp or finished round ID from status. Repeat for multiple targets.",
+    ),
+]
 _Side = Annotated[str, typer.Option(help="buy or sell")]
 _Size = Annotated[str, typer.Option(help="Size in BTC or ETH. The plan can only lower it")]
 _RealMoney = Annotated[
@@ -146,7 +156,10 @@ def status() -> None:
 
     async def read(desk: KeeperDesk) -> str:
         """Read everything without changing anything."""
-        return json.dumps(describe(await desk.read(), _clock()), indent=2)
+        state = await desk.read()
+        status = describe(state, _clock())
+        status["loss_scopes"] = await desk.loss_status(state)
+        return json.dumps(status, indent=2)
 
     _run(read)
 
@@ -167,7 +180,13 @@ def flat(instrument: _Instrument, mode: _Mode, operator: _Operator) -> None:
 
 
 @futures_keeper_app.command("reset-loss")
-def reset_loss(wallet: _Wallet, mode: _Mode, operator: _Operator, reason: _Reason) -> None:
+def reset_loss(
+    wallet: _Wallet,
+    mode: _Mode,
+    operator: _Operator,
+    reason: _Reason,
+    expected: _ResetTargets = None,
+) -> None:
     """Audit the active loss guard reset for one disabled keeper mode.
 
     The wallet must have no unresolved rounds in that mode.
@@ -177,6 +196,7 @@ def reset_loss(wallet: _Wallet, mode: _Mode, operator: _Operator, reason: _Reaso
         mode: Keeper mode, either live or dry_run.
         operator: Public ID or username of an existing authorized administrator.
         reason: Nonempty explanation recorded in the audit.
+        expected: Exact trip timestamp and optional finished-round IDs shown by status.
     """
     if mode not in KEEPER_MODES:
         refuse("refused: mode must be live or dry_run")
@@ -184,14 +204,46 @@ def reset_loss(wallet: _Wallet, mode: _Mode, operator: _Operator, reason: _Reaso
     if not audit_reason:
         refuse("refused: a nonempty reset reason is required")
     keeper_mode: KeeperMode = mode
+    expected_trip, accept_rounds = _parse_reset_targets(expected or [])
+    if expected_trip is None and not accept_rounds:
+        refuse("refused: name the active trip or at least one unknown finished round")
 
     async def work(desk: KeeperDesk, asked_by: str) -> str:
         """Pass the canonical wallet and resolved operator to the keeper desk."""
         return await desk.reset_loss(
-            str(wallet), keeper_mode, operator_public_id=asked_by, reason=audit_reason
+            str(wallet),
+            keeper_mode,
+            KeeperLossResetRequest(asked_by, audit_reason, expected_trip, accept_rounds),
         )
 
     _run_as(operator.strip(), work)
+
+
+def _parse_reset_targets(values: list[str]) -> tuple[datetime | None, tuple[str, ...]]:
+    """Parse one exact trip clock and the explicit round UUIDs to accept."""
+    timestamp = None
+    rounds: list[str] = []
+    for value in values:
+        try:
+            rounds.append(str(UUID(value)))
+            continue
+        except ValueError:
+            pass
+        if timestamp is not None:
+            refuse("refused: name only one expected trip")
+        timestamp = _parse_expected_trip(value)
+    return timestamp, tuple(rounds)
+
+
+def _parse_expected_trip(value: str) -> datetime:
+    """Parse an exact timestamp without accepting a clock with an unspecified zone."""
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        refuse("refused: use the ISO timestamp or round ID from keeper status")
+    if timestamp.utcoffset() is None:
+        refuse("refused: the expected trip timestamp must include its timezone")
+    return timestamp
 
 
 @futures_keeper_app.command("test-target")

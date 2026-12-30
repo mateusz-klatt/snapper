@@ -19,15 +19,17 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
+from snapper.data.futures_keeper_loss_store import _keeper_account_digest
 from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
 from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
 from snapper.data.models import FuturesKeeperLossTrip
+from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 
 _WALLET = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 _AT = datetime(2026, 12, 30, 2, 45, tzinfo=UTC)
 _LIMIT = Decimal("10.00000000000000000000000000001")
 _RESULT = Decimal("-10.00000000000000000000000000001")
-_TRIP = KeeperLossTrip(_WALLET, "live", _AT, _RESULT, _LIMIT)
+_TRIP = KeeperLossTrip(_WALLET, "live", _AT, _RESULT, _LIMIT, ACCOUNT_DIGEST)
 _TABLE = cast(sa.Table, FuturesKeeperLossTrip.__table__)
 _MIGRATION = import_module("snapper.data.migrations.versions.0098_futures_keeper_loss_trips")
 
@@ -94,6 +96,7 @@ async def test_postgresql_lock_and_upsert_share_the_canonical_scope() -> None:
         tripped_at=_AT,
         result_usd=str(_RESULT),
         limit_usd=str(_LIMIT),
+        account_digest=ACCOUNT_DIGEST,
     )
     await lock_keeper_loss_scope(session, _WALLET.upper(), "live")
     assert await insert_keeper_loss_trip(session, _TRIP) == _TRIP
@@ -142,6 +145,7 @@ def test_sqlite_migration_is_reversible_until_the_first_trip(
                     tripped_at=_AT,
                     result_usd=str(_RESULT),
                     limit_usd=str(_LIMIT),
+                    account_digest=ACCOUNT_DIGEST,
                 )
             )
             with pytest.raises(RuntimeError, match="has rows"):
@@ -168,11 +172,89 @@ def test_postgresql_downgrade_blocks_concurrent_trip_insert(
     connection.scalar.return_value = None
     monkeypatch.setattr(_MIGRATION, "op", operations)
     _MIGRATION.downgrade()
-    assert [entry[0] for entry in connection.method_calls] == ["execute", "scalar", "scalar"]
+    assert [entry[0] for entry in connection.method_calls] == [
+        "execute",
+        "scalar",
+        "scalar",
+        "scalar",
+    ]
     assert str(connection.execute.call_args.args[0]) == (
-        "LOCK TABLE futures_keeper_loss_trips, futures_keeper_loss_unknown IN ACCESS EXCLUSIVE MODE"
+        "LOCK TABLE futures_keeper_loss_trips, futures_keeper_loss_unknown, futures_keeper_loss_rounds IN ACCESS EXCLUSIVE MODE"
     )
     assert [entry.args[0] for entry in operations.drop_table.call_args_list] == [
+        "futures_keeper_loss_rounds",
         "futures_keeper_loss_unknown",
         _TABLE.name,
     ]
+
+
+def test_account_digest_separates_kraken_environments_and_accounts() -> None:
+    """Keep the same opaque binding within the original Kraken account and environment.
+
+    Given: Two account UUIDs and the production and demo environments.
+    When: The keeper derives its storage binding.
+    Then: Each combination is distinct and contains no raw account UUID.
+    """
+    other = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+    original = _keeper_account_digest(_WALLET, "production")
+    assert (
+        len(
+            {
+                original,
+                _keeper_account_digest(_WALLET, "demo"),
+                _keeper_account_digest(other, "production"),
+            }
+        )
+        == 3
+    )
+    assert _WALLET not in original
+
+
+def test_migration_leaves_the_previous_keeper_journal_writable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Write the pre-0098 opening and close records across the additive migration.
+
+    Given: The original keeper journal and one existing order.
+    When: Migration 0098 is applied and the old journal shape writes a closing order.
+    Then: Both records remain readable using the pre-migration table definition.
+    """
+    old = import_module("snapper.data.migrations.versions.0088_futures_keeper_records")
+    engine = sa.create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            operations = Operations(MigrationContext.configure(conn))
+            monkeypatch.setattr(old, "op", operations)
+            monkeypatch.setattr(_MIGRATION, "op", operations)
+            old.upgrade()
+            journal = sa.Table("futures_keeper_records", sa.MetaData(), autoload_with=conn)
+            opening = {
+                "client_order_id": _WALLET,
+                "event": "sent",
+                "wallet_public_id": _WALLET,
+                "mode": "live",
+                "instrument": "ETH-USD-PERP",
+                "trading_day": _AT.date(),
+                "round_number": 0,
+                "purpose": "open",
+                "attempt": 1,
+                "side": "buy",
+                "size": "0.015",
+                "reason": "old journal",
+                "ends_at": _AT,
+                "happened_at": _AT,
+                "recorded_at": _AT,
+            }
+            conn.execute(journal.insert().values(**opening))
+            _MIGRATION.upgrade()
+            closing = {
+                **opening,
+                "event": "accepted",
+                "purpose": "close",
+                "side": "sell",
+                "ends_at": None,
+            }
+            conn.execute(journal.insert().values(**closing))
+            assert conn.execute(sa.select(journal.c.purpose)).scalars().all() == ["open", "close"]
+    finally:
+        engine.dispose()

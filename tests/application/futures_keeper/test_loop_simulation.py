@@ -15,15 +15,11 @@ import pytest
 
 from snapper.application.futures_keeper.loop import LOSS_RESULT_UNREADABLE
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
-from snapper.core.futures_target_keeper import ACCEPTED
-from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
-from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
-from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
@@ -76,54 +72,18 @@ class _Venue:
         """Return an account that allows an opening order."""
         assert instrument == ETH
         now = self.kraken.now
-        return KeeperAccount(
-            now, 0, Decimal(60), rules.PRICE, now, mark_price=rules.PRICE, mark_at=now
-        )
+        return KeeperAccount(now, 0, Decimal(60), rules.PRICE, now)
 
     async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
         """Return the existing simulated mark without an account lookup."""
         return rules.PRICE, self.kraken.now
 
-    async def read_positions(
-        self, instruments: Collection[str]
-    ) -> dict[str, KeeperPosition | None]:
-        """Read both simulated positions without hiding injected faults on ETH."""
-        positions: dict[str, KeeperPosition | None] = {}
-        for instrument in instruments:
-            try:
-                positions[instrument] = await self.read_position(instrument)
-            except KeeperVenueError:
-                positions[instrument] = None
-        return positions
-
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Return the fills that Kraken has listed."""
         return tuple(fill for fill in self.kraken.fills if fill.order in orders)
 
-    async def send(
-        self, record: KeeperRecord, *, send_before: datetime | None = None
-    ) -> KeeperAnswer:
-        """Execute an order, or end the process before or after that.
-
-        Args:
-            record: The claimed order.
-            send_before: Latest inclusive dispatch time for a guarded close.
-
-        Returns:
-            The execution or an expiry when a stale order never left.
-        """
-        now = self.kraken.now
-        if send_before is not None and now > send_before:
-            return KeeperAnswer(
-                KeeperRecord(
-                    record.order,
-                    EXPIRED,
-                    record.side,
-                    rules.NOTHING,
-                    now,
-                    reason="the ownership observation expired before dispatch",
-                )
-            )
+    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+        """Execute an order, or end the process before or after that."""
         if self.faults.happens("restart before sending"):
             raise _Restart
         reply = self.kraken.send(record)
@@ -192,9 +152,7 @@ async def _simulate(seed: int) -> _Day:
     assert all(item.is_over for item in rounds)
     day.tables.signal = replace(wish, side=None)
     final_troubles = await day.step(now)
-    allowed = {"opening_failed", "result_unknown"}
-    if "result_unknown" in final_troubles:
-        allowed.add(LOSS_RESULT_UNREADABLE)
+    allowed = {"opening_failed", "result_unknown", LOSS_RESULT_UNREADABLE}
     assert final_troubles <= allowed
     if "result_unknown" not in troubles:
         states = [state for item in rounds for state in (*item.openings, *item.closings)]
@@ -202,33 +160,6 @@ async def _simulate(seed: int) -> _Day:
             known = [state.executed for state in states if state.order.purpose == purpose]
             assert sum(known, rules.NOTHING) == size
     return day
-
-
-@pytest.mark.parametrize(("offset", "executes"), [(-1, False), (0, True), (1, True), (None, True)])
-async def test_simulated_guarded_close_expires_without_reaching_the_venue(
-    offset: int | None, executes: bool
-) -> None:
-    """Distinguish an expired ownership observation from an unknown send.
-
-    Given: A position, a closing order and an optional local dispatch deadline.
-    When: The simulated venue attempts to send the order.
-    Then: Only an already-expired order leaves the position and venue IDs untouched.
-    """
-    faults = _Faults(1)
-    faults.are_over = True
-    kraken = _Kraken(faults)
-    kraken.position = rules.LOT
-    now = kraken.now
-    order = KeeperOrder(KeeperScope(WALLET, "live", ETH), now.date(), 0, "close", 1)
-    sent = KeeperRecord(order, SENT, TradeSideEnum.SELL, rules.LOT, now)
-    deadline = None if offset is None else now + timedelta(seconds=offset)
-    answer = await _Venue(kraken, faults).send(sent, send_before=deadline)
-
-    assert answer.problem is None
-    assert answer.record is not None
-    assert answer.record.event == (ACCEPTED if executes else EXPIRED)
-    assert (order.client_order_id in kraken.known) is executes
-    assert kraken.position == (rules.NOTHING if executes else rules.LOT)
 
 
 @pytest.mark.parametrize("block", [1, 3, 4, 5])

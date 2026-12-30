@@ -29,24 +29,31 @@ from snapper.application.pricing.usd_converter import stored_usd_fx_rate
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
+from snapper.core.execution_route_authority import ExecutionClientSelection
+from snapper.core.futures_keeper_loss import settled_keeper_result
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
-from snapper.core.futures_target_keeper import total_result
 from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from snapper.data.futures_keeper_loss_store import KeeperLossReset
 from snapper.data.futures_keeper_loss_store import KeeperLossResetError
+from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 from snapper.data.futures_keeper_loss_store import KeeperLossState
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
+from snapper.data.futures_keeper_loss_store import accept_keeper_loss_rounds
+from snapper.data.futures_keeper_loss_store import accepted_keeper_loss_rounds
 from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
 from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
+from snapper.data.futures_keeper_loss_store import read_keeper_account_digest
 from snapper.data.futures_keeper_loss_store import read_keeper_loss_state
+from snapper.data.futures_keeper_loss_store import record_keeper_loss_rounds
 from snapper.data.futures_keeper_loss_store import store_keeper_loss_reset
 from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
 from snapper.data.futures_target_keeper_store import insert_keeper_records
@@ -91,16 +98,64 @@ async def _require_loss_reset_switch_off(session: AsyncSession, mode: KeeperMode
         )
 
 
-def _settled_for_loss_reset(item: KeeperRound, mode: KeeperMode, now: datetime) -> bool:
+def _settled_for_loss_reset(
+    item: KeeperRound, mode: KeeperMode, now: datetime, accepted: set[str]
+) -> bool:
     """Require resolved rounds and no uncertain live orders for the realized baseline."""
-    if not item.is_over or item.held or item.has_unknown_result:
+    if not item.is_over or (item.finished_at is not None and item.finished_at > now):
         return False
-    if item.finished_at is not None and item.finished_at > now:
+    if item.has_unknown_result:
+        return item.first.client_order_id in accepted
+    if item.held:
         return False
     return mode == "dry_run" or all(
         state.outcome is not None or state.executed == state.size
         for state in (*item.openings, *item.closings)
     )
+
+
+def _require_expected_loss_trip(
+    state: KeeperLossState, request: KeeperLossResetRequest, now: datetime
+) -> None:
+    """Check that the operator names the current trip or exact unknown finished rounds."""
+    trip = state.trip
+    if trip is None:
+        if request.expected_trip_at is not None or not request.accept_unknown_rounds:
+            raise KeeperLossResetError("The selected keeper scope has no active loss trip")
+        return
+    if request.expected_trip_at != trip.tripped_at:
+        raise KeeperLossResetError("The expected keeper loss trip is no longer active")
+    if now <= trip.tripped_at:
+        raise KeeperLossResetError("The reset clock must be later than the keeper loss trip")
+
+
+async def _loss_reset_baseline(
+    session: AsyncSession,
+    rounds: Sequence[KeeperRound],
+    state: KeeperLossState,
+    accepted: set[str],
+    now: datetime,
+) -> Decimal:
+    """Rebase a named trip on settled outcomes and explicitly audited missing rounds.
+
+    Raises:
+        KeeperLossResetError: If the round journal is unsettled or the selection is stale.
+    """
+    unknown = {item.first.client_order_id for item in rounds if item.has_unknown_result}
+    if not accepted <= unknown:
+        raise KeeperLossResetError("A selected finished round no longer has unknown P&L")
+    if state.trip is None:
+        return state.baseline_usd
+    prior = await accepted_keeper_loss_rounds(
+        session, state.trip.wallet_public_id, state.trip.mode, unknown
+    )
+    accepted = accepted | prior
+    if not all(_settled_for_loss_reset(item, state.trip.mode, now, accepted) for item in rounds):
+        raise KeeperLossResetError("The keeper scope still has an unresolved round or order")
+    baseline = settled_keeper_result(rounds, dict.fromkeys(accepted, Decimal(0)))
+    if baseline is None:
+        raise KeeperLossResetError("The keeper scope still has an unresolved round or order")
+    return baseline
 
 
 class KeeperTables:
@@ -109,15 +164,23 @@ class KeeperTables:
     Every method raises whatever goes wrong, and ``TimeoutError`` when it takes too long.
     """
 
-    def __init__(self, repository: Repository, settings: SettingsService) -> None:
+    def __init__(
+        self,
+        repository: Repository,
+        settings: SettingsService,
+        *,
+        selection: ExecutionClientSelection | None = None,
+    ) -> None:
         """Remember where to read and write.
 
         Args:
             repository: Database of signals, records and the stop.
             settings: Settings, always read from the database and never from the cache.
+            selection: Exact credential revision whose existing startup proof may bind live risk.
         """
         self._repository = repository
         self._settings = settings
+        self._selection = selection
 
     async def read_instructions(self) -> KeeperInstructions:
         """Read the settings of the keeper, the trading mode and the stop.
@@ -230,6 +293,62 @@ class KeeperTables:
             )
         )
 
+    async def read_account_digest(self) -> str | None:
+        """Read the account and environment bound to the executor's actual public selection.
+
+        Returns:
+            A stable opaque digest, or None without a retained proof.
+        """
+        if self._selection is None:
+            return None
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            return await read_keeper_account_digest(session, self._selection)
+
+    async def note_startup_account_mismatch(self, now: datetime) -> None:
+        """Keep owner notification available when native startup rejects the replacement account.
+
+        Args:
+            now: Time at which the startup attempt failed.
+        """
+        selection = self._selection
+        if selection is None:
+            return
+        digest = await self.read_account_digest()
+        if digest is None:
+            return
+        for mode in ("live", "dry_run"):
+            await self._note_account_mismatch(selection.wallet_public_id, mode, digest, now)
+
+    async def _note_account_mismatch(
+        self, wallet: str, mode: KeeperMode, digest: str, now: datetime
+    ) -> None:
+        """Compare startup evidence with the durable guard under its normal write fence."""
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            await lock_keeper_loss_scope(session, wallet, mode)
+            state = await read_keeper_loss_state(session, wallet, mode)
+            if state.account_digest is not None and state.account_digest != digest:
+                await write_keeper_loss_unknown(session, wallet, mode, now, account_mismatch=True)
+                await session.commit()
+
+    async def record_loss_rounds(self, observation: KeeperLossObservation) -> dict[str, Decimal]:
+        """Persist last attributable open losses and return accounted unknown outcomes.
+
+        Args:
+            observation: Proven open losses and IDs of finished rounds with missing results.
+
+        Returns:
+            Last attributable losses or audited zeroes keyed by round ID.
+        """
+        if not observation.open_losses and not observation.unknown_rounds:
+            return {}
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            await lock_keeper_loss_scope(session, observation.wallet_public_id, observation.mode)
+            found = await record_keeper_loss_rounds(session, observation)
+            await session.commit()
+        return found
+
     async def read_loss_state(self, wallet_public_id: str, mode: KeeperMode) -> KeeperLossState:
         """Read the actual loss trip, distinguishing a clear scope from an unreadable one.
 
@@ -271,63 +390,60 @@ class KeeperTables:
         self,
         wallet_public_id: str,
         mode: KeeperMode,
+        request: KeeperLossResetRequest,
         *,
-        operator_public_id: str,
-        reason: str,
         now: datetime,
     ) -> KeeperLossReset:
-        """Reset a stopped, fully settled keeper scope and record its current baseline.
+        """Reset the named trip or accept exact finished rounds while the selected mode is off.
 
         Args:
-            wallet_public_id: The wallet whose loss budget is to restart.
-            mode: Keeper mode, either live or dry run.
-            operator_public_id: Identity already authorized by the operator entry point.
-            reason: Explicit reason to retain for the audit.
-            now: Time of the reset.
+            wallet_public_id: Wallet whose scope is being reset.
+            mode: Disabled keeper mode being reset.
+            request: Exact trip, optional finished rounds, actor and reason.
+            now: Time of the operator's reset.
 
         Returns:
-            The audited reset, including the settled realized baseline.
+            The audited reset and its effective settled baseline.
 
         Raises:
-            KeeperLossResetError: If the reset lacks authority evidence or the scope is not safe.
+            KeeperLossResetError: If the reset lacks evidence or the scope is not safe.
         """
-        reason = reason.strip()
+        reason = request.reason.strip()
         if not reason or now.utcoffset() is None:
             raise KeeperLossResetError("A keeper loss reset requires a reason and an aware clock")
         try:
             wallet = str(UUID(wallet_public_id))
-            operator = str(UUID(operator_public_id))
+            operator = str(UUID(request.operator_public_id))
+            accepted = {str(UUID(round_id)) for round_id in request.accept_unknown_rounds}
         except ValueError as exc:
-            raise KeeperLossResetError(
-                "A keeper loss reset requires valid wallet and operator IDs"
-            ) from exc
+            raise KeeperLossResetError("A keeper loss reset requires valid public IDs") from exc
         reset_at = now.astimezone(UTC)
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
             await lock_keeper_loss_scope(session, wallet, mode)
             await _require_loss_reset_switch_off(session, mode)
             state = await read_keeper_loss_state(session, wallet, mode)
-            trip = state.trip
-            if trip is None:
-                raise KeeperLossResetError("The selected keeper scope has no active loss trip")
-            if reset_at <= trip.tripped_at:
-                raise KeeperLossResetError(
-                    "The reset clock must be later than the keeper loss trip"
-                )
+            _require_expected_loss_trip(state, request, reset_at)
             rounds = await load_keeper_scope_rounds(session, wallet, mode)
-            if not all(_settled_for_loss_reset(item, mode, reset_at) for item in rounds):
-                raise KeeperLossResetError(
-                    "The keeper scope still has an unresolved round or order"
-                )
+            baseline = await _loss_reset_baseline(session, rounds, state, accepted, reset_at)
             reset = KeeperLossReset(
-                wallet, mode, trip.tripped_at, reset_at, operator, reason, total_result(rounds)
+                wallet, mode, request.expected_trip_at, reset_at, operator, reason, baseline
             )
-            await store_keeper_loss_reset(session, reset)
+            if accepted:
+                await accept_keeper_loss_rounds(session, reset, accepted)
+            if state.trip is not None:
+                await store_keeper_loss_reset(session, reset)
+            await write_keeper_loss_unknown(session, wallet, mode, None)
             await session.commit()
         return reset
 
     async def set_loss_unknown(
-        self, wallet_public_id: str, mode: KeeperMode, since: datetime | None
+        self,
+        wallet_public_id: str,
+        mode: KeeperMode,
+        since: datetime | None,
+        *,
+        account_mismatch: bool = False,
     ) -> bool:
         """Persist the first unreadable-risk observation or clear it after recovery.
 
@@ -335,6 +451,7 @@ class KeeperTables:
             wallet_public_id: The wallet whose loss result is being observed.
             mode: Keeper mode, either live or dry run.
             since: First unreadable observation, or None after a verified recovery.
+            account_mismatch: Whether the account-binding failure needs a page at once.
 
         Returns:
             Whether the persisted interval actually changed.
@@ -342,7 +459,9 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
             await lock_keeper_loss_scope(session, wallet_public_id, mode)
-            changed = await write_keeper_loss_unknown(session, wallet_public_id, mode, since)
+            changed = await write_keeper_loss_unknown(
+                session, wallet_public_id, mode, since, account_mismatch=account_mismatch
+            )
             await session.commit()
         return changed
 
@@ -384,37 +503,6 @@ class KeeperTables:
             )
             await session.commit()
             return True
-
-    async def claim_loss_close(self, trip: KeeperLossTrip, record: KeeperRecord) -> bool:
-        """Journal one loss-driven close while its authorizing trip is still active.
-
-        Args:
-            trip: Loss episode that authorizes the close.
-            record: Sent record for a reduce-only close in the same wallet and mode.
-
-        Returns:
-            Whether a new close claim was committed.
-
-        Raises:
-            ValueError: If the record is outside the trip's scope or is no sent close.
-        """
-        scope = record.order.scope
-        if (
-            scope.wallet_public_id != trip.wallet_public_id
-            or scope.mode != trip.mode
-            or record.order.purpose != "close"
-            or record.event != SENT
-        ):
-            raise ValueError("A loss close claim needs a sent close in the trip's wallet and mode")
-        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
-            await begin_scd2_write(session)
-            await lock_keeper_loss_scope(session, trip.wallet_public_id, trip.mode)
-            state = await read_keeper_loss_state(session, trip.wallet_public_id, trip.mode)
-            if state.trip != trip:
-                return False
-            inserted = await insert_keeper_records(session, [record])
-            await session.commit()
-        return inserted == 1
 
     async def claim_live_opening(self, record: KeeperRecord) -> bool:
         """Commit a live opening while holding both the global and scoped stops steady.

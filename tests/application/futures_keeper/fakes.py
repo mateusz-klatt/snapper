@@ -20,7 +20,6 @@ from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.services.settings import SettingsService
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
-from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
@@ -36,6 +35,7 @@ from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from snapper.data.futures_keeper_loss_store import KeeperLossState
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 
@@ -68,6 +68,9 @@ def at(clock: str) -> datetime:
 def scope_of(instrument: str = ETH, mode: KeeperMode = "live") -> KeeperScope:
     """Return the scope of the only wallet."""
     return KeeperScope(WALLET, mode, instrument)
+
+
+ACCOUNT_DIGEST = "1" * 64
 
 
 @dataclass(slots=True)
@@ -140,6 +143,10 @@ class FakeTables(KeeperTables):
         self.stop_latched = False
         self.is_turned_off = False
         self.loss_trips: dict[tuple[str, KeeperMode], KeeperLossTrip] = {}
+        self.loss_account_mismatch: set[tuple[str, KeeperMode]] = set()
+        self.account_digest: str | None = ACCOUNT_DIGEST
+        self.round_losses: dict[str, Decimal] = {}
+        self.unknown_loss_rounds: set[str] = set()
         self.loss_unknown_since: dict[tuple[str, KeeperMode], datetime] = {}
         self.loss_usd_rate: Decimal | None = Decimal(10)
         self.active_wallets: tuple[str, ...] = (WALLET,)
@@ -214,7 +221,27 @@ class FakeTables(KeeperTables):
             trip,
             unknown_since=self.loss_unknown_since.get(key),
             last_trip_at=trip.tripped_at if trip is not None else None,
+            account_digest=trip.account_digest if trip is not None else None,
+            account_mismatch=key in self.loss_account_mismatch,
         )
+
+    @override
+    async def read_account_digest(self) -> str | None:
+        """Return synthetic account identity unless its read fails."""
+        self.answer("read_account_digest")
+        return self.account_digest
+
+    @override
+    async def record_loss_rounds(self, observation: KeeperLossObservation) -> dict[str, Decimal]:
+        """Retain the newest open loss and surface missing outcomes to the fake tests."""
+        self.answer("record_loss_rounds")
+        self.round_losses.update(observation.open_losses)
+        self.unknown_loss_rounds.update(observation.unknown_rounds)
+        return {
+            round_id: self.round_losses[round_id]
+            for round_id in observation.unknown_rounds
+            if round_id in self.round_losses
+        }
 
     @override
     async def read_loss_usd_rate(self, now: datetime) -> Decimal | None:
@@ -224,14 +251,26 @@ class FakeTables(KeeperTables):
 
     @override
     async def set_loss_unknown(
-        self, wallet_public_id: str, mode: KeeperMode, since: datetime | None
+        self,
+        wallet_public_id: str,
+        mode: KeeperMode,
+        since: datetime | None,
+        *,
+        account_mismatch: bool = False,
     ) -> bool:
         """Start or clear a scoped unreadable episode without changing its original start."""
         self.answer("set_loss_unknown")
         key = str(UUID(wallet_public_id)), mode
         old = self.loss_unknown_since.get(key)
+        previous_mismatch = key in self.loss_account_mismatch
+        if account_mismatch:
+            self.loss_account_mismatch.add(key)
+        else:
+            self.loss_account_mismatch.discard(key)
         if since is None:
             self.loss_unknown_since.pop(key, None)
+        elif previous_mismatch != account_mismatch:
+            self.loss_unknown_since[key] = since
         else:
             self.loss_unknown_since.setdefault(key, since)
         return old != self.loss_unknown_since.get(key)
@@ -246,18 +285,13 @@ class FakeTables(KeeperTables):
 
     async def turn_off_for_loss(self, trip: KeeperLossTrip) -> bool:
         """Turn off live trading only while this trip is the current one."""
-        if trip.mode != "live" or self.loss_trips.get((trip.wallet_public_id, trip.mode)) != trip:
+        if (
+            not self.instructions.allows(trip.mode)
+            or self.loss_trips.get((trip.wallet_public_id, trip.mode)) != trip
+        ):
             return False
         await self.turn_off()
         return True
-
-    async def claim_loss_close(self, trip: KeeperLossTrip, record: KeeperRecord) -> bool:
-        """Journal a previously unclaimed loss close under the active episode."""
-        self.answer("claim_loss_close")
-        return (
-            self.loss_trips.get((trip.wallet_public_id, trip.mode)) == trip
-            and await self.save([record]) == 1
-        )
 
     async def save_request(self, request: KeeperRequest) -> None:
         """Store the request of an operator in the instructions."""
@@ -333,35 +367,12 @@ class FakeKraken:
             mark_at=now if mark is not None else None,
         )
 
-    async def read_positions(
-        self, instruments: Collection[str]
-    ) -> dict[str, KeeperPosition | None]:
-        """Produce one test snapshot while keeping injected per-contract failures observable."""
-        self.answer("read_positions")
-        self.answer("read_position")
-        positions: dict[str, KeeperPosition | None] = {}
-        for instrument in instruments:
-            try:
-                positions[instrument] = await self.read_position(instrument)
-            except KeeperVenueError:
-                positions[instrument] = None
-        return positions
-
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Return an account that allows an opening order."""
         self.accounts_read += 1
         self.answer("read_account")
         now = self.clock()
-        mark = self.marks.get(instrument)
-        return KeeperAccount(
-            now,
-            0,
-            Decimal(60),
-            PRICE,
-            now,
-            mark_price=mark,
-            mark_at=now if mark is not None else None,
-        )
+        return KeeperAccount(now, 0, Decimal(60), PRICE, now)
 
     async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
         """Read a configured public mark without touching account reads."""
@@ -378,16 +389,9 @@ class FakeKraken:
         self.asked.append(list(orders))
         return tuple(fill for fill in self.fills if fill.order in orders)
 
-    async def send(
-        self, record: KeeperRecord, *, send_before: datetime | None = None
-    ) -> KeeperAnswer:
+    async def send(self, record: KeeperRecord) -> KeeperAnswer:
         """Execute an order. The record of an opening order has to be stored already."""
-        if send_before is not None and self.clock() > send_before:
-            expired = KeeperRecord(record.order, EXPIRED, record.side, NOTHING, self.clock())
-            return KeeperAnswer(expired, None)
-        is_stored = record in self.tables.records or (
-            record.order.purpose == "close" and send_before is None
-        )
+        is_stored = record.order.purpose == "close" or record in self.tables.records
         if record.event != SENT or not is_stored:
             self.forbidden.append(record)
         self.sent.append(record)
