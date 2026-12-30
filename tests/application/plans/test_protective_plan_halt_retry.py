@@ -43,6 +43,7 @@ from snapper.application.plans.service import PlanExecutorService
 from snapper.application.plans.trailing_stop import TrailingStopEvaluator
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade import caps_enforcer
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade import outbox as outbox_module
@@ -2248,6 +2249,15 @@ async def _use_up_limit(
         await _set_limits(repo, daily_usd=50.0)
 
 
+async def _audited_cap_exemptions(repo: SQLAlchemyRepository) -> list[str]:
+    """Read the cap names recorded by committed protective close exemptions."""
+    async with repo.session() as session:
+        audits = await session.scalars(
+            select(Control.payload).where(Control.message_type == "live-cap-exemption")
+        )
+        return [cast(str, json.loads(payload or "")["cap"]) for payload in audits]
+
+
 @pytest.mark.parametrize("plan_type", ["bracket", "trailing_stop"])
 @pytest.mark.parametrize(
     "code",
@@ -2363,7 +2373,7 @@ async def test_stop_waits_for_the_eur_cap_and_alerts(
     ],
 )
 async def test_proven_stop_passes_its_creators_limits(
-    plan_halt_repo: SQLAlchemyRepository, plan_type: str, code: str
+    plan_halt_repo: SQLAlchemyRepository, plan_type: str, code: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Send a stop at once when it is proven to only reduce the position.
 
@@ -2377,16 +2387,71 @@ async def test_proven_stop_passes_its_creators_limits(
     service = _build_service(plan_halt_repo)
     await _use_up_limit(plan_halt_repo, service, code)
     await service._recover_plans()
+    monkeypatch.setattr(caps_enforcer, "_CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS", None)
     await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(94.0, datetime.now(UTC)))
     [command] = await _plan_commands(plan_halt_repo, plan_id)
     assert (command.side, command.quantity, command.reduce_only) == ("sell", 1.0, True)
     assert command.submitted_notional_usd == (None if code == "price_unavailable" else 100.0)
     assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
-    async with plan_halt_repo.session() as session:
-        audits = await session.scalars(
-            select(Control.payload).where(Control.message_type == "live-cap-exemption")
-        )
-        assert [json.loads(payload or "")["cap"] for payload in audits] == [code]
+    assert await _audited_cap_exemptions(plan_halt_repo) == [code]
+
+
+async def test_protective_stop_retries_after_creator_exemption_lookup_timeout(
+    plan_halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defer a capped stop when its creator lookup times out, then close once.
+
+    Given: A held margin long with a stop and an exempt creator whose size cap has no room.
+    When: The creator lookup times out on the first trigger and SQL works on retry.
+    Then: The stop waits without dispatch or an exemption audit until it can close once.
+    """
+    cap = "max_order_quantity_per_instrument"
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    await seed_cap_reduction_exemption(plan_halt_repo, "true")
+    service = _build_service(plan_halt_repo)
+    _record_heartbeats(service)
+    await _use_up_limit(plan_halt_repo, service, cap)
+    await service._recover_plans()
+    lookup = AsyncMock(
+        wraps=plan_halt_repo.user_has_protective_close_cap_exemption,
+        side_effect=TimeoutError(),
+    )
+    enqueue = AsyncMock(wraps=plan_service.insert_wallet_admitted_command)
+    monkeypatch.setattr(caps_enforcer, "_CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS", None)
+    monkeypatch.setattr(plan_halt_repo, "user_has_protective_close_cap_exemption", lookup)
+    monkeypatch.setattr(plan_service, "insert_wallet_admitted_command", enqueue)
+    t0 = datetime.now(UTC) + timedelta(seconds=10)
+    topic = f"market.kraken.{HALT_MARKET}.ticks"
+    with patch("snapper.application.plans.service.datetime") as mock_dt:
+        mock_dt.now.return_value = t0
+        await service._handle_tick(topic, _tick(94.0, t0))
+        assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ARMED
+        retry = service._halt_retry_state[plan_id]
+        assert (retry.attempts, retry.last_code) == (1, LIVE_CAP_REDUCTION_UNPROVEN)
+        assert retry.child_may_exist is False
+        assert _stop_notices(service) == [("waiting", LIVE_CAP_REDUCTION_UNPROVEN)]
+
+        lookup.side_effect = None
+        cooling_down = t0 + timedelta(seconds=1)
+        assert cooling_down < retry.next_attempt_at
+        mock_dt.now.return_value = cooling_down
+        await service._handle_tick(topic, _tick(93.0, cooling_down))
+        lookup.assert_awaited_once_with(_OWNER_USER_ID)
+        enqueue.assert_not_awaited()
+        assert await _plan_commands(plan_halt_repo, plan_id) == []
+        assert await _audited_cap_exemptions(plan_halt_repo) == []
+
+        t_retry = retry.next_attempt_at + timedelta(microseconds=1)
+        mock_dt.now.return_value = t_retry
+        await service._handle_tick(topic, _tick(92.0, t_retry))
+
+    assert lookup.await_count == 2
+    enqueue.assert_awaited_once()
+    [command] = await _plan_commands(plan_halt_repo, plan_id)
+    assert (command.side, command.quantity, command.reduce_only) == ("sell", 1.0, True)
+    assert service.plans[plan_id]["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert plan_id not in service._halt_retry_state
+    assert await _audited_cap_exemptions(plan_halt_repo) == [cap]
 
 
 @pytest.mark.parametrize(
