@@ -322,7 +322,9 @@ def _require(proven: bool, reason: str) -> None:
 def _unit(asset: str, request: RoundTripRequest) -> Decimal:
     """Find the smallest posting unit of a raw asset."""
     _require(asset in request.decimals, "missing_posting_rule")
-    return Decimal(1).scaleb(-request.decimals[asset])
+    scale = request.decimals[asset]
+    _require(type(scale) is int and 0 <= scale <= 62, "invalid_posting_precision")
+    return Decimal(1).scaleb(-scale)
 
 
 def _try_decimal(text: str) -> Decimal | None:
@@ -379,6 +381,17 @@ def _rollover_group(
     return _Rollover(time, trade, charge, conversion)
 
 
+def _posting_numbers_error(group: Sequence[VenueLedgerEntryRecord]) -> str | None:
+    """Refuse malformed numbers or negative fees on the rollover timeline."""
+    negative_fee = False
+    for row in group:
+        fee = _try_decimal(row.fee_text)
+        if fee is None or _try_decimal(row.amount_text) is None:
+            return "invalid_decimal"
+        negative_fee |= fee < 0
+    return "unsupported_fee" if negative_fee else None
+
+
 def _fill_group_error(
     fill_group: Sequence[VenueLedgerEntryRecord],
     fill_others: Sequence[VenueLedgerEntryRecord],
@@ -393,17 +406,13 @@ def _fill_group_error(
         and (defer_fill_group or not has_other_times)
     ):
         return "unsupported_posting"
-    if defer_fill_group and any(Decimal(row.fee_text) < 0 for row in fill_group):
-        return "unsupported_fee"
-    return None
+    return _posting_numbers_error(fill_group) if defer_fill_group else None
 
 
 def _stray_non_fill_reason(group: Sequence[VenueLedgerEntryRecord]) -> str:
     """Classify a non-fill timestamp group on a trade without a matching rollover."""
-    if all(row.ledger_type == "collateralconversion" and not row.subtype for row in group) and any(
-        Decimal(row.fee_text) < 0 for row in group
-    ):
-        return "unsupported_fee"
+    if all(row.ledger_type == "collateralconversion" and not row.subtype for row in group):
+        return _posting_numbers_error(group) or "unsupported_posting"
     return "unsupported_posting"
 
 
@@ -621,12 +630,9 @@ def _unmatched_refusals(
                 refusals.append(
                     _TimedRefusal(time, "rollover", ("", "", refid), "margin_rollover_unproven")
                 )
-            elif any(Decimal(row.fee_text) < 0 for row in group):
-                refusals.append(_TimedRefusal(time, "fill", ("", "", refid), "unsupported_fee"))
             else:
-                refusals.append(
-                    _TimedRefusal(time, "fill", ("", "", refid), "unattributed_trade_legs")
-                )
+                reason = _posting_numbers_error(group) or "unattributed_trade_legs"
+                refusals.append(_TimedRefusal(time, "fill", ("", "", refid), reason))
     return refusals
 
 

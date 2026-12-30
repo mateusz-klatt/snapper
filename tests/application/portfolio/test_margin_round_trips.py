@@ -3108,3 +3108,40 @@ def test_closing_batch_checks_keep_chronological_precedence(opening_ref: str) ->
     assert evaluate_round_trips(
         replace(request, postings=(entry, unsupported_close, valid_rollover, exit_row))
     ) == RoundTripResult("unsupported_result_asset", False, {})
+
+
+@pytest.mark.parametrize("bad_text", ["", "1e200"])
+def test_direct_rollover_requests_refuse_malformed_fill_and_stray_numbers(bad_text: str) -> None:
+    """Return a refusal for malformed posting fields on the rollover timeline.
+
+    Given: A valid rollover and an invalid fill fee, stray conversion fee or unmatched amount.
+    When: The request enters the round-trip matcher directly.
+    Then: The bad posting returns an incomplete result with an empty movement map.
+    """
+    rollover = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    bad_entry = replace(_ENTRY, fee_text=bad_text)
+    stray = _posting("close", "30001", "collateralconversion", "ZEUR", ("-0.0100", bad_text))
+    unmatched = _posting("unknown", "30001", "margin", "ZEUR", (bad_text, "0.0000"))
+    for postings in (
+        (bad_entry, rollover, _EXIT),
+        (_ENTRY, rollover, _EXIT, stray),
+        (_ENTRY, rollover, _EXIT, unmatched),
+    ):
+        assert evaluate_round_trips(replace(_TRIP, postings=postings)) == RoundTripResult(
+            "invalid_decimal", False, {}
+        )
+
+
+@pytest.mark.parametrize("scale", [-1, 200])
+def test_direct_rollover_requests_refuse_out_of_range_scales(scale: int) -> None:
+    """Reject unsupported posting scales before arithmetic.
+
+    Given: An EURC rollover with a certified scale outside the native decimal field width.
+    When: The request enters the round-trip matcher directly.
+    Then: The matcher returns a precision refusal and no movements.
+    """
+    rollover = _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.020000"))
+    request = replace(
+        _TRIP, postings=(_ENTRY, rollover, _EXIT), decimals={**_DECIMALS, "EURC": scale}
+    )
+    assert evaluate_round_trips(request) == RoundTripResult("invalid_posting_precision", False, {})
