@@ -198,15 +198,15 @@ class TradeIntegrityRunResult:
     Attributes:
         monitor: Monitor that ran.
         findings: Violating identities, capped by the repository.
-        sweep_rows: New trade rows examined.
+        sweep_rows: Swept trade rows examined.
         worklog_rows: Outstanding restore identities examined.
-        cursor_timestamp: Bus time matching the completed coverage.
-        cursor_id: Last checked trade row id after the pass.
+        cursor_timestamp: Certified bus time on PostgreSQL or current SQLite page time.
+        cursor_id: Scanned id on PostgreSQL or SQLite page tie-breaker.
         covered_through: Monotone bus-time watermark covered by committed clean
             sweep pages and completed passes.
         lag_seconds: Distance from the settled horizon to completed coverage.
         lagged: Whether lag breached its threshold or ids wait for a second reading.
-        pass_completed: Whether this pass reached its fixed ceiling.
+        pass_completed: Whether a clean scan reached its certified end.
     """
 
     monitor: TradeIntegrityMonitor

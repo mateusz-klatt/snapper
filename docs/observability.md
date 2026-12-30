@@ -180,23 +180,40 @@ one `public_id`. The current U2 constraint and active-identity partial
 unique index make those conditions impossible, establishing the
 required zero baseline before U2 is widened.
 
-The sweep follows `trades.id` and checks each new row once. A live row that
-is committed late still gets a new, higher ID, however old its bus time is,
-so nothing has to be read again to find it. A new monitor starts with the
-rows of the last 6.5 hours. After the upgrade from the time-based sweep it
-starts 6.5 hours before the coverage certified so far.
+PostgreSQL scans in `(id, executed_at)` order. An ID is unique within one
+daily partition. The execution time distinguishes the same ID in other
+partitions, even when a page holds only one ID. A new monitor starts 6.5
+hours before the settled horizon. An upgrade starts at the earlier of the
+saved time cursor and 6.5 hours before certified coverage. The initial scan
+reads backwards in bounded `(timestamp, id, executed_at)` pages. Later
+timestamps cannot extend this initial scan. It may also see newer
+allocations or restored rows. The next scan resumes at the frozen sequence
+value, so later commits are checked regardless of bus time.
 
-PostgreSQL hands out an ID before the row is committed. Each scan therefore
-ends at a ceiling, the newest committed ID at one moment, and starts only
-when every transaction that was open at the following tick has ended. If one
-of them stays open for more than ten minutes
-(`TRADE_INTEGRITY_CEILING_WAIT_LIMIT`), the monitor goes on to newer rows,
-reports `monitor_lagged`, keeps `covered_through` where it is, and reads the
-IDs from that point again once the transaction has ended.
+A scan freezes the last allocation from `trades_id_seq` and its observation
+time. On an uncalled sequence the ceiling excludes the first value. The
+sequence must have increment and cache size one, with cycling disabled.
+The monitor requires read committed isolation. The next tick records
+the transaction mark and the virtual transaction IDs of sequence writers.
+These include writers that allocated an ID before receiving a permanent
+transaction ID. The monitor waits for both sets before certifying new IDs.
+A previously certified empty interval needs no further wait. After ten minutes
+(`TRADE_INTEGRITY_CEILING_WAIT_LIMIT`) it can probe newer rows speculatively.
+It reports `monitor_lagged` and retains the original mark. When the wait
+ends, it discards speculative progress, reads through the original ceiling
+again and sets a fresh ceiling for later allocations.
 
-The sweep doesn't see rows that are written with an explicit older ID, for
-example by a restore or an attached partition, or rows changed in place.
-Such work has to add worklog obligations.
+Restore, partition attachment, explicit IDs and in-place updates require
+exact worklog obligations. A restored maximum above the sequence cannot
+move the sweep past future allocations. The monitor records each observed
+allocation independently of page progress. A visible sequence regression
+logs a warning and triggers a bounded scan of all retained history. The
+monitor reports lag until that scan completes. A drop and recovery between
+ticks is invisible to polling. A deliberate restart requires quiescing
+writers and monitors and a separate plan to replay affected history.
+
+SQLite can reuse row IDs. It retains the settled bus-time sweep with a
+six-hour overlap, rewinding 6.5 hours on crossing a half-hour boundary.
 
 For rows reached through the sweep, each probe considers only
 stored rows whose `executed_at` lies within seven days
@@ -268,9 +285,11 @@ Counted from the start of the scheduled wait, the bounds are at most
 about 109 seconds for M1 and 158 seconds for M2.
 
 Sweep coverage advances by at most one page per monitor per tick.
-`covered_through` never falls: a full page raises it to the bus time of its
-last row as an estimate of the progress, and a finished scan raises it to
-the moment at which the ceiling was fixed. A page of 25,000 rows
+On PostgreSQL only a completed, non-speculative scan raises
+`covered_through` to the time of its fixed ceiling. A full page leaves
+certified coverage unchanged. Revision 0097 stores the PostgreSQL watermark
+and ceiling separately and leaves a settled overlap for 0096. A rollback
+cannot extend the range the allocation scan certifies. A page of 25,000 rows
 per tick is up to 50,000 rows a minute at a 30-second interval and 25,000 at
 60 seconds, when ticks finish inside the interval. Measured ingestion is
 about 2,700 to 2,900 trades a minute outside the US session and about 45,000
