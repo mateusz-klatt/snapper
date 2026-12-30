@@ -663,6 +663,51 @@ refuse:
     room in the meantime, it gives the lock back and waits again. So it holds the
     lock for about a second. Only if Kraken refuses one of its reads does it wait
     under the lock, for at most 25 seconds.
+- **A cash reconciliation capture** yields to orders between reads. Each query
+    has 1.75 seconds from taking the key's lock to receiving the whole answer.
+    If a query times out, the client closes it before releasing the lock and
+    discards the incomplete capture. It leaves an extra point for an order
+    while the account ID is unknown. The two-second target covers the wait
+    behind this query. The exchange's rate limit and the order's own reads
+    can still take longer. The capture alone cannot certify a match.
+- **The account observer's ledger pass** uses the same deadline for each
+    identity, trade balance and ledger request. It can wait for an idle key
+    within the 30-second pass budget. An intervening order ends the attempt,
+    even if it already finished while the observer waited. The observer never
+    repeats a request sent to Kraken. The loss sampler retains its own policy.
+    Compare `Kraken Ledgers HTTP duration_ms` in the executor log with the
+    full page duration in the receipt. The latter includes pacing before
+    lock acquisition. A missing page cannot prove an empty interval.
+
+For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
+opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
+An omitted field stays unknown. A reported zero alone cannot establish
+an opening. The observer can check an individual closing window or the
+continuous ledger history since a dated loan observation, up to 24 hours.
+Only a separate verified writer may publish the comparison.
+
+A trade with leverage is part of the comparison if its position starts flat and
+ends flat between the two readings (whether opened or closed in one fill or in
+several fills). Other leverage conditions give `incomplete`. An open position
+interrupts comparison. Lasting refusals can require a new opening:
+
+- `margin_split_opening_unproven`: a position opened in several fills and closed
+    in one fill failed the result sum or opening-price bounds.
+- `margin_partial_close_unproven`: a closing fill was larger than what was open,
+    a single opening and single closing fill left a residual open position, or a
+    position closed in several fills failed the result sum or opening-price
+    bounds.
+- `margin_position_open`: a position remained open at the end of the interval in
+    any other residual shape (such as an unclosed opening or multiple fills
+    leaving a residual).
+- `margin_fill_order_unproven`: fills of one market at the same time mixed
+    purchases and sales, ended a position while another fill of that market
+    shared the same time, or exceeded the open position without proving within
+    the search limit that no subset ended it.
+- `margin_rollover_unproven`: Kraken charged for a position that was open for
+    hours.
+- `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
+    the pair to pay for the fee or a loss.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
@@ -701,6 +746,64 @@ SELECT observed_at, (evidence ->> 'answered_at')::timestamptz - observed_at AS h
 FROM live_wallet_observations
 ORDER BY id DESC
 LIMIT 20;
+```
+
+### Kraken Spot cash checkpoint rollback
+
+Keep the image from [#1290](https://github.com/mateusz-klatt/snapper/pull/1290)
+as the emergency rollback target for the checkpoint release
+[#1289](https://github.com/mateusz-klatt/snapper/issues/1289). Deploy the base
+image and verify it before deploying checkpoints. Record the first opening only
+after the checkpoint release passes its production checks. Migration `0094`
+(shipped in #1290; #1289 adds no further schema migration) creates the cash
+writer tables and, on existing tables, adds the nullable
+`margin_certificate_public_id` column, foreign key
+`fk_portfolio_recon_obs_margin_certificate`, and check
+`ck_portfolio_recon_obs_margin_certificate` on
+`portfolio_reconciliation_observations` while updating the method-status and
+non-full-evidence `CHECK` constraints on both
+`portfolio_reconciliation_observations` and `portfolio_reconciliation_states`
+to admit certified `margin_ledger_replay` verdicts.
+
+An exact `matched` comparison can move the opening after six hours. The
+durable transition keeps the original closing cut and its source certificate.
+The #1290 image cannot use a promoted closing cut as an opening. Rolling back
+from #1289 to #1290 while a promoted cut is current therefore makes the accounts
+page report `"not reconciled"` (`incomplete`) or `"corrupt"`, and never a false
+`matched` (including `"corrupt"` for a few seconds during a rolling container
+swap back to #1290 while an older reader sees promoted state before containers
+settle). Immediately after an `A -> B` match is promoted, a still-fresh read
+on #1290 reports `"not reconciled"` (`incomplete` with
+`margin_cash_authority_unavailable`), and subsequent #1290 cash polls publish
+balance snapshots and `"not reconciled"` (`incomplete` with
+`observation_failed`). Once a successor comparison (`B -> C`) has already
+matched against the promoted opening, each #1290 observer poll still commits
+its durable balance snapshot and snapshot event, catches a reconciliation-only
+`RuntimeError` without emitting a new reconciliation event, and leaves the
+accounts page showing `"corrupt"`.
+
+In both rollback states reconciliation authority is withheld, while current
+account snapshot publication, Spot order submission and execution, the live
+wallet loss guard, and the Futures loop continue operating normally. After a
+successor `B -> C` certificate exists, use a checkpoint-aware release for
+normal recovery and reserve the #1290 image for emergency fallback once those
+live paths have been verified on the deployment images. Keep the database and
+checkpoint evidence untouched during a rollback: no database rollback or manual
+evidence edits are needed, and returning to the #1289 image restores
+authoritative `matched` comparisons from the retained opening with its original
+dated loan observation. A replacement created after a lasting refusal stores
+an independent opening with its own dated loan observations and current Kraken
+balances. It uses the independent opening format from #1290.
+
+Run the read-side check against the retained #1290 source and a scratch SQLite
+database with a promoted opening. The test starts the #1290 reader in a separate
+process before and after the successor match and verifies the checkpoint reader
+and writer against the same persisted state.
+
+```bash
+SNAPPER_CHECKPOINT_ROLLBACK_SOURCE=/absolute/1290-checkout/src \
+  .venv/bin/python -m pytest -o addopts='' \
+  tests/data/test_margin_cash_checkpoint_read_authority.py -k base_release
 ```
 
 ### Ambiguous submits — the UNKNOWN order state
@@ -1159,9 +1262,10 @@ reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
 was never sent to Kraken`. If the executor held a closing order before, the line
 also says what held it last, for example `an earlier order for this quantity is
-not settled yet. Check whether it was filled before you try again`. The alert
-carries the same text. A restart forgets the cause, and then only the first
-sentence is left.
+not settled yet. Check whether it was filled before you try again`. Other
+unsent closing orders ask the owner to check whether the position is still open
+before submitting another close. The alert carries the same text. A restart
+forgets the held cause and keeps the unsent notice and position check.
 
 The share of the wallet that such an order had reserved is free before that. As soon
 as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the
@@ -1805,7 +1909,13 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `opening_unanswered` | Nobody knows whether the opening order was executed. The loop looks for its fills. |
 | `opening_failed` | No opening order of this round was executed. |
 | `result_unknown` | The round is over, but the records don't say what it traded. |
-| `loss_limit_reached` | The loop has lost `loss_limit_usd`, so it opens nothing any more. |
+| `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two breaching reads within two minutes latch the guard. |
+| `loss_foreign_position` | A futures position was opened outside the keeper. New live openings are blocked from the first unexplained look. The owner gets one page per episode after the size is steady and keeper orders have settled. For unsupported contracts, two consecutive looks confirm the exposure. |
+| `loss_result_unreadable` | The combined risk has been unknown for five minutes. The owner gets an alert, and unknown risk blocks new openings from the first unreadable observation. |
+| `loss_guard_failed` | Loss accounting failed unexpectedly. The pass blocks openings and the loop retries on the next pass. |
+| `loss_guard_timeout` | Loss accounting exceeded the shared five-second budget for both modes. Openings wait for fresh evidence. |
+| `loss_account_mismatch` | The selected Kraken account or environment differs from the one bound to the loss guard. The owner gets an alert and openings stay blocked. |
+| `loss_fx_fallback` | A held position uses the USD fallback for the loss ceiling because a fresh EUR/USD rate is unavailable. |
 | `clocks_differ` | Our clock and Kraken's clock are too far apart. |
 | `kraken_unreadable` | Kraken's position couldn't be read several times in a row. |
 | `bad_settings` | The target or the last request isn't valid, so nothing is opened. |
@@ -1815,6 +1925,109 @@ from memory. All other reasons name the contract, the mode and one of these code
 
 `snapper futures-keeper status` shows the settings, open positions and results, see
 [the commands](cli.md#futures-target-keeper).
+
+The guard applies one limit across all keeper contracts in each wallet and mode.
+Use one Snapper wallet per Kraken Futures account. Two Snapper wallets with
+keys for the same Kraken account each have their own loss limit.
+It adds finished P&L, realized partial P&L, open P&L at Kraken marks, and paid
+and estimated exit fees. While Kraken's fill is absent from the journal, the
+guard estimates the execution fee at 0.05% of the executed value. The stored
+fill fee replaces that estimate. Funding is excluded. The guard uses the strictest
+configured USD limit and an owner ceiling of EUR 10 at Snapper's conservative fresh rate.
+Without fresh FX the owner ceiling is USD 8. Large price moves, slippage and
+downtime can make the eventual loss exceed the threshold.
+
+A first breach blocks openings. Two breaching reads within two minutes persist
+the latch, including when a failed read falls between them. The keeper switches
+live mode from `on` to `off` only if that trip and switch still match. The owner
+is paged on the first notifier scan and again every five minutes while a
+position may still be open. The timed close, explicit close and flat requests,
+and strategy change of side follow their ordinary rules.
+
+An opening that already passed its final check can still leave for up to
+20 seconds after a STOP, switch-off or loss breach. The keeper checks the
+wallet position age when it decides to open. If the positions have aged during
+the account read, the keeper can refresh them once. The refresh must confirm
+the same wallet inventory and preserves the age of the marks used for the loss
+calculation. Before each POST, the keeper checks
+both the time since the opening claim and the 20-second deadline measured
+from the earliest read used in that decision. Kraken's processing deadline
+also respects that cutoff. An opening that never left because its evidence
+expired is retried with fresh evidence within the opening window.
+
+To leave a contract unconfigured, omit its entry in `futures_keeper_targets`
+or set the entry to `null`. Any other invalid entry, including
+`{"enabled": false}`, blocks openings in every contract in that mode.
+
+The latch survives restart and credential rotation on the same verified Kraken
+account and environment. A different account or environment blocks openings
+and pages the owner. For a finished round with missing P&L, the guard pages once
+and counts its fees and last proven open loss. With no proven loss, openings
+stay blocked until the operator explicitly accepts that round or its result
+is reconciled. A reset targets the exact active trip and audits the operator,
+reason and settled baseline. The selected mode must be disabled and stays
+disabled after the reset. If the journal or guard is busy, retry the reset.
+
+### Release check
+
+After releasing the keeper update and before the next opening time, run
+`snapper futures-keeper status`. If the switch was turned off for the upgrade,
+check status before re-enabling it and again after restoring the intended mode.
+For a healthy, enabled wallet with no keeper history, the relevant fields
+look like this example with a made-up wallet ID.
+
+```json
+{
+  "switch": "on",
+  "live_obstacle": null,
+  "contracts": [],
+  "loss_scopes": [
+    {
+      "wallet_public_id": "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
+      "mode": "live",
+      "active_trip_at": null,
+      "account_mismatch": false,
+      "foreign_position_since": null,
+      "unknown_rounds": []
+    },
+    {
+      "wallet_public_id": "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
+      "mode": "dry_run",
+      "active_trip_at": null,
+      "account_mismatch": false,
+      "foreign_position_since": null,
+      "unknown_rounds": []
+    }
+  ]
+}
+```
+
+Check the executor heartbeat after a keeper pass. The status command reads the
+database, and the heartbeat reports the outcome of the latest venue check. Check
+`loss_scopes[].unknown_rounds` for finished round IDs with missing P&L,
+including rounds recorded by an earlier image. Run the keeper for at least one
+pass on schema 0098 before using `reset-loss --accept-round`. It records those
+rounds even with the switch off. If the keeper has no recorded
+open loss for one of those rounds, it blocks openings. Reconcile the missing
+fills or, after checking the venue history, use
+`snapper futures-keeper reset-loss --wallet WALLET_ID --mode MODE --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"`.
+Repeat `--accept-round` for each round you accept. Include
+`--expected-trip TRIPPED_AT` from status when a trip is active.
+
+The latest loss episode still binds the wallet and mode to its Kraken
+account and environment after a reset. Replacing that account or environment
+under the same wallet leaves openings blocked and pages the owner.
+`reset-loss` clears an active trip or accepts named missing rounds. Rebinding
+that loss history to a different account requires a separate operation that
+this release does not provide.
+
+Use a new Snapper wallet when moving to another Kraken account or switching
+between demo and production. Keep the existing wallet with its keeper journal.
+
+Before rolling back to the image that predates migration 0098, set
+`futures_keeper_switch` to `off` and compare the keeper's recorded positions
+with the positions on Kraken. The previous image can run on schema 0098 while
+the loss evidence remains intact.
 
 The reasons name no amount, because a heartbeat isn't private. The fills of the
 loop's own orders send no "filled an unknown order" alert.

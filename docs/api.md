@@ -1606,6 +1606,13 @@ GET /api/positions
 The `position_cycle_public_id` field is `null` when no open position cycle exists
 for the position (e.g. flat positions or positions without cycle tracking).
 
+`realized_pnl` is cumulative for the `(instrument, mode, wallet)` position
+projection across its entire history (including prior closed cycles, booked
+quote and applicable base execution fees, and funding accruals; unpriced
+third-currency fees are excluded). It is not reset when a position returns to
+flat and is not scoped to `position_cycle_public_id`, which identifies only
+the currently open cycle.
+
 Truthful-valuation semantics: economic rows are written by the trader's
 position projection and NULLs are honest, never zero-coerced. Current reads
 overlay the stored event-time mark with the newest durable tick for the exact
@@ -1776,10 +1783,31 @@ authoritative, and carries no evidence. For a persisted state, the read surface
 revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
-An account with the method `margin_ledger_replay` has
-`effective_status="unsupported"`, because that check doesn't exist yet. Its raw
-`evaluation_status` stays `error` with the reason
-`margin_ledger_replay_not_implemented`.
+Kraken Spot accounts using `margin_ledger_replay` can report a certified
+comparison of their balances. The interval can contain trades with leverage if
+one fill opened the position and one fill closed all of it. The first accepted reading
+establishes the opening and reports `incomplete` with
+`awaiting_closing_capture` until a later reading can be compared.
+After a matched interval of at least six hours, the closing cut can become
+the next opening. The published result keeps its original `anchor_public_id`
+and `authoritative_until`. The next comparison uses the promoted opening.
+A lost race to publish a checkpoint can report `cash_checkpoint_conflict`.
+Invalidated evidence from an earlier interval can report
+`cash_checkpoint_source_revoked`. Neither case refreshes the deadline or
+the external loan observation.
+A lasting refusal can be followed by an independent opening after two fresh
+loan observations and a clean cash capture. The refused interval keeps its
+original outcome. An earlier mismatch or unresolved drift can report
+`operator_review_required`. A still-authoritative mismatch remains visible.
+The observer keeps an existing authoritative verdict during a skipped check.
+A new private balance conflict, a failed cash-only check or an unsupported
+posting produces `incomplete` even during the previous verdict's lifetime.
+Without an authoritative verdict, missing evidence also yields `incomplete`.
+A standalone snapshot without the corresponding private
+capture reports `capture_unavailable`. Historical rows with the error
+`margin_ledger_replay_not_implemented` still display as `unsupported`.
+The original balance deadline and the current account, credential and
+ledger evidence can invalidate a cash comparison before the normal timeout.
 A valid verdict becomes `clock_error` when its evaluation stamp is more than
 five seconds in the future and `stale` after 900 seconds. Only a fresh, fully
 revalidated current `matched` or `mismatched` verdict is authoritative. Stale

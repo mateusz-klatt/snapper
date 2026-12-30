@@ -1079,7 +1079,7 @@ An example for `futures_keeper_targets`:
 | `open_from`, `open_until` | An opening order leaves only between these times. |
 | `close_at` | From here on the position is closed, whatever the settings say by then. |
 | `equity_floor_usd` | Value of the futures account that an opening order needs, at least twice `value_usd`. |
-| `loss_limit_usd` | Own loss after which nothing is opened any more. |
+| `loss_limit_usd` | Configured shared keeper loss cap in USD. The strictest target cap and the owner ceiling constrain the result for each wallet and mode. |
 
 An example for `futures_keeper_rehearsal`:
 

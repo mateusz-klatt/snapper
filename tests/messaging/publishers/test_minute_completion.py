@@ -9,12 +9,15 @@ today's sparse plane, never toward a fabricated bar.
 """
 
 import asyncio
+import gc
 import time
+from collections.abc import AsyncIterator
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -24,6 +27,7 @@ from sqlalchemy import select
 
 from snapper.config.app import AppSettings
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import MarketDataExchange
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
 from snapper.data.repository import Repository
@@ -2098,7 +2102,14 @@ class _StreamRig:
         """
         publisher = self.publisher
         sweep = publisher._sweep_completed_minute
+        consume_item = publisher._consume_candle_stream_item
         client = self.client
+
+        async def _consume_then_flush(*args: Any) -> bool:
+            """Run one stream item and then simulate a concurrent wall-clock flush tick."""
+            keep_going = await consume_item(*args)
+            await self._wall_flush_tick()
+            return keep_going
 
         async def _sweep_then_stop(exchange: ExchangeEnum, timeframe: str) -> None:
             """Sweep as the loop does, optionally flush, and stop once drained.
@@ -2113,6 +2124,8 @@ class _StreamRig:
             if client._trade_built_candle_queue.empty() and client._trade_candle_overflow is None:
                 publisher.running = False
 
+        if wall_flush:
+            self._monkeypatch.setattr(publisher, "_consume_candle_stream_item", _consume_then_flush)
         self._monkeypatch.setattr(publisher, "_sweep_completed_minute", _sweep_then_stop)
         await asyncio.wait_for(publisher._candle_loop(["*"], "1m"), timeout=10.0)
 
@@ -2702,3 +2715,268 @@ class TestResetInWallMode:
         assert isinstance(refused, int)
         assert refused >= 1
         assert rig.publisher._completion_clock is CompletionClock.WALL
+
+    @pytest.mark.asyncio
+    async def test_finite_candle_stream_under_sweep_runs_final_sweep_while_running(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Natural stream completion triggers one final sweep when still running.
+
+        Given: A finite wall-mode stream whose consumer ends while ``running`` is True,
+        When: ``_run_candle_stream_with_sweep`` observes ``consume_task`` finish first,
+        Then: ``_sweep_completed_minute`` runs once on exit after stopping the periodic sweep.
+        """
+        m = _recent_minute()
+        rig = _StreamRig(monkeypatch, follows=False)
+        rig.witness(m - _MINUTE, m + 2 * _MINUTE)
+        swept = False
+        orig_sweep = rig.publisher._sweep_completed_minute
+
+        async def _count_sweep(exchange: ExchangeEnum, timeframe: str) -> None:
+            """Delegate to the real sweep and mark that a final sweep executed."""
+            nonlocal swept
+            await orig_sweep(exchange, timeframe)
+            swept = True
+
+        async def _one_bar_stream(
+            _symbols: list[str], _timeframe: str
+        ) -> AsyncIterator[CandleUpdate]:
+            """Yield one closed bar then exit naturally while running remains True."""
+            yield _bar("S1-EUR", m, 100.0)
+
+        monkeypatch.setattr(rig.publisher, "_sweep_completed_minute", _count_sweep)
+        monkeypatch.setattr(rig.publisher, "_subscribe_candle_stream", _one_bar_stream)
+        await asyncio.wait_for(rig.publisher._candle_loop(["*"], "1m"), timeout=5.0)
+        assert swept is True
+
+    @pytest.mark.asyncio
+    async def test_finite_candle_stream_normal_eof_completes_paused_sweep_publish(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Normal EOF lets an active sweep finish publishing its already-dequeued flat bar.
+
+        Given: A wall-mode sweep that has popped a due flat bar for minute M and paused
+            inside ``await publish``,
+        When: The finite candle stream completes with normal EOF while ``running`` is True,
+        Then: ``_run_candle_stream_with_sweep`` awaits the active sweep instead of cancelling
+            it, and releasing publication persists minute M without dropping it.
+        """
+        m = _recent_minute()
+        rig = _StreamRig(monkeypatch, follows=False)
+        rig.witness(m - 2 * _MINUTE, m + 3 * _MINUTE)
+        clock = [float(m) + _SPOT_SETTLE_S + 2.0]
+        monkeypatch.setattr(base_module, "wall_clock", lambda: clock[0])
+        rig.emitter.observe_real_bar(_bar("S1-EUR", m - _MINUTE, 100.0))
+        assert rig.emitter.due_flat_bars(float(m) + _SPOT_SETTLE_S + 2.0) == []
+
+        publish_started = asyncio.Event()
+        release_publish = asyncio.Event()
+        orig_publish = rig.publisher._publish_synthesized_candle
+
+        async def _paused_publish(
+            candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str
+        ) -> int | None:
+            """Pause flat-bar publication until the test lets EOF proceed."""
+            publish_started.set()
+            await release_publish.wait()
+            return await orig_publish(candle, exchange, timeframe)
+
+        stream_gate = asyncio.Event()
+
+        async def _eof_after_sweep(
+            _symbols: list[str], _timeframe: str
+        ) -> AsyncIterator[CandleUpdate]:
+            """Wait until the periodic sweep advances the floor and pauses in publish."""
+            await publish_started.wait()
+            await stream_gate.wait()
+            for empty_bar in cast(tuple[CandleUpdate, ...], ()):
+                yield empty_bar
+
+        monkeypatch.setattr(rig.publisher, "_publish_synthesized_candle", _paused_publish)
+        monkeypatch.setattr(rig.publisher, "_subscribe_candle_stream", _eof_after_sweep)
+
+        clock[0] = float(m) + _MINUTE + _SPOT_SETTLE_S + 2.0
+        loop = asyncio.create_task(rig.publisher._candle_loop(["*"], "1m"))
+        await asyncio.wait_for(publish_started.wait(), timeout=2.0)
+
+        stream_gate.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not loop.done()
+
+        release_publish.set()
+        await asyncio.wait_for(loop, timeout=2.0)
+        flats = [(s, opened) for s, opened, trades, _c, _a in rig.published() if not trades]
+        assert ("S1-EUR", _at(m)) in flats
+
+    @pytest.mark.asyncio
+    async def test_outer_cancellation_interrupts_active_sweep_after_stream_eof(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Outer task cancellation interrupts an in-flight post-EOF sweep immediately.
+
+        Given: A paused periodic sweep after a finite stream exited with normal EOF,
+        When: The caller cancels the outer candle loop task,
+        Then: ``CancelledError`` cancels the active sweep and propagates without waiting.
+        """
+        m = _recent_minute()
+        rig = _StreamRig(monkeypatch, follows=False)
+        rig.witness(m - 2 * _MINUTE, m + 3 * _MINUTE)
+        clock = [float(m) + _MINUTE + _SPOT_SETTLE_S + 2.0]
+        monkeypatch.setattr(base_module, "wall_clock", lambda: clock[0])
+        rig.emitter.observe_real_bar(_bar("S1-EUR", m - _MINUTE, 100.0))
+        assert rig.emitter.due_flat_bars(float(m) + _SPOT_SETTLE_S + 2.0) == []
+
+        publish_started = asyncio.Event()
+        never_released = asyncio.Event()
+
+        async def _stalled_publish(
+            candle: CandleUpdate, exchange: MarketDataExchange, timeframe: str
+        ) -> int | None:
+            """Hold the sweep lock indefinitely once publication starts."""
+            del candle, exchange, timeframe
+            publish_started.set()
+            await never_released.wait()
+            return None
+
+        async def _immediate_eof(
+            _symbols: list[str], _timeframe: str
+        ) -> AsyncIterator[CandleUpdate]:
+            """Wait for sweep entry then close normally."""
+            await publish_started.wait()
+            for empty_bar in cast(tuple[CandleUpdate, ...], ()):
+                yield empty_bar
+
+        monkeypatch.setattr(rig.publisher, "_publish_synthesized_candle", _stalled_publish)
+        monkeypatch.setattr(rig.publisher, "_subscribe_candle_stream", _immediate_eof)
+
+        loop = asyncio.create_task(rig.publisher._candle_loop(["*"], "1m"))
+        await asyncio.wait_for(publish_started.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        loop.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(loop, timeout=2.0)
+
+    @pytest.mark.asyncio
+    async def test_outer_cancellation_interrupts_sibling_cleanup_without_final_sweep(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Outer cancellation during sibling teardown propagates without running final sweep.
+
+        Given: A periodic sweep task paused inside asynchronous cancellation cleanup while
+            not holding ``sweep_lock``,
+        When: The candle stream ends and the caller cancels the outer task during
+            ``_stop_sibling_candle_tasks``,
+        Then: ``CancelledError`` propagates instead of finishing normally and running the
+            post-loop ``_sweep_completed_minute``.
+        """
+        rig = _StreamRig(monkeypatch, follows=False)
+        cleanup_started = asyncio.Event()
+        cleanup_release = asyncio.Event()
+        sweep_calls = 0
+
+        async def _count_sweep(_exchange: MarketDataExchange, _timeframe: str) -> None:
+            """Count unexpected post-loop sweeps."""
+            nonlocal sweep_calls
+            sweep_calls += 1
+
+        async def _slow_cleanup_sweep(
+            _exchange: MarketDataExchange,
+            _timeframe: str,
+            _sweep_lock: asyncio.Lock,
+            _stop_requested: Callable[[], bool],
+        ) -> None:
+            """Pause inside teardown after sibling cancellation arrives."""
+            try:
+                await asyncio.Future()
+            finally:
+                cleanup_started.set()
+                await cleanup_release.wait()
+
+        async def _immediate_eof(
+            _symbols: list[str], _timeframe: str
+        ) -> AsyncIterator[CandleUpdate]:
+            """Complete at once so the runner stops the idle sweep sibling."""
+            await asyncio.sleep(0)
+            for empty_bar in cast(tuple[CandleUpdate, ...], ()):
+                yield empty_bar
+
+        monkeypatch.setattr(rig.publisher, "_sweep_completed_minute", _count_sweep)
+        monkeypatch.setattr(rig.publisher, "_periodic_candle_sweep", _slow_cleanup_sweep)
+        monkeypatch.setattr(rig.publisher, "_subscribe_candle_stream", _immediate_eof)
+
+        loop = asyncio.create_task(rig.publisher._candle_loop(["*"], "1m"))
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        loop.cancel()
+        cleanup_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(loop, timeout=2.0)
+        assert sweep_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_concurrent_sibling_failures_retrieve_both_exceptions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Concurrently failing consume and sweep tasks leave no unretrieved task exception.
+
+        Given: Both ``_subscribe_candle_stream`` and ``_periodic_candle_sweep`` fail
+            before ``FIRST_COMPLETED`` resumes,
+        When: ``_candle_loop`` stops and joins both tasks,
+        Then: The primary exception propagates and garbage collection observes zero
+            unretrieved task exceptions.
+        """
+        rig = _StreamRig(monkeypatch, follows=False)
+        both_started = 0
+        fail_gate = asyncio.Event()
+
+        async def _failing_stream(
+            _symbols: list[str], _timeframe: str
+        ) -> AsyncIterator[CandleUpdate]:
+            """Raise once both sibling tasks have entered execution."""
+            nonlocal both_started
+            both_started += 1
+            if both_started == 2:
+                fail_gate.set()
+            await fail_gate.wait()
+            raise RuntimeError("stream boom")
+            for empty_bar in cast(tuple[CandleUpdate, ...], ()):
+                yield empty_bar
+
+        async def _failing_sweep(
+            _exchange: MarketDataExchange,
+            _timeframe: str,
+            _sweep_lock: asyncio.Lock,
+            _stop_requested: Callable[[], bool],
+        ) -> None:
+            """Raise concurrently with the failing stream."""
+            nonlocal both_started
+            both_started += 1
+            if both_started == 2:
+                fail_gate.set()
+            await fail_gate.wait()
+            raise RuntimeError("sweep boom")
+
+        monkeypatch.setattr(rig.publisher, "_subscribe_candle_stream", _failing_stream)
+        monkeypatch.setattr(rig.publisher, "_periodic_candle_sweep", _failing_sweep)
+
+        event_loop = asyncio.get_running_loop()
+        previous_handler = event_loop.get_exception_handler()
+        unretrieved: list[dict[str, object]] = []
+        event_loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+        try:
+            with pytest.raises(RuntimeError, match="stream boom"):
+                await asyncio.wait_for(
+                    rig.publisher._run_candle_stream_with_sweep(
+                        _failing_stream(["*"], "1m"),
+                        rig.publisher._get_data_exchange(),
+                        "x",
+                        "1m",
+                    ),
+                    timeout=2.0,
+                )
+            gc.collect()
+            await asyncio.sleep(0)
+            assert unretrieved == []
+        finally:
+            event_loop.set_exception_handler(previous_handler)

@@ -21,6 +21,7 @@ from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.pricing.usd_converter import _normalized_fx_rate
 from snapper.application.pricing.usd_converter import _select_fx_rate
+from snapper.application.pricing.usd_converter import stored_usd_fx_rate
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -138,6 +139,117 @@ async def test_direct_and_inverse_fx_produce_the_same_usd_notional(
     market = _Market("fx", base="USD", quote="EUR", price=0.8) if inverse else _Market("fx")
     await _seed(repo, market)
     assert await USDConverter(repo, now=lambda: _NOW).to_usd("main", quantity) == quantity * 125
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+async def test_stored_fx_rate_normalizes_the_fresh_candidate(
+    repo: SQLAlchemyRepository, inverse: bool
+) -> None:
+    """Resolve the keeper's FX conversion against the same active candle query.
+
+    Given: A stored direct or inverse EUR/USD candle.
+    When: The local FX helper is asked for EUR with extra whitespace.
+    Then: The stored rate is normalized to USD per EUR in either orientation.
+    """
+    fresh = _Market("fresh", base="USD", quote="EUR", price=0.8) if inverse else _Market("fresh")
+    await _seed(repo, fresh)
+    assert await stored_usd_fx_rate(repo, " eur ", _NOW) == Decimal("1.25")
+
+
+async def test_stored_fx_rate_keeps_lowest_fresh_agreeing_plane(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Keep the converted risk ceiling conservative across independent price sources.
+
+    Given: Different current rates, a superseded lower one, and conflicting latest rows in a plane.
+    When: The helper values EUR from all eligible stored FX candles.
+    Then: The risk helper selects the lowest fresh plane and order pricing keeps its current plane.
+    """
+    older = _NOW - timedelta(minutes=2)
+    await _seed(repo, _Market("older-direct", price=0.10, timestamp=older))
+    await _seed(repo, _Market("current-direct", price=1.30))
+    await _seed(
+        repo,
+        _Market("inverse", base="USD", quote="EUR", price=0.8, timestamp=older),
+    )
+    await _seed(repo, _Market("conflict-low", exchange="walutomat", price=1.00))
+    await _seed(repo, _Market("conflict-high", exchange="walutomat", price=1.20))
+    assert await stored_usd_fx_rate(repo, "EUR", _NOW) == Decimal("1.25")
+    converter = USDConverter(repo, now=lambda: _NOW)
+    assert await converter.to_usd("main", Decimal(1)) == Decimal("130")
+    reference = await converter.reference_price("main")
+    assert (reference.price, reference.currency) == (Decimal("100"), "EUR")
+
+
+async def test_stored_fx_rate_distinguishes_missing_stale_and_conflicting_evidence(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Report defined evidence failures to the keeper's conservative fallback.
+
+    Given: Missing, stale, then internally conflicting stored FX evidence.
+    When: The helper checks each collection of FX candles.
+    Then: Each raises a typed PriceUnavailableError reason.
+    """
+    with pytest.raises(PriceUnavailableError) as missing:
+        await stored_usd_fx_rate(repo, "EUR", _NOW)
+    assert missing.value.reason_code == "fx_snapshot_missing"
+    await _seed(repo, _Market("stale", timestamp=_NOW - timedelta(minutes=6)))
+    with pytest.raises(PriceUnavailableError) as stale:
+        await stored_usd_fx_rate(repo, "EUR", _NOW)
+    assert stale.value.reason_code == "fx_price_stale"
+    await _seed(repo, _Market("fresh-one", price=1.25))
+    await _seed(repo, _Market("fresh-two", price=1.50))
+    with pytest.raises(PriceUnavailableError) as conflict:
+        await stored_usd_fx_rate(repo, "EUR", _NOW)
+    assert conflict.value.reason_code == "fx_plane_conflict"
+
+
+async def test_stored_fx_inverse_rounds_toward_the_lower_bound(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Keep the caller's Decimal precision from rounding a risk ceiling upward.
+
+    Given: A stored inverse candle whose reciprocal does not terminate.
+    When: The risk helper values it using a limited Decimal precision.
+    Then: The returned rate is rounded down at that precision.
+    """
+    await _seed(repo, _Market("inverse-only", base="USD", quote="EUR", price=0.6))
+    with localcontext() as context:
+        context.prec = 7
+        assert await stored_usd_fx_rate(repo, "EUR", _NOW) == Decimal("1.666666")
+
+
+async def test_stored_fx_rate_rejects_future_candles_and_an_unzoned_clock(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Prevent risk evaluation from borrowing a rate after the observed time.
+
+    Given: A candle slightly ahead of a current look.
+    When: The helper checks that look and then an unzoned evaluation time.
+    Then: Both fail closed using the stale FX evidence reason.
+    """
+    await _seed(repo, _Market("future", timestamp=_NOW + timedelta(seconds=1)))
+    with pytest.raises(PriceUnavailableError, match="fx_price_stale"):
+        await stored_usd_fx_rate(repo, "EUR", _NOW)
+    with pytest.raises(PriceUnavailableError, match="invalid evaluation timestamp"):
+        await stored_usd_fx_rate(repo, "EUR", _NOW.replace(tzinfo=None))
+
+
+async def test_stored_fx_rate_identity_and_blank_need_no_query(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Avoid unnecessary repository calls for degenerate conversion requests.
+
+    Given: A repository with a monitored candidate query.
+    When: The helper receives USD and an empty currency.
+    Then: USD returns the identity rate and the empty currency raises a known error.
+    """
+    query = AsyncMock()
+    monkeypatch.setattr(repo, "get_active_usd_fx_candle_candidates", query)
+    assert await stored_usd_fx_rate(repo, " usd ", _NOW) == Decimal(1)
+    with pytest.raises(PriceUnavailableError, match="fx_snapshot_missing"):
+        await stored_usd_fx_rate(repo, " ", _NOW)
+    query.assert_not_awaited()
 
 
 async def test_same_venue_fx_tie_prefers_direct_orientation(repo: SQLAlchemyRepository) -> None:

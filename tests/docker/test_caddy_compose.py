@@ -1,8 +1,15 @@
 """Compose contract for the non-root Caddy dashboard service."""
 
+import os
+import shutil
+import socket
+import subprocess
+import time
+from http.client import HTTPConnection
 from pathlib import Path
 from typing import Final
 
+import pytest
 import yaml
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent.parent
@@ -108,3 +115,92 @@ def test_caddy_spa_fallback_serves_the_consent_route() -> None:
 
     assert "handle /oauth" not in text
     assert "try_files {path} /index.html" in text
+
+
+def test_caddy_limits_immutable_caching_to_successful_asset_responses() -> None:
+    """Keep the cache policy enforced on hosts without a Caddy binary.
+
+    Given: The public site configuration.
+    When: A browser requests an asset or the SPA entry.
+    Then: Only successful assets get long lifetimes and old entry validators are ignored.
+    """
+    text = _CADDY_FILE.read_text(encoding="utf-8")
+    assets, entry = text.split("handle /assets/* {", 1)[1].split("handle {", 1)
+    assert 'header Cache-Control "no-store"' in assets
+    assert 'header Cache-Control "public' not in assets
+    assert 'Cache-Control "public, max-age=31536000, immutable"' in assets
+    assert "match status 200 206 304" in assets
+    assert entry.index("route {") < entry.index("try_files") < entry.index("request_header @entry")
+    assert "@entry path / /index.html" in entry
+    assert "request_header @entry -If-Modified-Since" in entry
+    assert "request_header @entry -If-None-Match" in entry
+    override = entry.index('header @entry Cache-Control "no-store"')
+    assert entry.index("try_files") < entry.index('header Cache-Control "no-cache"') < override
+
+
+def _read_site(
+    port: int, path: str, headers: dict[str, str] | None = None
+) -> tuple[int, str | None, bytes]:
+    """Read a response from the disposable loopback site."""
+    client = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        client.request("GET", path, headers=headers or {})
+        response = client.getresponse()
+        return response.status, response.getheader("Cache-Control"), response.read()
+    finally:
+        client.close()
+
+
+@pytest.mark.skipif(shutil.which("caddy") is None, reason="Requires the Caddy server binary")
+def test_caddy_revalidates_older_build_and_never_caches_a_missing_chunk(tmp_path: Path) -> None:
+    """Exercise the shipped routes with reversed build timestamps.
+
+    Given: A running dashboard and an asset that has not been published yet.
+    When: A replacement index has the same size and an earlier timestamp.
+    Then: The client gets the new index, a missing chunk stays uncached and hits are immutable.
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    root = tmp_path / "dist"
+    assets = root / "assets"
+    assets.mkdir(parents=True)
+    index = root / "index.html"
+    index.write_bytes(b"old")
+    text = _CADDY_FILE.read_text(encoding="utf-8").split(":8300 {", 1)[0]
+    text = text.replace(":8000 {", f"http://127.0.0.1:{port} {{")
+    config = tmp_path / "Caddyfile"
+    config.write_text(text.replace("/srv/dist", "./dist"), encoding="utf-8")
+    env = {**os.environ, "XDG_DATA_HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path)}
+    with subprocess.Popen(
+        ["caddy", "run", "--config", "Caddyfile"], cwd=tmp_path, env=env
+    ) as server:
+        try:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    first = _read_site(port, "/")
+                    break
+                except ConnectionRefusedError:
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            assert first == (200, "no-store", b"old")
+            (root / "favicon.ico").write_bytes(b"icon")
+            assert _read_site(port, "/favicon.ico") == (200, "no-cache", b"icon")
+            assert _read_site(port, "/assets/orders-abc.js")[:2] == (404, "no-store")
+            index.write_bytes(b"new")
+            os.utime(index, (1_500_000_000, 1_500_000_000))
+            validators = {"If-Modified-Since": "Wed, 01 Jan 2025 00:00:00 GMT"}
+            for path in ("/", "/index.html", "/oauth/authorize"):
+                assert _read_site(port, path, validators) == (200, "no-store", b"new")
+                assert _read_site(port, path, {"If-None-Match": "*"}) == (200, "no-store", b"new")
+            (assets / "orders-abc.js").write_bytes(b"script")
+            immutable = "public, max-age=31536000, immutable"
+            assert _read_site(port, "/assets/orders-abc.js") == (200, immutable, b"script")
+            cached = _read_site(port, "/assets/orders-abc.js", {"If-None-Match": "*"})
+            assert cached == (304, immutable, b"")
+            partial = _read_site(port, "/assets/orders-abc.js", {"Range": "bytes=0-1"})
+            assert partial == (206, immutable, b"sc")
+        finally:
+            server.terminate()

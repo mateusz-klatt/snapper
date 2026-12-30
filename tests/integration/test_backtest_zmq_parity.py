@@ -78,10 +78,10 @@ class _DeterministicStrategy(BaseStrategy):
         return []
 
 
-def _make_config() -> BacktestConfig:
+def _make_config(exchange: str = "kraken") -> BacktestConfig:
     """Build a BacktestConfig MagicMock matching what both engines inspect."""
     config = MagicMock(spec=BacktestConfig)
-    config.instruments = {"kraken": ["BTC-USD"]}
+    config.instruments = {exchange: ["BTC-USD"]}
     config.timeframe = "1h"
     config.start_date = NOW
     config.end_date = NOW + timedelta(hours=20)
@@ -98,6 +98,8 @@ def _make_repo(num_candles: int = 12) -> AsyncMock:
     """Build a repository AsyncMock returning ``num_candles`` BTC candles."""
     rows = [_candle_row(NOW + timedelta(hours=i), 100.0 + i) for i in range(num_candles)]
     repo = AsyncMock()
+    repo.get_underlying_for_instrument.return_value = {"asset_class": "crypto"}
+    repo.get_instrument_spec.return_value = None
     repo.get_candles = AsyncMock(return_value=rows)
     return repo
 
@@ -127,10 +129,13 @@ class TestEnginesParity:
 
     @pytest.mark.timeout(30)
     @pytest.mark.parametrize(("num_candles", "unfilled"), [(12, 0), (10, 1)])
-    async def test_direct_db_and_zmq_replay_match(self, num_candles: int, unfilled: int) -> None:
+    @pytest.mark.parametrize("exchange", ["kraken", "polygon"])
+    async def test_direct_db_and_zmq_replay_match(
+        self, num_candles: int, unfilled: int, exchange: str
+    ) -> None:
         """Compare artifacts and orders left at the end of replay.
 
-        Given: Matching candle streams with or without a bar after the last signal.
+        Given: A live-capable or historical feed with or without a bar after the last signal.
         When: Direct-DB and ZMQ replay execute the same strategy.
         Then: The artifacts match and both engines count the same terminal orders.
         """
@@ -142,7 +147,7 @@ class TestEnginesParity:
             direct_repo = _make_repo(num_candles)
             direct_engine = DirectDbEngine(direct_repo, NOW)
             await asyncio.wait_for(
-                direct_engine.run("run-direct", _make_config(), direct_collector),
+                direct_engine.run("run-direct", _make_config(exchange), direct_collector),
                 timeout=10.0,
             )
 
@@ -150,7 +155,7 @@ class TestEnginesParity:
             zmq_repo = _make_repo(num_candles)
             zmq_engine = ZmqReplayEngine(zmq_repo, NOW)
             await asyncio.wait_for(
-                zmq_engine.run("run-zmq", _make_config(), zmq_collector),
+                zmq_engine.run("run-zmq", _make_config(exchange), zmq_collector),
                 timeout=20.0,
             )
 
@@ -166,20 +171,50 @@ class TestEnginesParity:
         for z_pid, z_link in zmq["signal_trade_link"]:
             assert z_pid == z_link
 
+    @pytest.mark.timeout(30)
+    async def test_polygon_and_kraken_share_a_replay_broker(self) -> None:
+        """Check parity when historical and live-capable sources are replayed together.
+
+        Given: Polygon and Kraken instruments with overlapping hourly candles.
+        When: Both engines process one mixed-source backtest.
+        Then: The replay subscribes to both sources and preserves the per-instrument fills.
+        """
+        config = _make_config()
+        config.instruments = {"kraken": ["BTC-USD"], "polygon": ["ETH-USD"]}
+        direct, replay = ResultCollector(), ResultCollector()
+        with patch.dict(
+            "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
+            {"parity_stub": _DeterministicStrategy},
+        ):
+            await DirectDbEngine(_make_repo(), NOW).run("mixed-direct", config, direct)
+            await ZmqReplayEngine(_make_repo(), NOW).run("mixed-replay", config, replay)
+        assert {t["instrument"] for t in replay.trades} == {"BTC-USD", "ETH-USD"}
+        for field in ("signals", "trades", "equity_points"):
+            assert _summarise(replay)[field] == _summarise(direct)[field]
+
     @pytest.mark.timeout(15)
-    async def test_zmq_replay_empty_candles_returns_empty_artifacts(self) -> None:
-        """ZmqReplayEngine with no candles produces no signals/trades/equity."""
+    @pytest.mark.parametrize("warmup", [False, True])
+    async def test_zmq_replay_rejects_empty_candles(self, warmup: bool) -> None:
+        """Report missing data after a real broker drain.
+
+        Given: A repository with no candles or only warmup candles.
+        When: The publisher drains the empty stream.
+        Then: The engine raises promptly and leaves no artifacts.
+        """
         with patch.dict(
             "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
             {"parity_stub": _DeterministicStrategy},
         ):
             collector = ResultCollector()
-            repo = _make_repo(num_candles=0)
+            repo = _make_repo(num_candles=1 if warmup else 0)
+            config = _make_config()
+            config.start_date = NOW + timedelta(hours=1)
             engine = ZmqReplayEngine(repo, NOW)
-            await asyncio.wait_for(
-                engine.run("run-empty", _make_config(), collector),
-                timeout=10.0,
-            )
+            with pytest.raises(ValueError, match="No candles in the requested backtest period"):
+                await asyncio.wait_for(
+                    engine.run("run-empty", config, collector),
+                    timeout=10.0,
+                )
         assert collector.signals == []
         assert collector.trades == []
         assert collector.equity_points == []

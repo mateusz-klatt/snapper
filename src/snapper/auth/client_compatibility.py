@@ -13,11 +13,14 @@ from fastapi import Response
 
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.user import UserProfile
+from snapper.messaging.schemas.data import AccountPositionEntry
+from snapper.messaging.schemas.data import PortfolioAccountState
 
 _LEGACY_IOS_USER_AGENT = re.compile(
     r"Snapper/30 CFNetwork/[0-9]+(?:\.[0-9]+)* Darwin/[0-9]+(?:\.[0-9]+)*",
     flags=re.ASCII,
 )
+_LEGACY_POSITION_OPERAND_ERROR = "open_position_operand_unavailable_for_legacy_client"
 
 
 def is_legacy_ios_client(user_agent: str) -> bool:
@@ -30,6 +33,59 @@ def is_legacy_ios_client(user_agent: str) -> bool:
         Whether to present response values supported by iOS build 30.
     """
     return _LEGACY_IOS_USER_AGENT.fullmatch(user_agent) is not None
+
+
+def _legacy_position_entry(position: AccountPositionEntry) -> AccountPositionEntry:
+    """Clone one position entry without the optional mark metadata."""
+    return position.model_copy(update={"mark_source": None, "mark_as_of": None})
+
+
+def adapt_account_state_for_client_contract(
+    state: PortfolioAccountState,
+    *,
+    include_optional_position_marks: bool,
+) -> PortfolioAccountState:
+    """Preserve the legacy accounts wire shape unless the caller explicitly opts in.
+
+    Without ``include_optional_position_marks=True``, older browsers, installed
+    iOS builds, and installed Android builds receive the released wire shape:
+    ``mark_source`` and ``mark_as_of`` are omitted from each position entry, and
+    any account needing nullable marks/funding or relying on the indicative
+    ``futures_ticker`` fallback degrades honestly to unavailable positions.
+
+    Args:
+        state: Canonical account state assembled for modern clients.
+        include_optional_position_marks: Explicit client opt-in query flag.
+
+    Returns:
+        Canonical state when opted in, otherwise an exact legacy wire copy.
+    """
+    if include_optional_position_marks or not state.open_positions:
+        return state
+    if any(
+        position.mark_price is None
+        or position.unrealized_funding is None
+        or position.mark_source == "futures_ticker"
+        for position in state.open_positions
+    ):
+        return state.model_copy(
+            update={
+                "open_positions": None,
+                "position_status": "error",
+                "effective_status": (
+                    state.effective_status if state.effective_status == "clock_error" else "error"
+                ),
+                "is_authoritative": False,
+                "error": state.error or _LEGACY_POSITION_OPERAND_ERROR,
+            }
+        )
+    return state.model_copy(
+        update={
+            "open_positions": [
+                _legacy_position_entry(position) for position in state.open_positions
+            ]
+        }
+    )
 
 
 def client_response_role(user_agent: str, role: UserRole) -> UserRole:

@@ -340,19 +340,191 @@ class TestOrderFillFullRule:
         assert rows == []
 
     @pytest.mark.asyncio
-    async def test_drops_alert_when_user_public_id_missing(self) -> None:
-        """No user_public_id → silent drop (cannot page a no-op scope)."""
-        rule = OrderFillFullRule()
-        repo = _command_repo()
+    @pytest.mark.parametrize("command_user", [None, "   "])
+    async def test_drops_alert_when_user_public_id_missing(self, command_user: str | None) -> None:
+        """Strategy orders without an attributable author drop silently in one lookup.
 
-        rows = await rule.evaluate(
+        Given: A final execution without ``user_public_id`` and a matching unauthored command.
+        When: The notification rule evaluates the execution.
+        Then: No alert is emitted and only one lookup occurs.
+        """
+        event = ExecutionData.model_validate_json(_execution(user=None)).model_copy(
+            update={"exchange_order_id": "ex-1"}
+        )
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id.return_value["user_public_id"] = (
+            command_user
+        )
+        repo.get_active_create_command_by_client_order_id.return_value["exchange_order_id"] = "ex-1"
+        repo.get_active_create_command_by_client_order_id.return_value["mode"] = "live"
+
+        rows = await OrderFillFullRule().evaluate(
             "orders.events.kraken.BTC-USD.executed",
-            _execution(user=None),
+            event.to_json().encode("utf-8"),
             repo,
             _now(),
         )
 
         assert rows == []
+        assert repo.get_active_create_command_by_client_order_id.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "updates",
+        [
+            {"wallet_public_id": "   ", "exchange_order_id": "ex-1"},
+            {"wallet_public_id": "wallet-1", "exchange_order_id": None},
+            {"wallet_public_id": "wallet-1", "exchange_order_id": "   "},
+        ],
+        ids=["blank-wallet", "none-venue-id", "blank-venue-id"],
+    )
+    async def test_drops_missing_user_fill_without_wallet_and_venue_id(
+        self, updates: dict[str, str | None]
+    ) -> None:
+        """User-less attribution requires both a wallet scope and a non-empty venue order ID.
+
+        Given: A final execution lacking ``user_public_id`` and missing wallet or venue ID.
+        When: The notification rule evaluates the execution.
+        Then: It returns empty immediately without querying the repository.
+        """
+        event = ExecutionData.model_validate_json(_execution(user=None)).model_copy(update=updates)
+        repo = _command_repo()
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed",
+            event.to_json().encode("utf-8"),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+        repo.get_active_create_command_by_client_order_id.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_resolves_missing_user_from_durable_command_in_single_lookup(self) -> None:
+        """Resolve an absent event user in one lookup when venue ID and mode match.
+
+        Given: A final execution missing ``user_public_id`` with venue ID ``ex-1`` and one
+            matching authored command carrying ``exchange_order_id="ex-1"`` and ``mode="live"``.
+        When: The notification rule evaluates the execution.
+        Then: One alert is emitted for ``user-1`` in a single non-blocking lookup.
+        """
+        event = ExecutionData.model_validate_json(_execution(user=None)).model_copy(
+            update={"exchange_order_id": "ex-1"}
+        )
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id.return_value["exchange_order_id"] = "ex-1"
+        repo.get_active_create_command_by_client_order_id.return_value["mode"] = "live"
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value=None)
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed",
+            event.to_json().encode("utf-8"),
+            repo,
+            _now(),
+        )
+
+        assert len(rows) == 1
+        assert rows[0]["user_public_id"] == "user-1"
+        assert rows[0]["dedup_key"] == "order_fill_full.command.command-123"
+        assert repo.get_active_create_command_by_client_order_id.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd_updates",
+        [
+            {"exchange_order_id": None, "mode": "live"},
+            {"exchange_order_id": "   ", "mode": "live"},
+            {"exchange_order_id": "ex-other", "mode": "live"},
+            {"exchange_order_id": "ex-1", "mode": None},
+            {"exchange_order_id": "ex-1", "mode": "unknown"},
+        ],
+        ids=["none-cmd-venue-id", "blank-cmd-venue-id", "other-venue-id", "none-mode", "bad-mode"],
+    )
+    async def test_refuses_missing_user_when_command_venue_id_or_mode_unproven(
+        self, cmd_updates: dict[str, str | None]
+    ) -> None:
+        """User-less attribution refuses empty/mismatched venue IDs and unknown modes.
+
+        Given: A final execution without ``user_public_id`` carrying venue ID ``ex-1``.
+        When: The matched command has an absent/differing venue ID or missing/unknown mode.
+        Then: No alert is emitted and only one lookup occurs.
+        """
+        event = ExecutionData.model_validate_json(_execution(user=None)).model_copy(
+            update={"exchange_order_id": "ex-1"}
+        )
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id.return_value.update(cmd_updates)
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed",
+            event.to_json().encode("utf-8"),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+        assert repo.get_active_create_command_by_client_order_id.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_drops_missing_user_when_command_absent_without_retrying(self) -> None:
+        """Return immediately when no command matches a user-less fill.
+
+        Given: A final execution without ``user_public_id`` carrying venue ID ``ex-1``
+            and no matching durable command.
+        When: The notification rule evaluates the execution.
+        Then: It drops silently after a single repository lookup.
+        """
+        event = ExecutionData.model_validate_json(_execution(user=None)).model_copy(
+            update={"exchange_order_id": "ex-1"}
+        )
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed",
+            event.to_json().encode("utf-8"),
+            repo,
+            _now(),
+        )
+
+        assert rows == []
+        assert repo.get_active_create_command_by_client_order_id.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command_mode", "expected_count"),
+        [("live", 0), ("paper", 1)],
+        ids=["live-command-refused", "paper-command-accepted"],
+    )
+    async def test_paper_exchange_fill_checks_command_mode(
+        self, command_mode: str, expected_count: int
+    ) -> None:
+        """Paper-exchange executions refuse live-mode commands.
+
+        Given: A final execution on exchange ``paper`` with a command carrying ``mode``.
+        When: The notification rule validates provenance.
+        Then: Only a paper-mode command can trigger the alert.
+        """
+        event = ExecutionData.model_validate_json(_execution(user=None)).model_copy(
+            update={"exchange": "paper", "exchange_order_id": "ex-1"}
+        )
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id.return_value["exchange"] = "paper"
+        repo.get_active_create_command_by_client_order_id.return_value["exchange_order_id"] = "ex-1"
+        repo.get_active_create_command_by_client_order_id.return_value["mode"] = command_mode
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value=None)
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.paper.BTC-USD.executed",
+            event.to_json().encode("utf-8"),
+            repo,
+            _now(),
+        )
+
+        assert len(rows) == expected_count
 
     @pytest.mark.asyncio
     async def test_malformed_payload_silently_dropped(self) -> None:

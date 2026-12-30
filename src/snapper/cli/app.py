@@ -109,6 +109,7 @@ from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.result_collector import ResultCollector
+from snapper.application.backtest.zmq_engine import ZmqReplayEngine
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.android_runtime import android_runtime_context
 from snapper.application.notify.apns_client import build_apns_client_pool
@@ -175,6 +176,8 @@ from snapper.cli.dev_pat import dev_mint_pat
 from snapper.cli.execution_annulment import annulment_app
 from snapper.cli.futures_keeper import futures_keeper_app
 from snapper.cli.fx_proofs import fx_proofs_app
+from snapper.cli.kraken_spot_loan_witness import inspect_kraken_spot_loan_account
+from snapper.cli.kraken_spot_loan_witness import record_kraken_spot_loan_witness
 from snapper.cli.kraken_spot_trade_import import IMPORT_KRAKEN_SPOT_TRADES_CONTEXT
 from snapper.cli.kraken_spot_trade_import import import_kraken_spot_trades
 from snapper.cli.kraken_spot_trade_recovery import PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT
@@ -3088,7 +3091,12 @@ def backtest_run(
         typer.echo(f"Commission per fill: {charged_bps:g} bps")
 
         try:
-            engine = DirectDbEngine(repo, now)
+            engine_class = (
+                ZmqReplayEngine
+                if config.execution_mode == BacktestExecutionMode.ZMQ_REPLAY
+                else DirectDbEngine
+            )
+            engine = engine_class(repo, now)
             collector = ResultCollector()
             await engine.run(public_id, config, collector)
 
@@ -3441,6 +3449,8 @@ app.command(name="retire-accruals")(retire_accruals)
 app.command(name="retire-trade-projection-checkpoints")(retire_trade_projection_checkpoints)
 app.command(name="repair-cancel-targets")(repair_cancel_targets)
 app.command(name="oneshot-attest-cash")(oneshot_attest_cash)
+app.command(name="inspect-kraken-spot-loan-account")(inspect_kraken_spot_loan_account)
+app.command(name="record-kraken-spot-loan-witness")(record_kraken_spot_loan_witness)
 app.add_typer(annulment_app, name="annulment")
 app.add_typer(daily_partitions_app, name="daily-partitions")
 app.add_typer(futures_keeper_app, name="futures-keeper")
