@@ -123,6 +123,17 @@ class MarginCashPublication:
     refresh: MarginCashRefresh | None = None
 
 
+@dataclass(slots=True)
+class _ReservationBlockCapture:
+    """Hold the reservation refusal until the fallback accepts the poll."""
+
+    blockers: frozenset[str] = frozenset()
+
+    def remember(self, blockers: frozenset[str]) -> None:
+        """Record the blockers without notifying the executor yet."""
+        self.blockers = blockers
+
+
 def _boundary(
     identity: MarginCaptureIdentity, boundary: SpotReplayBoundaryCapture | None
 ) -> LedgerBoundaryMark | None:
@@ -297,20 +308,15 @@ async def run_margin_cash_poll(
         wallet, state_id, attempt["session_id"], attempt["sequence_id"], watch.credential
     )
     cycle = MarginCashCycle(repository, identity, method, attempt["bus_time"], _now)
-    blockers: frozenset[str] | None = None
-
-    def remember_reservation_block(reservations: frozenset[str]) -> None:
-        """Record the initial refusal without notifying for an already evaluated poll."""
-        nonlocal blockers
-        blockers = reservations
-
-    observed_watch = replace(watch, on_reservation_blocked=remember_reservation_block)
+    reservation_block = _ReservationBlockCapture()
+    observed_watch = replace(watch, on_reservation_blocked=reservation_block.remember)
     outcome = await _run_cycle(cycle, observed_watch, boundary)
     if outcome.replayed:
         return MarginCashPublication(False)
     if outcome.reconciliation_state_id is not None:
         return MarginCashPublication(True, outcome.evaluation)
     reason = outcome.reason or "awaiting_closing_capture"
+    blockers = reservation_block.blockers
     notify_accepted = (
         None
         if not blockers or watch.on_reservation_blocked is None
