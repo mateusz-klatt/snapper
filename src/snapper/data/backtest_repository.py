@@ -8,6 +8,7 @@ append-only for immutable data (events, signals, trades, equity).
 
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -26,6 +27,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from snapper.application.process_manager import manager_sessions
 from snapper.core.types import OrderExchange
 from snapper.data.models import BacktestComparison
 from snapper.data.models import BacktestEquityPoint
@@ -161,20 +163,22 @@ async def _close_after_competing_transition(
 
 
 def _previous_run_matches(
-    status: str, session_id: str, sequence_id: int | None = None
+    status: str, session_id: str | None = None, sequence_id: int | None = None
 ) -> ColumnElement[bool]:
     """Verify the immediate predecessor of an operator-authored cancellation.
 
     Args:
         status: Status required on the preceding worker or admitted revision.
-        session_id: Expected previous producer session.
+        session_id: Optional expected previous producer session.
         sequence_id: Optional exact previous producer sequence.
 
     Returns:
         A predicate correlated to the current backtest revision.
     """
     prior = BacktestRun.__table__.alias("prior_backtest_revision")
-    matches = [prior.c.status == status, prior.c.session_id == session_id]
+    matches = [prior.c.status == status]
+    if session_id is not None:
+        matches.append(prior.c.session_id == session_id)
     if sequence_id is not None:
         matches.append(prior.c.sequence_id == sequence_id)
     return (
@@ -1499,15 +1503,27 @@ class BacktestRepository:
             bus_time: Current bus time for SCD2 transitions.
             session_id: Producer session ID.
             sequence_id: Base sequence counter.
-            expired_before: Optional cutoff for shared API processes. Direct CLI runs
-                with a recorded start have no server-enforced runtime limit.
+            expired_before: Optional cutoff for shared API processes. CLI runs
+                require ownership evidence regardless of age.
 
         Returns:
             Number of runs settled.
         """
-        predicates: tuple[ColumnElement[bool], ...] = ()
+        predicates: tuple[ColumnElement[bool], ...] = (
+            or_(
+                BacktestRun.process_name.is_not(None),
+                BacktestRun.created_by_user_id.is_(None),
+                BacktestRun.created_by_user_id != "cli",
+                BacktestRun.status == "pending",
+                and_(BacktestRun.status == "cancel_requested", _previous_run_matches("pending")),
+            ),
+            or_(
+                BacktestRun.process_name.is_(None),
+                ~BacktestRun.process_name.startswith(manager_sessions.CLI_BACKTEST_OWNER_PREFIX),
+            ),
+        )
         if expired_before is not None:
-            predicates = (
+            predicates += (
                 BacktestRun.timestamp < expired_before,
                 or_(BacktestRun.process_name.is_not(None), BacktestRun.started_at.is_(None)),
             )
@@ -1534,7 +1550,41 @@ class BacktestRepository:
                 is not None
             ):
                 count += 1
-        return count
+        return count + await self.reconcile_dead_cli_runs(bus_time, session_id, sequence_id + count)
+
+    async def reconcile_dead_cli_runs(
+        self, bus_time: datetime, session_id: str, sequence_id: int
+    ) -> int:
+        """Settle CLI runs only after acquiring their published ownership locks.
+
+        Args:
+            bus_time: Time of the recovery sweep.
+            session_id: Recovery writer's session.
+            sequence_id: First sequence number available to the sweep.
+
+        Returns:
+            Number of cancelled or failed CLI runs written.
+        """
+        settled = 0
+        with closing(
+            manager_sessions.dead_sessions(manager_sessions.cli_backtest_sessions_directory())
+        ) as owners:
+            for owner in owners:
+                async with self.session() as session:
+                    public_id = await session.scalar(
+                        select(BacktestRun.public_id).where(
+                            where_current_revision(BacktestRun.known_to),
+                            BacktestRun.process_name == owner,
+                            BacktestRun.status.in_(_NONTERMINAL_RUN_STATUSES),
+                        )
+                    )
+                if public_id is not None and await self.record_worker_exit(
+                    BacktestRunTransition(public_id, bus_time, session_id, sequence_id + settled),
+                    "Orphaned CLI backtest — owner process exited",
+                    worker_name=owner,
+                ):
+                    settled += 1
+        return settled
 
     async def create_comparison(
         self,

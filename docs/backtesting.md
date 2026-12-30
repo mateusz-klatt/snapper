@@ -177,6 +177,14 @@ same current run row. If cancellation takes effect first, the worker discards
 its proposed result. A cancellation request returns HTTP 409 if completion
 has already won.
 
+CLI runs reserve a pending row and use the same guarded start and atomic
+result publication as API workers. The CLI holds a filesystem lock for the
+run in the installation's shared `data/process-managers/backtests` directory.
+Recovery settles a CLI row only after acquiring that run's published lock.
+Elapsed time alone cannot establish that a CLI process died. Legacy rows and
+runs whose ownership files are outside the shared filesystem require recovery
+from their own installation or operator confirmation that the owner exited.
+
 End-to-end cancel SLA target: ≤ 5 s from the API call
 `POST /api/backtests/{run_id}/cancel` (which sets status to
 `cancel_requested`) to terminal status `cancelled`.

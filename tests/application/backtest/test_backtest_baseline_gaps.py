@@ -230,7 +230,7 @@ class TestCliConfigHashFallback:
                 "snapper.cli.app.compute_fingerprint",
                 side_effect=RuntimeError("fingerprint broke"),
             ),
-            patch("snapper.cli.app.DirectDbEngine") as engine_cls,
+            patch("snapper.application.backtest.runner.DirectDbEngine") as engine_cls,
             patch(
                 "snapper.data.repository.SQLAlchemyRepository.get_instrument_public_id_by_symbol",
                 AsyncMock(return_value="BTC-USD"),

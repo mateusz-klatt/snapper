@@ -652,6 +652,8 @@ class ProcessLauncherService:
         self._backtest_launch_lock = asyncio.Lock()
         self._backtest_shutdown = False
         self._backtest_progress_tasks: set[asyncio.Task[None]] = set()
+        self._backtest_limit_tasks: dict[str, asyncio.Task[None]] = {}
+        self._backtest_exit_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def has_msg_publisher(self) -> bool:
@@ -1641,6 +1643,9 @@ class ProcessLauncherService:
             relay = asyncio.create_task(self._relay_backtest_progress(process_info))
             self._backtest_progress_tasks.add(relay)
             relay.add_done_callback(self._backtest_progress_tasks.discard)
+            if self._backtest_shutdown:
+                await self._stop_backtest_instance(process_info)
+                return
             self._start_native_process_monitoring()
 
     def _backtest_repository(self) -> BacktestRepository:
@@ -3012,11 +3017,10 @@ class ProcessLauncherService:
         Cleans up state and clears tracking dictionaries.
         """
         self._backtest_shutdown = True
-        async with self._backtest_launch_lock:
-            await self._stop_all_processes()
+        await self._stop_all_processes()
 
     async def _stop_all_processes(self) -> None:
-        """Stop tracked work after any in-flight backtest has registered."""
+        """Stop tracked work, then allow bounded time for backtest settlement."""
         for parked in tuple(self._parked_processes):
             self._unpark(parked)
         logger.info("Stopping all processes")
@@ -3035,6 +3039,10 @@ class ProcessLauncherService:
                 relay.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
         await self._finalize_runs_for_shutdown()
+        if self._backtest_exit_tasks:
+            _, pending_exits = await asyncio.wait(self._backtest_exit_tasks, timeout=2)
+            for exit_task in pending_exits:
+                exit_task.cancel()
         self._clear_process_tracking_state()
         logger.info("All processes stopped")
         await self._emit_summary_snapshot()
@@ -3102,8 +3110,15 @@ class ProcessLauncherService:
             for name, instance in self.started_processes.items()
         ]
         processes_with_priority.sort(key=lambda x: x[2], reverse=True)
+        backtest_stops: list[asyncio.Task[None]] = []
         for name, instance, _priority in processes_with_priority:
             self.expected_terminations.add(name)
+            if (
+                isinstance(instance, ProcessInstanceInfo)
+                and self.process_roles.get(name) is ProcessRoleEnum.BACKTEST
+            ):
+                backtest_stops.append(asyncio.create_task(self._stop_backtest_instance(instance)))
+                continue
             try:
                 logger.info(f"Stopping process '{name}'")
                 await self._stop_tracked_instance(name, instance)
@@ -3112,17 +3127,28 @@ class ProcessLauncherService:
             if isinstance(instance, ProcessInstanceInfo):
                 with contextlib.suppress(Exception):
                     self.spawner.cleanup(name)
+        for outcome in await asyncio.gather(*backtest_stops, return_exceptions=True):
+            if isinstance(outcome, BaseException):
+                logger.warning("Could not stop backtest worker: {}", outcome)
 
     async def _stop_tracked_instance(self, name: str, instance: RegisterableProcess) -> None:
-        """Join a backtest child and settle its run before releasing its slot."""
+        """Stop an instance using the teardown appropriate to its role."""
         if (
             not isinstance(instance, ProcessInstanceInfo)
             or self.process_roles.get(name) is not ProcessRoleEnum.BACKTEST
         ):
             await instance.stop()
             return
+        await self._stop_backtest_instance(instance)
+
+    async def _stop_backtest_instance(self, instance: ProcessInstanceInfo) -> None:
+        """Reap the child before queuing its database settlement.
+
+        Args:
+            instance: The tracked worker occurrence to stop.
+        """
         await asyncio.to_thread(self.spawner.stop_backtest, instance.process)
-        await self._supervise_backtest_worker(instance, running=False)
+        self._detach_exited_backtest(instance)
 
     async def _finalize_runs_for_shutdown(self) -> None:
         """Record the end of every run that the full shutdown has stopped.
@@ -3455,11 +3481,9 @@ class ProcessLauncherService:
                         if self.started_processes.get(name) is not proc_info:
                             continue
                         if self.process_roles.get(name) is ProcessRoleEnum.BACKTEST:
-                            running = proc_info.process.poll() is None
-                            await self._supervise_backtest_worker(proc_info, running=running)
-                        else:
-                            running = self.spawner.get_status(name).running
-                        if not running:
+                            self._poll_backtest_worker(proc_info)
+                            continue
+                        if not self.spawner.get_status(name).running:
                             logger.info(f"Native process '{name}' has completed")
                             await self._handle_process_completion(name, proc_info)
                     self._sample_process_metrics()
@@ -3500,16 +3524,80 @@ class ProcessLauncherService:
         except psutil.NoSuchProcess, psutil.AccessDenied:
             return []
 
-    async def _supervise_backtest_worker(
-        self, proc_info: ProcessInstanceInfo, *, running: bool
-    ) -> None:
-        """Enforce worker limits and settle its unfinished backtest after exit."""
-        if running:
+    def _poll_backtest_worker(self, proc_info: ProcessInstanceInfo) -> None:
+        """Observe child exit without waiting for resource checks or database writes.
+
+        Args:
+            proc_info: The tracked worker occurrence to poll.
+        """
+        if proc_info.process.poll() is not None:
+            self._detach_exited_backtest(proc_info)
+            return
+        check = self._backtest_limit_tasks.get(proc_info.name)
+        if check is None or check.done():
+            self._backtest_limit_tasks[proc_info.name] = asyncio.create_task(
+                self._enforce_backtest_worker_limits(proc_info)
+            )
+
+    async def _enforce_backtest_worker_limits(self, proc_info: ProcessInstanceInfo) -> None:
+        """Inspect and reap an over-budget child outside the shared monitor.
+
+        Args:
+            proc_info: The tracked worker occurrence to inspect.
+        """
+        try:
             reason = await asyncio.to_thread(self._backtest_worker_limit, proc_info)
-            if reason is not None:
+            if reason is not None and self.started_processes.get(proc_info.name) is proc_info:
                 proc_info.config["backtest_limit_reason"] = reason
                 await asyncio.to_thread(self.spawner.stop_backtest, proc_info.process)
+        except Exception as exc:
+            logger.warning("Backtest worker limit check failed: {}", exc)
+
+    def _detach_exited_backtest(self, proc_info: ProcessInstanceInfo) -> None:
+        """Release the exact dead occurrence while retaining its settlement identifiers.
+
+        Args:
+            proc_info: The exited worker occurrence to release.
+        """
+        name = proc_info.name
+        if self.started_processes.get(name) is not proc_info:
             return
+        check = self._backtest_limit_tasks.pop(name, None)
+        if check is not None:
+            check.cancel()
+        with contextlib.suppress(Exception):
+            self.spawner.cleanup(name)
+        self.started_processes.pop(name)
+        self.process_lifecycles.pop(name, None)
+        self.process_roles.pop(name, None)
+        self._clear_watchdog_state(name)
+        self._launch_generation.pop(name, None)
+        expected = name in self.expected_terminations
+        self.expected_terminations.discard(name)
+        status, error = self._resolve_native_exit_status(
+            name, proc_info.process.returncode, ProcessLifecycleEnum.ONE_SHOT, expected
+        )
+        finalization = _RunFinalization(
+            name=name,
+            public_id=proc_info.run_public_id,
+            status=status,
+            error=error,
+            exit_code=proc_info.process.returncode,
+        )
+        self._detach_stale_active_run(name)
+        settlement = asyncio.create_task(self._settle_backtest_exit(proc_info, finalization))
+        self._backtest_exit_tasks.add(settlement)
+        settlement.add_done_callback(self._backtest_exit_tasks.discard)
+
+    async def _settle_backtest_exit(
+        self, proc_info: ProcessInstanceInfo, finalization: _RunFinalization
+    ) -> None:
+        """Retry the exact backtest terminal write, with age recovery as a fallback.
+
+        Args:
+            proc_info: Exited worker with the reserved backtest ID and exit reason.
+            finalization: Exact lineage of the generic process-run record.
+        """
         parameters = proc_info.config.get("parameters")
         run_id = parameters.get("run_public_id") if isinstance(parameters, dict) else None
         limit_reason = proc_info.config.get("backtest_limit_reason")
@@ -3518,7 +3606,23 @@ class ProcessLauncherService:
             if isinstance(limit_reason, str)
             else f"Backtest worker exited before publishing a result (exit code {proc_info.process.returncode})"
         )
-        await self._record_backtest_worker_failure(run_id, proc_info.name, error)
+        for attempt in range(3):
+            try:
+                await self._record_backtest_worker_failure(run_id, proc_info.name, error)
+                break
+            except Exception as exc:
+                logger.warning(
+                    "Backtest exit settlement attempt {} failed: {}",
+                    attempt + 1,
+                    type(exc).__name__,
+                )
+                if attempt < 2:
+                    await asyncio.sleep(0.1)
+        try:
+            async with asyncio.timeout(self._run_finalization_timeout_s):
+                await self._finalize_run_record(finalization)
+        except Exception as exc:
+            logger.warning("Backtest process record could not be finalized: {}", type(exc).__name__)
 
     async def _record_backtest_worker_failure(
         self, run_id: object, worker_name: str, error: str
@@ -3526,11 +3630,12 @@ class ProcessLauncherService:
         """Settle a still-active run only when this occurrence owns it."""
         if not isinstance(run_id, str):
             return False
-        return await self._backtest_repository().record_worker_exit(
-            BacktestRunTransition(run_id, datetime.now(UTC), str(uuid7()), 1),
-            error,
-            worker_name=worker_name,
-        )
+        async with asyncio.timeout(1):
+            return await self._backtest_repository().record_worker_exit(
+                BacktestRunTransition(run_id, datetime.now(UTC), str(uuid7()), 1),
+                error,
+                worker_name=worker_name,
+            )
 
     def _resolve_native_exit_status(
         self,
@@ -5415,8 +5520,6 @@ class ProcessLauncherService:
                 if instance is not None:
                     logger.info(f"Stopping process '{name}'")
                     await self._stop_tracked_instance(name, instance)
-                    if self.process_roles.get(name) is ProcessRoleEnum.BACKTEST:
-                        self.spawner.cleanup(name)
                 self.started_processes.pop(name, None)
                 self.process_lifecycles.pop(name, None)
                 self.process_roles.pop(name, None)

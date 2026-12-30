@@ -4,6 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -34,6 +35,7 @@ from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.backtest_repository import BacktestRepository
+from snapper.data.backtest_repository import BacktestRunTransition
 from snapper.data.models import Candle
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
@@ -536,6 +538,8 @@ async def test_worker_limit_stops_child_then_settles_failure(
     worker.config = {"parameters": {"run_public_id": "run-1"}}
     worker.process = Mock()
     worker.process.poll.return_value = None
+    launcher.started_processes[worker.name] = worker
+    launcher.process_roles[worker.name] = ProcessRoleEnum.BACKTEST
     failure = "Backtest worker exceeded its memory limit"
     monkeypatch.setattr(launcher, "_backtest_worker_limit", Mock(return_value=failure))
     monkeypatch.setattr(launcher, "_backtest_worker_processes", Mock(return_value=[]))
@@ -543,6 +547,8 @@ async def test_worker_limit_stops_child_then_settles_failure(
     def stop_process(process: subprocess.Popen[bytes]) -> None:
         """Record the kill without inspecting the mock's PID on Windows."""
         process.kill()
+        worker.process.poll.return_value = 1
+        worker.process.returncode = 1
 
     monkeypatch.setattr(launcher.spawner, "stop_backtest", stop_process)
     repo = Mock()
@@ -551,11 +557,13 @@ async def test_worker_limit_stops_child_then_settles_failure(
     monkeypatch.setattr(f"{namespace}.get_repository", Mock())
     monkeypatch.setattr(f"{namespace}.BacktestRepository", Mock(return_value=repo))
 
-    await launcher._supervise_backtest_worker(worker, running=True)
+    launcher._poll_backtest_worker(worker)
+    await launcher._backtest_limit_tasks[worker.name]
     worker.process.kill.assert_called_once()
     repo.record_worker_exit.assert_not_awaited()
 
-    await launcher._supervise_backtest_worker(worker, running=False)
+    launcher._poll_backtest_worker(worker)
+    await asyncio.gather(*launcher._backtest_exit_tasks)
     repo.record_worker_exit.assert_awaited_once()
     assert repo.record_worker_exit.await_args.args[0].public_id == "run-1"
     assert repo.record_worker_exit.await_args.args[-1] == failure
@@ -646,6 +654,7 @@ async def test_manual_worker_stop_checks_run_ownership(
     monkeypatch.setattr(launcher.spawner, "cleanup", cleanup)
 
     result = await launcher.stop_process_by_name(worker.name)
+    await asyncio.gather(*launcher._backtest_exit_tasks)
     assert result.status.value == "success"
     assert not launcher.started_processes
     cleanup.assert_called_once_with(worker.name)
@@ -671,3 +680,232 @@ async def test_shutdown_cancels_stalled_progress_relay(monkeypatch: pytest.Monke
     await launcher.stop_all_processes()
     wait.assert_awaited_once_with({relay}, timeout=2)
     assert relay.cancelled()
+
+
+def _track_exited_pair(launcher: ProcessLauncherService) -> tuple[Mock, Mock]:
+    """Install exited worker and feed handles ahead of a shared monitor tick."""
+    backtest = Mock(spec=ProcessInstanceInfo)
+    backtest.name = "backtest"
+    backtest.run_public_id = None
+    backtest.config = {"parameters": {"run_public_id": "exact-backtest-id"}}
+    backtest.process = Mock(poll=Mock(return_value=1), returncode=1)
+    feed = Mock(spec=ProcessInstanceInfo)
+    feed.name = "feed"
+    feed.run_public_id = None
+    feed.launch_generation = None
+    feed.process = Mock(returncode=1)
+    launcher.started_processes.update(backtest=backtest, feed=feed)
+    launcher.process_roles.update(backtest=ProcessRoleEnum.BACKTEST, feed=ProcessRoleEnum.CORE)
+    launcher._arm_desired_running(feed.name)
+    launcher._restart_configs[feed.name] = replace(
+        _worker_config(feed.name),
+        lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+        role=ProcessRoleEnum.CORE,
+    )
+    return backtest, feed
+
+
+def _exit_write_failures(
+    blocked: bool, owner: str
+) -> tuple[AsyncMock, list[str], asyncio.Event, asyncio.Event]:
+    """Set up two transient write errors and a failed or blocked last attempt."""
+    retrying, write_cancelled = asyncio.Event(), asyncio.Event()
+    attempts: list[str] = []
+
+    async def write(transition: BacktestRunTransition, reason: str, *, worker_name: str) -> bool:
+        assert worker_name == owner
+        attempts.append(transition.public_id)
+        if len(attempts) == 3:
+            retrying.set()
+            if blocked:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    write_cancelled.set()
+        raise OSError("backtest database write failed")
+
+    return AsyncMock(side_effect=write), attempts, retrying, write_cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_backtest_exit_retries_do_not_delay_feed_restart_or_stop(
+    blocked: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Drive an unrelated native process while a backtest cannot settle.
+
+    Given: Both a backtest and a feed have exited, and the backtest write is failing.
+    When: The monitor handles their exits and the backtest retries I/O.
+    Then: The feed restarts and its replacement stops independently of that write.
+
+    Args:
+        blocked: Whether the third write waits instead of returning a database error.
+        monkeypatch: Fixture for the native exit status and restart dispatch.
+    """
+    launcher = ProcessLauncherService(Mock())
+    backtest, feed = _track_exited_pair(launcher)
+    write, attempts, retrying, write_cancelled = _exit_write_failures(blocked, backtest.name)
+    restarted, stopped = asyncio.Event(), asyncio.Event()
+    replacement = Mock(spec=ProcessInstanceInfo, stop=AsyncMock(side_effect=stopped.set))
+    replacement.pid = 0
+
+    async def restart(config: ProcessConfigModel) -> None:
+        assert config.name == feed.name
+        launcher.started_processes[config.name] = replacement
+        restarted.set()
+
+    repo = Mock(record_worker_exit=write)
+    monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repo))
+    poll = Mock(side_effect=lambda _name: Mock(running=restarted.is_set()))
+    monkeypatch.setattr(launcher.spawner, "get_status", poll)
+    monkeypatch.setattr(launcher.spawner, "cleanup", Mock())
+    monkeypatch.setattr(launcher, "_restart_configured_process", restart)
+    monkeypatch.setattr(launcher_module, "_compute_backoff_delay", Mock(return_value=0))
+    sleep = asyncio.sleep
+
+    async def fast_tick(delay: float) -> None:
+        await sleep(0.01 if delay == 5 else delay)
+
+    monkeypatch.setattr(launcher_module.asyncio, "sleep", fast_tick)
+    launcher._start_native_process_monitoring()
+    try:
+        async with asyncio.timeout(3):
+            await restarted.wait()
+            await retrying.wait()
+        assert backtest.name not in launcher.started_processes
+        assert poll.call_count > 1
+        assert all(call.args == (feed.name,) for call in poll.call_args_list)
+        launcher.spawner.cleanup.assert_any_call(backtest.name)
+        shutdown = asyncio.create_task(launcher.stop_all_processes())
+        async with asyncio.timeout(0.8):
+            await stopped.wait()
+        assert attempts == ["exact-backtest-id"] * 3
+        async with asyncio.timeout(3):
+            await shutdown
+        assert write_cancelled.is_set() is blocked
+    finally:
+        await launcher.stop_all_processes()
+
+
+@pytest.mark.asyncio
+async def test_late_backtest_spawn_does_not_hold_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop a worker that appears after the launcher has shut down.
+
+    Given: The OS spawn call is pending while an unrelated process is running.
+    When: Shutdown finishes before the OS returns the worker handle.
+    Then: The unrelated process stops promptly and the late worker is reaped and settled.
+
+    Args:
+        monkeypatch: Fixture for the native spawn and the settlement repository.
+    """
+    launcher = ProcessLauncherService(Mock())
+    ready, entered = asyncio.Event(), asyncio.Event()
+    config = _worker_config("late-worker")
+    worker = Mock(spec=ProcessInstanceInfo)
+    worker.name = config.name
+    worker.process = Mock(stdout=None, returncode=1)
+    worker.config = {"parameters": config.parameters}
+    feed = Mock(stop=AsyncMock())
+    launcher.started_processes["feed"] = feed
+
+    async def spawn(_config: ProcessConfigModel, *, db_url: str) -> ProcessInstanceInfo:
+        entered.set()
+        await ready.wait()
+        return worker
+
+    repo = Mock(reserve_worker=AsyncMock(return_value=True), record_worker_exit=AsyncMock())
+    monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repo))
+    monkeypatch.setattr(launcher.spawner, "spawn_backtest", spawn)
+    monkeypatch.setattr(launcher.spawner, "stop_backtest", Mock())
+    start = asyncio.create_task(launcher._start_backtest_worker(config))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            await launcher.stop_all_processes()
+            feed.stop.assert_awaited_once()
+            assert not start.done()
+            ready.set()
+            await start
+            await asyncio.gather(*launcher._backtest_exit_tasks)
+        launcher.spawner.stop_backtest.assert_called_once_with(worker.process)
+        assert not launcher.started_processes
+        assert (
+            repo.record_worker_exit.await_args.args[0].public_id
+            == config.parameters["run_public_id"]
+        )
+        assert repo.record_worker_exit.await_args.kwargs["worker_name"] == worker.name
+    finally:
+        ready.set()
+        await asyncio.gather(start, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_bounds_backtest_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop the remaining feed despite a worker stop error and outstanding I/O.
+
+    Given: A native backtest stop fails and an earlier settlement is still blocked.
+    When: The launcher shuts down and its settlement deadline expires.
+    Then: The feed stops, and the launcher cancels the outstanding settlement.
+
+    Args:
+        monkeypatch: Fixture for the native stop and settlement deadline.
+    """
+    launcher = ProcessLauncherService(Mock())
+    backtest, _ = _track_exited_pair(launcher)
+    feed = Mock(stop=AsyncMock())
+    launcher.started_processes["feed"] = feed
+
+    async def settlement() -> None:
+        await asyncio.Event().wait()
+
+    blocked = asyncio.create_task(settlement())
+    launcher._backtest_exit_tasks.add(blocked)
+    blocked.add_done_callback(launcher._backtest_exit_tasks.discard)
+    stop = Mock(side_effect=OSError("worker reap failed"))
+    monkeypatch.setattr(launcher.spawner, "stop_backtest", stop)
+
+    async def expired(
+        tasks: set[asyncio.Task[None]], *, timeout: float
+    ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+        assert timeout == 2 and tasks == {blocked}
+        feed.stop.assert_awaited_once()
+        return set(), tasks
+
+    monkeypatch.setattr(launcher_module.asyncio, "wait", expired)
+    await launcher.stop_all_processes()
+    stop.assert_called_once_with(backtest.process)
+    with pytest.raises(asyncio.CancelledError):
+        await blocked
+
+
+@pytest.mark.asyncio
+async def test_backtest_limit_check_is_not_queued_while_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contain a delayed resource probe and ignore a second observation of one exit.
+
+    Given: A backlog in native resource inspection for a running backtest.
+    When: The monitor polls again and inspecting the worker fails.
+    Then: There is one probe, and the first exit observer alone queues settlement.
+
+    Args:
+        monkeypatch: Fixture for the paused resource probe and failure.
+    """
+    launcher = ProcessLauncherService(Mock())
+    worker, _ = _track_exited_pair(launcher)
+    worker.process.poll.return_value = None
+    check = Mock(side_effect=OSError("process inspection failed"))
+    repo = Mock(record_worker_exit=AsyncMock())
+    monkeypatch.setattr(launcher, "_backtest_worker_limit", check)
+    monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repo))
+    launcher._poll_backtest_worker(worker)
+    first = launcher._backtest_limit_tasks[worker.name]
+    launcher._poll_backtest_worker(worker)
+    assert launcher._backtest_limit_tasks[worker.name] is first
+    await first
+    check.assert_called_once_with(worker)
+    worker.process.poll.return_value = 1
+    launcher._poll_backtest_worker(worker)
+    launcher._poll_backtest_worker(worker)
+    await asyncio.gather(*launcher._backtest_exit_tasks)
+    repo.record_worker_exit.assert_awaited_once()
