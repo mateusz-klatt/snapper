@@ -5148,18 +5148,53 @@ class TestPortfolioAccountsEndpoint:
         assert "Failed to fetch portfolio accounts" in response.json()["detail"]
         assert repo.reconciliation_context_calls == [None]
 
+    def test_account_position_openapi_preserves_typed_properties(self) -> None:
+        """Publish the concrete position contract used to generate client decoders.
+
+        Given: The application with the accounts endpoint.
+        When: A client generator reads the position schema.
+        Then: Required fields and typed nullable values remain visible.
+        """
+        schema = create_app().openapi()["components"]["schemas"]["AccountPositionEntry"]
+        assert set(schema["required"]) == {
+            "symbol",
+            "side",
+            "size",
+            "entry_price",
+            "unrealized_pnl",
+            "timestamp",
+        }
+        properties = schema["properties"]
+        assert properties["mark_price"]["anyOf"] == [{"type": "number"}, {"type": "null"}]
+        assert properties["unrealized_funding"]["anyOf"] == properties["mark_price"]["anyOf"]
+        assert properties["mark_source"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+        assert properties["mark_as_of"]["anyOf"] == [
+            {"type": "string", "format": "date-time"},
+            {"type": "null"},
+        ]
+
     def test_opt_in_clients_receive_nullable_position_operands_and_ticker_metadata(self) -> None:
         """Updated clients passing include_optional_position_marks=true receive the full contract.
 
-        Given: A Futures account holding one position with null ``mark_price``/funding
-            and one position marked from ``futures_ticker`` with ``mark_as_of``.
+        Given: Mixed Futures rows with null fields, an offset ticker time,
+            a legacy price without metadata and an invalid ticker clock.
         When: GET /api/portfolio/accounts?include_optional_position_marks=true is called.
-        Then: Both positions stay observed and expose nullable operands plus
-            ``mark_source`` and ``mark_as_of``.
+        Then: All rows stay visible and the usable ticker time is serialized in UTC.
         """
         now = datetime.now(UTC)
         future_until = now + dt.timedelta(minutes=4)
         tick_ts = now - dt.timedelta(seconds=45)
+        tick_local = tick_ts.astimezone(dt.timezone(dt.timedelta(hours=2)))
+        untimed = {
+            "symbol": "SOL-USD-PERP",
+            "side": "buy",
+            "size": 1.0,
+            "entry_price": 150.0,
+            "mark_price": 155.0,
+            "unrealized_pnl": 5.0,
+            "unrealized_funding": 0.1,
+            "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+        }
         futures = _account_state_row(
             public_id="acct-futures",
             exchange="kraken_futures",
@@ -5188,10 +5223,17 @@ class TestPortfolioAccountsEndpoint:
                         "entry_price": 60000.0,
                         "mark_price": 60500.0,
                         "mark_source": "futures_ticker",
-                        "mark_as_of": tick_ts.isoformat(),
+                        "mark_as_of": tick_local.isoformat(),
                         "unrealized_pnl": 1.0,
                         "unrealized_funding": 0.0,
                         "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+                    },
+                    untimed,
+                    {
+                        **untimed,
+                        "symbol": "LTC-USD-PERP",
+                        "mark_source": "futures_ticker",
+                        "mark_as_of": "2026-10-26T10:00:00",
                     },
                 ]
             ),
@@ -5203,12 +5245,20 @@ class TestPortfolioAccountsEndpoint:
         item = response.json()["payload"][0]
         assert item["effective_status"] == "observed"
         assert item["open_positions"][0]["mark_price"] is None
-        assert item["open_positions"][0]["mark_source"] is None
-        assert item["open_positions"][0]["mark_as_of"] is None
+        assert "mark_source" not in item["open_positions"][0]
+        assert "mark_as_of" not in item["open_positions"][0]
         assert item["open_positions"][0]["unrealized_funding"] is None
         assert item["open_positions"][1]["mark_price"] == 60500.0
         assert item["open_positions"][1]["mark_source"] == "futures_ticker"
         assert datetime.fromisoformat(item["open_positions"][1]["mark_as_of"]) == tick_ts
+        assert item["open_positions"][1]["mark_as_of"].endswith("Z")
+        assert item["open_positions"][2]["mark_price"] == 155.0
+        assert "mark_source" not in item["open_positions"][2]
+        assert "mark_as_of" not in item["open_positions"][2]
+        assert item["open_positions"][3]["mark_price"] is None
+        assert "mark_source" not in item["open_positions"][3]
+        assert "mark_as_of" not in item["open_positions"][3]
+        assert item["open_positions"][3]["unrealized_pnl"] == 5.0
 
     @pytest.mark.parametrize(
         "user_agent",
@@ -5224,7 +5274,7 @@ class TestPortfolioAccountsEndpoint:
         """Default GET /api/portfolio/accounts without opt-in stays exact legacy JSON.
 
         Given: A Spot account, a fully valued venue-marked Futures account, a
-            Futures account whose mark came only from ``futures_ticker``, a
+            Futures account with both venue and ``futures_ticker`` marks, a
             Futures account with null ``mark_price``, and a ``clock_error``
             Futures account with null funding.
         When: Any existing browser, iOS build, or Android client calls
@@ -5237,6 +5287,18 @@ class TestPortfolioAccountsEndpoint:
         now = datetime.now(UTC)
         future_until = now + dt.timedelta(minutes=4)
         spot = _account_state_row(public_id="acct-spot", exchange="kraken")
+        venue_position = {
+            "symbol": "SOL-USD-PERP",
+            "side": "buy",
+            "size": 1.0,
+            "entry_price": 150.0,
+            "mark_price": 155.0,
+            "mark_source": "venue",
+            "mark_as_of": (now - dt.timedelta(seconds=30)).isoformat(),
+            "unrealized_pnl": 5.0,
+            "unrealized_funding": 0.1,
+            "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+        }
         futures_venue = _account_state_row(
             public_id="acct-venue",
             exchange="kraken_futures",
@@ -5244,22 +5306,7 @@ class TestPortfolioAccountsEndpoint:
             position_observed_at=now - dt.timedelta(seconds=30),
             position_payload_source_observation_id=1,
             authoritative_until=future_until,
-            open_positions_json=json.dumps(
-                [
-                    {
-                        "symbol": "SOL-USD-PERP",
-                        "side": "buy",
-                        "size": 1.0,
-                        "entry_price": 150.0,
-                        "mark_price": 155.0,
-                        "mark_source": "venue",
-                        "mark_as_of": (now - dt.timedelta(seconds=30)).isoformat(),
-                        "unrealized_pnl": 5.0,
-                        "unrealized_funding": 0.1,
-                        "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
-                    }
-                ]
-            ),
+            open_positions_json=json.dumps([venue_position]),
         )
         futures_ticker = _account_state_row(
             public_id="acct-ticker",
@@ -5270,6 +5317,7 @@ class TestPortfolioAccountsEndpoint:
             authoritative_until=future_until,
             open_positions_json=json.dumps(
                 [
+                    venue_position,
                     {
                         "symbol": "ETH-USD-PERP",
                         "side": "sell",
@@ -5281,7 +5329,7 @@ class TestPortfolioAccountsEndpoint:
                         "unrealized_pnl": -0.0012,
                         "unrealized_funding": 0.0,
                         "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
-                    }
+                    },
                 ]
             ),
         )
@@ -5343,11 +5391,14 @@ class TestPortfolioAccountsEndpoint:
         assert by_id["acct-venue"]["effective_status"] == "observed"
         venue_pos = by_id["acct-venue"]["open_positions"][0]
         assert venue_pos["mark_price"] == 155.0
+        assert venue_pos["unrealized_funding"] == 0.1
         assert "mark_source" not in venue_pos
         assert "mark_as_of" not in venue_pos
         assert by_id["acct-ticker"]["effective_status"] == "error"
         assert by_id["acct-ticker"]["position_status"] == "error"
         assert by_id["acct-ticker"]["open_positions"] is None
+        assert by_id["acct-ticker"]["balances"] == by_id["acct-venue"]["balances"]
+        assert by_id["acct-ticker"]["balances"][0]["total"] == 100.0
         assert by_id["acct-ticker"]["is_authoritative"] is False
         assert by_id["acct-null"]["effective_status"] == "error"
         assert by_id["acct-null"]["position_status"] == "error"

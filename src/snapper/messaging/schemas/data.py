@@ -48,10 +48,8 @@ from typing import cast
 from pydantic import Field
 from pydantic import GetJsonSchemaHandler
 from pydantic import PrivateAttr
-from pydantic import SerializerFunctionWrapHandler
 from pydantic import ValidationInfo
 from pydantic import field_validator
-from pydantic import model_serializer
 from pydantic import model_validator
 from pydantic.config import ExtraValues
 from pydantic.config import JsonDict
@@ -820,21 +818,11 @@ class AccountPositionEntry(StrictBody):
     size: float
     entry_price: float
     mark_price: float | None = None
-    mark_source: str | None = None
-    mark_as_of: datetime | None = None
+    mark_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    mark_as_of: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     unrealized_pnl: float
     unrealized_funding: float | None = None
     timestamp: datetime
-    _omit_mark_metadata: bool = PrivateAttr(default=False)
-
-    @model_serializer(mode="wrap")
-    def _serialize_wire(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        """Leave ``mark_source`` and ``mark_as_of`` off legacy wire responses."""
-        document: dict[str, object] = handler(self)
-        if self._omit_mark_metadata:
-            document.pop("mark_source", None)
-            document.pop("mark_as_of", None)
-        return document
 
 
 class PortfolioAccountState(StrictDataSchema[Literal["portfolio_account_state"]]):

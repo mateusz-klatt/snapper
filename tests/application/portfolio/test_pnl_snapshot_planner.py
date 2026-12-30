@@ -913,7 +913,12 @@ class TestAssembleMinuteSample:
         assert json.loads(plan.sample.audit_json)["reason_codes"] == ["position_book_unproven"]
 
     def test_null_mark_keeps_margin_pnl_while_null_funding_demotes_minute(self) -> None:
-        """Missing mark_price does not invalidate margin P&L, whereas null funding demotes."""
+        """Value reported margin P&L only when funding is known.
+
+        Given: A position with a reported unrealized profit and no mark price,
+        When: The planner values the minute with zero funding and again with null funding,
+        Then: Zero funding preserves the profit and null funding makes the sample incomplete.
+        """
         base_position: dict[str, object] = {
             "symbol": "ETH-USD",
             "side": "sell",

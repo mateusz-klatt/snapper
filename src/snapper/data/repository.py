@@ -17968,12 +17968,14 @@ class SQLAlchemyRepository(Repository):
         return q_inst.scalars().first()
 
     @staticmethod
-    def _tick_row_mark_price(row: Any) -> float | None:
-        """Extract positive finite ``last`` or bid/ask midpoint from one tick row."""
-        if is_positive_finite(row.last):
-            return float(row.last)
-        if is_positive_finite(row.bid) and is_positive_finite(row.ask):
-            midpoint = (float(row.bid) + float(row.ask)) / 2.0
+    def _tick_row_mark_price(
+        last: float | None, bid: float | None, ask: float | None
+    ) -> float | None:
+        """Prefer a positive finite last price and fall back to a two-sided midpoint."""
+        if is_positive_finite(last):
+            return float(last)
+        if is_positive_finite(bid) and is_positive_finite(ask):
+            midpoint = (float(bid) + float(ask)) / 2.0
             if is_positive_finite(midpoint):
                 return midpoint
         return None
@@ -18047,7 +18049,7 @@ class SQLAlchemyRepository(Repository):
             rows = (await session.execute(stmt)).all()
         marks: dict[str, tuple[float, datetime]] = {}
         for row in rows:
-            price = self._tick_row_mark_price(row)
+            price = self._tick_row_mark_price(row.last, row.bid, row.ask)
             if price is not None:
                 marks[row.native_symbol] = (price, self._tick_mark_timestamp(row.timestamp))
         return marks

@@ -9332,8 +9332,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return "error", None, None, _ACCOUNT_UNEXPECTED_POSITION_CAPABILITY_MSG
 
     @staticmethod
-    def _parse_ticker_mark_mapping(raw_marks: object) -> dict[str, tuple[float, datetime]]:
-        """Validate ticker mark tuples without mutating or inventing missing entries."""
+    def _parse_ticker_mark_mapping(
+        raw_marks: object, observed_at: datetime, max_age: timedelta
+    ) -> dict[str, tuple[float, datetime]]:
+        """Only accept valid marks within the inventory observation's freshness window."""
         if not isinstance(raw_marks, Mapping):
             return {}
         marks: dict[str, tuple[float, datetime]] = {}
@@ -9347,6 +9349,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 and is_positive_finite(raw_price)
                 and isinstance(raw_ts, datetime)
                 and raw_ts.tzinfo is not None
+                and observed_at - max_age <= raw_ts <= observed_at
             ):
                 marks[symbol] = (float(raw_price), raw_ts)
         return marks
@@ -9387,7 +9390,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"{exc.__class__.__name__}"
             )
             return {}
-        return self._parse_ticker_mark_mapping(raw_marks)
+        return self._parse_ticker_mark_mapping(raw_marks, observed_at, max_age)
 
     async def _read_native_inventory_positions(
         self, client: KrakenFuturesExchangeClient
@@ -9425,7 +9428,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             error_stage = exc.stage if isinstance(exc, FuturesInventoryPresentationError) else stage
             logger.warning(
                 f"[{self._get_exchange_name()}] Native inventory position presentation "
-                f"failed at stage={error_stage}: {exc.__class__.__name__}: {exc}"
+                f"failed at stage={error_stage}: {exc.__class__.__name__}"
             )
             return "error", None, None, "inventory_positions_presentation_unavailable"
         return "observed", payload, source.observed_at, None

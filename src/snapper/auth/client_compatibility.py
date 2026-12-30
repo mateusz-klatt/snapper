@@ -36,10 +36,8 @@ def is_legacy_ios_client(user_agent: str) -> bool:
 
 
 def _legacy_position_entry(position: AccountPositionEntry) -> AccountPositionEntry:
-    """Clone one position entry marked to omit new mark metadata on legacy wire responses."""
-    legacy = position.model_copy()
-    legacy._omit_mark_metadata = True
-    return legacy
+    """Clone one position entry without the optional mark metadata."""
+    return position.model_copy(update={"mark_source": None, "mark_as_of": None})
 
 
 def adapt_account_state_for_client_contract(

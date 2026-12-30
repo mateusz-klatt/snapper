@@ -720,6 +720,8 @@ async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
         ({"ETH-USD-PERP": 1540.25}, b"0.0", 0.0),
         ({"ETH-USD-PERP": (True, _NOW)}, b"0.0", 0.0),
         ({"ETH-USD-PERP": (1540.25, datetime(2026, 10, 26, 12, 0))}, b"0.0", 0.0),
+        ({"ETH-USD-PERP": (1540.25, _NOW - timedelta(seconds=301))}, b"0.0", 0.0),
+        ({"ETH-USD-PERP": (1540.25, _NOW + timedelta(microseconds=1))}, b"0.0", 0.0),
     ),
 )
 async def test_live_open_position_without_mark_price_survives_unavailable_ticker(
@@ -731,7 +733,7 @@ async def test_live_open_position_without_mark_price_survives_unavailable_ticker
     """Unavailable, failing, mock, or malformed ticker lookups never drop an open position.
 
     Given: An observed live Futures position lacking ``markPrice`` and either
-        empty, raising, unconfigured-mock, boolean, or naive-timestamp tick output.
+        empty, failing, invalid, stale or future tick output.
     When: The executor's account position observer projects the position.
     Then: The row remains ``observed`` with ``mark_price=None``,
         ``mark_source=None``, ``mark_as_of=None``, and explicit optional funding.
@@ -791,12 +793,14 @@ async def test_multi_symbol_ticker_lookup_shares_single_cycle_timeout(
     two_positions_wire = json.dumps(
         {
             "result": "success",
+            "serverTime": _NOW.isoformat(),
             "openPositions": [
                 {
                     "symbol": "PF_ETHUSD",
                     "side": "short",
                     "size": 0.001,
                     "price": 1536.1,
+                    "unrealizedPnl": -0.25,
                     "unrealizedFunding": 0.0,
                 },
                 {
@@ -804,6 +808,7 @@ async def test_multi_symbol_ticker_lookup_shares_single_cycle_timeout(
                     "side": "long",
                     "size": 0.002,
                     "price": 60000.0,
+                    "unrealizedPnl": 1.5,
                     "unrealizedFunding": 0.0,
                 },
             ],
@@ -825,6 +830,7 @@ async def test_multi_symbol_ticker_lookup_shares_single_cycle_timeout(
     assert payload_json is not None
     rows = json.loads(payload_json)
     assert [row["symbol"] for row in rows] == ["ETH-USD-PERP", "BTC-USD-PERP"]
+    assert [row["unrealized_pnl"] for row in rows] == [-0.25, 1.5]
     assert all(row["mark_price"] is None and row["mark_source"] is None for row in rows)
 
 
@@ -897,3 +903,4 @@ async def test_presentation_failure_logs_exception_class_and_stage(
 
     assert result == ("error", None, None, "inventory_positions_presentation_unavailable")
     assert any(expected_stage in msg and expected_exc in msg for msg in warnings)
+    assert all("UNMAPPED" not in msg for msg in warnings)

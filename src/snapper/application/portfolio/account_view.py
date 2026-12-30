@@ -14,6 +14,7 @@ label truth identically.
 
 import json
 import math
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
@@ -147,6 +148,26 @@ def _optional_finite_number(item: dict[str, object], key: str) -> float | None:
     return _finite_number(value)
 
 
+def _position_mark(item: dict[str, object]) -> tuple[float | None, str | None, datetime | None]:
+    """Keep legacy untimed marks and suppress a mark whose stated time is unusable."""
+    price = _optional_finite_number(item, "mark_price")
+    source = item.get("mark_source")
+    if source is not None and (not isinstance(source, str) or not source):
+        raise ValueError("account position mark_source must be a non-empty string or null")
+    raw = item.get("mark_as_of")
+    if raw is None:
+        return price, source, None
+    if not isinstance(raw, str):
+        raise ValueError("account position mark_as_of must be a string or null")
+    try:
+        instant = datetime.fromisoformat(raw)
+        if instant.tzinfo is None:
+            return None, None, None
+        return price, source, instant.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None, None, None
+
+
 def _parse_positions(raw: str) -> list[AccountPositionEntry]:
     """Strictly parse the stored positions JSON into typed entries.
 
@@ -178,23 +199,16 @@ def _parse_positions(raw: str) -> list[AccountPositionEntry]:
         timestamp = item.get("timestamp")
         if not isinstance(timestamp, str):
             raise ValueError(_BAD_TIMESTAMP_MSG)
-        mark_source = item.get("mark_source")
-        if mark_source is not None and (not isinstance(mark_source, str) or not mark_source):
-            raise ValueError("account position mark_source must be a non-empty string or null")
-        raw_mark_as_of = item.get("mark_as_of")
-        if raw_mark_as_of is not None and not isinstance(raw_mark_as_of, str):
-            raise ValueError("account position mark_as_of must be a string or null")
+        mark_price, mark_source, mark_as_of = _position_mark(item)
         entries.append(
             AccountPositionEntry(
                 symbol=symbol,
                 side=side,
                 size=_finite_number(item.get("size")),
                 entry_price=_finite_number(item.get("entry_price")),
-                mark_price=_optional_finite_number(item, "mark_price"),
+                mark_price=mark_price,
                 mark_source=mark_source,
-                mark_as_of=(
-                    datetime.fromisoformat(raw_mark_as_of) if raw_mark_as_of is not None else None
-                ),
+                mark_as_of=mark_as_of,
                 unrealized_pnl=_finite_number(item.get("unrealized_pnl")),
                 unrealized_funding=_optional_finite_number(item, "unrealized_funding"),
                 timestamp=datetime.fromisoformat(timestamp),
