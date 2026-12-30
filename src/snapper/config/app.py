@@ -499,6 +499,15 @@ class AppSettings:
         return self._bootstrap.awaiting_target_stale_threshold_s
 
     @property
+    def kraken_quote_funding_capture_enabled(self) -> bool:
+        """Return whether the existing Kraken publishers record minute quote snapshots.
+
+        Returns:
+            True when the bootstrap configuration explicitly enables capture.
+        """
+        return self._bootstrap.kraken_quote_funding_capture_enabled
+
+    @property
     def telemetry_recording_enabled(self) -> bool:
         """Return whether data-plane telemetry recording is enabled.
 

@@ -196,7 +196,7 @@ class ZmqReplayEngine:
         publisher_task: asyncio.Task[None] | None = None
         try:
             broker, endpoints = await allocate_replay_endpoints()
-            drain = DrainCoordinator()
+            drain = DrainCoordinator(cancel_probe=self._cancel_probe)
             expected_topics = frozenset(
                 replay_candle_topic(exchange, instr, config.timeframe)
                 for exchange, instruments in config.instruments.items()

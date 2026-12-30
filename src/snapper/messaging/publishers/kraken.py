@@ -308,6 +308,8 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """
         client = KrakenExchangeClient()
         client.settings = self.settings
+        if self.settings.kraken_quote_funding_capture_enabled is True:
+            client.enable_quote_funding_capture()
         return client
 
     def _get_exchange_name(self) -> MarketDataExchange:

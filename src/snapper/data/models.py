@@ -914,6 +914,44 @@ class Tick(TemporalMixin, Base):
     volume: Mapped[float] = mapped_column(Float)
 
 
+class MarketQuoteFundingSample(Base):
+    """Align the latest recorded Kraken spot and perpetual books on a UTC minute.
+
+    Each feed owns one nullable leg, including its own clocks. A partial row
+    records coverage on one feed without carrying a quote across minutes.
+    The funding prediction is a fraction of notional from the perpetual feed
+    and has its own clocks when the venue sends it separately from the book.
+    """
+
+    __tablename__ = "market_quote_funding_samples"
+    __table_args__ = (
+        CheckConstraint("asset IN ('BTC', 'ETH')", name="ck_market_quote_funding_asset"),
+        CheckConstraint(
+            "spot_received_at IS NOT NULL OR perp_received_at IS NOT NULL "
+            "OR funding_received_at IS NOT NULL",
+            name="ck_market_quote_funding_has_observation",
+        ),
+    )
+    minute_at: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    asset: Mapped[str] = mapped_column(String(3), primary_key=True)
+    spot_received_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    spot_venue_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    spot_bid: Mapped[float | None] = mapped_column(Float)
+    spot_bid_size: Mapped[float | None] = mapped_column(Float)
+    spot_ask: Mapped[float | None] = mapped_column(Float)
+    spot_ask_size: Mapped[float | None] = mapped_column(Float)
+    perp_received_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    perp_venue_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    perp_bid: Mapped[float | None] = mapped_column(Float)
+    perp_bid_size: Mapped[float | None] = mapped_column(Float)
+    perp_ask: Mapped[float | None] = mapped_column(Float)
+    perp_ask_size: Mapped[float | None] = mapped_column(Float)
+    funding_received_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    funding_venue_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    predicted_relative_funding: Mapped[float | None] = mapped_column(Float)
+    next_funding_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+
+
 class Trade(TemporalMixin, Base):
     """SQLAlchemy model for individual market trades.
 
