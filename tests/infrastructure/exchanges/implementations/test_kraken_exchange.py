@@ -3816,14 +3816,19 @@ class TestWebsocketTimeoutPaths:
         When: A second ``_trade_built_items`` consumer takes ownership and a candle arrives,
         Then: The stale waiter exits with ``StopAsyncIteration`` and the replacement yields the bar.
         """
+
+        async def _pull_item(stream_iter: AsyncIterator[object]) -> object:
+            """Await one item from a trade-built candle iterator."""
+            return await anext(stream_iter)
+
         old_queue = kraken_client._trade_built_candle_queue
         first = kraken_client._trade_built_items()
-        pending_first = asyncio.create_task(anext(first))
+        pending_first: asyncio.Task[object] = asyncio.create_task(_pull_item(first))
         await asyncio.sleep(0)
         old_owner = kraken_client._trade_candle_stream_owner
 
         second = kraken_client._trade_built_items()
-        pending_second = asyncio.create_task(anext(second))
+        pending_second: asyncio.Task[object] = asyncio.create_task(_pull_item(second))
         await asyncio.sleep(0)
         assert kraken_client._trade_candle_stream_owner is not old_owner
         assert kraken_client._trade_built_candle_queue is not old_queue

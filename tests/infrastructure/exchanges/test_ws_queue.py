@@ -1,6 +1,7 @@
 """Unit tests for event-driven exchange WebSocket queue helpers."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from types import SimpleNamespace
@@ -131,15 +132,20 @@ async def test_queued_candle_stream_handoff_isolates_blocked_old_waiter_from_liv
     Then: The stale iterator terminates with ``StopAsyncIteration`` without touching the new
         candle, and the replacement iterator yields the live candle.
     """
+
+    async def _pull_candle(stream_iter: AsyncIterator[CandleUpdate]) -> CandleUpdate:
+        """Await one item from the candle stream iterator."""
+        return await anext(stream_iter)
+
     stream = _DummyQueuedStream()
     old_queue = stream._candle_queue
     first = stream._subscribe_candles_impl(["BTC-USD"], "1m")
-    pending_first = asyncio.create_task(anext(first))
+    pending_first: asyncio.Task[CandleUpdate] = asyncio.create_task(_pull_candle(first))
     await asyncio.sleep(0)
     old_owner = stream._candle_stream_owner
 
     second = stream._subscribe_candles_impl(["BTC-USD"], "1m")
-    pending_second = asyncio.create_task(anext(second))
+    pending_second: asyncio.Task[CandleUpdate] = asyncio.create_task(_pull_candle(second))
     await asyncio.sleep(0)
     assert stream._candle_stream_owner is not old_owner
     assert stream._candle_queue is not old_queue
