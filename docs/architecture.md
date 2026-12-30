@@ -1361,10 +1361,18 @@ unlevered spot holdings do not accrue rollover. Live Kraken spot financing costs
 require native ledger postings. The coordinator skips schedule-based rollover
 both when scanning an engine and before applying an individual boundary, so a
 closed margin lot, a fill-derived residual or a concurrent close cannot create
-another authoritative internal charge. No quantity threshold applies. Actual
-financing cost remains unavailable until native posting evidence is supported.
-The first live `margin_ledger_replay` comparison refuses an interval in which
-Kraken charged for an open position (`margin_rollover_unproven`).
+another authoritative internal charge. No quantity threshold applies. Financing
+cost in the position model requires native rollover accrual ingestion.
+
+Live `margin_ledger_replay` accepts proven four-hour charges in ZEUR or in EURC
+with a conversion that allows up to 10% deviation from the opening price for
+the traded coin. Earlier closes consume openings in FIFO order. Each charge
+requires positive remaining quantity on the opening named by its reference at
+the ledger timestamp. Replay checks a charge before a close at the same
+timestamp. A close that consumes only part of a group of simultaneous openings
+leaves the FIFO order unproven. The cap remains 0.04% of the original opening
+cost plus one posting unit. Kraken describes the margin extended as the fee
+basis and leaves the calculation after a partial close unspecified. [Kraken margin fee guide](https://support.kraken.com/articles/206161568-what-are-the-fees-opening-and-rollover-for-trading-using-margin-)
 
 Kraken spot accounts whose active method is `margin_ledger_replay` persist
 private `Ledgers` and `TradeBalance` evidence on the account observer's own

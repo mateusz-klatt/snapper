@@ -471,16 +471,8 @@ def test_a_refused_trade_with_leverage_keeps_its_reason() -> None:
     _assert_incomplete(replace(request, executions=plain), "unattributed_trade_legs")
 
 
-def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() -> None:
-    """Compare a multi-fill leveraged round trip end-to-end through certified cash replay.
-
-    Given: Two opening buys (3 + 2 XRP) and two closing sells (2 + 3 XRP) with 2x leverage
-        whose posted margin fees and results net -4.5000 ZEUR.
-    When: Evaluated through ``compare_margin_cash`` with matching and mismatched closing
-        totals.
-    Then: The matching closing balance produces ``matched`` and any other balance produces
-        ``mismatched`` (``closing_balance_mismatch``).
-    """
+def _multi_fill_comparison() -> MarginCashComparisonRequest:
+    """Build certified inputs for two leveraged buys and two leveraged sells."""
     base_exec = replace(_EXECUTION, leverage=2, fee_decimal="0.5")
     executions = (
         replace(
@@ -553,12 +545,23 @@ def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() ->
             balance_text="95.5000",
         ),
     )
-    req = replace(
+    return replace(
         _REQUEST,
         closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("95.5000", "0.00000000")),
         executions=executions,
         native_window=replace(_NATIVE, postings=rows),
     )
+
+
+def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() -> None:
+    """Compare a multi-fill leveraged round trip end-to-end through certified cash replay.
+
+    Given: Two opening buys (3 + 2 XRP) and two closing sells (2 + 3 XRP) with 2x leverage
+        whose posted margin fees and results net -4.5000 ZEUR.
+    When: Evaluated through ``compare_margin_cash`` with matching and mismatched closing totals.
+    Then: The matching balance produces ``matched`` and the other produces ``mismatched``.
+    """
+    req = _multi_fill_comparison()
     matched = compare_margin_cash(req)
     assert (matched.status, matched.reason) == ("matched", None)
     assert matched.venue_ledger_ids == ("o1", "o2", "c1", "c2")
@@ -566,6 +569,528 @@ def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() ->
         replace(req, closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("95.5001", "0.00000000")))
     )
     assert (mismatch.status, mismatch.reason) == ("mismatched", "closing_balance_mismatch")
+
+
+@pytest.mark.parametrize(
+    ("refid", "rollover_time", "status", "reason"),
+    [
+        ("o1", "14510.5", "incomplete", "margin_rollover_unproven"),
+        ("o2", "14512.5", "matched", None),
+    ],
+)
+def test_certified_rollover_requires_remaining_quantity_on_its_opening(
+    refid: str, rollover_time: str, status: str, reason: str | None
+) -> None:
+    """Require the identified opening to survive the first FIFO close.
+
+    Given: Two opening buys, a sell that consumes the first buy, and balanced cash evidence.
+    When: A rollover arrives four hours after either buy and before the second sell.
+    Then: Only a rollover on the remaining buy can certify a match.
+    """
+    request = _multi_fill_comparison()
+    first_buy, second_buy, first_sell, second_sell = request.executions
+    entry, additional, partial, final = request.native_window.postings
+    observed_at = _EPOCH + timedelta(seconds=15010)
+    rollover = replace(
+        entry,
+        venue_ledger_id="rollover",
+        refid=refid,
+        ledger_type="rollover",
+        ledger_time_text=rollover_time,
+        fee_text="0.0050",
+        balance_text="98.4950",
+        observed_at=observed_at,
+    )
+    comparison = replace(
+        request,
+        closing=_cut(15000, 8, _CLOSING_RECEIPT, _balances("97.9950", "0.00000000")),
+        executions=(
+            first_buy,
+            second_buy,
+            replace(first_sell, size_decimal="3", counter_amount_decimal="60"),
+            replace(second_sell, size_decimal="2", counter_amount_decimal="40"),
+        ),
+        native_window=replace(
+            request.native_window,
+            wire_end_second=15000,
+            postings=(
+                entry,
+                additional,
+                replace(partial, amount_text="0.0000", balance_text="98.5000"),
+                rollover,
+                replace(
+                    final,
+                    ledger_time_text="14520.5",
+                    amount_text="0.0000",
+                    balance_text="97.9950",
+                    observed_at=observed_at,
+                ),
+            ),
+        ),
+    )
+    result = compare_margin_cash(comparison)
+    assert (result.status, result.reason) == (status, reason)
+
+
+def test_a_supported_rollover_matches_through_certified_cash_replay() -> None:
+    """Verify a valid 4-hour rollover charge matches end-to-end with certified running balances.
+
+    Given: A leveraged XRP/EUR round trip held past 4 hours with a valid 0.0200 ZEUR
+        rollover posting and certified opening/closing balance cuts reflecting the fee,
+        with and without a futures result tied to the rollover's time and ref.
+    When: Compared by ``compare_margin_cash``.
+    Then: The interval certifies ``matched`` with all three Spot ledger IDs accounted for.
+    """
+    request = _levered("95.4800")
+    entry, leave = request.native_window.postings
+    roll_time = str(Decimal(entry.ledger_time_text) + Decimal(14400))
+    close_time = str(Decimal(entry.ledger_time_text) + Decimal(14460))
+    observed_after = _EPOCH + timedelta(seconds=15010)
+    rollover = replace(
+        entry,
+        venue_ledger_id="rollover-4h",
+        ledger_time_text=roll_time,
+        ledger_type="rollover",
+        amount_text="0.0000",
+        fee_text="0.0200",
+        balance_text="98.9800",
+        observed_at=observed_after,
+    )
+    closing = replace(
+        leave, ledger_time_text=close_time, balance_text="95.4800", observed_at=observed_after
+    )
+    window = replace(
+        request.native_window,
+        wire_end_second=15000,
+        postings=(entry, rollover, closing),
+    )
+    replayed = replace(
+        request,
+        closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4800", "0.00000000")),
+        native_window=window,
+    )
+    certificate = compare_margin_cash(replayed)
+    assert (certificate.status, certificate.reason) == ("matched", None)
+    assert certificate.venue_ledger_ids == (entry.venue_ledger_id, "rollover-4h", "closing")
+
+    futures_result = replace(
+        rollover,
+        venue_ledger_id="futures-result",
+        ledger_type="derivativesfundingratechange",
+        amount_text="-0.0100",
+        fee_text="0.0000",
+        balance_text="50.9900",
+    )
+    mixed_window = replace(window, postings=(entry, rollover, futures_result, closing))
+    assert compare_margin_cash(replace(replayed, native_window=mixed_window)) == certificate
+
+    neg_rollover = replace(rollover, fee_text="-0.0001", balance_text="99.0001")
+    neg_closing = replace(closing, balance_text="95.5001")
+    _assert_incomplete(
+        replace(
+            replayed,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.5001", "0.00000000")),
+            native_window=replace(window, postings=(entry, neg_rollover, neg_closing)),
+        ),
+        "margin_rollover_unproven",
+    )
+
+    eurc_assets: JsonObject = {
+        **_REQUEST.native_assets,
+        "EURC": {"aclass": "currency", "altname": "EURC", "decimals": 6},
+    }
+    eurc_roll = replace(
+        rollover,
+        venue_ledger_id="rollover-eurc",
+        asset="EURC",
+        amount_text="0.000000",
+        fee_text="0.020000",
+        balance_text="0.000000",
+    )
+    eurc_credit = replace(
+        rollover,
+        venue_ledger_id="rollover-conv-eurc",
+        ledger_type="collateralconversion",
+        asset="EURC",
+        amount_text="0.020000",
+        fee_text="0.000000",
+        balance_text="0.020000",
+    )
+    eurc_debit_neg_fee = replace(
+        rollover,
+        venue_ledger_id="rollover-conv-zeur",
+        ledger_type="collateralconversion",
+        asset="ZEUR",
+        amount_text="-0.0200",
+        fee_text="-0.0001",
+        balance_text="98.9801",
+    )
+    conv_closing = replace(closing, balance_text="95.4801")
+    _assert_incomplete(
+        replace(
+            replayed,
+            native_assets=eurc_assets,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4801", "0.00000000")),
+            native_window=replace(
+                window, postings=(entry, eurc_credit, eurc_debit_neg_fee, eurc_roll, conv_closing)
+            ),
+        ),
+        "margin_rollover_unproven",
+    )
+
+
+@pytest.mark.parametrize(
+    ("ledger_type", "subtype", "valid_rollover_reason"),
+    [
+        ("trade", "", "unsupported_posting"),
+        ("trade", "tradespot", "unattributed_trade_legs"),
+        ("settled", "", "unsupported_posting"),
+    ],
+)
+def test_rollover_charge_precedes_non_margin_trade_row_through_cash_comparison(
+    ledger_type: str, subtype: str, valid_rollover_reason: str
+) -> None:
+    """Charge-first rollover validation runs before non-margin leveraged fill errors.
+
+    Given: A leveraged XRP/EUR round trip whose closing fill has a non-``margin`` posting
+        (``trade`` with empty subtype or ``tradespot``, or ``settled``) at the same timestamp
+        as either an over-cap or a valid 4-hour rollover charge.
+    When: Evaluated end-to-end through ``compare_margin_cash``.
+    Then: The over-cap rollover surfaces ``margin_rollover_unproven`` ahead of the fill's
+        posting classification error, while the valid rollover control preserves the exact
+        classification refusal.
+    """
+    request = _levered("95.4800")
+    entry, leave = request.native_window.postings
+    at_4h = str(Decimal(entry.ledger_time_text) + Decimal(14400))
+    observed_after = _EPOCH + timedelta(seconds=15010)
+    bad_roll = replace(
+        entry,
+        venue_ledger_id="rollover-overcap",
+        ledger_time_text=at_4h,
+        ledger_type="rollover",
+        amount_text="0.0000",
+        fee_text="0.0402",
+        balance_text="98.9598",
+        observed_at=observed_after,
+    )
+    good_roll = replace(
+        bad_roll,
+        venue_ledger_id="rollover-valid",
+        fee_text="0.0200",
+        balance_text="98.9800",
+    )
+    bad_close = replace(
+        leave,
+        ledger_time_text=at_4h,
+        ledger_type=ledger_type,
+        subtype=subtype,
+        balance_text="95.4598",
+        observed_at=observed_after,
+    )
+    good_close = replace(bad_close, balance_text="95.4800")
+    base_window = replace(request.native_window, wire_end_second=15000)
+    _assert_incomplete(
+        replace(
+            request,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4598", "0.00000000")),
+            native_window=replace(base_window, postings=(entry, bad_roll, bad_close)),
+        ),
+        "margin_rollover_unproven",
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4800", "0.00000000")),
+            native_window=replace(base_window, postings=(entry, good_roll, good_close)),
+        ),
+        valid_rollover_reason,
+    )
+
+
+def test_rollover_shifted_negative_fee_malformed_time_and_later_negative_rollover_precedence() -> (
+    None
+):
+    """Preserve contradictory rollover reasons and chronological order through comparison.
+
+    Given: Leveraged XRP/EUR intervals with (1) malformed rollover or rollover-ref conversion
+        timestamps, (2) a rollover-ref collateral conversion shifted 1 microsecond with a
+        negative fee vs a fill-time collateral conversion with a negative fee, and (3) an
+        over-close at 4h followed by a negative-fee rollover at 8h with a valid balance chain.
+    When: Evaluated end-to-end through ``compare_margin_cash``.
+    Then: Malformed rollover/conversion timestamps and shifted rollover conversions return
+        ``margin_rollover_unproven``, fill-time negative conversion fees preserve
+        ``unsupported_fee``, and the earlier over-close returns
+        ``margin_partial_close_unproven`` ahead of the later negative-fee rollover.
+    """
+    request = _levered("95.4800")
+    entry, leave = request.native_window.postings
+    at_4h = str(Decimal(entry.ledger_time_text) + Decimal(14400))
+    at_4h_plus_1us = str(Decimal(entry.ledger_time_text) + Decimal("14400.000001"))
+    at_8h = str(Decimal(entry.ledger_time_text) + Decimal(28800))
+    observed_after = _EPOCH + timedelta(seconds=30010)
+    window_4h = replace(request.native_window, wire_end_second=15000)
+
+    bad_time_roll = replace(
+        entry,
+        venue_ledger_id="roll-bad-time",
+        ledger_time_text="",
+        ledger_type="rollover",
+        amount_text="0.0000",
+        fee_text="0.0200",
+        balance_text="98.9800",
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4800", "0.00000000")),
+            native_window=replace(window_4h, postings=(entry, bad_time_roll, leave)),
+        ),
+        "margin_rollover_unproven",
+    )
+
+    good_roll = replace(bad_time_roll, venue_ledger_id="roll-ok", ledger_time_text=at_4h)
+    bad_time_conv = replace(
+        good_roll,
+        venue_ledger_id="conv-bad-time",
+        ledger_time_text="bad-ts",
+        ledger_type="collateralconversion",
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4800", "0.00000000")),
+            native_window=replace(window_4h, postings=(entry, good_roll, bad_time_conv, leave)),
+        ),
+        "margin_rollover_unproven",
+    )
+
+    eurc_assets: JsonObject = {
+        **_REQUEST.native_assets,
+        "EURC": {"aclass": "currency", "altname": "EURC", "decimals": 6},
+    }
+    eurc_roll = replace(
+        good_roll,
+        venue_ledger_id="roll-eurc",
+        asset="EURC",
+        amount_text="0.000000",
+        fee_text="0.020000",
+        balance_text="0.000000",
+        observed_at=observed_after,
+    )
+    shifted_credit = replace(
+        eurc_roll,
+        venue_ledger_id="conv-shift-eurc",
+        ledger_time_text=at_4h_plus_1us,
+        ledger_type="collateralconversion",
+        amount_text="0.020000",
+        fee_text="0.000000",
+        balance_text="0.020000",
+    )
+    shifted_debit = replace(
+        good_roll,
+        venue_ledger_id="conv-shift-zeur",
+        ledger_time_text=at_4h_plus_1us,
+        ledger_type="collateralconversion",
+        asset="ZEUR",
+        amount_text="-0.0200",
+        fee_text="-0.0001",
+        balance_text="98.9801",
+        observed_at=observed_after,
+    )
+    close_after_shift = replace(
+        leave,
+        ledger_time_text=str(Decimal(at_4h) + Decimal(10)),
+        balance_text="95.4801",
+        observed_at=observed_after,
+    )
+    eurc_opening = _cut(
+        100,
+        4,
+        _OPENING_RECEIPT,
+        json.dumps(
+            {
+                "ZEUR": {"balance": "100.0000", "hold_trade": "0"},
+                "XXRP": {"balance": "0.00000000", "hold_trade": "0"},
+                "EURC": {"balance": "0.020000", "hold_trade": "0"},
+            }
+        ),
+    )
+    eurc_closing = _cut(
+        15000,
+        6,
+        _CLOSING_RECEIPT,
+        json.dumps(
+            {
+                "ZEUR": {"balance": "95.4801", "hold_trade": "0"},
+                "XXRP": {"balance": "0.00000000", "hold_trade": "0"},
+                "EURC": {"balance": "0.020000", "hold_trade": "0"},
+            }
+        ),
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            opening=eurc_opening,
+            native_assets=eurc_assets,
+            closing=eurc_closing,
+            native_window=replace(
+                window_4h,
+                postings=(entry, eurc_roll, shifted_credit, shifted_debit, close_after_shift),
+            ),
+        ),
+        "margin_rollover_unproven",
+    )
+
+    fill_conv_neg = replace(
+        entry,
+        venue_ledger_id="fill-conv-neg",
+        ledger_type="collateralconversion",
+        amount_text="-0.0200",
+        fee_text="-0.0001",
+        balance_text="98.9801",
+    )
+    roll_after_fill_conv = replace(good_roll, balance_text="98.9601", observed_at=observed_after)
+    close_after_fill_conv = replace(
+        close_after_shift, balance_text="95.4601", observed_at=observed_after
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            closing=_cut(15000, 6, _CLOSING_RECEIPT, _balances("95.4601", "0.00000000")),
+            native_window=replace(
+                window_4h,
+                postings=(entry, fill_conv_neg, roll_after_fill_conv, close_after_fill_conv),
+            ),
+        ),
+        "unsupported_fee",
+    )
+
+    opened_exec, closed_exec = request.executions
+    over_exec = replace(closed_exec, size_decimal="6")
+    over_close_row = replace(
+        leave,
+        ledger_time_text=at_4h,
+        balance_text="95.5000",
+        observed_at=observed_after,
+    )
+    late_neg_roll = replace(
+        good_roll,
+        venue_ledger_id="roll-8h-neg",
+        ledger_time_text=at_8h,
+        amount_text="0.0000",
+        fee_text="-0.0001",
+        balance_text="95.5001",
+        observed_at=observed_after,
+    )
+    window_8h = replace(request.native_window, wire_end_second=30000)
+    _assert_incomplete(
+        replace(
+            request,
+            executions=(opened_exec, over_exec),
+            closing=_cut(30000, 6, _CLOSING_RECEIPT, _balances("95.5001", "0.00000000")),
+            native_window=replace(window_8h, postings=(entry, over_close_row, late_neg_roll)),
+        ),
+        "margin_partial_close_unproven",
+    )
+
+
+def test_fill_only_validation_order_and_leading_rollover_guard() -> None:
+    """Preserve fill-only row validation order and refuse non-margin rows when rollover is leading.
+
+    Given: A fill-only interval whose first row is ``settled`` (empty subtype) and whose second
+        row has an empty timestamp, plus a leveraged interval with a rollover at ``<= start``
+        and a non-margin ``settled`` leveraged row inside ``(start, end]``.
+    When: Both are evaluated through ``compare_margin_cash``.
+    Then: Both refuse with ``unsupported_posting`` rather than ``invalid_decimal`` or replay.
+    """
+    bad_first = replace(_EUR, ledger_type="settled", subtype="")
+    bad_second = replace(_XRP, ledger_time_text="")
+    _assert_incomplete(
+        replace(_REQUEST, native_window=replace(_NATIVE, postings=(bad_first, bad_second))),
+        "unsupported_posting",
+    )
+
+    request = _levered()
+    entry, leave = request.native_window.postings
+    leading_rollover = replace(
+        entry,
+        venue_ledger_id="leading-rollover",
+        ledger_time_text="100",
+        ledger_type="rollover",
+        amount_text="0.0000",
+        fee_text="0.0200",
+    )
+    settled_close = replace(leave, ledger_type="settled", subtype="")
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(leading_rollover, entry, settled_close)
+            ),
+        ),
+        "unsupported_posting",
+    )
+    settled_entry = replace(entry, ledger_type="settled", subtype="")
+    bad_leave = replace(leave, ledger_time_text="")
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(leading_rollover, settled_entry, bad_leave)
+            ),
+        ),
+        "unsupported_posting",
+    )
+    bad_rollover_time = replace(leading_rollover, ledger_time_text="")
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(bad_rollover_time, entry, leave)
+            ),
+        ),
+        "margin_rollover_unproven",
+    )
+    matched = compare_margin_cash(
+        replace(
+            request,
+            native_window=replace(request.native_window, postings=(leading_rollover, entry, leave)),
+        )
+    )
+    assert (matched.status, matched.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize(
+    ("rollover_time", "reason"),
+    [("100", "invalid_decimal"), ("110", "margin_rollover_unproven")],
+)
+def test_conversion_timestamp_uses_rollover_refs_inside_interval(
+    rollover_time: str, reason: str
+) -> None:
+    """Use a rollover ref to classify malformed conversion times only inside the comparison.
+
+    Given: A malformed conversion and a rollover on its ref at or after the opening cut.
+    When: Cash comparison validates the native posting timestamps.
+    Then: The rollover changes the refusal reason only when it is inside the interval.
+    """
+    request = _levered()
+    entry, leave = request.native_window.postings
+    rollover = replace(
+        entry, venue_ledger_id="rollover", ledger_time_text=rollover_time, ledger_type="rollover"
+    )
+    conversion = replace(
+        entry, venue_ledger_id="conversion", ledger_time_text="", ledger_type="collateralconversion"
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(entry, rollover, conversion, leave)
+            ),
+        ),
+        reason,
+    )
 
 
 def test_unresolved_native_market_metadata_refuses_comparison() -> None:
