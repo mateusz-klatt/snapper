@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from asyncpg.exceptions import InterfaceError
 from sqlalchemy.exc import SQLAlchemyError
 
 import snapper.application.portfolio.walutomat_order_ownership_artifact as ownership_artifact
@@ -2054,7 +2055,10 @@ class TestAccountObserverHandler:
         assert events == ["blocked", "returned", "fresh"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("outcome", ["clear", "blocked", "rotated", "mid_read", "database"])
+    @pytest.mark.parametrize(
+        "outcome",
+        ["clear", "blocked", "rotated", "mid_read", "database", "connection_refused", "driver"],
+    )
     async def test_reservation_probe_stays_on_the_original_executor_scope(
         self, outcome: str
     ) -> None:
@@ -2086,6 +2090,10 @@ class TestAccountObserverHandler:
             """Model the ready, pending, rotated, and unavailable database responses."""
             if outcome == "database":
                 raise SQLAlchemyError("offline")
+            if outcome == "connection_refused":
+                raise ConnectionRefusedError("offline")
+            if outcome == "driver":
+                raise InterfaceError("offline")
             if outcome == "mid_read":
                 ex.loaded_credential_revision.return_value = None
             return outcome != "blocked"

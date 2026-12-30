@@ -129,6 +129,13 @@ class MarginCashFallback:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class PreservedMarginCashVerdict:
+    """An accepted refusal whose predecessor still has usable authority."""
+
+    observation_id: int
+
+
 def _eligible(request: MarginCashFallback, evaluated_at: datetime) -> bool:
     """Reject ambiguous IDs before selecting a lock or an evaluation key."""
     numbers = (request.state_id, request.sequence_id, request.method_config_revision_id)
@@ -213,15 +220,15 @@ async def _current_poll(
     )
 
 
-async def _prior_verdict_is_current(
+async def _current_certified_verdict_id(
     session: AsyncSession,
     context: _PortfolioReconciliationWriteContext,
     evaluated_at: datetime,
-) -> bool:
-    """Protect both full outcomes until their certificate expires or its source moves."""
+) -> int | None:
+    """Identify a full outcome whose certificate remains authoritative."""
     state = context.existing
     if state is None or state.current_evaluation_status not in ("matched", "mismatched"):
-        return False
+        return None
     current = await session.get(PortfolioReconciliationObservation, state.current_observation_id)
     if current is None:
         raise RuntimeError("Missing current margin reconciliation observation")
@@ -235,19 +242,21 @@ async def _prior_verdict_is_current(
         active_config_public_id=authority.active_config_public_id,
         active_config_revision_id=authority.active_config_revision_id,
     )
-    return (
+    if (
         current.account_authoritative_until is not None
         and evaluated_at <= current.account_authoritative_until
         and evaluated_at - state.timestamp <= PORTFOLIO_RECONCILIATION_STALE_AFTER
         and authority.opening_is_current
         and authority.credential_is_current
         and authority.source_is_current
-    )
+    ):
+        return current.id
+    return None
 
 
 async def record_margin_cash_fallback(
     repository: SQLAlchemyRepository, request: MarginCashFallback, evaluated_at: datetime
-) -> PortfolioReconciliationEvaluationRow | None:
+) -> PortfolioReconciliationEvaluationRow | PreservedMarginCashVerdict | None:
     """Record an incomplete check unless superseded or covered by a current verdict.
 
     Args:
@@ -256,7 +265,8 @@ async def record_margin_cash_fallback(
         evaluated_at: Aware evaluation time for this failed attempt.
 
     Returns:
-        The committed evaluation for publication, or None when no write was needed.
+        The committed evaluation, the preserved predecessor of an eligible refusal,
+        or None if the poll was discarded.
 
     Raises:
         RuntimeError: When the repository detects inconsistent predecessor evidence.
@@ -281,9 +291,9 @@ async def record_margin_cash_fallback(
             return None
         if await repository._find_portfolio_reconciliation_replay(session, evaluation) is not None:
             return None
-        current = await _prior_verdict_is_current(session, context, evaluated_at)
-        if current and request.reason not in _CONTRADICTORY_REASONS:
-            return None
+        verdict_id = await _current_certified_verdict_id(session, context, evaluated_at)
+        if verdict_id is not None and request.reason not in _CONTRADICTORY_REASONS:
+            return PreservedMarginCashVerdict(verdict_id)
         await repository._write_locked_portfolio_reconciliation(session, evaluation, context)
         await session.commit()
         return evaluation

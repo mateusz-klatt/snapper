@@ -40,7 +40,6 @@ import httpx
 import zmq
 import zmq.asyncio
 from loguru import logger
-from sqlalchemy.exc import SQLAlchemyError
 
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
@@ -8831,7 +8830,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             try:
                 async with repository.session() as session:
                     clear = await spot_reservation_clear_after_fill(session, wallet, blockers)
-            except SQLAlchemyError as exc:
+            except Exception as exc:
                 logger.warning("Kraken Spot reservation reread deferred ({})", type(exc).__name__)
                 return None
             return clear if scope_current() else None

@@ -6,19 +6,21 @@ wallet transactions. A skipped cycle never promotes an abandoned candidate.
 """
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from functools import partial
 
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import earliest_margin_ledger_pass
 from snapper.application.portfolio.margin_cash_cycle import MarginCashCycle
-from snapper.application.portfolio.margin_cash_cycle import MarginCashMethod
 from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_method
 from snapper.application.portfolio.margin_cash_cycle import margin_cash_key_current
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.margin_cash_market import margin_cash_asset_catalog
 from snapper.application.portfolio.margin_cash_observation import MarginCashObservation
@@ -150,23 +152,19 @@ async def _run_cycle(
 
 async def _fallback(
     repository: SQLAlchemyRepository,
-    attempt: VenueAccountAttemptRow,
-    state_id: int,
-    method: MarginCashMethod,
-    reason: str,
+    request: MarginCashFallback,
+    *,
+    on_accepted: Callable[[], None] | None = None,
 ) -> MarginCashPublication:
     """Keep the original poll identity for an evidence-free incomplete result."""
-    request = MarginCashFallback(
-        wallet_public_id=attempt["wallet_public_id"],
-        state_id=state_id,
-        session_id=attempt["session_id"],
-        sequence_id=attempt["sequence_id"],
-        method_config_public_id=method.public_id,
-        method_config_revision_id=method.revision_id,
-        reason=reason,
-    )
-    evaluation = await record_margin_cash_fallback(repository, request, _now())
-    return MarginCashPublication(evaluation is not None, evaluation)
+    result = await record_margin_cash_fallback(repository, request, _now())
+    if result is None:
+        return MarginCashPublication(False)
+    if on_accepted is not None:
+        on_accepted()
+    if isinstance(result, PreservedMarginCashVerdict):
+        return MarginCashPublication(False)
+    return MarginCashPublication(True, result)
 
 
 async def run_margin_cash_poll(
@@ -194,8 +192,17 @@ async def run_margin_cash_poll(
     method = await current_margin_cash_method(repository, wallet)
     if method is None:
         return None
+    fallback = MarginCashFallback(
+        wallet_public_id=wallet,
+        state_id=state_id,
+        session_id=attempt["session_id"],
+        sequence_id=attempt["sequence_id"],
+        method_config_public_id=method.public_id,
+        method_config_revision_id=method.revision_id,
+        reason="capture_unavailable",
+    )
     if watch.credential is None or watch.credential.wallet_public_id != wallet:
-        return await _fallback(repository, attempt, state_id, method, "capture_unavailable")
+        return await _fallback(repository, fallback)
     identity = MarginCaptureIdentity(
         wallet, state_id, attempt["session_id"], attempt["sequence_id"], watch.credential
     )
@@ -214,7 +221,11 @@ async def run_margin_cash_poll(
     if outcome.reconciliation_state_id is not None:
         return MarginCashPublication(True, outcome.evaluation)
     reason = outcome.reason or "awaiting_closing_capture"
-    publication = await _fallback(repository, attempt, state_id, method, reason)
-    if blockers and publication.changed and watch.on_reservation_blocked is not None:
-        watch.on_reservation_blocked(blockers)
-    return publication
+    notify_accepted = (
+        None
+        if not blockers or watch.on_reservation_blocked is None
+        else partial(watch.on_reservation_blocked, blockers)
+    )
+    return await _fallback(
+        repository, replace(fallback, reason=reason), on_accepted=notify_accepted
+    )

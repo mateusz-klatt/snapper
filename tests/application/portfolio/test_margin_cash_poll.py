@@ -22,16 +22,22 @@ from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_
 from snapper.application.portfolio.margin_cash_observation import MarginCashObservationResult
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
+from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.config.credentials import CredentialVersion
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.models import LiveWalletReservation
 from snapper.data.repository_types import VenueAccountAttemptRow
+from tests.application.portfolio.test_margin_cash_fallback import _request
 from tests.application.portfolio.test_margin_cash_observation import _Cycle
+from tests.data import test_margin_cash_verdict_store as verdict_store
 from tests.data.test_margin_capture_binding import _attempt
 from tests.data.test_margin_capture_binding import _observe
 from tests.data.test_margin_capture_binding import capture_database
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import WALLET
+
+certified_verdict = verdict_store.verdict
 
 _BOUNDARY = SpotReplayBoundaryCapture(
     wallet_public_id=WALLET,
@@ -171,6 +177,76 @@ async def test_reservation_block_is_reported_only_for_a_new_eligible_poll(
     else:
         blocked.assert_not_called()
     item.client.read_cut_account_id.assert_not_awaited()
+
+
+async def test_reservation_block_arms_without_replacing_a_current_verdict(
+    certified_verdict: verdict_store._PreparedVerdict,
+) -> None:
+    """Keep the next wallet read eligible while an earlier match is current.
+
+    Given: A committed cash match and a newer account poll with an open reservation.
+    When: The balance capture is declined before the earlier certificate expires.
+    Then: The exact blocker arms a reread without publishing a change to the match.
+    """
+    case = certified_verdict
+    repository = case.repository
+    request = await _request(case)
+    now = case.evaluation["bus_time"]
+    await repository.record_certified_margin_cash_verdict(case.evaluation, case.evidence)
+    async with repository.live_wallet_writer(request.wallet_public_id) as session:
+        session.add(
+            LiveWalletReservation(
+                wallet_id=request.wallet_public_id, client_id="a", intent={}, upper_eur="1"
+            )
+        )
+        await session.commit()
+    scope = case.pending.scope
+    key = CredentialVersion(
+        scope.credential_public_id,
+        request.wallet_public_id,
+        "kraken",
+        "api_key_secret",
+        scope.credential_timestamp,
+    )
+    blocked = Mock()
+    client = Mock()
+    client.read_cut_account_id = AsyncMock()
+    watch = MarginCashWatch(
+        client,
+        key,
+        lambda: False,
+        lambda: lambda: False,
+        lambda: (request.session_id, request.sequence_id + 1),
+        blocked,
+    )
+    attempt = _attempt(request.sequence_id)
+    attempt.update(
+        wallet_public_id=request.wallet_public_id, session_id=request.session_id, bus_time=now
+    )
+    boundary = replace(
+        _BOUNDARY,
+        wallet_public_id=request.wallet_public_id,
+        session_id=request.session_id,
+        sequence_id=request.sequence_id,
+        as_of=now,
+        watermark_captured_at=now,
+        request_started_at=now,
+        request_completed_at=now,
+        watermark_after_captured_at=now,
+    )
+    with (
+        patch.object(poll, "_now", return_value=now),
+        patch.object(poll, "_prepare_ledger", return_value=True),
+        patch.object(observer, "run_kraken_margin_ledger_observation", return_value=None),
+    ):
+        result = await run_margin_cash_poll(repository, watch, attempt, request.state_id, boundary)
+    assert result == poll.MarginCashPublication(False)
+    blocked.assert_called_once_with(frozenset({"a"}))
+    client.read_cut_account_id.assert_not_awaited()
+    (context,) = await repository.get_portfolio_reconciliation_read_contexts(
+        [request.wallet_public_id]
+    )
+    assert build_portfolio_reconciliation_view(context, now).effective_status == "matched"
 
 
 @pytest.mark.parametrize("event", ["missing", "foreign", "changed"])
