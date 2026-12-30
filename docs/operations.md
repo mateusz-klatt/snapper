@@ -703,12 +703,14 @@ interrupts comparison. Lasting refusals can require a new opening:
 - `margin_fill_order_unproven`: fills of one market at the same time mixed
     purchases and sales, ended a position while another fill of that market
     shared the same time, or exceeded the open position without proving within
-    the search limit that no subset ended it.
-- `margin_rollover_unproven`: a rollover charge did not belong to an opening
-    fill while its position was open, arrived earlier than four hours per
-    billing period, exceeded 0.04% of the fill's cost plus one posting unit, was
-    booked in an unsupported asset (such as the traded coin), or had an
-    unsupported shape or amount.
+    the search limit that no subset ended it. For rollover proof, this also
+    covers a close that consumes only part of a group of simultaneous openings.
+- `margin_rollover_unproven`: the charge did not identify an opening with
+    quantity left after earlier FIFO closes, arrived before its four-hour
+    billing boundary, exceeded 0.04% of the original fill's cost plus one
+    posting unit, or used an unsupported asset, shape, or amount. Cash replay
+    checks a charge before a close at the same timestamp. A charge posted after
+    its opening was fully consumed leaves the interval incomplete.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
     the pair to pay for the fee or a loss.
 
