@@ -2260,8 +2260,19 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME --confirm-real-money [--idempotency-key KEY] [--reference-price USD]
 snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --expected-trip TRIPPED_AT --reason "Reviewed all keeper rounds"
 snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"
+snapper futures-keeper round-fee --wallet WALLET_ID --instrument ETH-USD-PERP --day YYYY-MM-DD
 ```
 
+- **`round-fee`** compares the estimated fee of one finished live round with
+    its verified Kraken fee. Use the keeper plan's trading date and add
+    `--round-number N` for a manual round. It uses the wallet's stored Kraken
+    Futures credential and that credential's environment. The JSON reports
+    `history_access_denied` and a `null` real fee if Kraken refuses access.
+    If the keeper finished a round with an unknown result, the command skips
+    credential and history lookups. It returns `unknown` and a `null` real fee.
+    The estimate covers only the executions recorded in the journal.
+    The comparison is read-only and for operator review. See the
+    [operations runbook](operations.md#futures-target-keeper).
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, active durable live requests in
     `manual_requests`, and open positions and results per contract.
