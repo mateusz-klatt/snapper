@@ -714,8 +714,13 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
             zero-coerced).
         unrealized_pnl: Mark-based unrealized profit/loss — honest
             NULL when no usable mark or entry exists.
-        realized_pnl: Realized profit/loss net of quote- and base-denominated
-            execution fees and funding accruals.
+        realized_pnl: Cumulative realized profit/loss for this
+            ``(instrument, mode, wallet)`` position projection across all
+            closed and open cycles, net of booked quote and applicable base
+            execution fees and funding accruals (unpriced third-currency fees
+            are excluded). This value is cumulative over the projection's
+            history and is not scoped to the active
+            ``position_cycle_public_id``.
         mark_price: Last valid 1m candle close, including aged closes.
         marked_at: Compatibility field for the mark's evidence time.
         mark_as_of: Candle evidence time, null when the mark is unavailable.
@@ -723,7 +728,9 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
         source_venue_event_id: Maximum durable venue-event watermark
             consumed into this state (a recovery watermark, not the
             exact causal fill); NULL when unknown.
-        position_cycle_public_id: Public ID of the open position cycle, if any.
+        position_cycle_public_id: Public ID of the currently open position
+            cycle, if any. Scoped to the active cycle, whereas
+            ``realized_pnl`` accumulates across the full projection history.
         wallet_public_id: Owning wallet UUID7 — non-null on the ORM
             so always present in projection. Surfaces here so iOS /
             UI clients can wallet-scope the position list without an

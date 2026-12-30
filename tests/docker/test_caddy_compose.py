@@ -84,15 +84,14 @@ def _log_filter_blocks() -> list[str]:
     return blocks
 
 
-def test_caddy_redacts_oauth_credentials_in_access_and_error_logs() -> None:
-    """Both the site access log and the default (error) log filter OAuth credentials.
+def test_caddy_redacts_sensitive_values_in_access_and_error_logs() -> None:
+    """Keep OAuth credentials and Android preview keys out of both proxy logs.
 
     Given: The real Caddyfile, verified against caddy:2-alpine v2.11.9 with sentinels,
     When: Its log filter blocks are inspected,
     Then: The global default log and the :8000 access log both replace every
-        credential-bearing query key, delete the consent capability header, and
-        drop the response Location, whose authorize redirect carries the capability
-        in its fragment.
+        credential-bearing query key, delete the consent capability and preview key
+        headers, and drop the response Location with the consent capability fragment.
     """
     blocks = _log_filter_blocks()
 
@@ -101,6 +100,7 @@ def test_caddy_redacts_oauth_credentials_in_access_and_error_logs() -> None:
         for key in _REDACTED_QUERY_KEYS:
             assert f"replace {key} REDACTED" in block
         assert "request>headers>X-Mcp-Oauth-Request delete" in block
+        assert "request>headers>X-Snapper-Android-Preview-Key delete" in block
         assert "resp_headers>Location delete" in block
 
 

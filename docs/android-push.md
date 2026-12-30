@@ -161,7 +161,9 @@ and opts a binding into private previews only after the device owner enables
 the app's preview setting. It then sends an
 `X-Snapper-Android-Preview-Key` registration header with a random 32-byte key in
 canonical unpadded base64url over HTTPS. The server stores it encrypted with that
-exact binding. Changing the preview key or choice requires replacing the binding.
+exact binding. The bundled Caddy configuration excludes the key header from
+access and error logs. Apply the same redaction to any additional reverse proxy.
+Changing the preview key or choice requires replacing the binding.
 That replacement carries forward current alert preferences only for the same
 active account, Firebase project, installation and FID.
 Preview registration requires the caller's `read:notifications` permission.
