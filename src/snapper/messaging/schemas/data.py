@@ -805,7 +805,9 @@ class AccountPositionEntry(StrictBody):
         side: Position side (``buy``/``sell``).
         size: Position size in native contracts/units.
         entry_price: Venue-reported average entry price.
-        mark_price: Venue-reported mark price.
+        mark_price: Venue-reported or display-only fallback mark price.
+        mark_source: Origin of ``mark_price`` (``venue`` or ``futures_ticker``).
+        mark_as_of: Timestamp of ``mark_price`` when known.
         unrealized_pnl: Venue-reported unrealized PnL (native).
         unrealized_funding: Venue-reported unrealized funding (native).
         timestamp: When the venue reported the position.
@@ -815,9 +817,11 @@ class AccountPositionEntry(StrictBody):
     side: str
     size: float
     entry_price: float
-    mark_price: float
+    mark_price: float | None = None
+    mark_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    mark_as_of: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     unrealized_pnl: float
-    unrealized_funding: float
+    unrealized_funding: float | None = None
     timestamp: datetime
 
 

@@ -19,6 +19,7 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -91,6 +92,7 @@ from snapper.application.trade.execution_observation_ingestion import (
     DurableExecutionObservationSink,
 )
 from snapper.application.trade.execution_products import product_execution_refusal
+from snapper.application.trade.futures_inventory_consumer import FuturesInventoryPresentationError
 from snapper.application.trade.futures_inventory_consumer import FuturesInventoryRecoveryObservation
 from snapper.application.trade.futures_inventory_consumer import observe_futures_recovery_order
 from snapper.application.trade.futures_inventory_consumer import (
@@ -128,6 +130,7 @@ from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
+from snapper.core.candle_price import STALENESS_THRESHOLD_SECONDS
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.execution_route_authority import ExecutionRouteSelection
@@ -231,6 +234,9 @@ from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedEr
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.errors import PaperStopOrderUnsupportedError
+from snapper.infrastructure.exchanges.execution_wire_receipts import (
+    decode_private_execution_receipt,
+)
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 from snapper.infrastructure.exchanges.implementations.kraken import background_private_reads
@@ -244,6 +250,7 @@ from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 from snapper.infrastructure.symbols.functions import is_tradeable
+from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -888,6 +895,8 @@ _ACCOUNT_FETCH_TIMEOUT_S = 15.0
 """Per-call bound on a native balance/position read. A wedged venue call is
 recorded as an ``error`` observation (last-good retained, stale-visible) and
 never blocks the observer loop or the order-reconciliation cycle."""
+_NATIVE_INVENTORY_TICKER_TIMEOUT_S = 1.0
+"""Single total timeout across one observer cycle's display-only ticker mark query."""
 _MARGIN_LEDGER_OBSERVE_TIMEOUT_S = 30.0
 """Bound on one Kraken margin-ledger observation pass.
 
@@ -9322,10 +9331,72 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return "observed", self._serialize_open_positions(positions), now, None
         return "error", None, None, _ACCOUNT_UNEXPECTED_POSITION_CAPABILITY_MSG
 
+    @staticmethod
+    def _parse_ticker_mark_mapping(
+        raw_marks: object, observed_at: datetime, max_age: timedelta
+    ) -> dict[str, tuple[float, datetime]]:
+        """Only accept valid marks within the inventory observation's freshness window."""
+        if not isinstance(raw_marks, Mapping):
+            return {}
+        marks: dict[str, tuple[float, datetime]] = {}
+        for symbol, entry in raw_marks.items():
+            if not isinstance(symbol, str) or not isinstance(entry, tuple) or len(entry) != 2:
+                continue
+            raw_price, raw_ts = entry
+            if (
+                isinstance(raw_price, int | float)
+                and not isinstance(raw_price, bool)
+                and is_positive_finite(raw_price)
+                and isinstance(raw_ts, datetime)
+                and raw_ts.tzinfo is not None
+                and observed_at - max_age <= raw_ts <= observed_at
+            ):
+                marks[symbol] = (float(raw_price), raw_ts)
+        return marks
+
+    async def _resolve_native_inventory_ticker_marks(
+        self,
+        snapshot: FuturesOpenPositionsSnapshot,
+        original_entity: bytes,
+        observed_at: datetime,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Look up fresh local futures ticker marks once with a single cycle timeout."""
+        repository = self.repository
+        if repository is None or not snapshot.positions:
+            return {}
+        originals = cast(
+            list[dict[str, object]],
+            decode_private_execution_receipt(original_entity)["openPositions"],
+        )
+        needed_symbols: set[str] = set()
+        for position, original in zip(snapshot.positions, originals, strict=True):
+            if original.get("markPrice") is None:
+                try:
+                    needed_symbols.add(kraken_futures_ws_to_native(position.wire_symbol.upper()))
+                except ValueError as exc:
+                    raise FuturesInventoryPresentationError("symbol_alias", str(exc)) from exc
+        if not needed_symbols:
+            return {}
+        max_age = timedelta(seconds=STALENESS_THRESHOLD_SECONDS)
+        exchange = self._get_exchange_name()
+        try:
+            async with asyncio.timeout(_NATIVE_INVENTORY_TICKER_TIMEOUT_S):
+                raw_marks: object = await repository.get_latest_fresh_tick_marks(
+                    sorted(needed_symbols), exchange, observed_at, max_age
+                )
+        except Exception as exc:
+            logger.warning(
+                f"[{exchange}] Futures inventory ticker mark lookup failed: "
+                f"{exc.__class__.__name__}"
+            )
+            return {}
+        return self._parse_ticker_mark_mapping(raw_marks, observed_at, max_age)
+
     async def _read_native_inventory_positions(
         self, client: KrakenFuturesExchangeClient
     ) -> tuple[str, str | None, datetime | None, str | None]:
         """Project only qualified original positions, preserving unavailable and original source age."""
+        stage = "inventory_lookup"
         try:
             async with asyncio.timeout(_ACCOUNT_FETCH_TIMEOUT_S):
                 current = await self._current_native_inventory(
@@ -9333,18 +9404,32 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
             if not current.available:
                 return "error", None, None, current.reason
+            stage = "snapshot_validation"
             if not isinstance(current.snapshot, FuturesOpenPositionsSnapshot):
                 raise ValueError("inventory_positions_snapshot_required")
             outcome = current.outcome
             if outcome is None or not isinstance(outcome.result, FuturesInventoryReadSource):
                 raise ValueError("inventory_positions_original_source_required")
             source = outcome.result
+            stage = "payload_decode"
+            raw_entity = base64.b64decode(source.body, validate=True)
+            stage = "ticker_mark_lookup"
+            fallback_marks = await self._resolve_native_inventory_ticker_marks(
+                current.snapshot, raw_entity, source.observed_at
+            )
+            stage = "presentation"
             payload = serialize_futures_inventory_positions(
                 current.snapshot,
-                base64.b64decode(source.body, validate=True),
+                raw_entity,
                 source.observed_at,
+                fallback_marks=fallback_marks,
             )
-        except Exception:
+        except Exception as exc:
+            error_stage = exc.stage if isinstance(exc, FuturesInventoryPresentationError) else stage
+            logger.warning(
+                f"[{self._get_exchange_name()}] Native inventory position presentation "
+                f"failed at stage={error_stage}: {exc.__class__.__name__}"
+            )
             return "error", None, None, "inventory_positions_presentation_unavailable"
         return "observed", payload, source.observed_at, None
 

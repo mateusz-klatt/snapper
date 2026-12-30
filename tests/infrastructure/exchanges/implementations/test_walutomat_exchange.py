@@ -6873,6 +6873,233 @@ async def test_read_account_history_tip_non_list_result_raises() -> None:
         await client.read_account_history_tip(200)
 
 
+def _closed_boundary_row() -> JsonObject:
+    """Build a complete synthetic boundary order with explicit cumulative currencies."""
+    return {
+        "orderId": "A&x=1/+",
+        "submitId": "sub-boundary",
+        "status": "CLOSED",
+        "completion": 100,
+        "submitTs": "2026-04-04T02:00:00+02:00",
+        "updateTs": "2026-04-04T00:00:01Z",
+        "buySell": "BUY",
+        "boughtCurrency": "EUR",
+        "soldCurrency": "PLN",
+        "commissionCurrency": "EUR",
+        "boughtAmount": "10.000000000000000001 EUR",
+        "soldAmount": "43.50",
+        "commissionAmount": "0.01",
+    }
+
+
+def _boundary_reader(
+    monkeypatch: pytest.MonkeyPatch, response: StubResponse
+) -> WalutomatExchangeClient:
+    """Route the single order lookup to an offline HTTP stub."""
+    client = WalutomatExchangeClient()
+    stub = StubAsyncClient(get_responses=[response])
+    monkeypatch.setattr(client, "_require_authenticated", lambda: stub)
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {})
+    monkeypatch.setattr(
+        walutomat_mod, "get_rest_call_tracker", lambda: SimpleNamespace(acquire=AsyncMock())
+    )
+    return client
+
+
+@pytest.mark.parametrize("completion", [100, 100.0])
+@pytest.mark.asyncio
+async def test_read_closed_boundary_order_signs_only_one_scan_read(
+    monkeypatch: pytest.MonkeyPatch, completion: int | float
+) -> None:
+    """Preserve the exact identity, time and amount evidence.
+
+    Given: One fully filled order with special characters in its identity,
+    When: The boundary reader signs and sends its query,
+    Then: The exact encoded query uses scan headroom and returns the verified order.
+    """
+    row = _closed_boundary_row()
+    row["completion"] = completion
+    response = StubResponse({"success": True, "errors": [], "result": [row]})
+    client = WalutomatExchangeClient()
+    stub = StubAsyncClient(get_responses=[response])
+    sign = MagicMock(return_value={"X-Test": "signed"})
+    acquire = AsyncMock()
+    monkeypatch.setattr(client, "_require_authenticated", lambda: stub)
+    monkeypatch.setattr(client, "_get_auth_headers", sign)
+    monkeypatch.setattr(
+        walutomat_mod, "get_rest_call_tracker", lambda: SimpleNamespace(acquire=acquire)
+    )
+
+    order = await client.read_closed_boundary_order("A&x=1/+")
+
+    path = "/market_fx/orders?orderId=A%26x%3D1%2F%2B"
+    sign.assert_called_once_with(f"/api/v2.0.0{path}", "")
+    assert stub.get_calls == [(f"{client.api_base_url}{path}", {"headers": {"X-Test": "signed"}})]
+    assert not stub.post_calls
+    acquire.assert_awaited_once_with(client.exchange_name, min_free=5)
+    assert not walutomat_mod._WALUTOMAT_SCAN_READ.get()
+    assert order is not None
+    assert order.submit_id == "sub-boundary"
+    assert order.submitted_at == datetime(2026, 4, 4, tzinfo=UTC)
+    assert order.updated_at == datetime(2026, 4, 4, 0, 0, 1, tzinfo=UTC)
+    assert order.legs == VenueOrderFillLegs(
+        order_id="A&x=1/+",
+        bought_amount=Decimal("10.000000000000000001"),
+        sold_amount=Decimal("43.50"),
+        commission_amount=Decimal("0.01"),
+        bought_currency="EUR",
+        sold_currency="PLN",
+        commission_currency="EUR",
+        buy_sell="BUY",
+    )
+
+
+@pytest.mark.asyncio
+async def test_closed_boundary_order_checks_sell_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preserve both currencies for a sell filled immediately.
+
+    Given: A sell with a matching native pair and an explicit zero commission,
+    When: The exchange returns identical submission and update instants,
+    Then: The exchange evidence preserves the direction, chronology and fee.
+    """
+    row = _closed_boundary_row()
+    row.update(
+        buySell="SELL",
+        currencyPair="EURPLN",
+        boughtCurrency="PLN",
+        boughtAmount="43.50",
+        soldCurrency="EUR",
+        soldAmount="10",
+        commissionCurrency="PLN",
+        commissionAmount="0.00",
+        updateTs=row["submitTs"],
+    )
+    client = _boundary_reader(monkeypatch, StubResponse({"success": True, "result": [row]}))
+    order = await client.read_closed_boundary_order("A&x=1/+")
+    assert order is not None
+    assert order.submitted_at == order.updated_at
+    assert order.legs.buy_sell == "SELL"
+    assert order.legs.commission_amount == Decimal("0.00")
+    assert order.legs.bought_currency == order.legs.commission_currency == "PLN"
+    assert order.legs.sold_currency == "EUR"
+
+
+@pytest.mark.asyncio
+async def test_closed_boundary_order_requires_identity_and_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not treat a failed request as an absent order.
+
+    Given: A blank identity, an HTTP failure and a successful empty result,
+    When: Each boundary lookup is attempted,
+    Then: Only the successful empty result returns None and scan headroom is restored.
+    """
+    client = _boundary_reader(monkeypatch, StubResponse({}, status_code=503))
+    with pytest.raises(ValueError, match="identity"):
+        await client.read_closed_boundary_order("   ")
+    with pytest.raises(httpx.HTTPError):
+        await client.read_closed_boundary_order("A&x=1/+")
+    assert not walutomat_mod._WALUTOMAT_SCAN_READ.get()
+    client = _boundary_reader(monkeypatch, StubResponse({"success": True, "result": []}))
+    assert await client.read_closed_boundary_order("A&x=1/+") is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {"success": 1, "result": [_closed_boundary_row()]},
+        {"success": True, "error": "rejected", "result": [_closed_boundary_row()]},
+        {"success": True, "errors": ["rejected"], "result": [_closed_boundary_row()]},
+        {"success": True},
+        {"success": True, "result": {}},
+        {"success": True, "result": [None]},
+        {"success": True, "result": [_closed_boundary_row(), _closed_boundary_row()]},
+    ],
+)
+@pytest.mark.asyncio
+async def test_closed_boundary_order_refuses_ambiguous_envelopes(
+    monkeypatch: pytest.MonkeyPatch, payload: JsonValue
+) -> None:
+    """Reject malformed order responses.
+
+    Given: A failed envelope or a response without a unique order,
+    When: The order is looked up,
+    Then: No boundary evidence is returned.
+    """
+    client = _boundary_reader(monkeypatch, StubResponse(payload))
+    with pytest.raises((RuntimeError, ValueError)):
+        await client.read_closed_boundary_order("A&x=1/+")
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("orderId", "A"),
+        ("orderId", 1),
+        ("submitId", ""),
+        ("submitId", 9),
+        ("status", "ACTIVE"),
+        ("completion", True),
+        ("completion", "100"),
+        ("completion", 99.99),
+        ("submitTs", "2026-04-04T00:01:00Z"),
+        ("submitTs", "2026-04-04T00:00:00"),
+        ("updateTs", "not-a-time"),
+        ("updateTs", None),
+        ("buySell", 1),
+        ("buySell", "NONE"),
+        ("currencyPair", "PLNEUR"),
+        ("boughtAmount", "0"),
+        ("boughtAmount", "10 USD"),
+        ("boughtAmount", "0.0000000000000000001"),
+        ("soldAmount", "-1"),
+        ("soldAmount", 43.5),
+        ("commissionAmount", None),
+        ("commissionAmount", "-0.01"),
+        ("commissionAmount", "11"),
+        ("commissionCurrency", None),
+        ("commissionCurrency", "USD"),
+        ("boughtCurrency", "eur"),
+        ("soldCurrency", "EUR"),
+        ("soldAmount", "43.50 EUR"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_closed_boundary_order_rejects_bad_fields(
+    monkeypatch: pytest.MonkeyPatch, field: str, invalid: JsonValue
+) -> None:
+    """Validate identities, settlement and the cumulative legs independently.
+
+    Given: A complete order with one malformed field,
+    When: The reader validates the venue evidence,
+    Then: The malformed field cannot establish an opening balance.
+    """
+    row = _closed_boundary_row()
+    row[field] = invalid
+    client = _boundary_reader(monkeypatch, StubResponse({"success": True, "result": [row]}))
+    with pytest.raises(ValueError):
+        await client.read_closed_boundary_order("A&x=1/+")
+
+
+@pytest.mark.parametrize("field", tuple(_closed_boundary_row()))
+@pytest.mark.asyncio
+async def test_closed_boundary_order_requires_all_fields(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    """Do not substitute missing cumulative fields.
+
+    Given: A boundary order missing one field,
+    When: The reader tries to establish the completed order,
+    Then: No default, including a zero commission, is substituted.
+    """
+    row = _closed_boundary_row()
+    del row[field]
+    client = _boundary_reader(monkeypatch, StubResponse({"success": True, "result": [row]}))
+    with pytest.raises(ValueError):
+        await client.read_closed_boundary_order("A&x=1/+")
+
+
 @pytest.mark.asyncio
 async def test_read_order_fill_legs_parses_both_legs() -> None:
     """Given: A filled order with distinct bought/sold/commission legs.
