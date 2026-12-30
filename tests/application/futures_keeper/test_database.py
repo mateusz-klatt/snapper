@@ -5,7 +5,11 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -15,6 +19,9 @@ from sqlalchemy.schema import CreateSchema
 from sqlalchemy.schema import DropSchema
 
 from snapper.application.futures_keeper import database
+from snapper.application.futures_keeper.database import KeeperLossResetError
+from snapper.application.futures_keeper.database import KeeperLossState
+from snapper.application.futures_keeper.database import KeeperLossTrip
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
@@ -25,12 +32,16 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_fenced_live_halt
+from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
+from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperWish
@@ -38,17 +49,28 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossNotice
+from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
+from snapper.data.futures_keeper_loss_store import list_keeper_loss_notices
+from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
+from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.models import Base
 from snapper.data.models import Control
+from snapper.data.models import FuturesKeeperLossTrip
+from snapper.data.models import FuturesKeeperLossUnknown
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import Setting
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import begin_scd2_write
+from snapper.data.repository import close_and_insert
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import MIDNIGHT
+from tests.application.futures_keeper.fakes import NOTHING
 from tests.application.futures_keeper.fakes import TARGET
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import at
@@ -324,6 +346,170 @@ async def test_live_opening_claim_refuses_a_latched_stop(
     assert await tables.load("live") == {}
 
 
+def _loss_trip(mode: KeeperMode = "live") -> KeeperLossTrip:
+    """Make a first-trip candidate for the test wallet.
+
+    Args:
+        mode: Keeper mode, either live or dry run.
+
+    Returns:
+        The synthetic loss evidence.
+    """
+    wallet = scope_of().wallet_public_id
+    return KeeperLossTrip(wallet, mode, at("9:04"), Decimal("-10.03"), Decimal("10"))
+
+
+async def test_loss_trip_is_persistent_first_writer_wins(
+    tables: KeeperTables, repository: SQLAlchemyRepository, settings: FakeSettings
+) -> None:
+    """Retain the first trip across retries and keeper restarts.
+
+    Given a clear live scope and two measured loss events,
+    When both are submitted and a new database facade reads the scope,
+    Then the first event wins, rehearsal remains independent and settings remain unchanged.
+    """
+    trip = _loss_trip()
+    assert await tables.read_loss_state(trip.wallet_public_id, trip.mode) == KeeperLossState(None)
+    assert await tables.trip_loss(trip) == trip
+    retry = replace(trip, tripped_at=at("9:05"), result_usd=Decimal("-25.00"))
+    assert await tables.trip_loss(retry) == trip
+    restarted = KeeperTables(repository, settings)
+    assert await restarted.read_loss_state(trip.wallet_public_id, trip.mode) == KeeperLossState(
+        trip, last_trip_at=trip.tripped_at
+    )
+    assert await restarted.read_loss_state(trip.wallet_public_id, "dry_run") == KeeperLossState(
+        None
+    )
+    assert settings.writers == {}
+
+
+async def test_loss_trip_blocks_openings_only_in_its_wallet_and_mode(tables: KeeperTables) -> None:
+    """Fence one wallet and mode without affecting the others.
+
+    Given a rehearsal trip for one wallet,
+    When claiming openings across modes and wallets,
+    Then only this wallet's rehearsal opening is refused.
+    """
+    live = _opening()
+    trip = _loss_trip("dry_run")
+    rehearsal_order = replace(live.order, scope=replace(live.order.scope, mode="dry_run"))
+    rehearsal = replace(live, order=rehearsal_order)
+    other_wallet_scope = replace(rehearsal.order.scope, wallet_public_id=str(uuid4()))
+    other_wallet = replace(rehearsal, order=replace(rehearsal.order, scope=other_wallet_scope))
+    assert await tables.trip_loss(trip) == trip
+    assert not await tables.claim_rehearsal_opening(rehearsal)
+    assert await tables.claim_rehearsal_opening(other_wallet)
+    assert await tables.claim_live_opening(live)
+    assert await tables.load("dry_run") == {other_wallet_scope: [other_wallet]}
+
+    live_trip = replace(trip, mode="live", tripped_at=at("9:05"))
+    assert await tables.trip_loss(live_trip) == live_trip
+    other_contract = replace(live.order.scope, instrument=BTC)
+    resent = replace(live, order=replace(live.order, scope=other_contract))
+    assert not await tables.claim_live_opening(resent)
+    assert await tables.load("live") == {live.order.scope: [live]}
+
+
+async def test_rehearsal_claim_does_not_depend_on_the_global_stop(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Keep rehearsal independent of the global live stop.
+
+    Given an active platform live halt and a clear rehearsal loss state,
+    When the rehearsal claims its simulated opening,
+    Then the claim remains possible without changing the platform stop.
+    """
+    async with repository.session() as session:
+        await latch_live_halt(session, "stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+    live = _opening()
+    scope = replace(live.order.scope, mode="dry_run")
+    rehearsal = replace(live, order=replace(live.order, scope=scope))
+    assert await tables.claim_rehearsal_opening(rehearsal)
+    assert not await tables.claim_live_opening(live)
+
+
+async def test_loss_state_read_failure_never_admits_an_opening(
+    tables: KeeperTables, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Propagate loss-state read faults to the calling keeper.
+
+    Given a database error while reading the loss scope,
+    When issuing an explicit read or attempting a live opening claim,
+    Then both report the error and the journal stays empty.
+    """
+
+    async def unavailable(
+        session: AsyncSession, wallet_public_id: str, mode: KeeperMode
+    ) -> KeeperLossState:
+        """Simulate a failed query in the transaction."""
+        raise RuntimeError("loss state unreadable")
+
+    monkeypatch.setattr(database, "read_keeper_loss_state", unavailable)
+    trip = _loss_trip()
+    with pytest.raises(RuntimeError, match="loss state unreadable"):
+        await tables.read_loss_state(trip.wallet_public_id, trip.mode)
+    with pytest.raises(RuntimeError, match="loss state unreadable"):
+        await tables.claim_live_opening(_opening())
+    assert await tables.load("live") == {}
+
+
+async def test_uncommitted_trip_rolls_back_on_database_error(
+    tables: KeeperTables, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Distinguish a failed trip transaction from its eventual retry.
+
+    Given a failure after inserting the uncommitted trip,
+    When that transaction fails and is then retried,
+    Then the failed transaction left no row and the retry stores the trip exactly once.
+    """
+
+    async def interrupted(
+        session: AsyncSession, trip: KeeperLossTrip, *, observed_reset_at: datetime | None = None
+    ) -> KeeperLossTrip:
+        """Write the trip in the open transaction and simulate a failure."""
+        await insert_keeper_loss_trip(session, trip, observed_reset_at=observed_reset_at)
+        raise RuntimeError("loss write interrupted")
+
+    trip = _loss_trip()
+    with monkeypatch.context() as patch:
+        patch.setattr(database, "insert_keeper_loss_trip", interrupted)
+        with pytest.raises(RuntimeError, match="loss write interrupted"):
+            await tables.trip_loss(trip)
+    assert await tables.read_loss_state(trip.wallet_public_id, trip.mode) == KeeperLossState(None)
+    assert await tables.trip_loss(trip) == trip
+
+
+async def test_sqlite_claim_waits_for_trip_and_refuses_after_commit(
+    tables: KeeperTables, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Order the losing opening claim after a pending SQLite trip.
+
+    Given a trip transaction holding SQLite's write reservation,
+    When a live claim starts before the writer commits,
+    Then that claim reads the committed trip and does not store a sent record.
+    """
+    entered = asyncio.Event()
+
+    async def enter_claim(session: AsyncSession) -> None:
+        """Signal that the claim is about to wait for the trip writer."""
+        entered.set()
+        await begin_scd2_write(session)
+
+    monkeypatch.setattr(database, "begin_scd2_write", enter_claim)
+    trip = _loss_trip()
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, repository.session() as writer:
+        await begin_scd2_write(writer)
+        await lock_keeper_loss_scope(writer, trip.wallet_public_id, trip.mode)
+        await insert_keeper_loss_trip(writer, trip)
+        claim = tasks.create_task(tables.claim_live_opening(_opening()))
+        await entered.wait()
+        assert not claim.done()
+        await writer.commit()
+    assert not claim.result()
+    assert await tables.load("live") == {}
+
+
 @pytest.fixture
 async def postgres_repository() -> AsyncIterator[SQLAlchemyRepository]:
     """Put the synthetic latch and journal in a private PostgreSQL schema."""
@@ -338,7 +524,13 @@ async def postgres_repository() -> AsyncIterator[SQLAlchemyRepository]:
                 Base.metadata.create_all,
                 tables=[
                     Base.metadata.tables[model.__tablename__]
-                    for model in (Control, FuturesKeeperRecord, LiveHaltLatch)
+                    for model in (
+                        Control,
+                        FuturesKeeperRecord,
+                        FuturesKeeperLossTrip,
+                        FuturesKeeperLossUnknown,
+                        LiveHaltLatch,
+                    )
                 ],
             )
         async with repository.session() as session:
@@ -391,6 +583,58 @@ async def test_postgres_stop_commits_before_the_waiting_live_claim(
         await writer.commit()
     assert not claim.result()
     assert await tables.load("live") == {}
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+@pytest.mark.parametrize("mode", ["live", "dry_run"])
+async def test_postgres_trip_commits_before_waiting_opening_claim(
+    postgres_repository: SQLAlchemyRepository,
+    settings: FakeSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: KeeperMode,
+) -> None:
+    """Order live and rehearsal claims after a trip on PostgreSQL.
+
+    Given a trip transaction holding the wallet and mode advisory lock,
+    When PostgreSQL reports that the claim is waiting and the writer commits,
+    Then the later claim sees the trip and refuses without storing a sent record.
+    """
+    tables = KeeperTables(postgres_repository, settings)
+    trip = replace(_loss_trip(mode), wallet_public_id=str(uuid4()))
+    opening = _opening()
+    scope = replace(opening.order.scope, wallet_public_id=trip.wallet_public_id, mode=mode)
+    record = replace(opening, order=replace(opening.order, scope=scope))
+    claim_opening = tables.claim_live_opening if mode == "live" else tables.claim_rehearsal_opening
+    claim_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def identify_claim(session: AsyncSession, wallet_id: str, mode: KeeperMode) -> None:
+        """Report the claim's backend ID just before taking the shared scope fence."""
+        pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(pid, int)
+        claim_pid.set_result(pid)
+        await lock_keeper_loss_scope(session, wallet_id, mode)
+
+    monkeypatch.setattr(database, "lock_keeper_loss_scope", identify_claim)
+    blocking = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:claim_pid))")
+    async with (
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        postgres_repository.session() as writer,
+    ):
+        await begin_scd2_write(writer)
+        await lock_keeper_loss_scope(writer, trip.wallet_public_id, mode)
+        await insert_keeper_loss_trip(writer, trip)
+        claim = tasks.create_task(claim_opening(record))
+        pid = await claim_pid
+        while not await writer.scalar(blocking, {"claim_pid": pid}):
+            assert not claim.done()
+            await asyncio.sleep(0.01)
+        await writer.commit()
+    assert not claim.result()
+    assert await tables.read_loss_state(trip.wallet_public_id, mode) == KeeperLossState(
+        trip, last_trip_at=trip.tripped_at
+    )
+    assert await tables.load(mode) == {}
 
 
 async def test_keeper_can_only_turn_itself_off(
@@ -475,3 +719,487 @@ async def test_hanging_database_costs_little_time(
         with pytest.raises(TimeoutError):
             await call(tables)
     assert not patience.expired()
+
+
+async def _store_keeper_switch(
+    repository: SQLAlchemyRepository,
+    value: str,
+    *,
+    is_encrypted: bool = False,
+    now: datetime = MIDNIGHT,
+) -> None:
+    """Version the persisted switch used by the reset transaction.
+
+    Args:
+        repository: Disposable database.
+        value: Switch value to persist.
+        is_encrypted: Whether this revision is marked as encrypted.
+        now: Clock of the new setting revision.
+    """
+    async with repository.session() as session:
+        await begin_scd2_write(session)
+        await close_and_insert(
+            session,
+            Setting,
+            [Setting.key == FUTURES_KEEPER_SWITCH],
+            {
+                "key": FUTURES_KEEPER_SWITCH,
+                "value": value,
+                "category": "system",
+                "is_encrypted": is_encrypted,
+                "session_id": SESSION,
+                "sequence_id": 1,
+            },
+            now,
+        )
+        await session.commit()
+
+
+def _previous_settled_round() -> tuple[KeeperRecord, ...]:
+    """Build a flat keeper round whose settled result is exactly minus USD 1.52325."""
+    opening = _opening()
+    accepted = replace(opening, event=ACCEPTED, price=Decimal(1600), ends_at=None)
+    close_instructions = replace(opening.order, purpose="close")
+    closing = KeeperRecord(close_instructions, SENT, SELL, LOT, at("09:05"))
+    closed = replace(closing, event=ACCEPTED, price=Decimal(1500))
+    finished = KeeperRecord(opening.order, FINISHED, BUY, NOTHING, at("09:06"))
+    return opening, accepted, closing, closed, finished
+
+
+async def test_loss_reset_audits_scoped_baseline_and_allows_only_a_new_episode(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Reset one audited episode without erasing its original loss or touching other scopes.
+
+    Given a live loss trip, settled scoped records and unrelated unresolved records,
+    When the stopped mode is reset and then later trips again,
+    Then the baseline is scoped, the first trip stays audited and only a later trip can arm.
+    """
+    trip = _loss_trip()
+    await tables.trip_loss(trip)
+    await _store_keeper_switch(repository, "off")
+    other_wallet_scope = replace(_opening().order.scope, wallet_public_id=str(uuid4()))
+    other_wallet = replace(_opening(), order=replace(_opening().order, scope=other_wallet_scope))
+    rehearsal_scope = replace(_opening().order.scope, mode="dry_run")
+    rehearsal = replace(_opening(), order=replace(_opening().order, scope=rehearsal_scope))
+    await tables.save([*_previous_settled_round(), other_wallet, rehearsal])
+    operator = str(uuid4())
+    reset = await tables.reset_loss(
+        trip.wallet_public_id,
+        trip.mode,
+        operator_public_id=operator.upper(),
+        reason=" verified flat ",
+        now=at("09:07"),
+    )
+    assert (reset.operator_public_id, reset.reason, reset.baseline_usd) == (
+        operator,
+        "verified flat",
+        Decimal("-1.52325"),
+    )
+    state = await tables.read_loss_state(trip.wallet_public_id, trip.mode)
+    assert state == KeeperLossState(None, trip.tripped_at, reset.reset_at, reset.baseline_usd)
+    with pytest.raises(KeeperLossResetError, match="predates"):
+        await tables.trip_loss(trip)
+    subsequent = replace(trip, tripped_at=at("09:08"), result_usd=Decimal("-13.00"))
+    with pytest.raises(KeeperLossResetError, match="baseline changed"):
+        await tables.trip_loss(subsequent)
+    assert await tables.read_loss_state(trip.wallet_public_id, trip.mode) == state
+    assert await tables.trip_loss(subsequent, observed_reset_at=reset.reset_at) == subsequent
+    assert await tables.trip_loss(replace(subsequent, tripped_at=at("09:09"))) == subsequent
+    assert await tables.read_loss_state(trip.wallet_public_id, trip.mode) == replace(
+        state, trip=subsequent, last_trip_at=subsequent.tripped_at
+    )
+    async with repository.session() as session:
+        row = await session.get(
+            FuturesKeeperLossTrip, (trip.wallet_public_id, trip.mode, trip.tripped_at)
+        )
+        assert row is not None
+        assert (row.reset_at, row.reset_operator_public_id, row.reset_reason, row.baseline_usd) == (
+            reset.reset_at,
+            operator,
+            "verified flat",
+            str(reset.baseline_usd),
+        )
+        persisted_switch = await session.scalar(
+            text(
+                "SELECT value FROM settings WHERE key='futures_keeper_switch' ORDER BY id DESC LIMIT 1"
+            )
+        )
+    assert persisted_switch == "off"
+
+
+async def test_loss_trip_rejects_an_observation_based_on_an_earlier_reset(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Prevent a loss from the previous episode from relatching a cleared scope.
+
+    Given a worker using the baseline of the first operator reset,
+    When the operator resets a second episode before the pending loss is stored,
+    Then a late observation with a newer wall clock still cannot trip on the old baseline.
+    """
+    trip = _loss_trip()
+    await tables.trip_loss(trip)
+    await _store_keeper_switch(repository, "off")
+    operator = str(uuid4())
+    first = await tables.reset_loss(
+        trip.wallet_public_id,
+        trip.mode,
+        operator_public_id=operator,
+        reason="verified",
+        now=at("09:07"),
+    )
+    next_trip = replace(trip, tripped_at=at("09:08"))
+    await tables.trip_loss(next_trip, observed_reset_at=first.reset_at)
+    second = await tables.reset_loss(
+        trip.wallet_public_id,
+        trip.mode,
+        operator_public_id=operator,
+        reason="verified again",
+        now=at("09:09"),
+    )
+    stale = replace(trip, tripped_at=at("09:10"))
+    with pytest.raises(KeeperLossResetError, match="baseline changed"):
+        await tables.trip_loss(stale, observed_reset_at=first.reset_at)
+    state = await tables.read_loss_state(trip.wallet_public_id, trip.mode)
+    assert state == KeeperLossState(
+        None, next_trip.tripped_at, second.reset_at, second.baseline_usd
+    )
+    assert await tables.trip_loss(stale, observed_reset_at=second.reset_at) == stale
+
+
+async def test_loss_trip_switch_off_does_not_override_a_reset_and_reenable(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Version the switch only while a matching live trip owns it.
+
+    Given loss observations from both modes and successive keeper switch revisions,
+    When the keeper asks to turn off live and an operator later resets and re-enables it,
+    Then only the current live trip can change the active switch.
+    """
+    trip = _loss_trip()
+    rehearsal_trip = await tables.trip_loss(_loss_trip("dry_run"))
+    assert not await tables.turn_off_for_loss(rehearsal_trip)
+    assert not await tables.turn_off_for_loss(trip)
+    await tables.trip_loss(trip)
+    assert not await tables.turn_off_for_loss(trip)
+    await _store_keeper_switch(repository, "on", is_encrypted=True)
+    assert not await tables.turn_off_for_loss(trip)
+    await _store_keeper_switch(repository, "dry_run")
+    assert not await tables.turn_off_for_loss(trip)
+    await _store_keeper_switch(repository, "on")
+    assert await tables.turn_off_for_loss(trip)
+    assert not await tables.turn_off_for_loss(trip)
+    async with repository.session() as session:
+        written = await session.execute(
+            text("SELECT value, updated_by FROM settings WHERE key=:key ORDER BY id DESC LIMIT 1"),
+            {"key": FUTURES_KEEPER_SWITCH},
+        )
+        assert tuple(written.one()) == ("off", "futures_keeper")
+    await tables.reset_loss(
+        trip.wallet_public_id,
+        trip.mode,
+        operator_public_id=str(uuid4()),
+        reason="verified flat",
+        now=at("09:07"),
+    )
+    await _store_keeper_switch(repository, "on", now=datetime.now(UTC))
+    assert not await tables.turn_off_for_loss(trip)
+    async with repository.session() as session:
+        assert (
+            await session.scalar(
+                text("SELECT value FROM settings WHERE key=:key ORDER BY id DESC LIMIT 1"),
+                {"key": FUTURES_KEEPER_SWITCH},
+            )
+            == "on"
+        )
+
+
+async def test_loss_close_claim_is_exclusive_and_blocks_reset_until_settled(
+    tables: KeeperTables, repository: SQLAlchemyRepository, settings: FakeSettings
+) -> None:
+    """Allow only one worker to dispatch an exact close while the loss trip is active.
+
+    Given an active loss trip and two workers closing one known round,
+    When both claim the same close and an operator attempts to reset the loss guard,
+    Then one claim wins, and only its settled round allows reset and invalidates the old trip.
+    """
+    trip = _loss_trip()
+    opening, accepted, close, closed, finished = _previous_settled_round()
+    assert not await tables.claim_loss_close(trip, close)
+    await tables.trip_loss(trip)
+    await _store_keeper_switch(repository, "off")
+    await tables.save([opening, accepted])
+    duplicate = KeeperTables(repository, settings)
+    claims = await asyncio.gather(
+        tables.claim_loss_close(trip, close), duplicate.claim_loss_close(trip, close)
+    )
+    assert sorted(claims) == [False, True]
+    assert await tables.load("live") == {close.order.scope: [opening, accepted, close]}
+    operator = str(uuid4())
+    with pytest.raises(KeeperLossResetError, match="unresolved round or order"):
+        await tables.reset_loss(
+            trip.wallet_public_id,
+            trip.mode,
+            operator_public_id=operator,
+            reason="test",
+            now=at("09:07"),
+        )
+    await tables.save([closed, finished])
+    await tables.reset_loss(
+        trip.wallet_public_id,
+        trip.mode,
+        operator_public_id=operator,
+        reason="test",
+        now=at("09:08"),
+    )
+    retry = replace(close, order=replace(close.order, attempt=2))
+    assert not await tables.claim_loss_close(trip, retry)
+
+
+async def test_loss_close_claim_refuses_wrong_scope_or_record(tables: KeeperTables) -> None:
+    """Keep the persisted trip from authorizing records outside its exact scope.
+
+    Given a trip with valid loss evidence and a close in that wallet and mode,
+    When a caller supplies another wallet, mode, event or purpose,
+    Then the claim rejects it before recording a close.
+    """
+    trip = _loss_trip()
+    opening, _, close, closed, _ = _previous_settled_round()
+    scope = close.order.scope
+    await tables.trip_loss(trip)
+    other_wallet = replace(close.order, scope=replace(scope, wallet_public_id=str(uuid4())))
+    other_mode = replace(close.order, scope=replace(scope, mode="dry_run"))
+    for wrong in (
+        replace(close, order=other_wallet),
+        replace(close, order=other_mode),
+        opening,
+        closed,
+    ):
+        with pytest.raises(ValueError, match="sent close"):
+            await tables.claim_loss_close(trip, wrong)
+    assert await tables.load("live") == {}
+
+
+@pytest.mark.parametrize(
+    ("switch", "journal", "message"),
+    [
+        (None, "settled", "explicitly"),
+        ("on", "settled", "Switch the selected"),
+        ("off", "sent", "unresolved round or order"),
+        ("off", "held", "unresolved round or order"),
+        ("off", "uncertain_close", "unresolved round or order"),
+        ("off", "unanswered_retry", "unresolved round or order"),
+        ("off", "future_finished", "unresolved round or order"),
+    ],
+)
+async def test_loss_reset_requires_disabled_mode_and_conclusive_own_journal(
+    tables: KeeperTables,
+    repository: SQLAlchemyRepository,
+    switch: str | None,
+    journal: str,
+    message: str,
+) -> None:
+    """Refuse reset while live trading or unresolved keeper exposure still exists.
+
+    Given a latched scope whose switch or keeper records fail reset admission,
+    When the owner requests a reset,
+    Then the request is refused and the original trip remains current.
+    """
+    if switch is not None:
+        await _store_keeper_switch(repository, switch)
+    records = _previous_settled_round()
+    if journal == "sent":
+        records = records[:1]
+    elif journal == "held":
+        records = records[:2]
+    elif journal == "uncertain_close":
+        records = (*records[:3], records[-1])
+    elif journal == "unanswered_retry":
+        original = records[2]
+        retry = replace(original, order=replace(original.order, attempt=2), happened_at=at("09:07"))
+        records = (*records, retry)
+    elif journal == "future_finished":
+        records = (*records[:-1], replace(records[-1], happened_at=at("09:09")))
+    await tables.save(records)
+    trip = _loss_trip()
+    await tables.trip_loss(trip)
+    with pytest.raises(KeeperLossResetError, match=message):
+        await tables.reset_loss(
+            trip.wallet_public_id,
+            trip.mode,
+            operator_public_id=str(uuid4()),
+            reason="reviewed",
+            now=at("09:08"),
+        )
+    assert (await tables.read_loss_state(trip.wallet_public_id, trip.mode)).trip == trip
+
+
+async def test_loss_reset_requires_an_active_trip_valid_reason_identity_and_clock(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Identify stale or invalid operator reset requests before writing audit fields.
+
+    Given the switch is off and a reset is missing evidence or arrives before its trip,
+    When trying to reset the selected scope,
+    Then each invalid request is refused without modifying its state.
+    """
+    await _store_keeper_switch(repository, "off")
+    trip = _loss_trip()
+    operator = str(uuid4())
+    with pytest.raises(KeeperLossResetError, match="no active loss trip"):
+        await tables.reset_loss(
+            trip.wallet_public_id,
+            trip.mode,
+            operator_public_id=operator,
+            reason="reviewed",
+            now=at("09:08"),
+        )
+    await tables.trip_loss(trip)
+    with pytest.raises(KeeperLossResetError, match="valid wallet and operator"):
+        await tables.reset_loss(
+            trip.wallet_public_id,
+            trip.mode,
+            operator_public_id="not-a-uuid",
+            reason="reviewed",
+            now=at("09:08"),
+        )
+    with pytest.raises(KeeperLossResetError, match="reason and an aware clock"):
+        await tables.reset_loss(
+            trip.wallet_public_id,
+            trip.mode,
+            operator_public_id=operator,
+            reason=" ",
+            now=at("09:08"),
+        )
+    with pytest.raises(KeeperLossResetError, match="clock must be later"):
+        await tables.reset_loss(
+            trip.wallet_public_id,
+            trip.mode,
+            operator_public_id=operator,
+            reason="reviewed",
+            now=trip.tripped_at,
+        )
+    assert (await tables.read_loss_state(trip.wallet_public_id, trip.mode)).trip == trip
+
+
+async def test_unknown_risk_onset_persists_and_only_live_due_notices_are_projected(
+    tables: KeeperTables, repository: SQLAlchemyRepository, settings: FakeSettings
+) -> None:
+    """Persist the original unknown-risk time through rereads and the five-minute boundary.
+
+    Given unknown observations in both modes and a separate active live trip,
+    When reloading state and checking notices at four minutes and at five minutes,
+    Then only one additional live notice appears at the original onset until recovery clears it.
+    """
+    trip = replace(_loss_trip(), wallet_public_id=str(uuid4()))
+    await tables.trip_loss(trip)
+    wallet = scope_of().wallet_public_id
+    since = at("09:00")
+    assert await tables.set_loss_unknown(wallet, "live", since)
+    assert not await tables.set_loss_unknown(wallet, "live", at("09:01"))
+    assert await tables.set_loss_unknown(wallet, "dry_run", since)
+    restarted = KeeperTables(repository, settings)
+    assert await restarted.read_loss_state(wallet, "live") == KeeperLossState(
+        None, unknown_since=since
+    )
+    assert await list_keeper_loss_notices(repository, at("09:04")) == (
+        KeeperLossNotice(trip.wallet_public_id, "trip", trip.tripped_at),
+    )
+    assert set(await list_keeper_loss_notices(repository, at("09:05"))) == {
+        KeeperLossNotice(trip.wallet_public_id, "trip", trip.tripped_at),
+        KeeperLossNotice(wallet, "unknown", since),
+    }
+    assert await restarted.set_loss_unknown(wallet, "live", None)
+    assert not await restarted.set_loss_unknown(wallet, "live", None)
+    assert await tables.read_loss_state(wallet, "live") == KeeperLossState(None)
+    assert await list_keeper_loss_notices(repository, at("10:00")) == (
+        KeeperLossNotice(trip.wallet_public_id, "trip", trip.tripped_at),
+    )
+
+
+async def test_loss_rate_returns_none_for_unusable_fx_and_propagates_database_errors(
+    tables: KeeperTables, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Limit the fallback to known unusable FX evidence.
+
+    Given a fresh EUR/USD rate followed by missing evidence and a database failure,
+    When querying the keeper rate,
+    Then only missing evidence maps to None and the database failure propagates.
+    """
+    reader = AsyncMock(
+        side_effect=[
+            Decimal("1.12"),
+            PriceUnavailableError("fx_snapshot_missing", "EUR/USD"),
+            RuntimeError("db unavailable"),
+        ]
+    )
+    monkeypatch.setattr(database, "stored_usd_fx_rate", reader)
+    assert await tables.read_loss_usd_rate(MIDNIGHT) == Decimal("1.12")
+    assert await tables.read_loss_usd_rate(MIDNIGHT) is None
+    with pytest.raises(RuntimeError, match="db unavailable"):
+        await tables.read_loss_usd_rate(MIDNIGHT)
+    reader.assert_awaited_with(repository, "EUR", MIDNIGHT)
+
+
+async def test_active_keeper_wallets_are_distinct_and_futures_only(
+    tables: KeeperTables, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Project only eligible wallet identities from existing credential discovery.
+
+    Given active Futures and Spot credentials with a duplicated Futures wallet,
+    When discovering keeper wallet identities,
+    Then the result is sorted, distinct and scoped to Futures.
+    """
+    credentials = AsyncMock(
+        return_value=[
+            {"wallet_public_id": "b", "exchange": ExchangeEnum.KRAKEN_FUTURES},
+            {"wallet_public_id": "c", "exchange": ExchangeEnum.KRAKEN},
+            {"wallet_public_id": "a", "exchange": ExchangeEnum.KRAKEN_FUTURES},
+            {"wallet_public_id": "a", "exchange": ExchangeEnum.KRAKEN_FUTURES},
+        ]
+    )
+    monkeypatch.setattr(repository, "list_active_wallet_credentials", credentials)
+    assert await tables.active_keeper_wallets(MIDNIGHT) == ("a", "b")
+    credentials.assert_awaited_once_with(MIDNIGHT)
+
+
+async def test_loss_reset_waits_for_newly_committed_unresolved_order(
+    tables: KeeperTables, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check settled baseline against the journal after the prior writer commits.
+
+    Given an unresolved live sent record being stored under the loss scope's write fence,
+    When the stopped keeper's reset waits for that transaction,
+    Then the reset sees the record, refuses, and leaves the original trip active.
+    """
+    trip = _loss_trip()
+    await tables.trip_loss(trip)
+    await _store_keeper_switch(repository, "off")
+    entered = asyncio.Event()
+
+    async def begin_reset(session: AsyncSession) -> None:
+        """Signal that the reset asks for the writer's reservation."""
+        entered.set()
+        await begin_scd2_write(session)
+
+    async def reset_attempt() -> None:
+        """Require the completed older write to prevent admission."""
+        with pytest.raises(KeeperLossResetError, match="unresolved round or order"):
+            await tables.reset_loss(
+                trip.wallet_public_id,
+                trip.mode,
+                operator_public_id=str(uuid4()),
+                reason="verified",
+                now=at("09:10"),
+            )
+
+    monkeypatch.setattr(database, "begin_scd2_write", begin_reset)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, repository.session() as writer:
+        await begin_scd2_write(writer)
+        await lock_keeper_loss_scope(writer, trip.wallet_public_id, trip.mode)
+        await insert_keeper_records(writer, [_opening()])
+        waiting = tasks.create_task(reset_attempt())
+        await entered.wait()
+        assert not waiting.done()
+        await writer.commit()
+    assert (await tables.read_loss_state(trip.wallet_public_id, trip.mode)).trip == trip

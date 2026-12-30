@@ -17,6 +17,7 @@ from decimal import Decimal
 from typing import Final
 from uuid import UUID
 
+from snapper.application.futures_keeper.database import KeeperLossResetError
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
@@ -88,16 +89,21 @@ class KeeperState:
             for item in rounds
         )
 
-    def result_usd(self, mode: KeeperMode) -> Decimal:
-        """Return the result of a mode over all contracts, which the loss limit looks at.
+    def result_usd(self, wallet_public_id: str, mode: KeeperMode) -> Decimal:
+        """Return the historical result of finished rounds in one wallet and mode.
 
         Args:
+            wallet_public_id: Exact keeper wallet whose result is requested.
             mode: ``live`` or ``dry_run``.
 
         Returns:
-            USD after fees.
+            USD after execution fees, excluding funding.
         """
-        own = (rounds for scope, rounds in self.rounds.items() if scope.mode == mode)
+        own = (
+            rounds
+            for scope, rounds in self.rounds.items()
+            if (scope.wallet_public_id, scope.mode) == (wallet_public_id, mode)
+        )
         return sum(map(total_result, own), Decimal(0))
 
 
@@ -178,6 +184,13 @@ def describe(state: KeeperState, now: datetime) -> JsonObject:
         "targets": _describe_targets(instructions),
         "last_request": instructions.request,
         "last_rehearsal": instructions.request_for("dry_run"),
+        "loss_guard": {
+            "scope": "wallet_and_mode",
+            "currency": "USD",
+            "funding_included": False,
+            "contract_result_basis": "finished keeper rounds after execution fees",
+            "guard_evidence": "settled executions and venue marks with estimated closing fees",
+        },
         "contracts": [
             {
                 "wallet_public_id": scope.wallet_public_id,
@@ -318,6 +331,39 @@ class KeeperDesk:
         }
         return KeeperState(instructions, rounds)
 
+    async def reset_loss(
+        self, wallet_public_id: str, mode: KeeperMode, *, operator_public_id: str, reason: str
+    ) -> str:
+        """Audit a reset of one wallet and mode, using the settled ledger baseline.
+
+        Args:
+            wallet_public_id: Canonical public ID of the keeper wallet.
+            mode: Exact mode being reset.
+            operator_public_id: Authorized administrator recorded in the audit.
+            reason: Nonempty explanation recorded with the reset.
+
+        Returns:
+            Confirmation of the reset scope and its baseline.
+
+        Raises:
+            KeeperRequestError: If the reset is refused by the keeper database.
+        """
+        try:
+            reset = await self.tables.reset_loss(
+                wallet_public_id,
+                mode,
+                operator_public_id=operator_public_id,
+                reason=reason,
+                now=self.clock(),
+            )
+        except KeeperLossResetError as error:
+            raise KeeperRequestError(f"Reset refused: {error}") from error
+        return (
+            f"Loss guard reset for wallet {reset.wallet_public_id} ({reset.mode}) "
+            f"at {reset.reset_at.isoformat()}. Mode is disabled. "
+            f"The baseline of {reset.baseline_usd} USD excludes funding."
+        )
+
     async def _ask(self, request: KeeperRequest) -> KeeperRequest:
         """Store a request with the time of this moment, and return it.
 
@@ -355,7 +401,7 @@ class KeeperDesk:
             KeeperRequestError: The loop can't start the test, or it didn't.
         """
         state = await self.read()
-        obstacle = self._find_obstacle(state, request)
+        obstacle = await self._find_obstacle(state, request)
         if obstacle is not None:
             raise KeeperRequestError(f"Nothing was asked for: {obstacle}")
         request = await self._ask(request)
@@ -429,7 +475,7 @@ class KeeperDesk:
         """
         request = request.model_copy(update={"asked_at": self.clock(), "mode": "dry_run"})
         state = await self.read()
-        obstacle = self._find_obstacle(state, request) or _find_strategy_time(state, request)
+        obstacle = await self._find_obstacle(state, request) or _find_strategy_time(state, request)
         return await self._hand_in(request, state, obstacle)
 
     async def hand_in_end(self, request: KeeperRequest) -> KeeperRequest:
@@ -475,8 +521,8 @@ class KeeperDesk:
             raise KeeperRequestError("Nothing was asked for: another request arrived first")
         return request
 
-    def _find_obstacle(self, state: KeeperState, request: KeeperRequest) -> str | None:
-        """Return why the loop would not begin a test now, as far as the database knows."""
+    async def _find_obstacle(self, state: KeeperState, request: KeeperRequest) -> str | None:
+        """Check the active wallets before handing in a mode-global test."""
         instructions, mode = state.instructions, request.mode
         try:
             target = read_target(instructions.targets, _settings_scope(mode, request.instrument))
@@ -485,9 +531,35 @@ class KeeperDesk:
         waiting = _waiting_request(state, mode, self.clock())
         if waiting is not None:
             return f"the loop still has the {_name(waiting)}"
-        if any(not item.is_over for item in state.of(mode, request.instrument)):
+        if obstacle := instructions.obstacle_for(mode):
+            return obstacle
+        if target is None:
+            return "the contract has no target"
+        wallets = await self.tables.active_keeper_wallets(self.clock())
+        first_obstacle = None
+        for wallet in wallets:
+            wallet_obstacle = await self._wallet_obstacle(state, request, target, wallet)
+            if wallet_obstacle is None:
+                return None
+            first_obstacle = first_obstacle or wallet_obstacle
+        return first_obstacle
+
+    async def _wallet_obstacle(
+        self, state: KeeperState, request: KeeperRequest, target: KeeperTarget, wallet: str
+    ) -> str | None:
+        """Apply the existing test precheck to just one eligible keeper wallet."""
+        mode = request.mode
+        scope = KeeperScope(wallet, mode, request.instrument)
+        if any(not item.is_over for item in state.rounds.get(scope, ())):
             return "the loop already has a position in this contract"
-        return instructions.obstacle_for(mode) or _obstacle_of(target, state.result_usd(mode))
+        try:
+            loss = await self.tables.read_loss_state(wallet, mode)
+        except Exception:
+            return "the wallet's loss guard could not be read"
+        result = state.result_usd(wallet, mode) - loss.baseline_usd
+        if loss.trip is not None or result <= -target.plan.loss_limit_usd:
+            return "the loss limit is reached"
+        return None
 
 
 def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | None:
@@ -507,13 +579,4 @@ def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | Non
         ends_at = plan.moment(day, plan.open_until)
         if starts_at - _LONGEST_TEST < now < ends_at:
             return "the strategy may open a position before the test is over"
-    return None
-
-
-def _obstacle_of(target: KeeperTarget | None, result_usd: Decimal) -> str | None:
-    """Return why the plan allows no test, or None."""
-    if target is None:
-        return "the contract has no target"
-    if result_usd <= -target.plan.loss_limit_usd:
-        return "the loss limit is reached"
     return None

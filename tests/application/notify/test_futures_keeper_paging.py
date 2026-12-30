@@ -29,6 +29,7 @@ from sqlalchemy import update
 from snapper.application.notify import futures_keeper_paging as paging
 from snapper.application.notify.futures_keeper_paging import FuturesKeeperPagingScanner
 from snapper.application.notify.live_halt_paging import AlertRowEmitter
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade.live_halt import latch_live_halt
@@ -41,6 +42,9 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossTrip
+from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
+from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import AlertEvent
 from snapper.data.models import User
@@ -138,6 +142,19 @@ class _Case:
         """Read every stored page, oldest first."""
         async with self.repo.session() as session:
             return list(await session.scalars(select(AlertEvent).order_by(AlertEvent.timestamp)))
+
+    async def add_loss_trip(self, mode: KeeperMode = "live") -> None:
+        """Store the chosen mode's first loss trip in the fixture."""
+        trip = KeeperLossTrip(self.wallet, mode, END, Decimal("-19.8754"), Decimal("10.125"))
+        async with self.repo.session() as session:
+            await insert_keeper_loss_trip(session, trip)
+            await session.commit()
+
+    async def set_loss_unknown(self, mode: KeeperMode, since: datetime | None) -> None:
+        """Start or clear a persisted unreadable-loss episode in the fixture."""
+        async with self.repo.session() as session:
+            await write_keeper_loss_unknown(session, self.wallet, mode, since)
+            await session.commit()
 
 
 @pytest.fixture
@@ -251,6 +268,103 @@ async def test_page_tells_the_right_people_what_to_do(case: _Case) -> None:
     assert is_refused == {owner: True, both: False, case.admin: False}
 
 
+async def test_live_loss_trip_pages_only_authorized_owners_once(case: _Case) -> None:
+    """Page once about the live trip without disclosing portfolio amounts.
+
+    Given: A live trip, a rehearsal trip, and users with different wallet access,
+    When: The notifier scans before the live trip and after it across a restart,
+    Then: Only the live wallet's owners and resetters get one privacy-safe page each.
+    """
+    owner = await case.add_user("viewer", case.wallet)
+    both = await case.add_user("admin", case.wallet)
+    await case.add_user("viewer", str(uuid7()))
+    await case.add_user("viewer")
+    await case.add_loss_trip("dry_run")
+
+    first = case.notifier()
+    await first.scanner.run_once(END)
+    assert await case.pages() == []
+    await case.add_loss_trip()
+    await first.scanner.run_once(END)
+    restarted = case.notifier()
+    await restarted.scanner.run_once(END + timedelta(hours=12))
+
+    pages = {page.user_public_id: page for page in await case.pages()}
+    assert {user: page.operator_public_id is not None for user, page in pages.items()} == {
+        owner: True,
+        both: True,
+        case.admin: False,
+    }
+    assert {page.dedup_key for page in pages.values()} == {
+        f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.trip.{case.wallet}.{END.isoformat()}"
+    }
+    for page in pages.values():
+        assert page.title == "Futures keeper loss limit reached"
+        assert page.body == (
+            "The futures keeper has stopped opening positions and will try to close the "
+            "positions it owns. Check the Kraken account for positions that remain open."
+        )
+        assert page.payload == {"live_wallet_public_id": case.wallet, "body_suppressed": False}
+        assert (page.alert_type, page.priority, page.is_safety_critical) == (
+            "critical_system_error",
+            "high",
+            True,
+        )
+    assert first.send.await_count == 3
+    restarted.send.assert_not_awaited()
+
+    async with case.repo.session() as session:
+        await session.execute(update(WalletOperatorScopeGrant).values(known_to=END))
+        await session.commit()
+    revoked = await case.repo.get_alert_event_by_public_id(pages[owner].public_id)
+    assert revoked is not None
+    checker = ScopeRevalidator(SequenceTracker())
+    assert await checker.should_skip_send(revoked, case.repo, END)
+
+
+async def test_unknown_loss_episode_pages_after_five_minutes_then_rearms(case: _Case) -> None:
+    """Notify each unresolved live risk episode once after the five-minute boundary.
+
+    Given: Both live and rehearsal episodes of unreadable combined risk,
+    When: The live episode lasts five minutes, clears and later starts again,
+    Then: The owner's notifications are timely and distinct, with no claim of a close.
+    """
+    await case.set_loss_unknown("live", END)
+    await case.set_loss_unknown("dry_run", END - timedelta(hours=1))
+    due = END + timedelta(minutes=5)
+    initial = case.notifier()
+    await initial.scanner.run_once(due - timedelta(microseconds=1))
+    assert await case.pages() == []
+    await initial.scanner.run_once(due)
+    restarted = case.notifier()
+    await restarted.scanner.run_once(due + timedelta(minutes=1))
+    restarted.send.assert_not_awaited()
+
+    await case.set_loss_unknown("live", None)
+    next_episode = END + timedelta(minutes=20)
+    await restarted.scanner.run_once(next_episode)
+    assert len(await case.pages()) == 1
+    await case.set_loss_unknown("live", next_episode)
+    await restarted.scanner.run_once(next_episode + timedelta(minutes=5))
+    pages = await case.pages()
+    assert len(pages) == 2
+    assert [page.dedup_key for page in pages] == [
+        f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.unknown.{case.wallet}.{since.isoformat()}"
+        for since in (END, next_episode)
+    ]
+    assert {page.user_public_id for page in pages} == {case.admin}
+    assert all(page.title == "Futures keeper risk is unknown" for page in pages)
+    assert all(
+        page.body
+        == (
+            "The futures keeper could not calculate the combined risk for its open positions. "
+            "New keeper openings are blocked while the result is unknown. Check the Kraken "
+            "account and the keeper's status."
+        )
+        for page in pages
+    )
+
+
 @pytest.mark.parametrize(
     ("scans", "expected"),
     [
@@ -284,14 +398,20 @@ async def test_pages_are_never_closer_than_fifteen_minutes(
     assert insert.await_count == len(expected)
 
 
-async def test_two_notifiers_send_one_page(case: _Case, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("trip", [False, True], ids=["overdue", "loss trip"])
+async def test_two_notifiers_send_one_page(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, trip: bool
+) -> None:
     """Let only one of two notifiers send a page.
 
-    Given: Two notifiers with their own connections and an open round.
+    Given: Two notifiers with their own connections and an overdue round or a loss trip.
     When: Both have found that there is no page yet, and then both send one.
     Then: The administrator gets one.
     """
-    await store_records(case.repo, [_opening(case.wallet)])
+    if trip:
+        await case.add_loss_trip()
+    else:
+        await store_records(case.repo, [_opening(case.wallet)])
     other = replace(case, repo=SQLAlchemyRepository(str(case.repo.engine.url)))
     notifiers = case.notifier(), other.notifier()
     both_are_ready = asyncio.Barrier(2)
@@ -347,12 +467,12 @@ async def test_every_open_live_round_has_its_own_page(case: _Case) -> None:
     )
 
 
-async def test_empty_table_costs_one_query(case: _Case, log: list[str]) -> None:
-    """Do nothing but one query as long as the keeper has never traded.
+async def test_empty_tables_cost_two_queries(case: _Case, log: list[str]) -> None:
+    """Do only the overdue-record and loss-notice reads when both are empty.
 
-    Given: No record.
+    Given: No order record or loss notice.
     When: The notifier scans.
-    Then: It sends one statement to the database, writes no log line and stores no page.
+    Then: It reads the two sources, writes no log line and stores no page.
     """
     statements: list[str] = []
 
@@ -367,32 +487,39 @@ async def test_empty_table_costs_one_query(case: _Case, log: list[str]) -> None:
         await scanner.run_once()
     finally:
         event.remove(engine, "before_cursor_execute", remember)
-    assert len(statements) == 1
+    assert len(statements) == 2
     assert "FROM futures_keeper_records" in statements[0]
+    assert "FROM futures_keeper_loss_trips" in statements[1]
+    assert "result_usd" not in statements[1]
+    assert "limit_usd" not in statements[1]
     assert log == []
     assert await case.pages() == []
 
 
-async def test_nobody_to_page_is_critical(case: _Case, log: list[str]) -> None:
+@pytest.mark.parametrize("trip", [False, True], ids=["overdue", "loss trip"])
+async def test_nobody_to_page_is_critical(case: _Case, log: list[str], trip: bool) -> None:
     """Say in the log that an alarm reaches nobody.
 
-    Given: An open round, and no owner and no active administrator.
+    Given: An open round or a loss trip, and no owner and no active administrator.
     When: The notifier scans.
     Then: There is a critical log line and no page.
     """
     async with case.repo.session() as session:
         await session.execute(update(User).values(is_active=False))
         await session.commit()
-    await store_records(case.repo, [_opening(case.wallet)])
+    if trip:
+        await case.add_loss_trip()
+    else:
+        await store_records(case.repo, [_opening(case.wallet)])
     await case.notifier().scanner.run_once(END + timedelta(minutes=15))
-    assert log == [
-        "CRITICAL futures_keeper_paging: nobody to page about an open futures position\n"
-    ]
+    incident = "a futures loss notice" if trip else "an open futures position"
+    assert log == [f"CRITICAL futures_keeper_paging: nobody to page about {incident}\n"]
     assert await case.pages() == []
 
 
+@pytest.mark.parametrize("trip", [False, True], ids=["overdue", "loss trip"])
 async def test_failed_page_is_repeated_and_harms_nobody_else(
-    case: _Case, monkeypatch: pytest.MonkeyPatch, log: list[str]
+    case: _Case, monkeypatch: pytest.MonkeyPatch, log: list[str], trip: bool
 ) -> None:
     """Page the others when one page fails, and try that one again.
 
@@ -401,7 +528,10 @@ async def test_failed_page_is_repeated_and_harms_nobody_else(
     Then: The second one gets the page at once and the first one a minute later.
     """
     first, second = sorted([case.admin, await case.add_user("admin")])
-    await store_records(case.repo, [_opening(case.wallet)])
+    if trip:
+        await case.add_loss_trip()
+    else:
+        await store_records(case.repo, [_opening(case.wallet)])
     scanner = case.notifier().scanner
     emit = scanner._emit_alert_row
 

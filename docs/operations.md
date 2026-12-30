@@ -1909,7 +1909,9 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `opening_unanswered` | Nobody knows whether the opening order was executed. The loop looks for its fills. |
 | `opening_failed` | No opening order of this round was executed. |
 | `result_unknown` | The round is over, but the records don't say what it traded. |
-| `loss_limit_reached` | The loop has lost `loss_limit_usd`, so it opens nothing any more. |
+| `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two complete consecutive breaches also latch the guard and request reduce-only closure of confirmed keeper inventory. |
+| `loss_result_unreadable` | A held keeper position has been exposed to unknown aggregate risk for five minutes. It triggers an owner alert and blocks new openings. Scheduled and explicit closes still run. |
+| `loss_fx_fallback` | A held position uses the USD fallback for the loss ceiling because a fresh EUR/USD rate is unavailable. |
 | `clocks_differ` | Our clock and Kraken's clock are too far apart. |
 | `kraken_unreadable` | Kraken's position couldn't be read several times in a row. |
 | `bad_settings` | The target or the last request isn't valid, so nothing is opened. |
@@ -1919,6 +1921,24 @@ from memory. All other reasons name the contract, the mode and one of these code
 
 `snapper futures-keeper status` shows the settings, open positions and results, see
 [the commands](cli.md#futures-target-keeper).
+
+The loss guard values remaining keeper inventory from Kraken mark prices,
+includes confirmed partial and finished executions, and estimates the closing
+taker fee. It uses recorded execution fees when available and existing fee
+estimates otherwise. Funding is excluded. It uses the lower of the configured
+USD limit and EUR 10 at the conservative fresh rate in Snapper. Without fresh
+FX the owner ceiling is USD 10. Large price moves, slippage and downtime can
+make the eventual loss exceed the intervention threshold.
+
+A durable trip survives restart and operates with the live switch off.
+Each loss-driven reduction requires a durable order claim and a current wallet
+position attributable to the keeper. The keeper waits for reconciliation of an
+unresolved reduction before it sends another loss-driven close. An opening
+already admitted at the time of the trip can still be in flight, so reconcile
+its outcome before resetting. Rehearsal has its own latch. After all owned
+rounds are resolved, an authorized
+operator can record a reset for the disabled mode and wallet. The reset stores
+the operator, reason and settled baseline. The reset mode stays disabled.
 
 The reasons name no amount, because a heartbeat isn't private. The fills of the
 loop's own orders send no "filled an unknown order" alert.

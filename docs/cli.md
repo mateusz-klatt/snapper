@@ -2252,12 +2252,17 @@ became of it. The operator must be an active administrator.
 snapper futures-keeper status
 snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator NAME
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --reason "Reviewed all keeper rounds"
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, and open positions and results per contract.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
+- **`reset-loss`** records an audited reset for one wallet and mode. The mode
+    must be disabled and all keeper rounds for the scope must be resolved. The
+    recorded baseline starts the next loss measurement. The reset mode stays
+    disabled.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
     `off`. With `--mode live` it sends a closing order. It waits up to five and a
     half minutes and fails if the position is still open by then. The loop goes on

@@ -1,7 +1,9 @@
 """Verify the played Kraken of the mode ``dry_run``."""
 
 from collections.abc import Callable
+from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -9,6 +11,7 @@ from snapper.application.futures_keeper.rehearsal import REHEARSAL_EQUITY_USD
 from snapper.application.futures_keeper.rehearsal import RehearsalVenue
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
+from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperOrder
@@ -63,15 +66,60 @@ async def test_only_position_and_account_are_played(kraken: FakeKraken) -> None:
         nobody asks Kraken for fills of orders that it has never seen.
     """
     venue = RehearsalVenue(kraken, _held("-0.015"))
-    assert await venue.read_position(ETH) == KeeperPosition(Decimal("-0.015"), NOW, NOW, 1)
-    assert await venue.read_position(BTC) == KeeperPosition(NOTHING, NOW, NOW, 1)
-    account = KeeperAccount(NOW, 0, REHEARSAL_EQUITY_USD, PRICE, NOW)
+    assert await venue.read_position(ETH) == KeeperPosition(
+        Decimal("-0.015"), NOW, NOW, 1, mark_price=PRICE, mark_at=NOW
+    )
+    assert await venue.read_position(BTC) == KeeperPosition(
+        NOTHING, NOW, NOW, 1, mark_price=PRICE, mark_at=NOW
+    )
+    account = KeeperAccount(NOW, 0, REHEARSAL_EQUITY_USD, PRICE, NOW, mark_price=PRICE, mark_at=NOW)
     assert await venue.read_account(ETH) == account
     assert await venue.read_fills([_order("open", TradeSideEnum.BUY).order]) == ()
     assert kraken.asked == []
 
 
-@pytest.mark.parametrize("method", ["read_position", "read_account"])
+async def test_rehearsal_reuses_one_snapshot_and_preserves_partial_failure(
+    kraken: FakeKraken, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Substitute a played size only on positions the real snapshot proved readable.
+
+    Given: A batch with readable ETH and unreadable BTC,
+    When: The rehearsal reads both positions,
+    Then: It preserves the mark and clocks, plays ETH's size and leaves BTC unreadable.
+    """
+    snapshot = {
+        ETH: KeeperPosition(Decimal(7), NOW, NOW, 1, mark_price=PRICE, mark_at=NOW),
+        BTC: None,
+    }
+    batch = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(kraken, "read_positions", batch)
+    venue = RehearsalVenue(kraken, _held("-0.015"))
+
+    assert await venue.read_positions((BTC, ETH)) == {
+        ETH: KeeperPosition(Decimal("-0.015"), NOW, NOW, 1, mark_price=PRICE, mark_at=NOW),
+        BTC: None,
+    }
+    batch.assert_awaited_once_with((BTC, ETH))
+
+
+async def test_rehearsal_reuses_public_marks(kraken: FakeKraken) -> None:
+    """Value played positions with the observed marks of the same contracts.
+
+    Given: A real mark on ETH and no real mark on BTC.
+    When: The rehearsal reads both marks.
+    Then: The observed ETH mark and clock pass through, and BTC remains unavailable.
+    """
+    mark = Decimal("1605.5")
+    kraken.marks = {ETH: mark, BTC: None}
+    venue = RehearsalVenue(kraken, _held("-0.015"))
+
+    assert await venue.read_mark(ETH) == (mark, NOW)
+    assert await venue.read_mark(BTC) is None
+    assert kraken.marks_read == 2
+    assert kraken.accounts_read == 0
+
+
+@pytest.mark.parametrize("method", ["read_position", "read_account", "read_mark"])
 async def test_missing_reply_is_not_played_over(kraken: FakeKraken, method: str) -> None:
     """Notice in the rehearsal what would go wrong with real orders.
 
@@ -125,6 +173,27 @@ async def test_closing_order_only_reduces(
     sent = _order("close", side)
     answer = await RehearsalVenue(kraken, _held(held)).send(sent)
     assert answer == KeeperAnswer(KeeperRecord(sent.order, event, side, Decimal(size), NOW, PRICE))
+
+
+@pytest.mark.parametrize(("elapsed", "event"), [(0, ACCEPTED), (1, EXPIRED)])
+async def test_rehearsal_checks_loss_close_deadline(
+    kraken: FakeKraken, elapsed: int, event: str
+) -> None:
+    """Apply the loss-close bound to the time of the played execution.
+
+    Given: A played long position and a closing order with an ownership deadline.
+    When: Its execution would occur on or after that deadline.
+    Then: Only the execution on time can reduce the played position.
+    """
+    venue = RehearsalVenue(kraken, _held("0.015"))
+    order = _order("close", TradeSideEnum.SELL)
+
+    answer = await venue.send(order, send_before=NOW - timedelta(seconds=elapsed))
+
+    assert answer.record is not None
+    assert answer.record.event == event
+    assert answer.record.size == (LOT if event == ACCEPTED else NOTHING)
+    assert kraken.sent == []
 
 
 @pytest.mark.parametrize("purpose", ["open", "close"])

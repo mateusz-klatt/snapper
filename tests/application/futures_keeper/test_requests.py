@@ -9,6 +9,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -29,6 +30,10 @@ from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossReset
+from snapper.data.futures_keeper_loss_store import KeeperLossResetError
+from snapper.data.futures_keeper_loss_store import KeeperLossState
+from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
@@ -43,6 +48,8 @@ from tests.application.futures_keeper.fakes import scope_of
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
 SIZE = Decimal("0.005")
+_OPERATOR = "01975a8b-3c7d-7000-8000-aaaaaaaaaa01"
+_OTHER_WALLET = "01975a8b-3c7d-7000-8000-aaaaaaaaaa02"
 
 
 class Office:
@@ -697,3 +704,133 @@ async def test_clock_change_does_not_shorten_the_time_before_the_strategy(
             await office.desk.hand_in_test(office.request())
     else:
         await office.desk.hand_in_test(office.request())
+
+
+async def test_desk_resets_only_the_explicit_wallet_and_mode(
+    office: Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit the reset without enqueuing a request or enabling the mode.
+
+    Given: The backend approves an audited reset and returns a settled baseline.
+    When: The administrator resets the wallet's rehearsal loss.
+    Then: The exact scope, operator, reason and UTC time reach the audit boundary.
+    """
+    office.tables.instructions = replace(office.tables.instructions, switch="off")
+    now = office.clock()
+    baseline = Decimal("-12.50")
+    reset = KeeperLossReset(
+        WALLET, "dry_run", now - timedelta(minutes=5), now, _OPERATOR, "flat", baseline
+    )
+    persist = AsyncMock(return_value=reset)
+    monkeypatch.setattr(office.tables, "reset_loss", persist)
+
+    answer = await office.desk.reset_loss(
+        WALLET, "dry_run", operator_public_id=_OPERATOR, reason="flat"
+    )
+
+    persist.assert_awaited_once_with(
+        WALLET, "dry_run", operator_public_id=_OPERATOR, reason="flat", now=now
+    )
+    assert WALLET in answer and "(dry_run)" in answer
+    assert "Mode is disabled" in answer and "-12.50 USD excludes funding" in answer
+    assert office.tables.instructions.switch == "off"
+    assert office.tables.instructions.request is None
+
+
+async def test_desk_reports_a_known_reset_refusal(
+    office: Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report a refused audited reset through the normal operator error path.
+
+    Given: The scope has an unresolved round and the backend refuses the reset.
+    When: An administrator asks the desk to reset the scope.
+    Then: The command reports a refusal and records no ordinary keeper request.
+    """
+    persist = AsyncMock(side_effect=KeeperLossResetError("unresolved round"))
+    monkeypatch.setattr(office.tables, "reset_loss", persist)
+    with pytest.raises(KeeperRequestError, match="Reset refused: unresolved round"):
+        await office.desk.reset_loss(WALLET, "live", operator_public_id=_OPERATOR, reason="reason")
+    assert office.tables.instructions.request is None
+
+
+async def test_reading_trip_then_reset_baseline_restores_only_that_mode(
+    office: Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use the settled reset baseline instead of making old losses permanently veto tests.
+
+    Given: Closing losses in both modes and a durable trip in the rehearsal wallet.
+    When: The durable trip is explicitly reset with the rehearsal ledger baseline.
+    Then: Only the rehearsal precheck resumes and the live trip still blocks tests.
+    """
+    office.clock.now = at("16:00")
+    office.tables.instructions = replace(office.tables.instructions, switch="dry_run")
+    office.book("09:10", result=Decimal(-1400), instrument=BTC, mode="dry_run")
+    office.book("09:12", result=Decimal(-1500), instrument=BTC, mode="live")
+    now = office.clock()
+    trip = KeeperLossTrip(WALLET, "dry_run", now, Decimal("-25"), Decimal(20))
+    live_trip = KeeperLossTrip(WALLET, "live", now, Decimal("-25"), Decimal(20))
+    office.tables.loss_trips.update({(WALLET, "dry_run"): trip, (WALLET, "live"): live_trip})
+    request = office.request(mode="dry_run")
+
+    with pytest.raises(KeeperRequestError, match="the loss limit is reached"):
+        await office.desk.hand_in_test(request)
+
+    baseline = (await office.desk.read()).result_usd(WALLET, "dry_run")
+    assert baseline < -20
+    state = AsyncMock(
+        side_effect=[
+            KeeperLossState(None, last_trip_at=now, reset_at=now, baseline_usd=baseline),
+            KeeperLossState(live_trip, last_trip_at=now),
+        ]
+    )
+    monkeypatch.setattr(office.tables, "read_loss_state", state)
+    stored = await office.desk.hand_in_test(request)
+    assert stored.mode == "dry_run"
+    office.tables.instructions = replace(office.tables.instructions, switch="on")
+    with pytest.raises(KeeperRequestError, match="the loss limit is reached"):
+        await office.desk.start_test(office.request(mode="live"))
+    assert [call.args for call in state.await_args_list] == [(WALLET, "dry_run"), (WALLET, "live")]
+
+
+@pytest.mark.parametrize("other_wallet_active", [False, True])
+async def test_other_wallet_loss_cannot_veto_a_healthy_active_rehearsal(
+    office: Office, other_wallet_active: bool
+) -> None:
+    """Keep global request prechecks independent of other wallets' losses.
+
+    Given: A healthy wallet and another wallet with a finished loss and a durable trip.
+    When: The same dry-run request is checked with the other wallet active or inactive.
+    Then: The healthy wallet remains eligible and the request is stored.
+    """
+    office.clock.now = at("16:00")
+    office.tables.instructions = replace(office.tables.instructions, switch="dry_run")
+    office.book("09:10", result=Decimal(-1400), instrument=BTC, mode="dry_run")
+    office.tables.records = [
+        replace(
+            record,
+            order=replace(
+                record.order, scope=replace(record.order.scope, wallet_public_id=_OTHER_WALLET)
+            ),
+        )
+        for record in office.tables.records
+    ]
+    mode: KeeperMode = "dry_run"
+    trip = KeeperLossTrip(_OTHER_WALLET, mode, office.clock(), Decimal("-25"), Decimal(20))
+    office.tables.loss_trips[(_OTHER_WALLET, mode)] = trip
+    office.tables.active_wallets = (_OTHER_WALLET, WALLET) if other_wallet_active else (WALLET,)
+    answer = await office.desk.hand_in_test(office.request(mode=mode))
+    assert answer.mode == mode
+    assert office.tables.instructions.rehearsal == answer.document
+
+
+async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(office: Office) -> None:
+    """Keep an unverified active wallet from passing the preliminary gate.
+
+    Given: The only active wallet's durable loss state cannot be read.
+    When: An administrator asks for a test.
+    Then: The desk refuses it and keeps the mode request empty.
+    """
+    office.tables.failures.add("read_loss_state")
+    with pytest.raises(KeeperRequestError, match="the wallet's loss guard could not be read"):
+        await office.desk.start_test(office.request())
+    assert office.tables.instructions.request is None

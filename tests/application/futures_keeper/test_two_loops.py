@@ -65,11 +65,13 @@ class _Kraken(FakeKraken):
         super().__init__(FakeTables(), FakeClock())
         self.repository, self.scope = repository, scope
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, send_before: datetime | None = None
+    ) -> KeeperAnswer:
         """Read the records, let the other loop go on, and execute the order."""
         self.tables.records = (await load_records(self.repository, "live"))[self.scope]
         await asyncio.sleep(0)
-        return await super().send(record)
+        return await super().send(record, send_before=send_before)
 
 
 @dataclass(slots=True)

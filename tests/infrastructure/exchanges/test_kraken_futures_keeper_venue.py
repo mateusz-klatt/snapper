@@ -316,10 +316,12 @@ def _as_executor() -> AbstractContextManager[None]:
     )
 
 
-async def _send(scene: _Scene, record: KeeperRecord) -> KeeperAnswer:
+async def _send(
+    scene: _Scene, record: KeeperRecord, *, send_before: datetime | None = None
+) -> KeeperAnswer:
     """Send an order as the executor does it."""
     with _as_executor():
-        return await scene.venue.send(record)
+        return await scene.venue.send(record, send_before=send_before)
 
 
 _READERS: dict[str, Callable[[KeeperVenue], Awaitable[object]]] = {
@@ -348,20 +350,20 @@ async def _read_error(scene: _Scene, path: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("instrument", "rows", "size"),
+    ("instrument", "rows", "size", "has_mark"),
     [
-        (_ETH, [_position()], "0.018"),
-        (_ETH, [_position(side="short")], "-0.018"),
-        (_ETH, [_position(symbol="pf_ethusd")], "0.018"),
-        (_ETH, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.018"),
-        (_BTC, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.0004"),
-        (_ETH, [_position(symbol="PF_XBTUSD", side="flat", size="?")], "0"),
-        (_ETH, [_position(size=0)], "0"),
-        (_ETH, [], "0"),
+        (_ETH, [_position()], "0.018", True),
+        (_ETH, [_position(side="short")], "-0.018", True),
+        (_ETH, [_position(symbol="pf_ethusd")], "0.018", True),
+        (_ETH, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.018", True),
+        (_BTC, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.0004", True),
+        (_ETH, [_position(symbol="PF_XBTUSD", side="flat", size="?")], "0", False),
+        (_ETH, [_position(size=0)], "0", True),
+        (_ETH, [], "0", False),
     ],
 )
 async def test_reads_the_position_of_one_contract(
-    scene: _Scene, instrument: str, rows: list[JsonValue], size: str
+    scene: _Scene, instrument: str, rows: list[JsonValue], size: str, has_mark: bool
 ) -> None:
     """The one row of the contract is the position, whatever else the account holds.
 
@@ -373,7 +375,115 @@ async def test_reads_the_position_of_one_contract(
 
     position = await scene.venue.read_position(instrument)
 
-    assert position == KeeperPosition(Decimal(size), _NOW, _SERVER_TIME, repeats=1)
+    assert position == KeeperPosition(
+        Decimal(size),
+        _NOW,
+        _SERVER_TIME,
+        repeats=1,
+        mark_price=Decimal("3001.5") if has_mark else None,
+        mark_at=_NOW if has_mark else None,
+    )
+
+
+async def test_wallet_positions_share_one_authenticated_snapshot(scene: _Scene) -> None:
+    """Use the same clocks and one authenticated request for both contracts.
+
+    Given: One reply with both contracts and distinct sizes and native marks,
+    When: Both positions are read together,
+    Then: The complete positions come from the single signed openpositions request.
+    """
+    rows = [
+        _position(symbol="pf_xbtusd", size=0.0004, markPrice=56000),
+        _position(side="short", markPrice=2450),
+    ]
+    scene.reply("openpositions", _ok(openPositions=rows))
+
+    with _as_executor():
+        positions = await scene.venue.read_positions([_BTC, _ETH, _BTC])
+
+    assert positions == {
+        _BTC: KeeperPosition(Decimal("0.0004"), _NOW, _SERVER_TIME, 1, Decimal(56000), _NOW),
+        _ETH: KeeperPosition(Decimal("-0.018"), _NOW, _SERVER_TIME, 1, Decimal(2450), _NOW),
+    }
+    assert scene.kraken.paths == ["openpositions"]
+    [request] = scene.kraken.requests
+    assert request.headers["APIKey"] == _KEY
+    assert request.headers["Authent"] == _signature(request)
+
+
+@pytest.mark.parametrize("bad_eth", [[_position(size=None)], [_position(), _position()]])
+async def test_snapshot_retains_the_other_contract_when_one_is_invalid(
+    scene: _Scene, bad_eth: list[JsonObject]
+) -> None:
+    """A known invalid contract cannot look flat or obscure a good sibling.
+
+    Given: A readable BTC position and invalid or duplicate ETH rows,
+    When: Both positions are read together,
+    Then: BTC is preserved and ETH is explicitly unreadable.
+    """
+    rows: list[JsonValue] = [_position(symbol="PF_XBTUSD", size=0.0004), *bad_eth]
+    scene.reply("openpositions", _ok(openPositions=rows))
+
+    positions = await scene.venue.read_positions([_BTC, _ETH])
+
+    assert positions == {
+        _BTC: KeeperPosition(Decimal("0.0004"), _NOW, _SERVER_TIME, 1, Decimal("3001.5"), _NOW),
+        _ETH: None,
+    }
+    assert scene.kraken.paths == ["openpositions"]
+
+
+_INVALID_POSITION_SNAPSHOT_ROWS: list[JsonValue] = [
+    None,
+    [_position(), {"size": 1}],
+    [_position(symbol=" ")],
+    ["bad"],
+]
+
+
+@pytest.mark.parametrize("rows", _INVALID_POSITION_SNAPSHOT_ROWS)
+async def test_position_snapshot_requires_identifiable_rows(scene: _Scene, rows: JsonValue) -> None:
+    """An unidentified row prevents the batch from proving any reading is complete.
+
+    Given: A reply with a malformed list or a row whose contract cannot be identified,
+    When: Both positions are read,
+    Then: The whole read fails instead of producing a flat position.
+    """
+    scene.reply("openpositions", _ok(openPositions=rows))
+
+    with pytest.raises(KeeperVenueError, match="openpositions:"):
+        await scene.venue.read_positions([_BTC, _ETH])
+
+    assert scene.kraken.paths == ["openpositions"]
+
+
+async def test_snapshot_proves_flat_only_from_an_identifiable_position_list(scene: _Scene) -> None:
+    """Confirm both positions flat when the full list identifies only a foreign contract.
+
+    Given: A recognizable foreign position with irrelevant fields,
+    When: The keeper reads only its own contracts,
+    Then: The confirmed absence of those contracts yields zero positions.
+    """
+    scene.reply("openpositions", _ok(openPositions=[{"symbol": "PF_SOLUSD", "size": None}]))
+
+    assert await scene.venue.read_positions([_BTC, _ETH]) == {
+        _BTC: KeeperPosition(Decimal(0), _NOW, _SERVER_TIME, 1),
+        _ETH: KeeperPosition(Decimal(0), _NOW, _SERVER_TIME, 1),
+    }
+    assert scene.kraken.paths == ["openpositions"]
+
+
+async def test_snapshot_validates_all_requested_contracts_before_sending(scene: _Scene) -> None:
+    """Skip the venue call for empty or unsupported position requests.
+
+    Given: An empty request and a request naming an unsupported contract,
+    When: Each request is submitted,
+    Then: Neither sends an openpositions request.
+    """
+    assert await scene.venue.read_positions([]) == {}
+    with pytest.raises(KeeperVenueError, match="not a contract of the target keeper"):
+        await scene.venue.read_positions([_BTC, "SOL-USD-PERP"])
+    assert scene.kraken.paths == []
 
 
 @pytest.mark.parametrize("extra", [{}, {"greeks": {"delta": 1}, "maxFixedLeverage": None}])
@@ -387,7 +497,71 @@ async def test_a_position_needs_only_three_fields(scene: _Scene, extra: JsonObje
     row: JsonObject = {"symbol": "PF_ETHUSD", "side": "short", "size": 0.007, **extra}
     scene.reply("openpositions", _ok(openPositions=[row], news=[1, None], **extra))
 
-    assert (await scene.venue.read_position(_ETH)).size == Decimal("-0.007")
+    position = await scene.venue.read_position(_ETH)
+    assert position.size == Decimal("-0.007")
+    assert position.mark_price is None
+    assert position.mark_at is None
+
+
+@pytest.mark.parametrize("mark", [None, False, 0, -1, "3001.5", "NaN", {}])
+async def test_bad_optional_mark_does_not_invalidate_required_evidence(
+    scene: _Scene, mark: JsonValue
+) -> None:
+    """Keep required trading evidence when the optional native mark is malformed.
+
+    Given: A valid position and ticker with unusable optional marks,
+    When: Both replies are read,
+    Then: The position size and sizing price remain available without marks.
+    """
+    scene.reply("openpositions", _ok(openPositions=[_position(markPrice=mark, side="short")]))
+    scene.reply(_TICKER, _ok(ticker=_ticker(markPrice=mark)))
+
+    with _as_executor():
+        position = await scene.venue.read_position(_ETH)
+        account = await scene.venue.read_account(_ETH)
+
+    assert position.size == Decimal("-0.018")
+    assert account.last_price == Decimal("3000.5")
+    assert position.mark_price is account.mark_price is None
+    assert position.mark_at is account.mark_at is None
+
+
+@pytest.mark.parametrize("mark", [Decimal("Infinity"), Decimal("NaN")])
+def test_nonfinite_decimal_is_not_mark_evidence(mark: Decimal) -> None:
+    """Reject nonfinite decimals before doing any ordering comparison.
+
+    Given: A nonfinite decimal in the optional mark field,
+    When: The mark is validated,
+    Then: Neither a mark nor its timestamp is returned.
+    """
+    row = module._Part("openpositions", {"markPrice": mark})
+
+    assert module._mark_observation(row, _NOW, _SERVER_TIME) is None
+
+
+@pytest.mark.parametrize("seconds", [-6, 6])
+async def test_mark_needs_a_response_clock_close_to_its_own_request(
+    scene: _Scene, seconds: int
+) -> None:
+    """Use optional marks only when their response clock agrees with the request clock.
+
+    Given: A position and ticker whose server clocks are outside the allowed gap,
+    When: Both replies are read,
+    Then: The old fields survive and no mark timestamp is emitted.
+    """
+    moment = _NOW + timedelta(seconds=seconds)
+    scene.reply("openpositions", _ok(openPositions=[_position()], serverTime=moment.isoformat()))
+    scene.reply(_TICKER, _ok(ticker=_ticker(), serverTime=moment.isoformat()))
+
+    with _as_executor():
+        position = await scene.venue.read_position(_ETH)
+        account = await scene.venue.read_account(_ETH)
+
+    assert position.server_time == moment
+    assert position.size == Decimal("0.018")
+    assert account.last_price == Decimal("3000.5")
+    assert position.mark_price is account.mark_price is None
+    assert position.mark_at is account.mark_at is None
 
 
 @pytest.mark.parametrize(
@@ -557,8 +731,113 @@ async def test_reads_what_an_opening_order_has_to_know(scene: _Scene) -> None:
         equity_usd=Decimal("123.45"),
         last_price=Decimal("3000.5"),
         price_at=datetime(2026, 1, 5, 8, 29, 58, 125000, tzinfo=UTC),
+        mark_price=Decimal("3001.5"),
+        mark_at=_SERVER_TIME,
     )
     assert scene.kraken.paths == ["openorders", "accounts", _TICKER]
+
+
+async def test_ticker_mark_uses_its_own_request_clock(scene: _Scene) -> None:
+    """Earlier account reads cannot make a current mark look skewed.
+
+    Given: Account requests that take longer than the ticker's clock tolerance,
+    When: The ticker is read immediately after those requests,
+    Then: Its mark is anchored to the ticker request.
+    """
+    moment = _NOW + timedelta(seconds=6)
+    server_time = moment + timedelta(milliseconds=250)
+    scene.kraken.on_request = lambda: scene.clock.advance(3)
+    scene.reply(_TICKER, _ok(ticker=_ticker(), serverTime=server_time.isoformat()))
+
+    with _as_executor():
+        account = await scene.venue.read_account(_ETH)
+
+    assert account.read_at == _NOW
+    assert account.mark_price == Decimal("3001.5")
+    assert account.mark_at == moment
+    assert account.price_at < account.read_at
+    assert scene.kraken.paths == ["openorders", "accounts", _TICKER]
+
+
+async def test_ticker_mark_can_be_absent(scene: _Scene) -> None:
+    """An otherwise complete ticker without a mark keeps its sizing price.
+
+    Given: A ticker with a last price and no mark,
+    When: The account is read,
+    Then: Its last price is retained without inventing a mark time.
+    """
+    ticker = _ticker()
+    del ticker["markPrice"]
+    scene.reply(_TICKER, _ok(ticker=ticker))
+
+    with _as_executor():
+        account = await scene.venue.read_account(_ETH)
+
+    assert account.last_price == Decimal("3000.5")
+    assert account.mark_price is None
+    assert account.mark_at is None
+
+
+@pytest.mark.parametrize("server_offset", [-1, 1])
+async def test_mark_needs_only_one_public_ticker(scene: _Scene, server_offset: int) -> None:
+    """Use a contract mark without private account data or a last trade.
+
+    Given: A public ticker with a native mark but no last price or trade time.
+    When: Only the mark is requested, while the response makes the clock advance.
+    Then: The mark uses the earlier of the request and server clocks, with one public call.
+    """
+    server_time = _NOW + timedelta(seconds=server_offset)
+    ticker = {"symbol": "pf_ethusd", "markPrice": 3001.5}
+    scene.kraken.on_request = lambda: scene.clock.advance(3)
+    scene.reply(_TICKER, _ok(ticker=ticker, serverTime=server_time.isoformat()))
+
+    with _as_executor():
+        mark = await scene.venue.read_mark(_ETH)
+
+    assert mark == (Decimal("3001.5"), min(_NOW, server_time))
+    assert scene.kraken.paths == [_TICKER]
+    [request] = scene.kraken.requests
+    assert "Authent" not in request.headers
+    assert "APIKey" not in request.headers
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"markPrice": None}, {"markPrice": 0}, {"markPrice": -1}, {"markPrice": "3001.5"}],
+)
+async def test_public_ticker_requires_a_native_mark(scene: _Scene, fields: JsonObject) -> None:
+    """Keep absent and invalid marks unavailable even when the last trade has a price.
+
+    Given: A public ticker with a last price and no usable mark.
+    When: Only the mark is requested.
+    Then: No price or observation timestamp is returned from one public call.
+    """
+    ticker = _ticker()
+    ticker.pop("markPrice")
+    scene.reply(_TICKER, _ok(ticker=ticker | fields))
+
+    with _as_executor():
+        mark = await scene.venue.read_mark(_ETH)
+
+    assert mark is None
+    assert scene.kraken.paths == [_TICKER]
+
+
+async def test_public_ticker_rejects_stale_mark_clock(scene: _Scene) -> None:
+    """Use the response clock to check that a mark observation is fresh.
+
+    Given: A public ticker with a native mark and a stale server clock.
+    When: Only the mark is requested.
+    Then: The native mark is unavailable after one public call.
+    """
+    server_time = _NOW - timedelta(seconds=6)
+    scene.reply(_TICKER, _ok(ticker=_ticker(), serverTime=server_time.isoformat()))
+
+    with _as_executor():
+        mark = await scene.venue.read_mark(_ETH)
+
+    assert mark is None
+    assert scene.kraken.paths == [_TICKER]
 
 
 @pytest.mark.parametrize("value", [0, -12.5])
@@ -1421,6 +1700,33 @@ async def test_a_closing_order_leaves_at_any_age(scene: _Scene) -> None:
         assert item.record.event == ACCEPTED
 
 
+@pytest.mark.parametrize("wait", [10, 11])
+async def test_loss_close_expires_when_its_snapshot_is_too_old(scene: _Scene, wait: int) -> None:
+    """Check a loss-driven close's deadline at the front of the network queue.
+
+    Given: A loss close whose ownership evidence expires while another request runs.
+    When: Its turn comes on or after the dispatch limit.
+    Then: The close leaves at the limit, or is confirmed unsent just after it.
+    """
+    deadline = _NOW + timedelta(seconds=10)
+    scene.reply("sendorder", _status("filled", _execution(0.018, 3000.5, reduce_only=True)))
+    reading, sending = await _queue(scene, _send(scene, _sent(_CLOSE), send_before=deadline))
+    scene.clock.advance(wait)
+    scene.kraken.release.set()
+    await reading
+    answer = await sending
+
+    assert answer.problem is None
+    assert answer.record is not None
+    if wait == 10:
+        assert answer.record.event == ACCEPTED
+        assert scene.kraken.paths == ["openpositions", "sendorder"]
+    else:
+        assert (answer.record.event, answer.record.size) == (EXPIRED, 0)
+        assert answer.record.happened_at == _NOW + timedelta(seconds=wait)
+        assert scene.kraken.paths == ["openpositions"]
+
+
 async def test_the_time_of_a_reading_is_when_its_request_left(scene: _Scene) -> None:
     """A reading isn't as old as its place in the queue.
 
@@ -1579,6 +1885,27 @@ async def test_a_second_try_can_come_too_late(scene: _Scene, vpn: _VpnRoute) -> 
 
     assert opening == closing == KeeperAnswer(None, NO_REPLY)
     assert scene.kraken.paths == ["sendorder"] * 3
+    assert "released" in vpn.events
+
+
+async def test_loss_close_rechecks_its_deadline_on_a_second_route(
+    scene: _Scene, vpn: _VpnRoute
+) -> None:
+    """An expired loss close cannot leave later on another route.
+
+    Given: A first closing attempt that fails after the dispatch deadline.
+    When: The egress policy tries the direct route.
+    Then: There is no second POST and the first attempt's outcome remains unknown.
+    """
+    scene.kraken.on_request = lambda: scene.clock.advance(11)
+    scene.reply("sendorder", ConnectTimeout())
+    deadline = _NOW + timedelta(seconds=10)
+
+    with _as_vpn_executor():
+        answer = await scene.venue.send(_sent(_CLOSE), send_before=deadline)
+
+    assert answer == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["sendorder"]
     assert "released" in vpn.events
 
 

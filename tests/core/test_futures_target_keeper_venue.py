@@ -33,15 +33,27 @@ class _SilentVenue:
         """Fail like a broken reply."""
         raise KeeperVenueError(f"openpositions: no position list for {instrument}")
 
+    async def read_positions(
+        self, instruments: Collection[str]
+    ) -> dict[str, KeeperPosition | None]:
+        """Fail the whole snapshot when its position list is unreadable."""
+        raise KeeperVenueError("openpositions: no position list")
+
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Fail like a broken reply."""
         raise KeeperVenueError(f"accounts: no portfolio value for {instrument}")
+
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Fail like a broken public ticker reply."""
+        raise KeeperVenueError(f"tickers: no mark for {instrument}")
 
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Know nothing about any order."""
         return tuple(_SENT for order in orders if order != _ORDER)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, send_before: datetime | None = None
+    ) -> KeeperAnswer:
         """Lose the reply."""
         return KeeperAnswer(None, f"{NO_REPLY} to {record.event}")
 
@@ -57,8 +69,12 @@ async def test_a_venue_that_knows_nothing_says_so() -> None:
 
     with pytest.raises(KeeperVenueError, match="no position list"):
         await venue.read_position(_SCOPE.instrument)
+    with pytest.raises(KeeperVenueError, match="no position list"):
+        await venue.read_positions([_SCOPE.instrument])
     with pytest.raises(KeeperVenueError, match="no portfolio value"):
         await venue.read_account(_SCOPE.instrument)
+    with pytest.raises(KeeperVenueError, match="no mark"):
+        await venue.read_mark(_SCOPE.instrument)
     assert await venue.read_fills([_ORDER]) == ()
     assert await venue.send(_SENT) == KeeperAnswer(None, "no_reply to sent")
 

@@ -1,0 +1,178 @@
+"""Verify loss-store validation and migration behavior without a venue."""
+
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
+from decimal import Decimal
+from importlib import import_module
+from typing import cast
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.data.futures_keeper_loss_store import KeeperLossTrip
+from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
+from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
+from snapper.data.models import FuturesKeeperLossTrip
+
+_WALLET = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+_AT = datetime(2026, 12, 30, 2, 45, tzinfo=UTC)
+_LIMIT = Decimal("10.00000000000000000000000000001")
+_RESULT = Decimal("-10.00000000000000000000000000001")
+_TRIP = KeeperLossTrip(_WALLET, "live", _AT, _RESULT, _LIMIT)
+_TABLE = cast(sa.Table, FuturesKeeperLossTrip.__table__)
+_MIGRATION = import_module("snapper.data.migrations.versions.0098_futures_keeper_loss_trips")
+
+
+def test_trip_normalizes_wallet_and_preserves_exact_threshold() -> None:
+    """Canonicalize identity and clock without rounding the loss evidence.
+
+    Given an uppercase wallet UUID and a timezone other than UTC,
+    When constructing an exact-threshold loss trip,
+    Then the trip matches the UTC spelling and retains both Decimal amounts.
+    """
+    as_local = _AT.astimezone(timezone(timedelta(hours=1)))
+    trip = replace(_TRIP, wallet_public_id=_WALLET.upper(), tripped_at=as_local)
+    assert trip == _TRIP
+    assert trip.tripped_at.tzinfo == UTC
+    assert trip.result_usd == _RESULT
+    assert trip.limit_usd == _LIMIT
+
+
+def test_trip_rejects_a_naive_timestamp() -> None:
+    """Reject an ambiguous trip clock.
+
+    Given an otherwise valid trip without a timezone,
+    When projecting it as durable evidence,
+    Then validation refuses to invent a time zone.
+    """
+    with pytest.raises(ValueError, match="timezone-aware"):
+        replace(_TRIP, tripped_at=_AT.replace(tzinfo=None))
+
+
+@pytest.mark.parametrize(
+    ("result", "limit", "message"),
+    [
+        ("NaN", "10", "finite amounts"),
+        ("-10", "Infinity", "finite amounts"),
+        ("-10", "0", "at or below"),
+        ("-9.99", "10", "at or below"),
+    ],
+)
+def test_trip_rejects_invalid_result_or_limit(result: str, limit: str, message: str) -> None:
+    """Reject invalid or unbreached loss evidence.
+
+    Given a non-finite result, non-positive limit, or result above a valid limit,
+    When a caller attempts to construct a trip,
+    Then validation refuses it.
+    """
+    with pytest.raises(ValueError, match=message):
+        replace(_TRIP, result_usd=Decimal(result), limit_usd=Decimal(limit))
+
+
+async def test_postgresql_lock_and_upsert_share_the_canonical_scope() -> None:
+    """Build the PostgreSQL advisory lock and insert-once statement.
+
+    Given an aliased wallet UUID and already persisted trip,
+    When locking the scope and attempting to insert again,
+    Then the lock is canonical, the insert keeps existing evidence and the stored trip returns.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.get_bind.return_value.dialect = postgresql.dialect()
+    session.scalar.return_value = None
+    session.get_one.return_value = FuturesKeeperLossTrip(
+        wallet_public_id=_WALLET,
+        mode="live",
+        tripped_at=_AT,
+        result_usd=str(_RESULT),
+        limit_usd=str(_LIMIT),
+    )
+    await lock_keeper_loss_scope(session, _WALLET.upper(), "live")
+    assert await insert_keeper_loss_trip(session, _TRIP) == _TRIP
+    lock, insert = session.execute.await_args_list
+    assert "pg_advisory_xact_lock" in str(lock.args[0])
+    assert lock.args[1] == {"scope": f"{_WALLET}:live"}
+    sql = str(insert.args[0].compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT DO NOTHING" in sql
+    session.get_one.assert_awaited_once_with(FuturesKeeperLossTrip, (_WALLET, "live", _AT))
+
+
+def test_sqlite_migration_is_reversible_until_the_first_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify schema parity and prevent destructive downgrade after a loss trip.
+
+    Given a disposable SQLite database migrated to the loss trip schema,
+    When downgrading with and without a persisted trip,
+    Then actual trip evidence blocks downgrade and the empty table is removable.
+    """
+    engine = sa.create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            monkeypatch.setattr(_MIGRATION, "op", Operations(MigrationContext.configure(conn)))
+            _MIGRATION.upgrade()
+            inspection = sa.inspect(conn)
+            columns = inspection.get_columns(_TABLE.name)
+            assert [(col["name"], col["nullable"], str(col["type"])) for col in columns] == [
+                (col.name, col.nullable, col.type.compile(dialect=conn.dialect))
+                for col in _TABLE.columns
+            ]
+            assert inspection.get_pk_constraint(_TABLE.name)["constrained_columns"] == [
+                "wallet_public_id",
+                "mode",
+                "tripped_at",
+            ]
+            assert {col["name"] for col in inspection.get_check_constraints(_TABLE.name)} == {
+                "ck_futures_keeper_loss_trips_mode",
+                "ck_futures_keeper_loss_trips_reset",
+            }
+            assert inspection.has_table("futures_keeper_loss_unknown")
+            conn.execute(
+                sa.insert(_TABLE).values(
+                    mode="live",
+                    wallet_public_id=_WALLET,
+                    tripped_at=_AT,
+                    result_usd=str(_RESULT),
+                    limit_usd=str(_LIMIT),
+                )
+            )
+            with pytest.raises(RuntimeError, match="has rows"):
+                _MIGRATION.downgrade()
+            conn.execute(sa.delete(_TABLE))
+            _MIGRATION.downgrade()
+            assert not sa.inspect(conn).has_table(_TABLE.name)
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_downgrade_blocks_concurrent_trip_insert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Take the production table lock before checking for trip evidence.
+
+    Given an empty trip ledger on PostgreSQL,
+    When the downgrade checks whether it may remove the table,
+    Then an exclusive table lock is held for the check and DDL.
+    """
+    operations = Mock()
+    connection = operations.get_bind.return_value
+    connection.dialect = postgresql.dialect()
+    connection.scalar.return_value = None
+    monkeypatch.setattr(_MIGRATION, "op", operations)
+    _MIGRATION.downgrade()
+    assert [entry[0] for entry in connection.method_calls] == ["execute", "scalar", "scalar"]
+    assert str(connection.execute.call_args.args[0]) == (
+        "LOCK TABLE futures_keeper_loss_trips, futures_keeper_loss_unknown IN ACCESS EXCLUSIVE MODE"
+    )
+    assert [entry.args[0] for entry in operations.drop_table.call_args_list] == [
+        "futures_keeper_loss_unknown",
+        _TABLE.name,
+    ]

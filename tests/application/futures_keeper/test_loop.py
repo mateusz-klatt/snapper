@@ -17,8 +17,10 @@ from loguru import logger
 import snapper.infrastructure.exchanges.kraken_futures_keeper_venue as connection
 from snapper.application.futures_keeper import loop
 from snapper.application.futures_keeper.database import DATABASE_PATIENCE
+from snapper.application.futures_keeper.database import KeeperLossState
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
@@ -38,6 +40,7 @@ from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
+from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
@@ -764,21 +767,23 @@ async def test_hanging_call_does_not_stop_the_other_contract(
 ) -> None:
     """Give up on a call that never ends.
 
-    Given: An open position, and a Kraken that never answers for the other contract, which
-        the loop asks first.
+    Given: An open position, and a signal lookup that hangs for the other contract.
     When: The end comes.
     Then: The pass goes on and closes the position.
     """
     await world.passes("09:03")
-    read_position = world.kraken.read_position
+    world.tables.instructions = replace(
+        world.tables.instructions, targets={BTC: TARGET, ETH: TARGET}
+    )
+    read_wish = world.tables.read_wish
 
-    async def hang(instrument: str) -> KeeperPosition:
+    async def hang(target: KeeperTarget, now: datetime) -> KeeperWish | None:
         """Wait for ever in one of the contracts."""
-        if instrument == BTC:
+        if target.plan.scope.instrument == BTC:
             await asyncio.Event().wait()
-        return await read_position(instrument)
+        return await read_wish(target, now)
 
-    monkeypatch.setattr(world.kraken, "read_position", hang)
+    monkeypatch.setattr(world.tables, "read_wish", hang)
     monkeypatch.setattr(loop, "CALL_PATIENCE", 0.01)
     await world.passes("15:00")
     assert world.kraken.sizes[ETH] == 0
@@ -787,13 +792,13 @@ async def test_hanging_call_does_not_stop_the_other_contract(
 def test_waiting_times_fit_together() -> None:
     """Keep the limits in the order that the loop relies on.
 
-    Given: Three calls to the database between the decision and an opening order, and a
+    Given: Four calls to the database between the decision and an opening order, and a
         connection to Kraken with a limit of its own.
     When: Each call takes as long as it may.
     Then: The order can still leave in time, and the connection answers before the loop
         gives up on it.
     """
-    assert SEND_WINDOW.total_seconds() > 3 * DATABASE_PATIENCE
+    assert SEND_WINDOW.total_seconds() >= 4 * DATABASE_PATIENCE
     assert connection._TIME_LIMIT.total_seconds() < loop.CALL_PATIENCE
 
 
@@ -849,16 +854,175 @@ def _lost() -> list[KeeperRecord]:
 
 
 async def test_loss_limit_is_reported(world: _World) -> None:
-    """Open nothing more once the keeper has lost as much as it may.
+    """Block openings at the first qualifying loss observation.
 
     Given: A finished round of the other contract that lost 20 USD.
-    When: The strategy wants a position.
-    Then: Nothing is opened, and the owner is told.
+    When: The strategy wants a position at the first qualifying loss look.
+    Then: Nothing is opened until the limit has been checked again.
     """
     world.tables.records = _lost()
-    assert await world.passes("09:03") == ["the loss limit is reached"]
+    assert await world.passes("09:03") == ["the futures loss limit awaits confirmation"]
     assert world.troubles() == (loop.LOSS_LIMIT_REACHED,)
     assert world.kraken.sent == []
+
+
+async def test_loss_trip_is_rearmed_by_a_later_audited_reset(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the live latch until a later reset and settled baseline are read.
+
+    Given: A durable trip caused by a finished round in the other contract,
+    When: A newer episode is audited and reset while this process still remembers the first trip,
+    Then: The switch alone opens nothing, and the explicit baseline permits a new round.
+    """
+    world.tables.records = _lost()
+    await world.passes("09:03", "09:03:15", "09:04")
+    trip = world.tables.loss_trips.pop((WALLET, "live"))
+    assert world.kraken.sent == []
+
+    async def reset_state(wallet: str, mode: str) -> KeeperLossState:
+        """Return the exact scope's reset without affecting the other mode."""
+        if (wallet, mode) != (WALLET, "live"):
+            return KeeperLossState(None)
+        return KeeperLossState(
+            None,
+            last_trip_at=at("09:04:15"),
+            reset_at=at("09:05"),
+            baseline_usd=trip.result_usd,
+        )
+
+    world.tables.instructions = replace(world.tables.instructions, switch="off")
+    monkeypatch.setattr(world.tables, "read_loss_state", reset_state)
+    await world.passes("09:05")
+    world.tables.instructions = replace(world.tables.instructions, switch="on")
+    await world.passes("09:06")
+    assert len(world.kraken.sent) == 1
+    assert world.kraken.sent[0].order.purpose == "open"
+
+
+@pytest.mark.parametrize(
+    ("eur_usd", "trip_limit"),
+    [(None, Decimal(10)), (Decimal("1.2"), None), (Decimal("0.8"), Decimal(8))],
+)
+async def test_loss_guard_uses_the_owner_converted_ceiling(
+    world: _World, eur_usd: Decimal | None, trip_limit: Decimal | None
+) -> None:
+    """Use the stored conversion or the conservative USD fallback.
+
+    Given: The configured USD cap is above the owner ceiling and own marked losses are between $10 and $12.
+    When: Two successive looks use a stored EUR/USD rate or the USD 10 fallback.
+    Then: The converted owner ceiling or the fallback governs the trip.
+    """
+    await world.passes("09:03")
+    world.tables.loss_usd_rate = eur_usd
+    world.kraken.marks[ETH] = Decimal(850)
+    await world.passes("09:03:15", "09:03:30")
+    trip = world.tables.loss_trips.get((WALLET, "live"))
+    assert (trip is not None) is (trip_limit is not None)
+    assert len(world.kraken.sent) == 1 + (trip_limit is not None)
+    if trip is not None:
+        assert trip.limit_usd == trip_limit
+
+
+async def test_unknown_held_loss_keeps_one_episode_until_marks_return(world: _World) -> None:
+    """Keep unknown risk visible and preserve the original onset until recovery.
+
+    Given: The keeper owns a position but Kraken stops supplying a usable mark.
+    When: Five minutes pass and the keeper later observes a usable mark.
+    Then: One onset survives across passes, no loss-driven close is sent, and recovery clears it.
+    """
+    await world.passes("09:03")
+    world.kraken.marks[ETH] = None
+    await world.passes("09:04", "09:08:59")
+    assert world.tables.loss_unknown_since[(WALLET, "live")] == at("09:04")
+    assert loop.LOSS_RESULT_UNREADABLE not in world.troubles()
+    world.restart()
+    await world.passes("09:09")
+    assert world.tables.loss_unknown_since[(WALLET, "live")] == at("09:04")
+    assert loop.LOSS_RESULT_UNREADABLE in world.troubles()
+    assert len(world.kraken.sent) == 1
+    world.kraken.marks[ETH] = PRICE
+    await world.passes("09:09:15")
+    assert (WALLET, "live") not in world.tables.loss_unknown_since
+    assert loop.LOSS_RESULT_UNREADABLE not in world.troubles()
+
+
+async def test_owned_book_uses_a_fresh_ticker_mark_when_position_has_none(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use only the separate mark reader when the owned position has no native mark.
+
+    Given: An open keeper round whose wallet snapshot carries no mark for ETH,
+    When: The ticker mark can be read at the same clock,
+    Then: The pass appraises the open risk and leaves the round in place.
+    """
+    await world.passes("09:03")
+    read_positions = world.kraken.read_positions
+
+    async def without_mark(instruments: Sequence[str]) -> dict[str, KeeperPosition | None]:
+        """Simulate a valid position row with no published mark."""
+        shown = await read_positions(instruments)
+        eth = shown[ETH]
+        assert eth is not None
+        shown[ETH] = replace(eth, mark_price=None, mark_at=None)
+        return shown
+
+    mark = AsyncMock(wraps=world.kraken.read_mark)
+    monkeypatch.setattr(world.kraken, "read_positions", without_mark)
+    monkeypatch.setattr(world.kraken, "read_mark", mark)
+    await world.passes("09:04")
+    mark.assert_awaited_once_with(ETH)
+    assert world.kraken.sizes[ETH] == LOT
+    assert len(world.kraken.sent) == 1
+
+
+async def test_loss_trip_survives_slow_reduce_only_reply_and_restart(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover a latched close even when the exchange reply never reaches the old loop.
+
+    Given: Two fresh over-limit looks on an owned position and a venue that executes the close,
+    When: The process stops while awaiting the close reply and restarts with the switch off,
+    Then: It reconciles the recorded fill, holds the durable latch, and sends exactly one close.
+    """
+    await world.passes("09:03")
+    world.tables.loss_usd_rate = None
+    world.kraken.marks[ETH] = Decimal(600)
+    await world.passes("09:03:15")
+    sent = asyncio.Event()
+    waiting = asyncio.Event()
+    send = world.kraken.send
+
+    async def delayed_reply(
+        record: KeeperRecord, *, send_before: datetime | None = None
+    ) -> KeeperAnswer:
+        """Capture a genuine fill before blocking venue response delivery."""
+        reply = await send(record, send_before=send_before)
+        if record.order.purpose == "close":
+            sent.set()
+            await waiting.wait()
+        return reply
+
+    world.kraken.problem = NO_REPLY
+    monkeypatch.setattr(world.kraken, "send", delayed_reply)
+    interrupted = asyncio.create_task(world.passes("09:03:30"))
+    try:
+        async with asyncio.timeout(2):
+            await sent.wait()
+        assert world.tables.loss_trips[(WALLET, "live")].limit_usd == Decimal(10)
+    finally:
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+    world.tables.instructions = replace(world.tables.instructions, switch="off")
+    world.kraken.problem = None
+    monkeypatch.setattr(world.kraken, "send", send)
+    world.restart()
+    await world.passes("09:04", "09:04:15", "09:04:30")
+    closes = [record for record in world.kraken.sent if record.order.purpose == "close"]
+    assert len(closes) == 1
+    assert world.kraken.sizes[ETH] == NOTHING
+    assert loop.LOSS_LIMIT_REACHED in world.troubles()
 
 
 async def test_loss_limit_counts_to_the_cent(world: _World) -> None:
@@ -901,6 +1065,59 @@ async def test_error_in_one_contract_leaves_the_other_alone(
     assert await world.passes("09:03") == [LONG.reason]
     assert world.troubles(BTC) == (loop.STEP_FAILED,)
     assert world.kraken.sizes[ETH] == LOT
+
+
+async def test_bad_ledger_preparation_does_not_block_another_contract_close(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Isolate a contract whose ledger cannot be prepared.
+
+    Given: ETH is already held and BTC reconciliation raises an unexpected error.
+    When: ETH reaches its scheduled close.
+    Then: The BTC failure is visible and the ordinary ETH close still goes out.
+    """
+    await world.passes("09:03")
+    collect = world.keeper._collect_fills
+
+    async def broken_collect(desk: loop._Desk, book: loop._Book) -> None:
+        """Raise while preparing only the BTC ledger."""
+        if book.scope.instrument == BTC:
+            raise ValueError("unreadable BTC records")
+        await collect(desk, book)
+
+    monkeypatch.setattr(world.keeper, "_collect_fills", broken_collect)
+    await world.passes("15:00")
+    assert world.troubles(BTC) == (loop.STEP_FAILED,)
+    assert world.kraken.sizes[ETH] == NOTHING
+
+
+async def test_bad_position_observation_does_not_block_another_contract_close(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Isolate a failed observation after the shared wallet snapshot.
+
+    Given: ETH is held and the per-contract observation code cannot read the BTC entry.
+    When: ETH reaches its scheduled close.
+    Then: The BTC failure is visible and the ordinary ETH close still goes out.
+    """
+    await world.passes("09:03")
+    observe = world.keeper._look
+
+    async def broken_look(
+        desk: loop._Desk,
+        prepared: loop._PreparedBook,
+        shown: KeeperPosition | None,
+        instructions: KeeperInstructions,
+    ) -> loop._ObservedBook:
+        """Raise when applying the BTC entry in the shared wallet snapshot."""
+        if prepared.book.scope.instrument == BTC:
+            raise ValueError("unreadable BTC position")
+        return await observe(desk, prepared, shown, instructions)
+
+    monkeypatch.setattr(world.keeper, "_look", broken_look)
+    await world.passes("15:00")
+    assert world.troubles(BTC) == (loop.STEP_FAILED,)
+    assert world.kraken.sizes[ETH] == NOTHING
 
 
 async def test_rehearsal_sends_nothing(world: _World) -> None:

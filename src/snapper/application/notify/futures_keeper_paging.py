@@ -1,9 +1,10 @@
-"""Page about futures positions that the futures target keeper should have closed by now.
+"""Page about overdue futures positions and durable futures loss guard events.
 
 The loop of the keeper may be the very thing that failed. So this scanner runs in the
 notifier and uses nothing but the stored records. The first page goes out 15 minutes after
 the end of a live round. Another one follows every 15 minutes, until the records say that
-nothing is left.
+nothing is left. A live loss trip or overdue unreadable risk episode gets one
+page per recipient when its durable evidence is eligible.
 
 The stored pages are the only memory, so a restart neither loses nor repeats a page.
 """
@@ -26,6 +27,8 @@ from snapper.auth.domain.permissions import Permission
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossNotice
+from snapper.data.futures_keeper_loss_store import list_keeper_loss_notices
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -84,8 +87,43 @@ def _page(
     )
 
 
+def _loss_notice_page(
+    notice: KeeperLossNotice, user_id: str, operator_id: str | None
+) -> AlertEventInsertRow:
+    """Build a safety-critical page scoped to one durable loss guard event."""
+    wallet = notice.wallet_public_id
+    if notice.kind == "trip":
+        title = "Futures keeper loss limit reached"
+        body = (
+            "The futures keeper has stopped opening positions and will try to close the "
+            "positions it owns. Check the Kraken account for positions that remain open."
+        )
+    else:
+        title = "Futures keeper risk is unknown"
+        body = (
+            "The futures keeper could not calculate the combined risk for its open positions. "
+            "New keeper openings are blocked while the result is unknown. Check the Kraken "
+            "account and the keeper's status."
+        )
+    key = f"{LIVE_WALLET_PAGE_PREFIX}keeper.loss.{notice.kind}.{wallet}.{notice.since.isoformat()}"
+    return AlertEventInsertRow(
+        user_public_id=user_id,
+        operator_public_id=operator_id,
+        wallet_public_id=None,
+        alert_type="critical_system_error",
+        priority="high",
+        is_safety_critical=True,
+        title=title,
+        body=body,
+        payload={"live_wallet_public_id": wallet, "body_suppressed": False},
+        dedup_key=key,
+        thread_key=f"snapper.futures_keeper.loss.{wallet}",
+        source_topic=None,
+    )
+
+
 class FuturesKeeperPagingScanner:
-    """Page everybody who owns the wallet of an overdue round or may reset the live halt."""
+    """Page wallet owners and live halt resetters about overdue positions and loss guard events."""
 
     def __init__(self, repo: Repository, emit_alert_row: AlertRowEmitter) -> None:
         """Wire the scanner to the sidecar's persistence and delivery path.
@@ -120,7 +158,7 @@ class FuturesKeeperPagingScanner:
             await asyncio.sleep(FUTURES_KEEPER_SCAN_INTERVAL_SECONDS)
 
     async def run_once(self, now: datetime | None = None) -> None:
-        """Page about every live round that is overdue.
+        """Page about overdue live rounds and durable loss guard events.
 
         Args:
             now: Reference time override for tests.
@@ -131,19 +169,43 @@ class FuturesKeeperPagingScanner:
             for item in read_rounds(scope_records):
                 if item.is_overdue(reference):
                     await self._page_round(item, reference)
+        for notice in await list_keeper_loss_notices(self._repo, reference):
+            await self._page_loss_notice(notice, reference)
 
-    async def _page_round(self, item: KeeperRound, now: datetime) -> None:
-        """Page the owners of the wallet and everyone who may reset the live halt."""
-        wallet = item.first.scope.wallet_public_id
+    async def _recipients(self, wallet: str, now: datetime) -> dict[str, str | None]:
+        """Resolve existing authorization for one wallet-scoped futures page."""
         resetters = await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value)
         owners = await resolve_portfolio_drift_recipient_operators(
             repo=self._repo, wallet_public_id=wallet, now=now
         )
-        recipients: dict[str, str | None] = dict.fromkeys(resetters) | owners
+        return dict.fromkeys(resetters) | owners
+
+    async def _page_round(self, item: KeeperRound, now: datetime) -> None:
+        """Page the owners of the wallet and everyone who may reset the live halt."""
+        wallet = item.first.scope.wallet_public_id
+        recipients = await self._recipients(wallet, now)
         if not recipients:
             logger.critical("futures_keeper_paging: nobody to page about an open futures position")
         for user, operator in sorted(recipients.items()):
             await self._send(item, user, operator, now)
+
+    async def _page_loss_notice(self, notice: KeeperLossNotice, now: datetime) -> None:
+        """Page each authorized recipient once, including across notifier restarts."""
+        recipients = await self._recipients(notice.wallet_public_id, now)
+        if not recipients:
+            logger.critical("futures_keeper_paging: nobody to page about a futures loss notice")
+        for user, operator in sorted(recipients.items()):
+            try:
+                row = _loss_notice_page(notice, user, operator)
+                if not await check_dedup_since(
+                    repo=self._repo,
+                    user_public_id=user,
+                    dedup_key=str(row["dedup_key"]),
+                    since=notice.since,
+                ):
+                    await self._emit_alert_row(row, now)
+            except Exception:
+                logger.exception("futures_keeper_paging: recipient {} failed, will retry", user)
 
     async def _send(
         self, item: KeeperRound, user_id: str, operator_id: str | None, now: datetime

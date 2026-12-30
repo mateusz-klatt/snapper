@@ -13,11 +13,13 @@ from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from typing import Annotated
+from uuid import UUID
 
 import typer
 from pydantic import ValidationError
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.requests import KEEPER_MODES
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
 from snapper.application.futures_keeper.requests import describe
@@ -31,6 +33,7 @@ from snapper.cli.operator_support import failure_text
 from snapper.cli.operator_support import refuse
 from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.json_types import JsonObject
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
@@ -41,6 +44,8 @@ futures_keeper_app = typer.Typer(help="Futures target keeper of the Kraken Futur
 _Instrument = Annotated[str, typer.Option(help="BTC-USD-PERP or ETH-USD-PERP")]
 _Mode = Annotated[str, typer.Option(help="dry_run or live")]
 _Operator = Annotated[str, typer.Option(help="Public id or username of an admin")]
+_Wallet = Annotated[UUID, typer.Option(help="Keeper wallet public UUID")]
+_Reason = Annotated[str, typer.Option(help="Nonempty reason recorded in the reset audit")]
 _Side = Annotated[str, typer.Option(help="buy or sell")]
 _Size = Annotated[str, typer.Option(help="Size in BTC or ETH. The plan can only lower it")]
 _RealMoney = Annotated[
@@ -159,6 +164,34 @@ def flat(instrument: _Instrument, mode: _Mode, operator: _Operator) -> None:
     """
     document: JsonObject = {"instrument": instrument, "mode": mode, "side": None, "size": None}
     _ask(operator, document, KeeperDesk.close)
+
+
+@futures_keeper_app.command("reset-loss")
+def reset_loss(wallet: _Wallet, mode: _Mode, operator: _Operator, reason: _Reason) -> None:
+    """Audit the active loss guard reset for one disabled keeper mode.
+
+    The wallet must have no unresolved rounds in that mode.
+
+    Args:
+        wallet: Public UUID of the keeper wallet.
+        mode: Keeper mode, either live or dry_run.
+        operator: Public ID or username of an existing authorized administrator.
+        reason: Nonempty explanation recorded in the audit.
+    """
+    if mode not in KEEPER_MODES:
+        refuse("refused: mode must be live or dry_run")
+    audit_reason = reason.strip()
+    if not audit_reason:
+        refuse("refused: a nonempty reset reason is required")
+    keeper_mode: KeeperMode = mode
+
+    async def work(desk: KeeperDesk, asked_by: str) -> str:
+        """Pass the canonical wallet and resolved operator to the keeper desk."""
+        return await desk.reset_loss(
+            str(wallet), keeper_mode, operator_public_id=asked_by, reason=audit_reason
+        )
+
+    _run_as(operator.strip(), work)
 
 
 @futures_keeper_app.command("test-target")
