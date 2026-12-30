@@ -536,7 +536,7 @@ def is_below_min_margin_close_applicable(
     Args:
         order: Candidate close order terms.
         limits: Venue pair minimum limits, or None if unavailable.
-        mark_price: Optional fresh quote mark price for market-order min-notional checks.
+        mark_price: Optional quote mark for an explicitly requested below-minimum check.
 
     Returns:
         A pass-through or refusal :class:`MarginResidualDecision` when full
@@ -557,7 +557,9 @@ def is_below_min_margin_close_applicable(
                 f"Kraken minimum order limits are unavailable for {order.instrument}",
             )
         return _not_applicable("pair minimum limits not configured; using explicit volume")
-    ref_price = order.price if order.order_type == "limit" else mark_price
+    ref_price = order.price
+    if order.order_type != "limit":
+        ref_price = mark_price if order.explicit_below_min else None
     if not limits.is_below_minimum(order.quantity, ref_price):
         return _not_applicable("requested close meets Kraken order minimum")
     return None

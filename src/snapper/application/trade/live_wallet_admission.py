@@ -406,8 +406,6 @@ async def claim_wallet_send(
         store: Fenced wallet transaction.
         request: Order the executor will send.
         snapshot: Account snapshot read under this fence.
-        venue_volume_zero_supported: True only when the venue adapter supports
-            both per-position ``OpenPositions`` capture and sending ``volume="0"``.
 
     Returns:
         The deadline Kraken must enforce on this order.
@@ -425,8 +423,8 @@ async def claim_wallet_send_with_plan(
 ) -> WalletSendClaim:
     """Recheck all wallet, halt, financing, and residual invariants and claim the send.
 
-    The caller has already refused a client ID that holds a claim, under the
-    same fence.
+    The caller has checked the reservation before observing the venue under
+    the same fence. The observation can record new evidence for that client ID.
 
     The claim stores the quantity that goes on the wire, so the reservation
     counts exactly what Kraken receives. A higher mark than at insert is fine
@@ -464,19 +462,11 @@ async def claim_wallet_send_with_plan(
     await require_spot_financing_admission(
         store, client_id, terms, claims.financing_context(snapshot.evidence)
     )
-    stopped = episode is not None or await _loss_stops_contested_exit(
-        store, halt_order, snapshot, terms, claims
-    )
-    _require_covered_exit(terms, snapshot.evidence, claims, latched=stopped)
-    if reservation.close_inventory_owner is not None:
-        await _require_owned_close(
-            store, terms, reservation.close_inventory_owner, claims.exits(snapshot.evidence)
-        )
     pin = reservation.below_min_margin_pin
-    if reservation.below_min_margin_close and pin is None:
+    if reservation.below_min_margin_close != (pin is not None):
         raise LiveSubmitRefusalError(
             LIVE_MARGIN_RESIDUAL_POSITION_MISMATCH,
-            "below-minimum margin close reservation lacks verified opening pin",
+            "below-minimum margin close reservation disagrees with its verified opening pin",
         )
     residual = await verify_below_min_margin_close(
         store.session,
@@ -495,7 +485,7 @@ async def claim_wallet_send_with_plan(
             ),
             expected_opening_ordertxid=None if pin is None else pin.opening_ordertxid,
             expected_owner_strategy=None if pin is None else (pin.owner_strategy_id,),
-            explicit_below_min=reservation.below_min_margin_close,
+            explicit_below_min=pin is not None,
             venue_volume_zero_supported=venue_volume_zero_supported,
         ),
     )
@@ -503,6 +493,21 @@ async def claim_wallet_send_with_plan(
         raise LiveSubmitRefusalError(
             residual.reason or LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
             residual.detail,
+        )
+    if residual.use_venue_volume_zero != (pin is not None):
+        raise LiveSubmitRefusalError(
+            LIVE_MARGIN_RESIDUAL_POSITION_MISMATCH,
+            "current margin close mode differs from the verified reservation",
+        )
+    if not await store.has_claimable_reservation(client_id):
+        raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
+    stopped = episode is not None or await _loss_stops_contested_exit(
+        store, halt_order, snapshot, terms, claims
+    )
+    _require_covered_exit(terms, snapshot.evidence, claims, latched=stopped)
+    if reservation.close_inventory_owner is not None:
+        await _require_owned_close(
+            store, terms, reservation.close_inventory_owner, claims.exits(snapshot.evidence)
         )
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
     key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)

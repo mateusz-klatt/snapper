@@ -16,6 +16,7 @@ from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import exit_claims
+from snapper.core.live_wallet_risk import pending_quantities
 from snapper.core.live_wallet_risk import uncovered_quantity
 
 _SELL = WalletOrderTerms("BTC-EUR", "sell", "limit", Decimal("0.6"), Decimal(100), None)
@@ -43,6 +44,22 @@ def test_listed_executions_leave_the_full_claim(filled: str) -> None:
     """
     claims = exit_claims(_evidence(filled), [_sent()])
     assert claims == [_SELL]
+
+
+def test_working_post_only_order_counts_once() -> None:
+    """Reconcile a working maker order using the terms Kraken reports.
+
+    Given: A sent post-only order and a working report without order flags.
+    When: Wallet exposure and exit claims are computed.
+    Then: The whole sent quantity counts once, and dispatch still requires post-only.
+    """
+    terms = replace(_SELL, post_only=True)
+    reserved = replace(_sent(), terms=terms)
+    evidence = _evidence("0.3")
+
+    assert pending_quantities(evidence, [reserved]) == [(terms, reserved)]
+    assert exit_claims(evidence, [reserved]) == [terms]
+    assert not terms.covers(_SELL)
 
 
 def test_unsent_reservation_claims_in_full() -> None:

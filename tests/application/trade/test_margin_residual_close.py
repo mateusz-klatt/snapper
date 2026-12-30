@@ -1,6 +1,7 @@
 """Integration tests for below-minimum Kraken Spot margin residual closes and incidents."""
 
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -52,6 +53,7 @@ from snapper.core.live_margin_residual import MarginOpenPosition
 from snapper.core.live_margin_residual import parse_kraken_open_positions
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderTerms
@@ -1188,6 +1190,138 @@ async def test_claim_enforces_reserved_opening_pin_and_rejects_corrupt_pin(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reserve_minimum", "claim_minimum"),
+    [(0.00002, 0.00005), (0.00005, 0.00002)],
+    ids=["ordinary-becomes-residual", "residual-becomes-ordinary"],
+)
+async def test_claim_cannot_switch_reserved_close_mode(
+    residual_fixture: _MarginResidualFixture, reserve_minimum: float, claim_minimum: float
+) -> None:
+    """Reject changes to the reserved close mode when venue limits move.
+
+    Given: A reserved close and a new pair minimum that changes its residual eligibility.
+    When: Dispatch observes the current opening lot and tries to claim the send.
+    Then: Neither switching send mode can commit a started fact, and the owner is paged.
+    """
+    await residual_fixture.seed_open_margin_position(side="sell", opening_txid="O-BEFORE")
+    residual_fixture.venue.positions = {"P1": _pos("sell", "0.00003", "O-BEFORE")}
+    await residual_fixture.gate().refresh()
+    request = residual_fixture.close_request(OrderSideEnum.BUY)
+    async with residual_fixture.repo.session() as session:
+        await session.execute(update(InstrumentSpec).values(min_order_size=reserve_minimum))
+        await session.commit()
+    await insert_wallet_admitted_command(
+        residual_fixture.repo, residual_fixture.command_row(request)
+    )
+    await residual_fixture.seed_open_margin_position(side="sell", opening_txid="O-AFTER")
+    residual_fixture.venue.positions = {"P2": _pos("sell", "0.00003", "O-AFTER")}
+    async with residual_fixture.repo.session() as session:
+        await session.execute(update(InstrumentSpec).values(min_order_size=claim_minimum))
+        await session.commit()
+
+    with pytest.raises(LiveSubmitRefusalError) as refusal:
+        await residual_fixture.gate().submit(request)
+
+    assert refusal.value.refusal_reason == LIVE_MARGIN_RESIDUAL_POSITION_MISMATCH
+    residual_fixture.venue.create_order.assert_not_awaited()
+    async with residual_fixture.repo.session() as session:
+        assert not await LiveWalletStore(session, residual_fixture.wallet_id).has_send_claim(
+            request.client_order_id
+        )
+        incidents = await list_margin_residual_incidents(session, residual_fixture.wallet_id)
+        assert [incident["reason"] for incident in incidents] == [
+            LIVE_MARGIN_RESIDUAL_POSITION_MISMATCH
+        ]
+    assert len(residual_fixture.incidents) == 1
+    assert residual_fixture.incidents[0].control_public_id is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("amount", "reason"),
+    [
+        (0.00003, LIVE_MARGIN_RESIDUAL_OUTSTANDING_EXIT),
+        (0.00005, LIVE_WALLET_EXPOSURE_UNVERIFIABLE),
+    ],
+    ids=["residual-barrier", "ordinary-claimability"],
+)
+async def test_claim_refuses_candidate_already_working_on_pair(
+    residual_fixture: _MarginResidualFixture, amount: float, reason: str
+) -> None:
+    """Refuse a new send when its own client ID appears in the fresh venue read.
+
+    Given: A reserved close and an opposite-side working order bearing its ID.
+    When: The send fence observes the working order for the first time.
+    Then: Its acceptance is recorded, no new send is claimed, and a residual refusal is paged.
+    """
+    await residual_fixture.seed_open_margin_position(side="sell", qty=amount)
+    residual_fixture.venue.positions = {"P1": _pos("sell", str(amount), "O-OPEN-1")}
+    await residual_fixture.gate().refresh()
+    request = residual_fixture.close_request(OrderSideEnum.BUY, amount)
+    await insert_wallet_admitted_command(
+        residual_fixture.repo, residual_fixture.command_row(request)
+    )
+    exchange_id = residual_fixture.venue.accept(
+        replace(request, side=OrderSideEnum.SELL, reduce_only=False)
+    )
+
+    with pytest.raises(LiveSubmitRefusalError) as refusal:
+        await residual_fixture.gate().submit(request)
+
+    assert refusal.value.refusal_reason == reason
+    residual_fixture.venue.create_order.assert_not_awaited()
+    async with residual_fixture.repo.session() as session:
+        store = LiveWalletStore(session, residual_fixture.wallet_id)
+        assert not await store.has_send_claim(request.client_order_id)
+        accepted = await session.get(
+            LiveWalletReservationFact,
+            (residual_fixture.wallet_id, request.client_order_id, "accepted"),
+        )
+        assert accepted is not None
+        assert accepted.detail is not None and accepted.detail["exchange_id"] == exchange_id
+    if reason == LIVE_MARGIN_RESIDUAL_OUTSTANDING_EXIT:
+        assert len(residual_fixture.incidents) == 1
+        assert residual_fixture.incidents[0].control_public_id is not None
+
+
+@pytest.mark.asyncio
+async def test_market_close_meeting_base_minimum_sends_despite_low_candle(
+    residual_fixture: _MarginResidualFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep normal market admission independent of a cached notional estimate.
+
+    Given: A market close that meets the base minimum, and a low candle whose estimated
+        notional misses the quote minimum even though the executable price clears it.
+    When: A client without zero-volume support reserves and submits the close.
+    Then: The venue receives the full explicit quantity and no residual page is created.
+    """
+    amount = 0.00005
+    await residual_fixture.seed_open_margin_position(side="sell", qty=amount)
+    residual_fixture.venue.positions = {"P1": _pos("sell", str(amount), "O-OPEN-1")}
+    async with residual_fixture.repo.session() as session:
+        await session.execute(update(InstrumentOrderCapability).values(min_notional=4.05))
+        await session.commit()
+        mark = await _load_fresh_mark_price(
+            session, residual_fixture.instrument_id, datetime.now(UTC)
+        )
+    assert mark is not None
+    assert Decimal(str(amount)) * mark < Decimal("4.05") < Decimal(str(amount)) * Decimal(82000)
+    monkeypatch.setattr(residual_fixture.client, "supports_below_min_margin_volume_zero", False)
+    await residual_fixture.gate().refresh()
+    request = residual_fixture.close_request(OrderSideEnum.BUY, amount)
+
+    await insert_wallet_admitted_command(
+        residual_fixture.repo, residual_fixture.command_row(request)
+    )
+    await residual_fixture.gate().submit(request)
+
+    assert residual_fixture.venue.sent().amount == amount
+    assert not residual_fixture.venue.sent().close_remaining_margin
+    assert residual_fixture.incidents == []
+
+
+@pytest.mark.asyncio
 async def test_post_only_limit_and_missing_wire_capability_block_before_started_claim(
     residual_fixture: _MarginResidualFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1312,6 +1446,7 @@ async def test_prefilter_skips_shard_replay_and_market_min_notional_uses_candle_
                 terms=WalletOrderTerms(_PAIR, "buy", "market", Decimal("0.00005"), None, 2, True),
                 snapshot=snap,
                 sibling_reservations=(),
+                explicit_below_min=True,
             ),
         )
         assert notional_res.outcome == "approved"

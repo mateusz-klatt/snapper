@@ -385,10 +385,7 @@ def _pair_barriers(
     """Inspect snapshot open orders, unreadable orders, sibling reservations, and contradictions."""
     native_symbol = check.terms.instrument
     evidence = check.snapshot.evidence
-    has_open_orders = any(
-        order.terms.instrument == native_symbol and order.client_id != check.client_id
-        for order in evidence.orders
-    )
+    has_open_orders = any(order.terms.instrument == native_symbol for order in evidence.orders)
     has_unreadable = any(
         item.may_claim((native_symbol, "long")) or item.may_claim((native_symbol, "short"))
         for item in evidence.unreadable_orders
@@ -438,8 +435,9 @@ async def verify_below_min_margin_close(
 ) -> MarginResidualDecision:
     """Evaluate a live Kraken order for verified below-minimum margin residual closing.
 
-    Prefilters above-minimum orders using pair limits and fresh mark price before
-    running guard lookups or shard financing replays under the wallet fence.
+    Prefilters using pair limits before guard lookups or shard financing replays.
+    A fresh quote mark is considered only when rechecking an explicitly reserved
+    residual close.
 
     Args:
         session: Caller-owned fenced wallet transaction session.
@@ -476,7 +474,8 @@ async def verify_below_min_margin_close(
     now = check.now or datetime.now(UTC)
     mark_price = check.mark_price
     if (
-        mark_price is None
+        check.explicit_below_min
+        and mark_price is None
         and instrument_id is not None
         and limits is not None
         and limits.min_notional is not None

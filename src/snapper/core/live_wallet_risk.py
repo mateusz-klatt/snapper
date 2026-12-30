@@ -210,8 +210,8 @@ def is_wallet_proved_cash_spot_sell(order: RecoveryOrderTerms) -> bool:
 class WalletOrderTerms:
     """The executable material of one spot or margin order.
 
-    Kraken does not state the reduce-only flag of an open order, so orders read
-    from the venue carry False.
+    Wallet working-order evidence does not require the reduce-only or post-only
+    flags, so reservations reconcile it using the other terms.
     """
 
     instrument: str
@@ -804,6 +804,9 @@ class WalletReservation:
     def holds(self, order: WalletVenueOrder) -> bool:
         """Check that this reservation already counts an open venue order in full.
 
+        Compare venue-observable terms so older snapshots without order flags
+        reconcile with current reservations.
+
         Args:
             order: Order from Kraken's open set.
 
@@ -814,9 +817,9 @@ class WalletReservation:
             order.client_id == self.client_id
             and self.send is not None
             and self.terminal is None
-            and replace(self.terms, quantity=self.send.quantity, reduce_only=False).covers(
-                order.terms
-            )
+            and replace(
+                self.terms, quantity=self.send.quantity, reduce_only=False, post_only=False
+            ).covers(order.terms)
         )
 
     def next_fact(
