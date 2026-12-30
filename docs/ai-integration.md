@@ -474,7 +474,11 @@ to `caps_enforcer_getter` at registration.
 - **`list_positions(wallet_public_id?, exchange?, instrument?)`** —
     active positions across the caller's accessible wallets. Requires
     `READ_POSITIONS`; wallet scope violations return
-    `position_not_found` (anti-enumeration).
+    `position_not_found` (anti-enumeration). `realized_pnl` is cumulative for
+    each `(instrument, mode, wallet)` projection across closed and open cycles
+    (net of booked quote and applicable base execution fees and funding
+    accruals; unpriced third-currency fees are excluded), whereas
+    `position_cycle_public_id` identifies only the currently open cycle.
 
 - **`get_position_cycle(cycle_public_id: str)`** — full open→close
     audit trail for a position cycle. Requires `READ_POSITIONS`;
@@ -497,7 +501,12 @@ to `caps_enforcer_getter` at registration.
     episodes remain visible, while corrupt evidence is cleared.
 
 - **`get_wallet_overview(wallet_public_id: str)`** — how one wallet stands, from
-    stored values only: P&L, open positions, balances and margin per exchange,
+    stored values only: P&L, open positions (where each position's
+    `realized_pnl` is cumulative for that `(instrument, mode, wallet)`
+    projection across closed and open cycles, net of booked quote and
+    applicable base execution fees and funding accruals while excluding
+    unpriced third-currency fees, not scoped to the current open cycle),
+    balances and margin per exchange,
     the value a live Kraken wallet holds besides euros, its loss budget, the
     trading mode, the stop, the limits and the 10 newest refused orders with
     their reason. A part that is `null` was not recorded, it doesn't mean zero.
