@@ -15,9 +15,15 @@ Two rules hold for every implementation:
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Final
 from typing import Protocol
+from typing import runtime_checkable
 
+from loguru import logger
+
+from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
@@ -57,6 +63,58 @@ class KeeperAnswer:
     problem: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OpeningEvidence:
+    """Clocks used for one live opening, including missing reads in a stopped decision."""
+
+    pass_started_at: datetime
+    position_at: datetime | None
+    mark_at: datetime | None
+    account_at: datetime | None
+    ticker_at: datetime | None
+
+    @property
+    def valid_until(self) -> datetime:
+        """Derive the send cutoff from the oldest observation.
+
+        Returns:
+            The absolute time after which no POST may leave.
+        """
+        reads = (self.position_at, self.mark_at, self.account_at, self.ticker_at)
+        return (
+            min((at for at in reads if at is not None), default=self.pass_started_at) + SEND_WINDOW
+        )
+
+    def log(self, now: datetime, action: str) -> None:
+        """Log ages in seconds without quoting venue values or account information.
+
+        Args:
+            now: Clock of the stop or POST.
+            action: Description of the stop or POST being logged.
+        """
+        reads = (self.position_at, self.mark_at, self.account_at, self.ticker_at)
+        ages = ["unread" if at is None else f"{(now - at).total_seconds():.3f}" for at in reads]
+        logger.info(
+            "Futures keeper opening {}: position_age_s={} mark_age_s={} account_age_s={} "
+            "ticker_age_s={} pass_elapsed_s={:.3f}",
+            action,
+            *ages,
+            (now - self.pass_started_at).total_seconds(),
+        )
+
+
+@runtime_checkable
+class KeeperWalletPositionReader(Protocol):
+    """Optional single-request snapshot for a wallet with no closes to perform."""
+
+    async def read_positions(self) -> dict[str, KeeperPosition]:
+        """Read both keeper contracts from one venue request.
+
+        Returns:
+            The position of each contract in the common snapshot.
+        """
+
+
 class KeeperVenue(Protocol):
     """Kraken, as far as the target keeper needs it."""
 
@@ -81,6 +139,16 @@ class KeeperVenue(Protocol):
             Open orders, value of the account and last price.
         """
 
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Read the mark and its observation time from the public ticker.
+
+        Args:
+            instrument: Canonical name of the contract.
+
+        Returns:
+            Valid mark and observation time, or ``None`` for unavailable evidence.
+        """
+
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Look for executions of some orders in Kraken's list of fills.
 
@@ -92,7 +160,9 @@ class KeeperVenue(Protocol):
             is no proof that nothing was executed, because the list may be late.
         """
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
         Every problem on the way ends in the answer, never in an exception. The caller has
@@ -100,6 +170,7 @@ class KeeperVenue(Protocol):
 
         Args:
             record: The ``sent`` record of the order.
+            evidence: Live opening clocks and absolute expiry, absent for closes.
 
         Returns:
             What Kraken did with the order, as far as that is certain.

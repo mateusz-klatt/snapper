@@ -304,6 +304,68 @@ def test_quiet_band_includes_lower_overfetch_postings() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("ledger_type", "subtype", "aclass", "quiescent"),
+    [
+        ("derivativesfuturestrade", "", "currency", True),
+        ("derivativesfundingratechange", "", "currency", True),
+        ("derivativesflexconversion", "", "currency", True),
+        ("derivativesfuturestrade", "spotfromfutures", "currency", False),
+        ("derivativesfuturestrade", "", "tokenized_asset", False),
+        ("derivativescrossexchangetransfer", "", "currency", False),
+        ("transfer", "", "currency", False),
+    ],
+)
+def test_quiet_band_ignores_futures_results_but_refuses_wallet_transfers(
+    ledger_type: str, subtype: str, aclass: str, quiescent: bool
+) -> None:
+    """Allow currency futures-wallet results with empty subtype while refusing other shapes.
+
+    Given: Postings of a derivatives or transfer shape inside both lower overfetch and read bounds.
+    When: The writer settles the Spot balance capture against the native window proof.
+    Then: Only exact currency futures results settle cleanly; non-empty subtype or transfers refuse.
+
+    Args:
+        ledger_type: Native Kraken ledger type placed inside the quiet band.
+        subtype: Native Kraken ledger subtype placed inside the quiet band.
+        aclass: Native Kraken asset class placed inside the quiet band.
+        quiescent: Whether the Spot capture must still settle as quiescent.
+    """
+    overfetch_row = VenueLedgerEntryRecord(
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        venue_ledger_id="overfetch-row",
+        refid="deriv-ref",
+        ledger_time_text=str(int(_START.timestamp()) - 1),
+        ledger_type=ledger_type,
+        subtype=subtype,
+        aclass=aclass,
+        asset="ZUSD",
+        amount_text="-0.0400",
+        fee_text="0.0100",
+        balance_text="25.0000",
+        observed_at=_PAGE_REQUEST,
+        observation_id=_RECEIPT_ID,
+    )
+    covered_row = replace(
+        overfetch_row,
+        venue_ledger_id="covered-row",
+        ledger_time_text=str(int(_START.timestamp()) + 2),
+    )
+    proof = replace(
+        _PROOF,
+        logical_start_second=int(_START.timestamp()),
+        overfetch_postings=(overfetch_row,),
+        postings=(covered_row,),
+    )
+    result = _settle(proof=proof)
+    if quiescent:
+        assert result == _settle()
+    else:
+        assert result == MarginCashCaptureSettlement(settled=None, reason="cut_not_quiescent")
+
+
 def test_persistable_capture_roundtrip_preserves_scope_clock_and_observation() -> None:
     """Keep enough evidence in a pending record to settle after a restart.
 

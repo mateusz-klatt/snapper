@@ -53,6 +53,7 @@ from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
 from snapper.application.portfolio.margin_ledger_order import order_postings
 from snapper.core.json_types import JsonValue
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _STREAM = "spot"
@@ -63,6 +64,8 @@ _DECIMALS = re.compile(r"[0-9]{1,2}")
 _MAX_TEXT = 64
 _MAX_DECIMALS = 62
 _PRECISION = 160
+_REQUIRED_BALANCE_FIELDS = frozenset({"balance", "hold_trade"})
+_BALANCE_FIELDS = _REQUIRED_BALANCE_FIELDS | frozenset({"credit", "credit_used"})
 _REPORT_UNIT = Decimal("0.00000001")
 """Unit of the last decimal that Kraken reports for the cost and the fee of a trade."""
 _NEAREST = frozenset({"ZEUR"})
@@ -273,6 +276,30 @@ def _total(value: JsonValue, listed: _Listed) -> str:
     return total
 
 
+def _zero_amount(value: JsonValue) -> bool:
+    """Tell whether a field is plain unsigned decimal text equal to zero."""
+    return (
+        isinstance(value, str)
+        and len(value) <= _MAX_TEXT
+        and _AMOUNT.fullmatch(value) is not None
+        and _decimals(value) <= _MAX_DECIMALS
+        and Decimal(value) == 0
+    )
+
+
+def _unlisted_zero_balance(code: str, row: JsonValue, assets: Mapping[str, JsonValue]) -> bool:
+    """Treat a row not in the asset catalogue as absent only when balance, hold and credit are zero."""
+    if not code or code != code.strip() or code in assets:
+        return False
+    _require(
+        isinstance(row, dict)
+        and _REQUIRED_BALANCE_FIELDS <= row.keys() <= _BALANCE_FIELDS
+        and all(_zero_amount(value) for value in row.values()),
+        "unknown_asset",
+    )
+    return True
+
+
 def _balance(code: str, row: JsonValue, assets: Mapping[str, JsonValue]) -> CashBalance:
     """Read one total including its reserved part, and refuse a line of credit."""
     listed = _listed(code, assets)
@@ -289,19 +316,26 @@ def read_cash_balances(
 ) -> CashBalanceResult:
     """Read the totals of Kraken's extended balance reply without losing a digit.
 
+    An asset not in the asset catalogue counts as absent when its total,
+    reserved hold and any reported credit fields are plain decimal zeros.
+
     Args:
         native_balances: Rows of the reply by raw code, as Kraken sent them.
-        native_assets: Rows of Kraken's asset list by raw code.
+        native_assets: Rows of the asset catalogue by raw code.
 
     Returns:
-        One total for each raw code, sorted by code, or the reason for a refusal.
+        One total for each raw code in the asset catalogue, sorted by code, or a refusal reason.
     """
     try:
         _require(bool(native_balances), "missing_inventory")
         rows = sorted(native_balances.items())
-        return CashBalanceResult(
-            tuple(_balance(code, row, native_assets) for code, row in rows), None
+        balances = tuple(
+            _balance(code, row, native_assets)
+            for code, row in rows
+            if not _unlisted_zero_balance(code, row, native_assets)
         )
+        _require(bool(balances), "missing_inventory")
+        return CashBalanceResult(balances, None)
     except _RefusedError as exc:
         return CashBalanceResult((), str(exc))
 
@@ -379,10 +413,15 @@ def _legs(
 
 
 def _read_ledger(request: CashAssetRequest) -> _Ledger:
-    """Read what every posting moved and the balances before the first and after the last."""
+    """Read what every Spot posting moved and the balances before the first and after the last."""
     ledger = _Ledger({}, {}, {}, {})
     totals = {balance.asset.asset: balance.total_text for balance in request.opening_balances}
-    for row in order_postings(request.postings, totals):
+    spot_postings = [
+        row
+        for row in request.postings
+        if not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    ]
+    for row in order_postings(spot_postings, totals):
         _require(row.aclass == _CURRENCY, "unsupported_asset_class")
         listed = _listed(row.asset, request.native_assets)
         ledger.posted[row.asset] = listed

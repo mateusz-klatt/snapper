@@ -5,7 +5,9 @@ import json
 import re
 from collections.abc import Callable
 from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Context
@@ -19,6 +21,10 @@ from uuid import NAMESPACE_URL
 from uuid import UUID
 from uuid import uuid5
 
+from loguru import logger
+from sqlalchemy import and_
+from sqlalchemy import exists
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +43,11 @@ from snapper.application.portfolio.margin_cash_certificate import CashCutCertifi
 from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonCut
 from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonRequest
 from snapper.application.portfolio.margin_cash_comparison import compare_margin_cash
+from snapper.application.portfolio.margin_cash_cut_verification import MarginCashContinuation
 from snapper.application.portfolio.margin_cash_cut_verification import VerifiedMarginCashCut
+from snapper.application.portfolio.margin_cash_cut_verification import (
+    verify_continued_margin_cash_cut,
+)
 from snapper.application.portfolio.margin_cash_cut_verification import (
     verify_persisted_margin_cash_cut,
 )
@@ -49,11 +59,15 @@ from snapper.application.portfolio.margin_cash_writer import restore_pending_mar
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
 from snapper.core.json_types import JsonValue
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_execution_source import load_margin_cash_execution_source
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
+from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
 from snapper.data.margin_cash_opening_store import MarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
+from snapper.data.margin_cash_opening_store import load_margin_cash_opening_promotion
+from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
@@ -62,16 +76,36 @@ from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerification
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerifier
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
+from snapper.data.models import Execution
+from snapper.data.models import ExecutionAnnulment
+from snapper.data.models import Instrument
+from snapper.data.models import Order
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
+from snapper.data.models import Symbol
 from snapper.data.models import where_current_revision
+from snapper.data.repository import MARGIN_CASH_REOPEN_WITH_WINDOW
+from snapper.data.repository import MARGIN_CASH_REOPEN_WITHOUT_WINDOW
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
 
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _SETTLEMENT_DELAY = Decimal(60)
+_POSTING_REFUSALS = frozenset({"unsupported_posting", "flexline_posting_unsupported"})
+_REOPEN_WITH_WINDOW = MARGIN_CASH_REOPEN_WITH_WINDOW
+_REOPEN_WITHOUT_WINDOW = MARGIN_CASH_REOPEN_WITHOUT_WINDOW
+_PROCESSING_ERRORS = (
+    RuntimeError,
+    ValueError,
+    DecimalException,
+    ExecutionChainError,
+    OverflowError,
+    SQLAlchemyError,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +158,7 @@ class _HistoricalOpening:
     comparison_cut: MarginCashComparisonCut
     cutoff_at: datetime
     chain_tip: str
+    continuation: MarginCashContinuation | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +168,33 @@ class _PreparedVerdict:
     evaluation: PortfolioReconciliationEvaluationRow
     evidence: MarginCashVerdictWrite
     reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Reopening:
+    """Keep the original refusal and expected predecessor through the fenced write."""
+
+    previous_public_id: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedOpening:
+    """Prepared opening write plus its original refusal reason for replacement writes."""
+
+    write: MarginCashOpeningWrite
+    reopening_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReopenFillCheck:
+    """Evidence boundaries for verifying fills and native Spot legs since the first look."""
+
+    previous: PortfolioMarginCashCut
+    verified: VerifiedMarginCashCut
+    witness: datetime
+    first_look: Decimal
+    postings: Sequence[VenueLedgerEntryRecord]
 
 
 class _IncompleteProcessingError(RuntimeError):
@@ -213,8 +275,7 @@ def _opening_capture_matches(
     """Protect the historical cut from being assembled with an unrelated stored observation."""
     return (
         pending.scope == scope
-        and row.is_opening is True
-        and row.opening_generation_public_id == row.public_id == pending.public_id
+        and row.public_id == pending.public_id
         and (row.wallet_public_id, row.exchange, row.mode)
         == (scope.wallet_public_id, scope.exchange, scope.mode)
         and (row.method_config_public_id, row.method_config_revision_id)
@@ -240,9 +301,12 @@ async def _opening(
         raise _IncompleteProcessingError("cash_opening_evidence_missing")
     if not _opening_capture_matches(row, original, scope):
         raise _IncompleteProcessingError("cash_opening_scope_changed")
-    cutoff = int(row.cutoff_text)
-    if cutoff < 0 or str(cutoff) != row.cutoff_text:
-        raise _IncompleteProcessingError("invalid_cash_opening_cutoff")
+    cutoff_at = _opening_cutoff(row)
+    promoted = await load_margin_cash_opening_promotion(session, row)
+    if promoted is None and not (row.is_opening and row.opening_generation_public_id == cut_id):
+        raise _IncompleteProcessingError("cash_checkpoint_provenance_unavailable")
+    if not await margin_cash_checkpoint_sources_are_current(session, row):
+        raise _IncompleteProcessingError("cash_checkpoint_source_revoked")
     capture = restore_pending_margin_cash_capture(original)
     return _HistoricalOpening(
         MarginCashComparisonCut(
@@ -257,9 +321,29 @@ async def _opening(
             cut_public_id=cut_id,
             attempt_id=str(original.venue_account_observation_id),
         ),
-        datetime.fromtimestamp(cutoff, UTC),
+        cutoff_at,
         row.source_chain_tip,
+        MarginCashContinuation(cutoff_at, row.terminal_receipt_id, loan) if promoted else None,
     )
+
+
+def _opening_cutoff(row: PortfolioMarginCashCut) -> datetime:
+    """Parse the immutable whole-second coverage boundary.
+
+    Args:
+        row: Retained opening or promoted checkpoint cut.
+
+    Returns:
+        The cut's UTC boundary.
+
+    Raises:
+        ValueError: When the boundary is malformed.
+        RuntimeError: When the boundary is not a canonical nonnegative integer.
+    """
+    cutoff = int(row.cutoff_text)
+    if cutoff < 0 or str(cutoff) != row.cutoff_text:
+        raise _IncompleteProcessingError("invalid_cash_opening_cutoff")
+    return datetime.fromtimestamp(cutoff, UTC)
 
 
 async def _comparison_window(
@@ -328,9 +412,13 @@ def _require_account_balance_agreement(
         raise _IncompleteProcessingError(reason)
 
 
-def _require_opening_ledger_agreement(verified: VerifiedMarginCashCut) -> None:
+def _require_opening_ledger_agreement(
+    catalog: MarginCashAssetCatalog, verified: VerifiedMarginCashCut
+) -> None:
     """Reject an opening contradicted by witnessed native account balances."""
-    reason = check_margin_cash_opening_ledger_balances(verified.capture, verified.loan_history)
+    reason = check_margin_cash_opening_ledger_balances(
+        verified.capture, verified.loan_history, native_assets=catalog.native_assets
+    )
     if reason is not None:
         raise _IncompleteProcessingError(reason)
 
@@ -342,26 +430,348 @@ def _require_uninterrupted(request: _Processing) -> None:
         raise _IncompleteProcessingError("order_interrupted_capture")
 
 
+def _blocks_reopening(row: VenueLedgerEntryRecord) -> bool:
+    """Identify movements excluded from a fresh Spot cash basis.
+
+    Args:
+        row: One certified native posting.
+
+    Returns:
+        Whether it is neither a plain Spot trade nor a futures result.
+    """
+    return (row.ledger_type, row.subtype) != (
+        "trade",
+        "tradespot",
+    ) and not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+
+
+async def _reopen_executions(
+    session: AsyncSession,
+    request: _Processing,
+    previous_watermark: int,
+    closing_watermark: int,
+) -> list[tuple[Execution, int | None, str | None, str | None, bool]]:
+    """Read local executions in the interval with temporal order leverage and annulment flags.
+
+    Args:
+        session: Transaction reading the exact comparison scope.
+        request: Receipt and original evaluation clock.
+        previous_watermark: Exclusive previous opening watermark.
+        closing_watermark: Inclusive closing capture watermark.
+
+    Returns:
+        Execution rows paired with temporal order leverage, side, native symbol, and annulment.
+    """
+    if closing_watermark <= previous_watermark:
+        return []
+    as_of = request.options["evaluated_at"]
+    annulled = exists().where(
+        or_(
+            ExecutionAnnulment.target_execution_public_id == Execution.public_id,
+            and_(
+                ExecutionAnnulment.wallet_public_id == Execution.wallet_public_id,
+                ExecutionAnnulment.exchange == Execution.exchange,
+                ExecutionAnnulment.mode == Execution.mode,
+                ExecutionAnnulment.scope_sequence == Execution.scope_sequence,
+            ),
+        )
+    )
+    rows = await session.execute(
+        select(
+            Execution,
+            Order.leverage,
+            Order.side,
+            Symbol.native_symbol,
+            annulled,
+        )
+        .select_from(Execution)
+        .outerjoin(
+            Order,
+            and_(
+                Order.public_id == Execution.order_public_id,
+                Order.timestamp <= as_of,
+                Order.known_to > as_of,
+            ),
+        )
+        .outerjoin(
+            Instrument,
+            and_(
+                Instrument.public_id == Order.instrument_public_id,
+                Instrument.timestamp <= as_of,
+                Instrument.known_to > as_of,
+            ),
+        )
+        .outerjoin(
+            Symbol,
+            and_(
+                Symbol.public_id == Instrument.symbol_public_id,
+                Symbol.timestamp <= as_of,
+                Symbol.known_to > as_of,
+            ),
+        )
+        .where(
+            Execution.wallet_public_id == request.wallet,
+            Execution.exchange == "kraken",
+            Execution.mode == "live",
+            Execution.scope_sequence > previous_watermark,
+            Execution.scope_sequence <= closing_watermark,
+        )
+        .order_by(Execution.scope_sequence)
+    )
+    return [(row[0], row[1], row[2], row[3], bool(row[4])) for row in rows.all()]
+
+
+def _pair_assets(
+    catalog: MarginCashAssetCatalog, native_symbol: str | None
+) -> tuple[str, str] | None:
+    """Resolve raw Kraken base and quote codes for one traded instrument."""
+    if native_symbol is None:
+        return None
+    pair = catalog.native_pairs.get(native_symbol)
+    if not isinstance(pair, dict):
+        return None
+    base, quote = pair.get("base"), pair.get("quote")
+    if isinstance(base, str) and isinstance(quote, str):
+        return base, quote
+    return None
+
+
+def _spot_legs_match(
+    legs: Sequence[VenueLedgerEntryRecord],
+    pair: tuple[str, str],
+    side: str,
+) -> bool:
+    """Confirm exact two-leg plain Spot posting match with opposing signed amounts."""
+    if len(legs) != 2:
+        return False
+    if len({Decimal(leg.ledger_time_text) for leg in legs}) != 1:
+        return False
+    first_leg, second_leg = legs[0], legs[1]
+    base_code, quote_code = pair
+    if first_leg.asset == base_code and second_leg.asset == quote_code:
+        base_leg, quote_leg = first_leg, second_leg
+    elif first_leg.asset == quote_code and second_leg.asset == base_code:
+        base_leg, quote_leg = second_leg, first_leg
+    else:
+        return False
+    base_amount, quote_amount = Decimal(base_leg.amount_text), Decimal(quote_leg.amount_text)
+    if side == "buy":
+        return base_amount > 0 and quote_amount < 0
+    return base_amount < 0 and quote_amount > 0
+
+
+async def _require_clean_reopen_fills(
+    session: AsyncSession,
+    request: _Processing,
+    check: _ReopenFillCheck,
+) -> None:
+    """Require every local fill and native Spot trade since the first look to match cleanly.
+
+    Args:
+        session: Transaction reading the exact comparison scope.
+        request: Receipt, evaluation clock and trusted asset catalogue.
+        check: Predecessor, replacement proof, witness clock and native postings.
+
+    Raises:
+        _IncompleteProcessingError: When any leveraged fill, unproven fill time, missing or
+            partial Spot leg, or unattributed native Spot trade appears since ``first_look``.
+    """
+    late_spot: dict[str, list[VenueLedgerEntryRecord]] = {}
+    for row in check.postings:
+        if Decimal(row.ledger_time_text) >= check.first_look and (
+            row.ledger_type,
+            row.subtype,
+        ) == ("trade", "tradespot"):
+            late_spot.setdefault(row.refid, []).append(row)
+    executions = await _reopen_executions(
+        session,
+        request,
+        check.previous.source_watermark,
+        check.verified.settled.source_watermark,
+    )
+    matched_refids: set[str] = set()
+    for execution, leverage, order_side, native_symbol, is_annulled in executions:
+        refid = execution.exec_id
+        in_late_spot = refid is not None and refid in late_spot
+        if (
+            execution.executed_at is not None
+            and execution.executed_at < check.witness
+            and not in_late_spot
+        ):
+            continue
+        if (
+            is_annulled
+            or leverage is not None
+            or refid is None
+            or refid in matched_refids
+            or execution.side not in ("buy", "sell")
+            or order_side != execution.side
+        ):
+            raise _IncompleteProcessingError("cash_reopen_unattributed_fill")
+        pair = _pair_assets(request.catalog, native_symbol)
+        if pair is None or not _spot_legs_match(late_spot.get(refid, ()), pair, execution.side):
+            raise _IncompleteProcessingError("cash_reopen_unattributed_fill")
+        matched_refids.add(refid)
+    if set(late_spot) != matched_refids:
+        raise _IncompleteProcessingError("cash_reopen_unattributed_fill")
+
+
+async def _reopen_window(
+    session: AsyncSession,
+    request: _Processing,
+    previous: PortfolioMarginCashCut,
+    verified: VerifiedMarginCashCut,
+) -> NativeWindowProof:
+    """Load complete receipt boundaries even when the posting classification refused.
+
+    Args:
+        session: Transaction reading the exact comparison scope.
+        request: Receipt and original evaluation clock.
+        previous: Opening or promoted checkpoint used for comparison.
+        verified: Fresh opening proof and closing boundary.
+
+    Returns:
+        The retained comparison window and its exact postings.
+
+    Raises:
+        RuntimeError: When the receipts do not cover the blocked comparison.
+    """
+    history = await load_margin_receipt_proof(
+        session,
+        request.wallet,
+        request.receipt,
+        settle_margin_seconds=_SETTLEMENT_DELAY,
+        cash_since=_opening_cutoff(previous),
+    )
+    if (
+        (not history.certified and history.reason not in _POSTING_REFUSALS)
+        or history.logical_start_second is None
+        or history.logical_start_second > int(previous.cutoff_text)
+        or history.wire_end_second != int(verified.settled.cutoff_text)
+        or history.terminal_observation_id != verified.settled.terminal_receipt_id
+    ):
+        raise _IncompleteProcessingError("cash_reopen_comparison_window_unproven")
+    return history
+
+
+def _late_comparison_blocker(
+    history: NativeWindowProof,
+    start: int,
+    first_look: Decimal,
+) -> bool:
+    """Identify a non-Spot native blocker in the closing interval at or after the first look.
+
+    Args:
+        history: Complete window through the exact closing cut.
+        start: Exclusive opening cutoff.
+        first_look: Exact Unix time of the first new loan observation.
+
+    Returns:
+        Whether the old interval contains a native blocker too recent for the new looks.
+    """
+    return any(
+        Decimal(row.ledger_time_text) > start
+        and Decimal(row.ledger_time_text) >= first_look
+        and _blocks_reopening(row)
+        for row in history.postings
+    )
+
+
+async def _verify_reopening(
+    session: AsyncSession,
+    request: _Processing,
+    pending: MarginCashPendingCapture,
+    reopening: _Reopening,
+    *,
+    pin: bool,
+) -> VerifiedMarginCashCut:
+    """Verify an independent cash opening with two fresh looks and clean history.
+
+    Args:
+        session: Read or fenced write transaction.
+        request: Exact receipt, verification clock and asset catalogue.
+        pending: Retained account capture for the replacement opening.
+        reopening: Expected predecessor and first refusal.
+        pin: Hold the native cursor through publication.
+
+    Returns:
+        The fresh opening proof with its new dated loan evidence.
+
+    Raises:
+        RuntimeError: The original refusal when replacement evidence cannot be verified.
+    """
+    verified = await verify_persisted_margin_cash_cut(
+        session, pending, request.receipt, now=request.now, pin=pin
+    )
+    _require_account_balance_agreement(request.catalog, verified)
+    previous = await session.get(PortfolioMarginCashCut, reopening.previous_public_id)
+    if previous is None:
+        raise _IncompleteProcessingError(reopening.reason)
+    baseline = await request.repository.require_new_margin_cash_loan_baseline(
+        session, previous.public_id, verified.loan_evidence.baseline_public_id
+    )
+    witness = baseline.first_witness.observed_at
+    first_look = Decimal(f"{ledger_unix_second(witness)}.{witness.microsecond:06d}")
+    previous_cutoff = ledger_unix_second(_opening_cutoff(previous))
+    if first_look <= previous_cutoff:
+        raise _IncompleteProcessingError(reopening.reason)
+    postings = verified.loan_history.postings
+    if reopening.reason in _REOPEN_WITH_WINDOW:
+        history = await _reopen_window(session, request, previous, verified)
+        if _late_comparison_blocker(history, previous_cutoff, first_look):
+            raise _IncompleteProcessingError(reopening.reason)
+        postings = history.postings
+    if any(
+        Decimal(row.ledger_time_text) >= first_look and _blocks_reopening(row)
+        for row in verified.loan_history.postings
+    ):
+        raise _IncompleteProcessingError(reopening.reason)
+    await _require_clean_reopen_fills(
+        session,
+        request,
+        _ReopenFillCheck(previous, verified, witness, first_look, postings),
+    )
+    _require_opening_ledger_agreement(request.catalog, verified)
+    return verified
+
+
 def _verifier(
-    request: _Processing, opening_at: datetime | None = None
+    request: _Processing, opening: _HistoricalOpening | None = None
 ) -> MarginCashVerdictVerifier:
-    """Build the same immutable primary and history proofs again under the writer's cursor pin."""
+    """Build the immutable proofs again under the writer's cursor pin.
+
+    Args:
+        request: Exact receipt and original evaluation scope.
+        opening: Historical opening for a closing comparison.
+
+    Returns:
+        Verification callback using the fenced writer's current clock.
+    """
 
     async def verify(
         session: AsyncSession, pending: MarginCashPendingCapture, now: datetime
     ) -> MarginCashVerdictVerification:
         """Rebuild the claimed receipt using the original deadline and the real write clock."""
         _require_uninterrupted(request)
-        verified = await verify_persisted_margin_cash_cut(
-            session, pending, request.receipt, now=now, pin=True
-        )
+        continuation = opening.continuation if opening is not None else None
+        if continuation is not None:
+            verified = await verify_continued_margin_cash_cut(
+                session, pending, request.receipt, continuation, now=now, pin=True
+            )
+            head = await get_margin_cash_opening_head(session, request.wallet)
+            if head is None or await _opening(session, head, pending.scope) != opening:
+                raise _IncompleteProcessingError("cash_checkpoint_opening_changed")
+        else:
+            verified = await verify_persisted_margin_cash_cut(
+                session, pending, request.receipt, now=now, pin=True
+            )
         _require_account_balance_agreement(request.catalog, verified)
-        if opening_at is None:
-            _require_opening_ledger_agreement(verified)
+        if opening is None:
+            _require_opening_ledger_agreement(request.catalog, verified)
         history = (
             verified.loan_history
-            if opening_at is None
-            else await _comparison_window(session, request, opening_at)
+            if opening is None or continuation is not None
+            else await _comparison_window(session, request, opening.cutoff_at)
         )
         evidence = MarginCashVerdictVerification(
             settled=verified.settled,
@@ -374,11 +784,74 @@ def _verifier(
     return verify
 
 
+def _reopening_verifier(
+    request: _Processing, reopening: _Reopening, prepared: VerifiedMarginCashCut
+) -> MarginCashVerdictVerifier:
+    """Keep the original refusal if the replacement cannot be reverified under the pin.
+
+    Args:
+        request: Exact receipt and original evaluation scope.
+        reopening: Expected predecessor and first refusal.
+        prepared: Exact opening proof prepared before acquiring the writer fence.
+
+    Returns:
+        Verification callback using the fenced writer's current clock.
+    """
+
+    async def verify(
+        session: AsyncSession, pending: MarginCashPendingCapture, now: datetime
+    ) -> MarginCashVerdictVerification:
+        """Recheck the same independent evidence inside the opening write.
+
+        Args:
+            session: Wallet-fenced transaction.
+            pending: Exact retained capture for the replacement opening.
+            now: Clock of the proposed publication.
+
+        Returns:
+            The evidence that still agrees with preparation.
+
+        Raises:
+            RuntimeError: The original refusal when the evidence has changed.
+        """
+        try:
+            _require_uninterrupted(request)
+            verified = await _verify_reopening(
+                session, replace(request, now=now), pending, reopening, pin=True
+            )
+            if (verified.settled, verified.loan_evidence) != (
+                prepared.settled,
+                prepared.loan_evidence,
+            ):
+                raise _IncompleteProcessingError("cash_reopen_evidence_changed")
+            _require_uninterrupted(request)
+            return MarginCashVerdictVerification(
+                verified.settled, verified.loan_evidence, _manifest(verified.loan_history)
+            )
+        except _PROCESSING_ERRORS as exc:
+            raise _IncompleteProcessingError(reopening.reason) from exc
+
+    return verify
+
+
 async def _prepare_opening(
-    request: _Processing, pending: MarginCashPendingCapture, verified: VerifiedMarginCashCut
+    request: _Processing,
+    pending: MarginCashPendingCapture,
+    verified: VerifiedMarginCashCut,
+    *,
+    reopening: _Reopening | None = None,
 ) -> MarginCashOpeningWrite:
-    """Create the first generation only, with the exact captured Spot execution prefix."""
-    _require_opening_ledger_agreement(verified)
+    """Build an opening with the exact captured Spot execution prefix from genesis.
+
+    Args:
+        request: Scope and repository for local executions.
+        pending: Retained account capture for this opening.
+        verified: Verified opening balances and loan evidence.
+        reopening: Original refusal and predecessor for an independent replacement.
+
+    Returns:
+        The new generation and the callback that revalidates it before publication.
+    """
     tip = await request.repository.get_spot_execution_chain_tip(
         request.wallet,
         "kraken",
@@ -391,8 +864,14 @@ async def _prepare_opening(
         opening=_cut_row(pending, verified, pending.public_id, tip),
         settled=verified.settled,
         loan_evidence=verified.loan_evidence,
-        expected_previous_opening_cut_public_id=None,
-        reverify=_verifier(request),
+        expected_previous_opening_cut_public_id=(
+            reopening.previous_public_id if reopening is not None else None
+        ),
+        reverify=(
+            _verifier(request)
+            if reopening is None
+            else _reopening_verifier(request, reopening, verified)
+        ),
     )
 
 
@@ -458,7 +937,11 @@ async def _prepare_verdict(
     """Compare exact retained sources outside the write transaction."""
     anchor = opening.comparison_cut
     opening_id = anchor.cut_public_id
-    history = await _comparison_window(session, request, opening.cutoff_at)
+    history = (
+        verified.loan_history
+        if opening.continuation is not None
+        else await _comparison_window(session, request, opening.cutoff_at)
+    )
     executions = await load_margin_cash_execution_source(
         session,
         wallet_public_id=request.wallet,
@@ -511,26 +994,114 @@ async def _prepare_verdict(
             certificate,
             verified.settled,
             verified.loan_evidence,
-            _verifier(request, opening.cutoff_at),
+            _verifier(request, opening),
         ),
         comparison.reason,
     )
 
 
-async def _prepare(request: _Processing) -> MarginCashOpeningWrite | _PreparedVerdict:
-    """Prepare a first opening or a closing from distinct immutable account attempts."""
+async def _prepare(request: _Processing) -> _PreparedOpening | _PreparedVerdict:
+    """Prepare the next cut from distinct immutable account attempts.
+
+    Args:
+        request: Original evaluation event, native receipt and catalogue.
+
+    Returns:
+        A first opening, a closing verdict, or an independent replacement opening.
+
+    Raises:
+        RuntimeError: When the evidence is incomplete or operator review is required.
+    """
     _require_uninterrupted(request)
     async with request.repository.session() as session, session.begin():
         pending = await _candidate(session, request)
+        head = await get_margin_cash_opening_head(session, request.wallet)
+        if head is None:
+            verified = await verify_persisted_margin_cash_cut(
+                session, pending, request.receipt, now=request.now, pin=False
+            )
+            _require_account_balance_agreement(request.catalog, verified)
+            _require_opening_ledger_agreement(request.catalog, verified)
+            return _PreparedOpening(await _prepare_opening(request, pending, verified))
+        try:
+            return await _prepare_comparison(session, request, pending, head)
+        except _PROCESSING_ERRORS as exc:
+            reason = str(exc)
+            if reason not in _REOPEN_WITH_WINDOW and reason not in _REOPEN_WITHOUT_WINDOW:
+                raise
+        return await _prepare_reopening(
+            session, request, pending, _Reopening(head.opening_cut_public_id, reason)
+        )
+
+
+async def _prepare_comparison(
+    session: AsyncSession,
+    request: _Processing,
+    pending: MarginCashPendingCapture,
+    head: MarginCashOpeningTransition,
+) -> _PreparedVerdict:
+    """Compare against the current opening using its original verification path.
+
+    Args:
+        session: Preparation session holding the retained observations.
+        request: Exact receipt and original evaluation scope.
+        pending: Retained account capture for the closing cut.
+        head: Current opening or promoted checkpoint.
+
+    Returns:
+        The prepared matched or mismatched verdict.
+
+    Raises:
+        RuntimeError: When the historical opening or comparison cannot be proven.
+    """
+    opening = await _opening(session, head, pending.scope)
+    if opening.continuation is not None:
+        verified = await verify_continued_margin_cash_cut(
+            session, pending, request.receipt, opening.continuation, now=request.now, pin=False
+        )
+    else:
         verified = await verify_persisted_margin_cash_cut(
             session, pending, request.receipt, now=request.now, pin=False
         )
-        _require_account_balance_agreement(request.catalog, verified)
-        head = await get_margin_cash_opening_head(session, request.wallet)
-        if head is None:
-            return await _prepare_opening(request, pending, verified)
-        opening = await _opening(session, head, pending.scope)
-        return await _prepare_verdict(session, request, pending, verified, opening)
+    _require_account_balance_agreement(request.catalog, verified)
+    return await _prepare_verdict(session, request, pending, verified, opening)
+
+
+async def _prepare_reopening(
+    session: AsyncSession,
+    request: _Processing,
+    pending: MarginCashPendingCapture,
+    reopening: _Reopening,
+) -> _PreparedOpening:
+    """Preserve the comparison refusal unless a replacement is proven or review is required.
+
+    Args:
+        session: Preparation session holding the retained observations.
+        request: Exact receipt and original evaluation scope.
+        pending: Retained account capture for the replacement opening.
+        reopening: Expected predecessor and original refusal.
+
+    Returns:
+        A verified replacement for the expected opening.
+
+    Raises:
+        RuntimeError: The first refusal or operator review requirement.
+    """
+    try:
+        await request.repository.require_margin_cash_reopen_review_clear(
+            session, request.wallet, reopening.previous_public_id
+        )
+    except RuntimeError as exc:
+        raise _IncompleteProcessingError(str(exc)) from exc
+    try:
+        await request.repository.require_margin_cash_reopen_refusal_stored(
+            session, request.wallet, reopening.previous_public_id
+        )
+        verified = await _verify_reopening(session, request, pending, reopening, pin=False)
+        write = await _prepare_opening(request, pending, verified, reopening=reopening)
+        return _PreparedOpening(write, reopening.reason)
+    except _PROCESSING_ERRORS as exc:
+        raise _IncompleteProcessingError(reopening.reason) from exc
 
 
 def _validate_event(receipt: MarginLedgerPass, options: _EvaluationOptions, now: datetime) -> None:
@@ -577,9 +1148,12 @@ async def _committed_replay(
     )
 
 
-def _reason(reason: str) -> str:
-    """Return a stable diagnostic without echoing database or venue error text."""
-    return reason if _REASON.fullmatch(reason) else "cash_receipt_processing_failed"
+def _reason(reason: str, *, step: str, error_type: str) -> str:
+    """Return a stable diagnostic and log one warning for hidden failures without text."""
+    if _REASON.fullmatch(reason):
+        return reason
+    logger.warning("Kraken cash receipt processing failed at {} ({})", step, error_type)
+    return "cash_receipt_processing_failed"
 
 
 async def process_margin_cash_receipt(
@@ -602,11 +1176,16 @@ async def process_margin_cash_receipt(
         The committed opening or cash verdict, or an incomplete result with no publication.
     """
     if receipt.evidence_status is not None:
-        return MarginCashProcessingResult("incomplete", _reason(receipt.evidence_status))
+        return MarginCashProcessingResult(
+            "incomplete",
+            _reason(receipt.evidence_status, step="receipt_status", error_type="evidence_status"),
+        )
     now = datetime.now(UTC)
+    step = "validate_event"
     try:
         wallet = str(UUID(wallet_public_id))
         _validate_event(receipt, options, now)
+        step = "replay"
         replay = await _committed_replay(repository, wallet, receipt, options)
         if replay is not None:
             return replay
@@ -614,10 +1193,20 @@ async def process_margin_cash_receipt(
         if catalog is None:
             return MarginCashProcessingResult("incomplete", "native_cash_asset_catalog_missing")
         request = _Processing(repository, wallet, receipt, now, options, catalog)
+        step = "prepare"
         prepared = await _prepare(request)
-        if isinstance(prepared, MarginCashOpeningWrite):
-            await repository.record_certified_margin_cash_opening(prepared)
+        if isinstance(prepared, _PreparedOpening):
+            step = "write_opening"
+            try:
+                await repository.record_certified_margin_cash_opening(prepared.write)
+            except MarginCashOpeningConflictError:
+                raise
+            except _PROCESSING_ERRORS as exc:
+                if prepared.reopening_reason is not None and str(exc) != "operator_review_required":
+                    raise _IncompleteProcessingError(prepared.reopening_reason) from exc
+                raise
             return MarginCashProcessingResult("opening_recorded")
+        step = "write_verdict"
         state_id = await repository.record_certified_margin_cash_verdict(
             prepared.evaluation, prepared.evidence
         )
@@ -627,13 +1216,15 @@ async def process_margin_cash_receipt(
             state_id,
             prepared.evaluation,
         )
-    except (
-        RuntimeError,
-        ValueError,
-        DecimalException,
-        ExecutionChainError,
-        OverflowError,
-        SQLAlchemyError,
-        TimeoutError,
-    ) as exc:
-        return MarginCashProcessingResult("incomplete", _reason(str(exc)))
+    except TimeoutError as exc:
+        logger.warning(
+            "Kraken cash receipt processing timed out at {} ({})",
+            step,
+            type(exc).__name__,
+        )
+        return MarginCashProcessingResult("incomplete", "cash_write_timed_out")
+    except _PROCESSING_ERRORS as exc:
+        return MarginCashProcessingResult(
+            "incomplete",
+            _reason(str(exc), step=step, error_type=type(exc).__name__),
+        )

@@ -58,6 +58,8 @@ from snapper.core.live_wallet_risk import spot_valuation_asset
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
+from snapper.infrastructure.exchanges.implementations.kraken import loss_guard_reads
+from snapper.infrastructure.exchanges.implementations.kraken import turn_sleep
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
@@ -330,10 +332,11 @@ class PatientReader:
             while loop.time() < self.deadline:
                 if not self.busy():
                     try:
-                        return await call()
+                        with loss_guard_reads():
+                            return await call()
                     except PrivateRestBusyError:
                         logger.debug("Live loss read yields to another private call")
-                await asyncio.sleep(_PAUSE_SECONDS)
+                await turn_sleep(_PAUSE_SECONDS)
         raise TimeoutError("Kraken private read budget exhausted")
 
 
@@ -358,9 +361,10 @@ async def read_account(client: KrakenAccountReader, reader: PatientReader) -> Ac
 
 async def _read_once(client: KrakenAccountReader, reader: PatientReader) -> AccountReading:
     """Take one bracketed reading."""
-    before = await reader.read(client.read_account_balances)
-    trade = await reader.read(client.read_eur_trade_balance)
-    after = await reader.read(client.read_account_balances)
+    with loss_guard_reads(bracket=True):
+        before = await reader.read(client.read_account_balances)
+        trade = await reader.read(client.read_eur_trade_balance)
+        after = await reader.read(client.read_account_balances)
     if _held(before) != _held(after):
         raise SplitReadingError("Kraken balances changed during the reading")
     unrealized = Decimal(trade.n)

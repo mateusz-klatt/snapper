@@ -33,6 +33,7 @@ from snapper.infrastructure.exchanges.kraken_futures_closed_candles import Futur
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.publishers.base import _CandleRepairKey
+from snapper.messaging.publishers.base import _PendingCandleRepair
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
@@ -1209,5 +1210,392 @@ async def test_futures_catchup_runner_repairs_missing_4h_on_complete_1m_grid(
         )
         await raced_spot._commit_chunks(_SYMBOL, _at(180), _at(240), iter([([rows[-1]], [])]))
         raced_spot_committed.assert_not_awaited()
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_futures_unchanged_catchup_skips_recheck_until_new_close_or_historical_1m_commit(
+    tmp_path: Path,
+) -> None:
+    """Unchanged Futures catchup passes avoid redundant reads until history closes or commits.
+
+    Given: A Futures publisher with complete 1m and matching synthesized 5m/15m history.
+    When: Unchanged catchup reconciles across identical and 1-minute advancing ticks,
+        a live 1m bar commits beyond the closed frontier, a new 5m window closes,
+        and finally a historical 1m bar commits inside the cached 5m window.
+    Then: Unchanged intra-window passes execute zero DB reads, the new 5m boundary reads
+        only the newly closed 5m timeframe, live post-frontier commits preserve earlier clean
+        bounds, and historical 1m commits invalidate affected timeframes cleanly.
+    """
+    repo, instrument_id = await _init_repo(tmp_path)
+    try:
+        rows = [_minute_row(instrument_id, _at(idx)) for idx in range(25)]
+        rows.extend(
+            [
+                _minute_row(
+                    instrument_id,
+                    _at(begin_min),
+                    {"timeframe": "5m", "source": "synthesized", "volume": 5.0, "trades": 5},
+                )
+                for begin_min in (0, 5, 10, 15, 20)
+            ]
+        )
+        rows.append(
+            _minute_row(
+                instrument_id,
+                _at(0),
+                {"timeframe": "15m", "source": "synthesized", "volume": 15.0, "trades": 15},
+            )
+        )
+        await repo.upsert_candles(rows)
+
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        publisher = _configured_publisher(repo, client, timeframes=["1m", "5m", "15m"])
+        publisher._candle_aggregator = CandleAggregator(["5m", "15m"], forward_fill=False)
+        publisher._instrument_id_to_symbol[instrument_id] = _SYMBOL
+
+        with patch.object(repo, "get_candles", wraps=repo.get_candles) as wrapped_reads:
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(16), frozenset())
+            first_pass_calls = wrapped_reads.await_count
+            assert first_pass_calls == 3
+
+            wrapped_reads.reset_mock()
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(16), frozenset())
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(1), _at(17), frozenset())
+            publisher._mark_candle_writes_committed([rows[20]])
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(18), frozenset())
+            wrapped_reads.assert_not_awaited()
+
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(20), frozenset())
+            assert [call.args[1] for call in wrapped_reads.await_args_list] == ["1m", "5m"]
+            assert wrapped_reads.await_args_list[0].args[2] == _at(15)
+
+            wrapped_reads.reset_mock()
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(21), frozenset())
+            wrapped_reads.assert_not_awaited()
+
+            publisher._mark_candle_writes_committed([rows[14]])
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(21), frozenset())
+            assert [call.args[1] for call in wrapped_reads.await_args_list] == ["1m", "5m", "15m"]
+    finally:
+        await repo.engine.dispose()
+
+
+async def _futures_world(
+    tmp_path: Path, missing: set[int]
+) -> tuple[SQLAlchemyRepository, str, KrakenFuturesMarketDataPublisher]:
+    """Create a 20-minute Futures world optionally omitting selected minutes."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    repo, instrument = await _init_repo(tmp_path)
+    await repo.upsert_candles(
+        [_minute_row(instrument, _at(i)) for i in range(20) if i not in missing]
+    )
+    publisher = _configured_publisher(
+        repo, MagicMock(spec=KrakenFuturesExchangeClient), timeframes=["1m", "5m"]
+    )
+    publisher._candle_aggregator = CandleAggregator(["5m"], forward_fill=False)
+    publisher._instrument_id_to_symbol[instrument] = _SYMBOL
+    return repo, instrument, publisher
+
+
+async def _attempt_single_repair(
+    publisher: KrakenFuturesMarketDataPublisher, key: _CandleRepairKey
+) -> None:
+    """Run one repair group execution directly for ``key``."""
+    pending = publisher._pending_candle_repairs[key]
+    await publisher._run_candle_repair_groups(
+        ([[(key, pending.required_sequence, pending.expected_source_minutes)]], [], []),
+        ExchangeEnum.KRAKEN_FUTURES,
+        10,
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_repair_window_is_rediscovered_on_next_unchanged_pass(
+    tmp_path: Path,
+) -> None:
+    """A queued repair window is never marked clean and is rediscovered if attempts exhaust.
+
+    Given: A complete 5m grid with a missing higher-timeframe row and transient DB failure.
+    When: An unchanged catchup pass queues the repair, retries exhaust until dropped, and a
+        subsequent unchanged pass runs.
+    Then: The dropped window is immediately queued again instead of staying cached clean.
+    """
+    key = _CandleRepairKey(_SYMBOL, "5m", _at(5))
+    repo, _, publisher = await _futures_world(tmp_path, set())
+    try:
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert key in publisher._pending_candle_repairs
+        with patch.object(
+            publisher,
+            "_persist_historical_candle_rows",
+            AsyncMock(side_effect=RuntimeError("database away")),
+        ):
+            for _ in range(200):
+                if key not in publisher._pending_candle_repairs:
+                    break
+                publisher._pending_candle_repairs[key].last_repair_round = -1
+                await _attempt_single_repair(publisher, key)
+        assert key not in publisher._pending_candle_repairs
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert key in publisher._pending_candle_repairs
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_1m_commit_while_catchup_reads_prevents_stale_clean_cache(
+    tmp_path: Path,
+) -> None:
+    """A 1m commit completing during a catchup read prevents caching stale clean state.
+
+    Given: One minute missing before a catchup read starts, while the missing minute is
+        committed and acknowledged mid-read alongside pre-populated higher-TF rows.
+    When: The catchup pass finishes with the pre-commit snapshot and another unchanged pass runs.
+    Then: The window is not cached as clean and the next pass queues the repair.
+    """
+    key = _CandleRepairKey(_SYMBOL, "5m", _at(5))
+    repo, instrument, publisher = await _futures_world(tmp_path, {7})
+    try:
+        await repo.upsert_candles(
+            [
+                _minute_row(
+                    instrument,
+                    _at(begin_min),
+                    {"timeframe": "5m", "source": "synthesized", "volume": 5.0},
+                )
+                for begin_min in (0, 10, 15)
+            ]
+        )
+        real = repo.get_candles
+        done: list[int] = []
+
+        async def read(
+            symbol: str, timeframe: str, *args: object, **kwargs: object
+        ) -> list[CandleRow]:
+            """Commit missing minute 7 during the first 1m read."""
+            rows = await real(symbol, timeframe, *args, **kwargs)
+            if not done and timeframe == "1m":
+                done.append(1)
+                row = _minute_row(instrument, _at(7))
+                await repo.upsert_candles([row])
+                publisher._mark_candle_writes_committed([row])
+            return rows
+
+        with patch.object(repo, "get_candles", side_effect=read):
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert (_SYMBOL, ("5m", _at(0))) not in {
+            (s, k) for s, m in publisher._catchup_clean_windows.items() for k in m
+        }
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert key in publisher._pending_candle_repairs
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_external_writer_1m_commit_and_timed_out_catchup_insert_are_discovered(
+    tmp_path: Path,
+) -> None:
+    """Out-of-band 1m writes and post-commit timed-out catchup writes still heal on catchup.
+
+    Given: An incomplete 5m window whose missing minute later arrives either via an external
+        process write or a catchup commit that timed out before signalling changes.
+    When: A subsequent unchanged catchup pass runs.
+    Then: Because incomplete windows were never cached clean, the new minute is detected
+        and the 5m window queues for repair.
+    """
+    key = _CandleRepairKey(_SYMBOL, "5m", _at(5))
+    repo, instrument, publisher = await _futures_world(tmp_path, {7})
+    try:
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        await repo.upsert_candles([_minute_row(instrument, _at(7))])
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert key in publisher._pending_candle_repairs
+    finally:
+        await repo.engine.dispose()
+
+    repo2, _, publisher2 = await _futures_world(tmp_path / "timeout_case", {7})
+    try:
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        client.get_closed_1m_candles = AsyncMock(
+            return_value=[
+                FuturesClosedCandle(
+                    symbol=_SYMBOL,
+                    open=100.0,
+                    high=100.0,
+                    low=100.0,
+                    close=100.0,
+                    volume=1.0,
+                    interval_begin=_at(i),
+                    vwap=None,
+                    trades=None,
+                )
+                for i in range(20)
+            ]
+        )
+        await publisher2._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        real = repo2.insert_missing_candles
+        slow = [True]
+
+        async def insert(rows: list[CandleUpsertRow], **kwargs: object) -> list[CandleUpsertRow]:
+            """Commit the missing minute then exceed attempt_seconds."""
+            inserted = await real(rows, **kwargs)
+            if slow.pop() if slow else False:
+                await asyncio.sleep(30)
+            return inserted
+
+        worker = KrakenCandleCatchup(
+            repo2,
+            client,
+            CatchupCallbacks(
+                symbols=lambda: [_SYMBOL],
+                resolve=publisher2._ensure_instrument,
+                committed=publisher2._reconcile_catchup_repairs,
+                active=lambda: True,
+                tracker=publisher2._tracker,
+                clock=lambda: _at(20),
+            ),
+            CatchupPolicy(
+                priority_symbols=(_SYMBOL,),
+                allow_unknown_statistics=True,
+                notify_unchanged=True,
+                attempt_seconds=1.0,
+                history_minutes=20,
+                priority_history_minutes=20,
+            ),
+        )
+        with patch.object(repo2, "insert_missing_candles", side_effect=insert):
+            await worker.run_pass()
+            stored = await repo2.get_candles(
+                _SYMBOL, "1m", _at(7), _at(7), ExchangeEnum.KRAKEN_FUTURES, None
+            )
+            assert len(stored) == 1
+            await worker.run_pass()
+            await worker.run_pass()
+        assert key in publisher2._pending_candle_repairs
+    finally:
+        await repo2.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_parked_repair_wakes_when_unchanged_catchup_reads_complete_grid_and_ttl_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Complete-grid unchanged catchup wakes parked repairs and clean TTL expires at 10m.
+
+    Given: A parked missing-source repair whose missing minute is later written externally,
+        and a verified clean window cached with a 10m TTL.
+    When: An unchanged catchup pass runs after the external write, and when the clock
+        advances past the clean TTL after an external HTF row deletion.
+    Then: The parked repair wakes immediately into ``_due_candle_repair_groups``, and the
+        expired clean window re-checks storage on the next unchanged pass.
+    """
+    key = _CandleRepairKey(_SYMBOL, "5m", _at(5))
+    repo, instrument, publisher = await _futures_world(tmp_path, {7})
+    try:
+        minutes = frozenset(_at(5) + timedelta(minutes=i) for i in range(5))
+        publisher._schedule_seeded_incomplete_candle_repair_key(key, minutes, historical_only=True)
+        await _attempt_single_repair(publisher, key)
+        assert publisher._pending_candle_repairs[key].waiting_for_source is True
+
+        await repo.upsert_candles([_minute_row(instrument, _at(7))])
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert publisher._pending_candle_repairs[key].waiting_for_source is False
+        assert key in {
+            entry[0] for group in publisher._due_candle_repair_groups().values() for entry in group
+        }
+
+        now_clock = [1000.0]
+        monkeypatch.setattr("snapper.messaging.publishers.base.monotonic", lambda: now_clock[0])
+        await repo.upsert_candles(
+            [
+                _minute_row(
+                    instrument,
+                    _at(begin_min),
+                    {"timeframe": "5m", "source": "synthesized", "volume": 5.0, "trades": 5},
+                )
+                for begin_min in (0, 5, 10, 15)
+            ]
+        )
+        publisher._pending_candle_repairs.clear()
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert ("5m", _at(5)) in publisher._catchup_clean_windows[_SYMBOL]
+
+        now_clock[0] += 800.0
+        await repo.upsert_candles(
+            [
+                _minute_row(
+                    instrument,
+                    _at(5),
+                    {"timeframe": "5m", "source": "synthesized", "close": 123.0, "volume": 5.0},
+                )
+            ]
+        )
+        await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+        assert key in publisher._pending_candle_repairs
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_restart_rediscovery_within_horizon_and_exact_three_attempt_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restart rediscovery recovers bounded windows with a fresh three-attempt budget.
+
+    Given: A publisher with a parked 5m repair (minute 7 missing) and an older parked hole
+        outside the next bounded startup horizon, plus a non-seeded 3-attempt exact repair.
+    When: Slow 10-12m fallback checks fire before external minute 7 commits, and when a
+        fresh publisher starts against the same SQLite database and runs bounded catchup.
+    Then: The 3-attempt exact repair survives multiple 10-12m slow checks until source
+        commits, restart rediscovery schedules the in-horizon window with 3 fresh attempts,
+        and older holes outside the bounded lookback are left for manual backfill.
+    """
+    now_clock = [1000.0]
+    monkeypatch.setattr("snapper.messaging.publishers.base.monotonic", lambda: now_clock[0])
+    repo, instrument = await _init_repo(tmp_path)
+    try:
+        rows_1m = [_minute_row(instrument, _at(i)) for i in range(-120, 20) if i not in (-113, 7)]
+        await repo.upsert_candles(rows_1m)
+
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        pub1 = _configured_publisher(repo, client, timeframes=["1m", "5m"])
+        pub1._candle_aggregator = CandleAggregator(["5m"], live_epoch=_at(-200), forward_fill=True)
+        pub1._instrument_id_to_symbol[instrument] = _SYMBOL
+
+        recent_key = _CandleRepairKey(_SYMBOL, "5m", _at(5))
+        older_key = _CandleRepairKey(_SYMBOL, "5m", _at(-115))
+        pub1._set_pending_candle_repair(
+            recent_key, _PendingCandleRepair(expected_minute_count=5, historical_only=True)
+        )
+        pub1._set_pending_candle_repair(
+            older_key, _PendingCandleRepair(expected_minute_count=5, historical_only=True)
+        )
+        await _attempt_single_repair(pub1, recent_key)
+        await _attempt_single_repair(pub1, older_key)
+        assert pub1._pending_candle_repairs[recent_key].waiting_for_source is True
+
+        for _ in range(4):
+            now_clock[0] = pub1._pending_candle_repairs[recent_key].recovery_retry_at + 1.0
+            await _attempt_single_repair(pub1, recent_key)
+            assert recent_key in pub1._pending_candle_repairs
+            assert pub1._pending_candle_repairs[recent_key].attempts == 1
+
+        await repo.upsert_candles(
+            [_minute_row(instrument, _at(-113)), _minute_row(instrument, _at(7))]
+        )
+
+        pub2 = _configured_publisher(repo, client, timeframes=["1m", "5m"])
+        pub2._candle_aggregator = CandleAggregator(["5m"], forward_fill=False)
+        pub2._instrument_id_to_symbol[instrument] = _SYMBOL
+        await pub2._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+
+        assert recent_key in pub2._pending_candle_repairs
+        assert pub2._pending_candle_repairs[recent_key].attempts == 0
+        assert older_key not in pub2._pending_candle_repairs
+        await _attempt_single_repair(pub2, recent_key)
+        assert recent_key not in pub2._pending_candle_repairs
     finally:
         await repo.engine.dispose()

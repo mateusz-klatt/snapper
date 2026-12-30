@@ -31,6 +31,8 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 from snapper.data.repository_types import VenueAccountAttemptRow
 
+_SETTLE_SLEEP_MARGIN_S = 0.05
+
 
 def _now() -> datetime:
     """Sample the clock at each operation, including after the settlement wait."""
@@ -77,7 +79,7 @@ async def _prepare_ledger(cycle: MarginCashCycle, mark: LedgerBoundaryMark | Non
                 identity.wallet_public_id, "kraken", "live"
             )
             if cursor is None:
-                await asyncio.sleep(min(delay, 61.0))
+                await asyncio.sleep(min(delay, 61.0) + _SETTLE_SLEEP_MARGIN_S)
     return await margin_cash_key_current(cycle.repository, identity.credential)
 
 

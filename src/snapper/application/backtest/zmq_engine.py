@@ -47,6 +47,7 @@ from snapper.application.portfolio.models import PortfolioTracker
 from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.publishers.replay_publisher import ReplayPublisher
+from snapper.messaging.publishers.replay_publisher import replay_candle_topic
 from snapper.strategies.backtest_strategy import BacktestReplayState
 from snapper.strategies.backtest_strategy import make_backtest_replay_strategy
 from snapper.strategies.factory import StrategyFactory
@@ -179,7 +180,7 @@ class ZmqReplayEngine:
             without changing its post-run path.
 
         Raises:
-            ValueError: If ``config.instruments`` is empty (fast-fail).
+            ValueError: If instruments are empty or the requested period contains no candles.
             BacktestReadinessTimeoutError: If the strategy never ACKs.
             BacktestDrainTimeoutError: If the strategy stalls mid-stream.
             asyncio.CancelledError: If the engine is cancelled mid-run.
@@ -195,7 +196,7 @@ class ZmqReplayEngine:
             broker, endpoints = await allocate_replay_endpoints()
             drain = DrainCoordinator()
             expected_topics = frozenset(
-                f"market.{exchange}.{instr}.candles.{config.timeframe}"
+                replay_candle_topic(exchange, instr, config.timeframe)
                 for exchange, instruments in config.instruments.items()
                 for instr in instruments
             )

@@ -65,6 +65,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.errors import PaperStopOrderUnsupportedError
 from snapper.infrastructure.exchanges.paper_fees import paper_fee_terms
 
 _NOT_CONNECTED_MSG = "PaperExchangeClient not connected"
@@ -230,7 +231,7 @@ class PaperExchangeClient(ExchangeClientBase):
             ExchangeOrderTypeEnum.STOP_LOSS,
             ExchangeOrderTypeEnum.STOP_LOSS_LIMIT,
         ):
-            raise ValueError("Paper trading does not support stop orders (no trigger simulation)")
+            raise PaperStopOrderUnsupportedError()
         if request.price is not None and (not math.isfinite(request.price) or request.price <= 0.0):
             raise ValueError(
                 "Paper trading requires the order price, when present, to be "

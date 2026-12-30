@@ -63,15 +63,36 @@ async def test_only_position_and_account_are_played(kraken: FakeKraken) -> None:
         nobody asks Kraken for fills of orders that it has never seen.
     """
     venue = RehearsalVenue(kraken, _held("-0.015"))
-    assert await venue.read_position(ETH) == KeeperPosition(Decimal("-0.015"), NOW, NOW, 1)
-    assert await venue.read_position(BTC) == KeeperPosition(NOTHING, NOW, NOW, 1)
+    assert await venue.read_position(ETH) == KeeperPosition(
+        Decimal("-0.015"), NOW, NOW, 1, mark_price=PRICE, mark_at=NOW
+    )
+    assert await venue.read_position(BTC) == KeeperPosition(
+        NOTHING, NOW, NOW, 1, mark_price=PRICE, mark_at=NOW
+    )
     account = KeeperAccount(NOW, 0, REHEARSAL_EQUITY_USD, PRICE, NOW)
     assert await venue.read_account(ETH) == account
     assert await venue.read_fills([_order("open", TradeSideEnum.BUY).order]) == ()
     assert kraken.asked == []
 
 
-@pytest.mark.parametrize("method", ["read_position", "read_account"])
+async def test_rehearsal_reuses_public_marks(kraken: FakeKraken) -> None:
+    """Value played positions with the observed marks of the same contracts.
+
+    Given: A real mark on ETH and no real mark on BTC.
+    When: The rehearsal reads both marks.
+    Then: The observed ETH mark and clock pass through, and BTC remains unavailable.
+    """
+    mark = Decimal("1605.5")
+    kraken.marks = {ETH: mark, BTC: None}
+    venue = RehearsalVenue(kraken, _held("-0.015"))
+
+    assert await venue.read_mark(ETH) == (mark, NOW)
+    assert await venue.read_mark(BTC) is None
+    assert kraken.marks_read == 2
+    assert kraken.accounts_read == 0
+
+
+@pytest.mark.parametrize("method", ["read_position", "read_account", "read_mark"])
 async def test_missing_reply_is_not_played_over(kraken: FakeKraken, method: str) -> None:
     """Notice in the rehearsal what would go wrong with real orders.
 

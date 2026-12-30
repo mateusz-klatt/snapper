@@ -1781,6 +1781,17 @@ comparison of their balances. The interval can contain trades with leverage if
 one fill opened the position and one fill closed all of it. The first accepted reading
 establishes the opening and reports `incomplete` with
 `awaiting_closing_capture` until a later reading can be compared.
+After a matched interval of at least six hours, the closing cut can become
+the next opening. The published result keeps its original `anchor_public_id`
+and `authoritative_until`. The next comparison uses the promoted opening.
+A lost race to publish a checkpoint can report `cash_checkpoint_conflict`.
+Invalidated evidence from an earlier interval can report
+`cash_checkpoint_source_revoked`. Neither case refreshes the deadline or
+the external loan observation.
+A lasting refusal can be followed by an independent opening after two fresh
+loan observations and a clean cash capture. The refused interval keeps its
+original outcome. An earlier mismatch or unresolved drift can report
+`operator_review_required`. A still-authoritative mismatch remains visible.
 The observer keeps an existing authoritative verdict during a skipped check.
 A new private balance conflict, a failed cash-only check or an unsupported
 posting produces `incomplete` even during the previous verdict's lifetime.

@@ -80,6 +80,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
+from snapper.application.portfolio import margin_cash_observation
 from snapper.application.process_manager import manager_sessions
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade import live_cap_exemption
@@ -106,6 +107,7 @@ from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
+from snapper.data import repository as repository_module
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import LiveHaltLatch
@@ -303,6 +305,17 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         ):
             assert fn.__kwdefaults__ is not None
             monkeypatch.setitem(fn.__kwdefaults__, "timeout", HALT_READ_TEST_BOUND_SECONDS)
+
+
+@pytest.fixture(autouse=True)
+def relax_margin_cash_write_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow loaded fixtures to reach receipt checks before either write expires.
+
+    The pending capture has its own deadline outside the repository writer.
+    Timeout tests supply a shorter deadline around the deliberate stall.
+    """
+    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(margin_cash_observation, "_PENDING_WRITE_TIMEOUT_S", 10)
 
 
 @pytest.fixture(autouse=True)

@@ -158,6 +158,9 @@ class DirectDbEngine:
 
         Returns:
             Tuple of (final portfolio state, latest close prices).
+
+        Raises:
+            ValueError: If the requested period contains no candles.
         """
         collector.market = await load_market(config, self._repository, self._snapshot_as_of)
 

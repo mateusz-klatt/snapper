@@ -516,8 +516,35 @@ async def test_unfenced_executor_refuses_live_submit(
 
 async def _drain(executor: _HaltExecutor) -> None:
     """Run every held reduction until it is sent or refused."""
-    while executor._live_halt_retry_tasks:
-        await asyncio.gather(*executor._live_halt_retry_tasks)
+    while tasks := tuple(executor._live_halt_retry_tasks):
+        await asyncio.gather(*tasks)
+        await asyncio.sleep(0)
+
+
+async def test_drain_yields_for_done_retry_callback(executor: _HaltExecutor) -> None:
+    """Finish draining when a retry task already completed before its discard callback ran.
+
+    Given: A retry task tracked in ``_live_halt_retry_tasks`` whose completion queues discard.
+    When: The caller resumes in the same event-loop turn before the discard callback runs.
+    Then: ``_drain`` yields so the discard callback executes instead of spinning forever.
+    """
+    loop = asyncio.get_running_loop()
+    resume_caller = loop.create_future()
+
+    async def complete_before_caller_resumes() -> None:
+        """Queue caller resumption ahead of this task's done-callback."""
+        resume_caller.set_result(None)
+
+    task = asyncio.create_task(complete_before_caller_resumes())
+    executor._live_halt_retry_tasks.add(task)
+    task.add_done_callback(executor._live_halt_retry_tasks.discard)
+
+    await resume_caller
+    assert task.done()
+    assert task in executor._live_halt_retry_tasks
+
+    await asyncio.wait_for(_drain(executor), timeout=5.0)
+    assert not executor._live_halt_retry_tasks
 
 
 async def test_unreadable_latch_only_delays_a_reduction(
@@ -1603,6 +1630,18 @@ async def test_first_submit_mode_retry_respects_deadline_cancellation_and_stop(
     read = AsyncMock(side_effect=[OSError(), "enabled"])
     monkeypatch.setattr(executor, "_settings_service", MagicMock(get_setting_fresh=read))
     executor.settings.trade_command_dispatch_ttl_s = 60.0
+    release_retry: asyncio.Event | None = None
+    if event == "cancelled":
+        release_retry = asyncio.Event()
+        real_owns = executor._owns_sendable_reduction
+
+        async def hold_until_cancelled(client_id: str, pending: PendingOrderState) -> bool:
+            """Pause the deferred retry check until the test commits command cancellation."""
+            assert release_retry is not None
+            await release_retry.wait()
+            return await real_owns(client_id, pending)
+
+        monkeypatch.setattr(executor, "_owns_sendable_reduction", hold_until_cancelled)
 
     await executor._process_order(order)
     assert "order" in executor.pending_orders
@@ -1620,9 +1659,12 @@ async def test_first_submit_mode_retry_respects_deadline_cancellation_and_stop(
         assert await halt_repo.update_trade_command_status(
             command.public_id, "cancelled", datetime.now(UTC), str(uuid7()), 1
         )
+        assert release_retry is not None
+        release_retry.set()
         await _drain(executor)
         assert "order" not in executor.pending_orders
         assert (await _command(halt_repo, command.public_id)).status == "cancelled"
+        assert read.await_count == 1
     else:
         await executor.stop()
         await asyncio.gather(*tasks, return_exceptions=True)

@@ -2252,12 +2252,25 @@ became of it. The operator must be an active administrator.
 snapper futures-keeper status
 snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator NAME
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --expected-trip TRIPPED_AT --reason "Reviewed all keeper rounds"
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, and open positions and results per contract.
+    `loss_scopes` contains active trip timestamps, outside-position onset times,
+    and finished round IDs with missing P&L. Keeper results exclude funding.
+    While Kraken's fill is absent from the journal, the keeper estimates the
+    execution fee at 0.05% of the executed value. The stored fill fee replaces the estimate.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
+- **`reset-loss`** records an audited reset for one wallet and mode. The mode
+    must be disabled. Copy `active_trip_at` from status into `--expected-trip`.
+    A replay aimed at an older trip cannot clear a newer one. Use `--accept-round`
+    to accept a specific finished round with missing P&L after reviewing it.
+    Repeat the option for multiple rounds, or combine it with `--expected-trip`
+    when resetting an active trip. The audit records the reason and the trip's
+    settled baseline. The selected mode stays disabled.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
     `off`. With `--mode live` it sends a closing order. It waits up to five and a
     half minutes and fails if the position is still open by then. The loop goes on
@@ -2852,6 +2865,9 @@ helper before printing.
 
 Run a backtest synchronously. Creates a DB record, executes the engine
 in-process, and persists results (signals, trades, equity, metrics).
+For a fresh database, start with the [offline example](backtesting.md#first-backtest-in-a-disposable-container).
+The following command requires an active Kraken instrument and imported
+hourly candles for the selected dates.
 
 ```bash
 snapper backtest-run \
@@ -2888,10 +2904,11 @@ exchange: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and `PAPER_FEE_BPS`
 for every other one. `--commission-bps 0` runs without fees. The command
 prints the commission and stores it with the run.
 
-`--execution-mode` is persisted on the run, but the CLI computes the
-pairing config hash with execution mode excluded and currently
-instantiates `DirectDbEngine` directly. Use `POST /api/backtests` for
-a run that actually executes through `zmq_replay`.
+`--execution-mode` selects the engine for this run. A rerun uses the
+stored mode. Direct DB and ZMQ replay share a comparison hash when all
+other inputs match. A period containing only warmup data or no candles
+ends with a failed run and exit code 1. A strategy may process candles
+and complete with zero trades.
 
 ### `backtest-list`
 
