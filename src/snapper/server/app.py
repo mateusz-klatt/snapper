@@ -246,6 +246,7 @@ from snapper.messaging.schemas.data import VenueFeeScheduleData
 from snapper.messaging.security.command_signing import command_signing_key
 from snapper.server._locale_utils import resolve_caller_default_language
 from snapper.server.access_log import install_access_log_redaction
+from snapper.server.ai_agent_usage_routes import router as ai_agent_usage_router
 from snapper.server.ai_delegate_routes import AiIntegrationDisabledError
 from snapper.server.ai_delegate_routes import ai_integration_disabled_handler
 from snapper.server.ai_delegate_routes import router as ai_delegate_router
@@ -1599,8 +1600,9 @@ def _include_device_routers(app: FastAPI) -> None:
 
 
 def _include_ai_review_routers(app: FastAPI) -> None:
-    """Register AI-review and read-only market-view observability routes."""
+    """Register AI-review, agent usage and market-view observability routes."""
     app.include_router(ai_review_router, prefix=API_PREFIX)
+    app.include_router(ai_agent_usage_router, prefix=API_PREFIX)
     app.include_router(market_view_router, prefix=API_PREFIX)
 
 

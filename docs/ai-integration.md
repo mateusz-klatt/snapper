@@ -1734,3 +1734,66 @@ token or bridge entry directly.)
 - `docs/operations.md` — multi-instance trade coordinator and
     static-hash shard partitioning.
 - `docs/api.md` — full REST surface.
+
+## Subscription telemetry
+
+Agents can report model, effort, and rate-limit observations with their existing
+review or research bearer token. Submit a report to
+`POST /api/ai-reviews/agent-usage` after answering and every 15 minutes while
+running. The server derives the reporting identity from the token. Reuse
+`report_public_id` when retrying the same reading. If a provider read fails,
+send an empty `windows` array for that observation so an earlier reading from
+the agent no longer supplies current quota.
+
+The private delegate control listener on port `8300` forwards only the exact
+telemetry `POST`. The Snapper server still authenticates the bearer and checks
+its reporting capability. Send telemetry in the authenticated JSON body.
+
+```json
+{
+  "report_public_id": "018ef404-1234-7000-8000-000000000001",
+  "observed_at": "2026-12-29T00:00:00Z",
+  "provider": "codex",
+  "limit_id": "codex",
+  "pool_id": "d02c0c81af3e51a6",
+  "model": "gpt-6-luna",
+  "effort": "low",
+  "windows": [
+    {
+      "duration_minutes": 300,
+      "used_percent": 60,
+      "resets_at": "2026-12-29T05:00:00Z"
+    }
+  ]
+}
+```
+
+Derive the opaque pool ID on the agent machine. Encode the three strings
+`[provider, accountId, limitId]` as compact UTF-8 JSON with no insignificant
+whitespace, using the same normalized provider sent in the report. Use the
+first 16 lowercase hex characters of the SHA-256 digest. Send `null` if the
+account ID is unavailable. Leave raw account identifiers and balances on the
+agent machine. The audit record keeps the outcome of the reporting request.
+Snapper omits the body, route query strings, and exception details from its
+request logs. The public Caddy listener skips access logs for telemetry
+routes. Responses carry `Cache-Control: no-store`.
+
+`GET /api/ai-reviews/agent-usage` requires global AI integration read access.
+It groups known shared subscriptions once and reports each agent's model,
+effort, and last reported waiting-signal count separately. Used and free
+percentages describe the pool. The server reads persisted reports. Missing,
+expired, and stale windows have status `unknown`. A window becomes stale
+after 30 minutes. The overview has status `unknown` when no window is current,
+including before the first report. Clients can show unknown for agents absent
+from the response. Forecasts need at least two days of observations and skip
+reset transitions. The server publishes a hint and leaves model selection to
+the operator.
+
+A reviewer may include `answer_public_id` for a terminal review they resolved.
+The server verifies the responding delegate and records the actual answer time.
+`answered_at` is the recorded completion time and `observed_at` is the time
+the agent read its quota after answering.
+`GET /api/ai-reviews/agent-usage/answers/{role}/{answer_public_id}` returns
+`unknown` when the answer has no verified telemetry. Research agents can report
+their subscription periodically. Research answer linkage and per-answer cost
+remain unavailable until the server can verify their inputs.
