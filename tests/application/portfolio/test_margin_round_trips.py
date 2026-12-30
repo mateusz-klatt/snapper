@@ -3071,3 +3071,40 @@ def test_round5_direct_malformed_rollover_inputs_and_per_batch_closing_bounds() 
             decimals=_DECIMALS,
         )
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+
+@pytest.mark.parametrize("opening_ref", ["a-open", "zz-open"])
+def test_closing_batch_checks_keep_chronological_precedence(opening_ref: str) -> None:
+    """Check prior closing bounds after an early stop and fill checks before tied bounds.
+
+    Given: An earlier out-of-bounds partial close and a later rollover, with an opening
+        ref that sorts before or after the first closing ref.
+    When: The rollover exceeds its cap, or the earlier close is posted in an unsupported asset.
+    Then: The earlier closing batch still gets checked, and the closing asset refusal wins
+        before the bound at the same timestamp regardless of the opening ref.
+    """
+    opening = LeveragedTrade(
+        opening_ref, "XETH", "ZEUR", "buy", Decimal(3), Decimal(300), Decimal(0)
+    )
+    first_close = LeveragedTrade(
+        "z-close", "XETH", "ZEUR", "sell", Decimal(1), Decimal(100), Decimal(0)
+    )
+    final_close = replace(first_close, refid="end", size=Decimal(2), cost=Decimal(200))
+    entry = _posting(opening_ref, "1", "margin", "ZEUR", ("0.0000", "0.0000"))
+    partial = _posting("z-close", "2", "margin", "ZEUR", ("0.0100", "0.0000"))
+    rollover = _posting(opening_ref, "14401", "rollover", "ZEUR", ("0.0000", "0.1202"))
+    exit_row = _posting("end", "16000", "margin", "ZEUR", ("-0.0100", "0.0000"))
+    request = RoundTripRequest(
+        trades=(opening, first_close, final_close),
+        postings=(entry, partial, rollover, exit_row),
+        decimals={**_DECIMALS, "ZUSD": 4},
+    )
+    assert evaluate_round_trips(request) == RoundTripResult(
+        "margin_partial_close_unproven", False, {}
+    )
+
+    unsupported_close = replace(partial, asset="ZUSD")
+    valid_rollover = replace(rollover, fee_text="0.0200")
+    assert evaluate_round_trips(
+        replace(request, postings=(entry, unsupported_close, valid_rollover, exit_row))
+    ) == RoundTripResult("unsupported_result_asset", False, {})

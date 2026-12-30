@@ -1037,6 +1037,20 @@ def _multi_position_key(position: _Position) -> _StepKey:
     return (0, last_close.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
 
 
+def _record_closing_batch_checks(
+    position: _Position, steps: list[_TimelineStep], reason: str
+) -> None:
+    """Schedule each collected price bound after the fill checks at its timestamp."""
+    for batch in position.closing_batches:
+        lead = batch.events[0]
+        steps.append(
+            _TimelineStep(
+                (0, lead.time, 2, 0, lead.trade.base, lead.trade.quote, lead.trade.refid),
+                check_batch=_ScheduledClosingBatch(position.side, batch, reason),
+            )
+        )
+
+
 def _record_prior_events(
     position: _Position,
     steps: list[_TimelineStep],
@@ -1045,6 +1059,8 @@ def _record_prior_events(
     canonical: bool = False,
 ) -> None:
     """Enqueue prior opening/closing checks so earlier settlement precedes a later refusal."""
+    if canonical and include_closings:
+        _record_closing_batch_checks(position, steps, "margin_partial_close_unproven")
     if len(position.openings) == 1 and position.closing_count <= 1:
         opening = position.openings[0]
         steps.append(_TimelineStep(_singleton_key(opening, canonical=canonical), opening))
@@ -1589,25 +1605,11 @@ def _append_closed_position_steps(
         lead = position.openings[0]
         for event in (*position.openings, *position.closings):
             timeline.append(_TimelineStep(_event_canonical_key(event), check_event=event))
-        for batch in position.closing_batches:
-            timeline.append(
-                _TimelineStep(
-                    (
-                        0,
-                        batch.events[0].time,
-                        1,
-                        0,
-                        lead.trade.base,
-                        lead.trade.quote,
-                        lead.trade.refid,
-                    ),
-                    check_batch=_ScheduledClosingBatch(position.side, batch, reason),
-                )
-            )
+        _record_closing_batch_checks(position, timeline, reason)
         last_close = position.closing_batches[-1].events[0]
         timeline.append(
             _TimelineStep(
-                (0, last_close.time, 2, 0, lead.trade.base, lead.trade.quote, lead.trade.refid),
+                (0, last_close.time, 3, 0, lead.trade.base, lead.trade.quote, lead.trade.refid),
                 position=position,
             )
         )
