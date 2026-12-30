@@ -32,6 +32,7 @@ from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
@@ -403,7 +404,9 @@ class FakeKraken:
         self.asked.append(list(orders))
         return tuple(fill for fill in self.fills if fill.order in orders)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Execute an order. The record of an opening order has to be stored already."""
         is_stored = record.order.purpose == "close" or record in self.tables.records
         if record.event != SENT or not is_stored:

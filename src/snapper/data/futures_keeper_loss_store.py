@@ -473,10 +473,12 @@ async def accept_keeper_loss_rounds(
         KeeperLossResetError: If any selected round is absent or was already accepted.
     """
     rows = await _loss_round_rows(session, reset.wallet_public_id, reset.mode, round_ids)
-    if set(rows) != round_ids or any(
-        row.unknown_at is None or row.accepted_at is not None for row in rows.values()
-    ):
-        raise KeeperLossResetError("A selected finished round is unknown or already accepted")
+    if set(rows) != round_ids or any(row.unknown_at is None for row in rows.values()):
+        raise KeeperLossResetError(
+            "Run the keeper for one pass before accepting this finished round"
+        )
+    if any(row.accepted_at is not None for row in rows.values()):
+        raise KeeperLossResetError("A selected finished round was already accepted")
     for row in rows.values():
         row.accepted_at = reset.reset_at
         row.accepted_by = reset.operator_public_id

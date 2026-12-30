@@ -47,14 +47,17 @@ _Mode = Annotated[str, typer.Option(help="dry_run or live")]
 _Operator = Annotated[str, typer.Option(help="Public id or username of an admin")]
 _Wallet = Annotated[UUID, typer.Option(help="Keeper wallet public UUID")]
 _Reason = Annotated[str, typer.Option(help="Nonempty reason recorded in the reset audit")]
-_ResetTargets = Annotated[
+_ExpectedTrip = Annotated[
     list[str] | None,
     typer.Option(
         "--expected",
         "--expected-trip",
-        "--accept-round",
-        help="Trip timestamp or finished round ID from status. Repeat for multiple targets.",
+        help="Exact active trip timestamp from status, including its timezone.",
     ),
+]
+_AcceptRounds = Annotated[
+    list[UUID] | None,
+    typer.Option("--accept-round", help="Finished round UUID from status. Repeat for each round."),
 ]
 _Side = Annotated[str, typer.Option(help="buy or sell")]
 _Size = Annotated[str, typer.Option(help="Size in BTC or ETH. The plan can only lower it")]
@@ -186,7 +189,8 @@ def reset_loss(
     mode: _Mode,
     operator: _Operator,
     reason: _Reason,
-    expected: _ResetTargets = None,
+    _expected_trip: _ExpectedTrip = None,
+    accept_round: _AcceptRounds = None,
 ) -> None:
     """Audit the active loss guard reset for one disabled keeper mode.
 
@@ -197,7 +201,8 @@ def reset_loss(
         mode: Keeper mode, either live or dry_run.
         operator: Public ID or username of an existing authorized administrator.
         reason: Nonempty explanation recorded in the audit.
-        expected: Exact trip timestamp and optional finished-round IDs shown by status.
+        _expected_trip: Exact active trip timestamp shown by status.
+        accept_round: Finished-round UUIDs whose unknown P&L the operator accepts.
     """
     if mode not in KEEPER_MODES:
         refuse("refused: mode must be live or dry_run")
@@ -205,7 +210,8 @@ def reset_loss(
     if not audit_reason:
         refuse("refused: a nonempty reset reason is required")
     keeper_mode: KeeperMode = mode
-    expected_trip, accept_rounds = _parse_reset_targets(expected or [])
+    expected_trip = _parse_expected_trip(_expected_trip or [])
+    accept_rounds = tuple(str(round_id) for round_id in accept_round or ())
     if expected_trip is None and not accept_rounds:
         refuse("refused: name the active trip or at least one unknown finished round")
 
@@ -220,28 +226,16 @@ def reset_loss(
     _run_as(operator.strip(), work)
 
 
-def _parse_reset_targets(values: list[str]) -> tuple[datetime | None, tuple[str, ...]]:
-    """Parse one exact trip clock and the explicit round UUIDs to accept."""
-    timestamp = None
-    rounds: list[str] = []
-    for value in values:
-        try:
-            rounds.append(str(UUID(value)))
-            continue
-        except ValueError:
-            pass
-        if timestamp is not None:
-            refuse("refused: name only one expected trip")
-        timestamp = _parse_expected_trip(value)
-    return timestamp, tuple(rounds)
-
-
-def _parse_expected_trip(value: str) -> datetime:
+def _parse_expected_trip(values: list[str]) -> datetime | None:
     """Parse an exact timestamp without accepting a clock with an unspecified zone."""
+    if not values:
+        return None
+    if len(values) != 1:
+        refuse("refused: name only one expected trip")
     try:
-        timestamp = datetime.fromisoformat(value)
+        timestamp = datetime.fromisoformat(values[0])
     except ValueError:
-        refuse("refused: use the ISO timestamp or round ID from keeper status")
+        refuse("refused: use the ISO timestamp from keeper status for --expected-trip")
     if timestamp.utcoffset() is None:
         refuse("refused: the expected trip timestamp must include its timezone")
     return timestamp

@@ -376,14 +376,14 @@ async def test_order_stays_here_if_the_records_cannot_be_read_again(
     assert [item.order.attempt for item in world.kraken.sent] == [2]
 
 
-@pytest.mark.parametrize(("wait", "attempts"), [("09:03:10", [1]), ("09:03:11", [])])
+@pytest.mark.parametrize(("wait", "attempts"), [("09:03:11", [1]), ("09:03:21", [])])
 async def test_order_that_waited_too_long_stays_here(
     world: _World, monkeypatch: pytest.MonkeyPatch, wait: str, attempts: list[int]
 ) -> None:
     """Drop an opening order whose position observation expires.
 
     Given: A database that needs a long time to store the order.
-    When: The order can leave after ten or eleven seconds.
+    When: The order can leave eleven or twenty-one seconds after the observation.
     Then: It leaves in the first case only.
     """
     _after_save(monkeypatch, world, lambda: world.clock.move_to(wait))
@@ -434,7 +434,9 @@ async def test_loop_says_when_it_passed_and_what_is_wrong(world: _World) -> None
     )
     await world.passes("08:00")
     assert world.keeper.passed_at == at("08:00")
-    assert world.keeper.problems == ("BTC-USD-PERP (live): bad_settings",)
+    assert world.keeper.problems == (
+        "BTC-USD-PERP (live): bad_settings (remove an invalid target entry or set it to null)",
+    )
     world.tables.instructions = replace(world.tables.instructions, targets={ETH: TARGET})
     await world.passes("08:01")
     assert world.keeper.problems == ()
@@ -1054,11 +1056,12 @@ async def test_bad_position_observation_does_not_block_another_contract_close(
         book: loop._Book,
         instructions: KeeperInstructions,
         brief: loop._Brief,
+        positions: dict[str, KeeperPosition] | None,
     ) -> tuple[tuple[KeeperRound, ...], KeeperLook]:
         """Raise when reading the BTC position."""
         if book.scope.instrument == BTC:
             raise ValueError("unreadable BTC position")
-        return await observe(desk, book, instructions, brief)
+        return await observe(desk, book, instructions, brief, positions)
 
     monkeypatch.setattr(world.keeper, "_look", broken_look)
     await world.passes("15:00")

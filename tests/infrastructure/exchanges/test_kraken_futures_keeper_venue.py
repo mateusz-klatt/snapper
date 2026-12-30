@@ -52,6 +52,7 @@ from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
 from snapper.core.futures_target_keeper import MAX_EVENT_LENGTH
+from snapper.core.futures_target_keeper import OPENING_EVIDENCE_EXPIRED
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import SETTLE_TIME
@@ -67,6 +68,7 @@ from snapper.core.futures_target_keeper_venue import UNCLEAR_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
@@ -316,10 +318,12 @@ def _as_executor() -> AbstractContextManager[None]:
     )
 
 
-async def _send(scene: _Scene, record: KeeperRecord) -> KeeperAnswer:
+async def _send(
+    scene: _Scene, record: KeeperRecord, evidence: OpeningEvidence | None = None
+) -> KeeperAnswer:
     """Send an order as the executor does it."""
     with _as_executor():
-        return await scene.venue.send(record)
+        return await scene.venue.send(record, evidence=evidence)
 
 
 _READERS: dict[str, Callable[[KeeperVenue], Awaitable[object]]] = {
@@ -636,6 +640,7 @@ async def test_reads_what_an_opening_order_has_to_know(scene: _Scene) -> None:
         equity_usd=Decimal("123.45"),
         last_price=Decimal("3000.5"),
         price_at=datetime(2026, 1, 5, 8, 29, 58, 125000, tzinfo=UTC),
+        ticker_read_at=_NOW + timedelta(seconds=2),
     )
     assert scene.kraken.paths == ["openorders", "accounts", _TICKER]
 
@@ -1499,9 +1504,11 @@ async def _queue[ResultT](
     return reading, waiting
 
 
-async def _send_after_waiting(scene: _Scene, record: KeeperRecord, seconds: float) -> KeeperAnswer:
+async def _send_after_waiting(
+    scene: _Scene, record: KeeperRecord, seconds: float, evidence: OpeningEvidence | None = None
+) -> KeeperAnswer:
     """Send an order while another request runs for so many seconds."""
-    reading, sending = await _queue(scene, _send(scene, record))
+    reading, sending = await _queue(scene, _send(scene, record, evidence))
     scene.clock.advance(seconds)
     scene.kraken.release.set()
     assert (await reading).read_at == _NOW
@@ -1721,6 +1728,101 @@ async def test_a_second_try_can_come_too_late(scene: _Scene, vpn: _VpnRoute) -> 
     assert opening == closing == KeeperAnswer(None, NO_REPLY)
     assert scene.kraken.paths == ["sendorder"] * 3
     assert "released" in vpn.events
+
+
+@pytest.mark.parametrize("wait", [3, 5])
+async def test_opening_evidence_deadline_is_enforced_after_queueing(
+    scene: _Scene, wait: int, log: list[str]
+) -> None:
+    """Use the oldest read both at the worker and in Kraken's processing deadline.
+
+    Given: Evidence whose mark expires four seconds after the opening was claimed.
+    When: The route waits three seconds or five seconds for its worker.
+    Then: The healthy route sends once and the stale route returns a distinct local expiry.
+    """
+    evidence = OpeningEvidence(
+        _NOW - timedelta(seconds=17),
+        _NOW - timedelta(seconds=15),
+        _NOW - timedelta(seconds=16),
+        _NOW - timedelta(seconds=2),
+        _NOW,
+    )
+    answer = await _send_after_waiting(scene, _sent(), wait, evidence)
+    assert answer.problem is None and answer.record is not None
+    lines = [line for line in log if "position_age_s=" in line]
+    assert len(lines) == 1
+    assert f"position_age_s={15 + wait:.3f}" in lines[0]
+    assert f"mark_age_s={16 + wait:.3f}" in lines[0]
+    assert f"account_age_s={2 + wait:.3f}" in lines[0]
+    assert f"ticker_age_s={wait:.3f}" in lines[0]
+    assert f"pass_elapsed_s={17 + wait:.3f}" in lines[0]
+    if wait == 3:
+        assert answer.record.event == ACCEPTED
+        assert scene.kraken.paths == ["openpositions", "sendorder"]
+        assert str(scene.kraken.requests[-1].body).endswith(
+            "processBefore=2026-01-05T08%3A30%3A19.250000Z"
+        )
+    else:
+        assert answer.record.event == EXPIRED and answer.record.reason == OPENING_EVIDENCE_EXPIRED
+        assert scene.kraken.paths == ["openpositions"]
+
+
+async def test_expiring_before_route_retry_keeps_first_opening_unknown(
+    scene: _Scene, vpn: _VpnRoute
+) -> None:
+    """Keep the first POST ambiguous when the evidence expires before a retry.
+
+    Given: A route failure after the first POST is attempted with current evidence.
+    When: The backup route's worker sees that the evidence has now expired.
+    Then: It makes no second POST and no certain expiry is written.
+    """
+    evidence = OpeningEvidence(_NOW, _NOW - timedelta(seconds=16), None, _NOW, _NOW)
+    scene.kraken.on_request = lambda: scene.clock.advance(5)
+    scene.reply("sendorder", ConnectTimeout())
+    with _as_vpn_executor():
+        assert await scene.venue.send(_sent(), evidence=evidence) == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["sendorder"]
+
+
+async def test_old_opening_evidence_does_not_limit_a_close(scene: _Scene) -> None:
+    """Leave an ordinary reduce-only close free of any opening deadline.
+
+    Given: An old opening observation and a queued close.
+    When: The close reaches the worker outside every opening deadline.
+    Then: It is sent once with reduceOnly and without processBefore.
+    """
+    old = _NOW - timedelta(minutes=5)
+    evidence = OpeningEvidence(old, old, old, old, old)
+    scene.reply("sendorder", _status("filled", _execution(0.018, 3000.5, reduce_only=True)))
+    answer = await _send_after_waiting(scene, _sent(_CLOSE), 21, evidence)
+    assert answer.record is not None and answer.record.event == ACCEPTED
+    assert scene.kraken.paths == ["openpositions", "sendorder"]
+    assert str(scene.kraken.requests[-1].body).endswith("reduceOnly=true")
+
+
+async def test_expired_opening_cancelled_in_worker_queue_is_certainly_unsent(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Record evidence expiry when the worker never started the queued opening.
+
+    Given: A held worker and an opening with only a few seconds of evidence left.
+    When: The queued work times out after that evidence expires.
+    Then: The opening is certainly unsent and its budget is preserved.
+    """
+    evidence = OpeningEvidence(_NOW, _NOW - timedelta(seconds=16), None, _NOW, _NOW)
+
+    async def enqueue() -> KeeperAnswer:
+        """Set a short queue timeout after the blocking read has already started."""
+        monkeypatch.setattr(module, "_TIME_LIMIT", timedelta(seconds=0.2))
+        return await _send(scene, _sent(), evidence)
+
+    reading, sending = await _queue(scene, enqueue())
+    scene.clock.advance(5)
+    answer = await sending
+    scene.kraken.release.set()
+    await reading
+    assert answer.record is not None and answer.record.reason == OPENING_EVIDENCE_EXPIRED
+    assert scene.kraken.paths == ["openpositions"]
 
 
 async def test_an_order_that_may_have_left_is_not_sent_again(scene: _Scene, vpn: _VpnRoute) -> None:
@@ -2053,15 +2155,17 @@ async def test_the_real_system_and_the_real_clock_are_the_default() -> None:
 
 
 @pytest.mark.parametrize(
-    ("foreign_row", "unknown_contract"),
+    ("foreign_row", "flags"),
     [
-        (_position(symbol="PF_SOLUSD"), True),
-        ({"symbol": "PF_SOLUSD", "size": "bad", "side": 3}, True),
-        ({"symbol": "PF_XBTUSD", "size": "bad"}, False),
+        (_position(symbol="PF_SOLUSD"), (True, False)),
+        (_position(symbol="PF_SOLUSD", size=0), (False, False)),
+        (_position(symbol="PF_SOLUSD", size=-1), (False, True)),
+        ({"symbol": "PF_SOLUSD", "size": "bad", "side": 3}, (False, True)),
+        ({"symbol": "PF_XBTUSD", "size": "bad"}, (False, False)),
     ],
 )
 async def test_position_reports_other_contracts_without_changing_held_size(
-    scene: _Scene, foreign_row: JsonValue, unknown_contract: bool
+    scene: _Scene, foreign_row: JsonValue, flags: tuple[bool, bool]
 ) -> None:
     """Preserve master’s position lookup for foreign rows with a readable symbol.
 
@@ -2072,7 +2176,23 @@ async def test_position_reports_other_contracts_without_changing_held_size(
     scene.reply("openpositions", _ok(openPositions=[_position(), foreign_row]))
     position = await scene.venue.read_position(_ETH)
     assert position.size == Decimal("0.018")
-    assert position.other_contract_present is unknown_contract
+    assert (position.other_contract_present, position.other_contract_unreadable) == flags
+
+
+async def test_wallet_position_snapshot_uses_one_request(scene: _Scene) -> None:
+    """Read both contract sizes with the same observation clock.
+
+    Given: One reply containing an ETH position.
+    When: The keeper reads the wallet snapshot.
+    Then: One request proves the ETH size and the flat BTC position.
+    """
+    scene.reply("openpositions", _ok(openPositions=[_position()]))
+    positions = await scene.venue.read_positions()
+    assert scene.kraken.paths == ["openpositions"]
+    assert [(positions[name].size, positions[name].read_at) for name in (_BTC, _ETH)] == [
+        (Decimal(0), _NOW),
+        (Decimal("0.018"), _NOW),
+    ]
 
 
 async def test_public_mark_rejects_ticker_for_another_contract(scene: _Scene) -> None:

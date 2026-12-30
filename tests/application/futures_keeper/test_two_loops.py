@@ -29,6 +29,7 @@ from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import load_records
@@ -70,7 +71,9 @@ class _Kraken(FakeKraken):
         super().__init__(FakeTables(), FakeClock())
         self.repository, self.scope = repository, scope
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Read the records, let the other loop go on, and execute the order."""
         self.tables.records = (await load_records(self.repository, "live"))[self.scope]
         await asyncio.sleep(0)

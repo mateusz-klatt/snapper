@@ -20,13 +20,17 @@ from snapper.application.futures_keeper.loop import LOSS_LIMIT_REACHED
 from snapper.application.futures_keeper.loop import LOSS_RESULT_UNREADABLE
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.loop import KeeperStatus
+from snapper.application.futures_keeper.settings import KeeperSwitch
 from snapper.core.futures_keeper_loss import FOREIGN_POSITION_CODE
 from snapper.core.futures_keeper_loss import FOREIGN_POSITION_REASON
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import MAX_LOOK_AGE
+from snapper.core.futures_target_keeper import MAX_OPENING_ATTEMPTS
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
+from snapper.core.futures_target_keeper import OPENING_EVIDENCE_EXPIRED
+from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperLook
@@ -498,7 +502,7 @@ async def test_opening_rechecks_wallet_freshness_after_slow_reads(
     async def slow_claim(record: KeeperRecord) -> bool:
         """Advance the clock after the claim commits."""
         accepted = await claim(record)
-        harness.clock.now += MAX_LOOK_AGE + timedelta(seconds=1)
+        harness.clock.now += SEND_WINDOW + timedelta(seconds=1)
         return accepted
 
     async def slow_account(instrument: str) -> KeeperAccount:
@@ -517,6 +521,150 @@ async def test_opening_rechecks_wallet_freshness_after_slow_reads(
     assert not harness.kraken.sent
     assert [record.event for record in harness.tables.records] == (
         [SENT, EXPIRED] if slow == "claim" else []
+    )
+
+
+@pytest.mark.parametrize("after_claim", [False, True])
+async def test_expired_evidence_never_consumes_the_round_or_attempt_budget(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, after_claim: bool
+) -> None:
+    """Keep a healthy opening available after repeated evidence-only stops and a restart.
+
+    Given: Evidence that expires before a decision or after a committed claim.
+    When: More than the ordinary maximum number of stops occur before a healthy pass.
+    Then: One order leaves, using a distinct id for every prior claim that was stored.
+    """
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: _LOSS_TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    claim, read_account = harness.tables.claim_live_opening, harness.kraken.read_account
+
+    async def slow_claim(record: KeeperRecord) -> bool:
+        """Let the opening evidence expire while the claim commits."""
+        answer = await claim(record)
+        harness.clock.now += SEND_WINDOW + timedelta(seconds=1)
+        return answer
+
+    async def slow_account(instrument: str) -> KeeperAccount:
+        """Use up the decision window without reserving any attempt."""
+        account = await read_account(instrument)
+        harness.clock.now += MAX_LOOK_AGE + timedelta(seconds=1)
+        return account
+
+    stops = MAX_OPENING_ATTEMPTS + 1
+    with monkeypatch.context() as patch:
+        if after_claim:
+            patch.setattr(harness.tables, "claim_live_opening", slow_claim)
+        else:
+            patch.setattr(harness.kraken, "read_account", slow_account)
+        for offset in range(stops):
+            await harness.step(f"09:{10 + offset}")
+            harness.restart()
+    assert not harness.kraken.sent
+    expired = [record for record in harness.tables.records if record.event == EXPIRED]
+    assert [record.reason for record in expired] == [OPENING_EVIDENCE_EXPIRED] * (
+        stops if after_claim else 0
+    )
+    await harness.step("09:20")
+    [sent] = harness.kraken.sent
+    assert sent.order.attempt == (stops + 1 if after_claim else 1)
+    assert sent.order.client_order_id not in {record.order.client_order_id for record in expired}
+
+
+@pytest.mark.parametrize("delay", [0, 0.5, 1, 1.5, 1.8, 2, 2.2, 2.5, 3])
+async def test_eth_opening_matches_master_at_each_venue_latency(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, delay: float
+) -> None:
+    """Retain the ETH-only opening boundary measured on master 8aaa69a39.
+
+    Given: One ETH target, one position snapshot and three calls to read the account.
+    When: Each venue call takes the same simulated time.
+    Then: The keeper and master agree on whether to send, with the same side and size.
+    """
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: _LOSS_TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    kraken = harness.kraken
+    read_account = kraken.read_account
+    read_loss = harness.tables.read_loss_state
+
+    async def positions() -> dict[str, KeeperPosition]:
+        """Read both contract sizes from one request."""
+        result = {name: await kraken.read_position(name) for name in (BTC, ETH)}
+        harness.clock.now += timedelta(seconds=delay)
+        return result
+
+    async def account(instrument: str) -> KeeperAccount:
+        """Spend one call each on open orders, account balance and ticker."""
+        values = await read_account(instrument)
+        harness.clock.now += timedelta(seconds=3 * delay)
+        return replace(values, ticker_read_at=values.read_at + timedelta(seconds=2 * delay))
+
+    async def database_read(wallet: str, mode: KeeperMode) -> KeeperLossState:
+        """Include a small database delay so the boundary also exercises a fresh reread."""
+        harness.clock.now += timedelta(seconds=0.02)
+        return await read_loss(wallet, mode)
+
+    monkeypatch.setattr(kraken, "read_positions", positions, raising=False)
+    monkeypatch.setattr(kraken, "read_account", account)
+    monkeypatch.setattr(harness.tables, "read_loss_state", database_read)
+    await harness.step("09:10")
+    expected = [(_BUY, LOT)] if delay <= 2.5 else []
+    assert [(record.side, record.size) for record in kraken.sent] == expected
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_refresh_requires_the_wallet_to_still_be_flat(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    """Block the opening if a renewed wallet snapshot can no longer prove its risk.
+
+    Given: An initially flat wallet whose first snapshot becomes stale during admission.
+    When: The renewed snapshot shows a new position or fails to arrive.
+    Then: The result is unknown and no order is claimed.
+    """
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    positioned = False
+    read_account = harness.kraken.read_account
+
+    async def positions() -> dict[str, KeeperPosition]:
+        """Read the initial flat wallet and then a changed or unavailable wallet."""
+        if positioned and missing:
+            raise KeeperVenueError("wallet unavailable")
+        return {name: await harness.kraken.read_position(name) for name in (BTC, ETH)}
+
+    async def slow_account(instrument: str) -> KeeperAccount:
+        """Allow the position observation to expire without aging the new account."""
+        nonlocal positioned
+        harness.clock.now += MAX_LOOK_AGE + timedelta(seconds=1)
+        positioned = True
+        harness.kraken.sizes[BTC] = _BTC_SIZE
+        return await read_account(instrument)
+
+    monkeypatch.setattr(harness.kraken, "read_positions", positions, raising=False)
+    monkeypatch.setattr(harness.kraken, "read_account", slow_account)
+    await harness.step("09:10")
+    assert not harness.tables.records and not harness.kraken.sent
+    assert harness.reports()[ETH].result_usd is None
+
+
+@pytest.mark.parametrize("switch", ["off", "on"])
+async def test_loss_status_keeps_trip_account_and_guard_trouble_together(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, switch: KeeperSwitch
+) -> None:
+    """Keep all concurrent guard causes visible even when the scope is idle.
+
+    Given: A stored trip, a different account and an unexpected guard error.
+    When: The keeper reports an active or idle wallet.
+    Then: Every reason appears and there is no numeric result.
+    """
+    _saved_live_trip(harness)
+    harness.tables.instructions = replace(harness.tables.instructions, switch=switch)
+    harness.tables.account_digest = "2" * 64
+    monkeypatch.setattr(harness.keeper, "_remember_unknown_loss", AsyncMock(side_effect=ValueError))
+    await harness.step("09:10")
+    status = harness.reports()[ETH]
+    assert status.result_usd is None
+    assert {LOSS_LIMIT_REACHED, loop.LOSS_ACCOUNT_MISMATCH, loop.LOSS_GUARD_FAILED} <= set(
+        status.troubles
     )
 
 

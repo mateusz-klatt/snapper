@@ -18,6 +18,7 @@ from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.types import TradeSideEnum
 
 _NOW = datetime(2026, 1, 5, 17, 0, tzinfo=UTC)
@@ -45,7 +46,9 @@ class _SilentVenue:
         """Know nothing about any order."""
         return tuple(_SENT for order in orders if order != _ORDER)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Lose the reply."""
         return KeeperAnswer(None, f"{NO_REPLY} to {record.event}")
 

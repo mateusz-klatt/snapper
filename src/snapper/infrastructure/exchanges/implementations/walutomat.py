@@ -61,6 +61,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from loguru import logger
 
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBoundaryOrder
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
 from snapper.application.portfolio.walutomat_venue_scan import history_walks_agree
@@ -815,6 +816,74 @@ def _parse_walutomat_decimal(
     if _PLAIN_WALUTOMAT_DECIMAL_RE.fullmatch(tokens[0]) is None:
         raise ValueError(f"invalid Walutomat amount: {raw!r}")
     return Decimal(tokens[0])
+
+
+def _boundary_order_amount(row: JsonObject, leg: str) -> tuple[Decimal, str]:
+    """Require a native currency and an exact cumulative amount for one order leg."""
+    currency = row.get(f"{leg}Currency")
+    raw = row.get(f"{leg}Amount")
+    if not isinstance(currency, str) or re.fullmatch(r"[A-Z]{3}", currency) is None:
+        raise ValueError("Invalid Walutomat boundary order currency")
+    if not isinstance(raw, str):
+        raise ValueError("Missing or non-string Walutomat boundary order amount")
+    amount = _parse_walutomat_decimal(raw, expected_currency=currency)
+    if not is_supported_walutomat_decimal(amount):
+        raise ValueError("Unsupported Walutomat boundary order amount")
+    return amount, currency
+
+
+def _boundary_order_legs(row: JsonObject, order_id: str) -> VenueOrderFillLegs:
+    """Reject missing fee evidence, coerced fields and contradictory currency units."""
+    if row.get("orderId") != order_id:
+        raise ValueError("Walutomat boundary order identity mismatch")
+    side = row.get("buySell")
+    if not isinstance(side, str) or side not in ("BUY", "SELL"):
+        raise ValueError("Invalid Walutomat boundary order direction")
+    bought, bought_currency = _boundary_order_amount(row, "bought")
+    sold, sold_currency = _boundary_order_amount(row, "sold")
+    fee, fee_currency = _boundary_order_amount(row, "commission")
+    if bought <= 0 or sold <= 0 or not 0 <= fee <= bought:
+        raise ValueError("Invalid Walutomat boundary order totals")
+    if bought_currency == sold_currency or fee_currency != bought_currency:
+        raise ValueError("Inconsistent Walutomat boundary order currencies")
+    pair = bought_currency + sold_currency if side == "BUY" else sold_currency + bought_currency
+    if "currencyPair" in row and row["currencyPair"] != pair:
+        raise ValueError("Inconsistent Walutomat boundary order pair")
+    return VenueOrderFillLegs(
+        order_id=order_id,
+        bought_amount=bought,
+        sold_amount=sold,
+        commission_amount=fee,
+        bought_currency=bought_currency,
+        sold_currency=sold_currency,
+        commission_currency=fee_currency,
+        buy_sell=side,
+    )
+
+
+def _parse_closed_boundary_order(row: JsonObject, order_id: str) -> WalutomatBoundaryOrder:
+    """Accept only a completely filled order with a dated submission and update."""
+    completion = row.get("completion")
+    if (
+        row.get("status") != "CLOSED"
+        or isinstance(completion, bool)
+        or not isinstance(completion, int | float)
+        or completion != 100
+    ):
+        raise ValueError("Walutomat boundary order is not completely filled")
+    submit_id = row.get("submitId")
+    if not is_usable_venue_order_id(submit_id):
+        raise ValueError("Missing Walutomat boundary order submission identity")
+    submitted_at = _parse_walutomat_history_ts(row.get("submitTs"))
+    updated_at = _parse_walutomat_history_ts(row.get("updateTs"))
+    if updated_at < submitted_at:
+        raise ValueError("Walutomat boundary order update predates submission")
+    return WalutomatBoundaryOrder(
+        legs=_boundary_order_legs(row, order_id),
+        submit_id=submit_id,
+        submitted_at=submitted_at,
+        updated_at=updated_at,
+    )
 
 
 def _walutomat_operation_detail(operation_details: object, key: str) -> str | None:
@@ -3124,6 +3193,39 @@ class WalutomatExchangeClient(ExchangeClientBase):
         if not _walutomat_envelope_succeeded(result) or not result.get("result"):
             raise ValueError(f"Order {order_id} not found")
         return self._parse_walutomat_order(result["result"][0])
+
+    async def read_closed_boundary_order(self, order_id: str) -> WalutomatBoundaryOrder | None:
+        """Read a single closed order for the opening history diagnostic.
+
+        Args:
+            order_id: Exact native order identity from a retained history row.
+
+        Returns:
+            Verified cumulative legs and timestamps, or None for an empty result.
+
+        Raises:
+            RuntimeError: If authentication is unavailable or the envelope reports failure.
+            ValueError: If the response does not prove a unique, completely filled order.
+        """
+        if not is_usable_venue_order_id(order_id):
+            raise ValueError("Missing Walutomat boundary order identity")
+        query = urlencode({"orderId": order_id})
+        path = f"/market_fx/orders?{query}"
+        client = self._require_authenticated()
+        with walutomat_scan_reads():
+            await self._acquire_rest_slot()
+            headers = self._get_auth_headers(f"/api/v2.0.0{path}", "")
+            response = await client.get(f"{self.api_base_url}{path}", headers=headers)
+            response.raise_for_status()
+            result = response.json()
+        if not _walutomat_envelope_succeeded(result) or result.get("error") is not None:
+            raise RuntimeError("Walutomat boundary order envelope did not report success")
+        rows = result.get("result")
+        if rows == []:
+            return None
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise ValueError("Expected one Walutomat boundary order")
+        return _parse_closed_boundary_order(rows[0], order_id)
 
     async def read_order_fill_legs(self, order_id: str) -> VenueOrderFillLegs | None:
         """Read one order's cumulative per-leg fill totals (S4c-3 witness join).

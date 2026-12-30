@@ -1927,6 +1927,8 @@ from memory. All other reasons name the contract, the mode and one of these code
 [the commands](cli.md#futures-target-keeper).
 
 The guard applies one limit across all keeper contracts in each wallet and mode.
+Use one Snapper wallet per Kraken Futures account. Two Snapper wallets with
+keys for the same Kraken account each have their own loss limit.
 It adds finished P&L, realized partial P&L, open P&L at Kraken marks, and paid
 and estimated exit fees. While Kraken's fill is absent from the journal, the
 guard estimates the execution fee at 0.05% of the executed value. The stored
@@ -1942,6 +1944,18 @@ is paged on the first notifier scan and again every five minutes while a
 position may still be open. The timed close, explicit close and flat requests,
 and strategy change of side follow their ordinary rules.
 
+An opening that already passed its final check can still leave for up to
+20 seconds after a STOP, switch-off or loss breach. The keeper checks the
+wallet position age when it decides to open. Before each POST, it checks
+both the time since the opening claim and the 20-second deadline measured
+from the earliest read used in that decision. Kraken's processing deadline
+also respects that cutoff. An opening that never left because its evidence
+expired is retried with fresh evidence within the opening window.
+
+To leave a contract unconfigured, omit its entry in `futures_keeper_targets`
+or set the entry to `null`. Any other invalid entry, including
+`{"enabled": false}`, blocks openings in every contract in that mode.
+
 The latch survives restart and credential rotation on the same verified Kraken
 account and environment. A different account or environment blocks openings
 and pages the owner. For a finished round with missing P&L, the guard pages once
@@ -1949,7 +1963,7 @@ and counts its fees and last proven open loss. With no proven loss, openings
 stay blocked until the operator explicitly accepts that round or its result
 is reconciled. A reset targets the exact active trip and audits the operator,
 reason and settled baseline. The selected mode must be disabled and stays
-disabled after the reset.
+disabled after the reset. If the journal or guard is busy, retry the reset.
 
 ### Release check
 
@@ -1988,7 +2002,9 @@ look like this example with a made-up wallet ID.
 Check the executor heartbeat after a keeper pass. The status command reads the
 database, and the heartbeat reports the outcome of the latest venue check. Check
 `loss_scopes[].unknown_rounds` for finished round IDs with missing P&L,
-including rounds recorded by an earlier image. If the keeper has no recorded
+including rounds recorded by an earlier image. Run the keeper for at least one
+pass on schema 0098 before using `reset-loss --accept-round`. It records those
+rounds even with the switch off. If the keeper has no recorded
 open loss for one of those rounds, it blocks openings. Reconcile the missing
 fills or, after checking the venue history, use
 `snapper futures-keeper reset-loss --wallet WALLET_ID --mode MODE --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"`.
@@ -2001,6 +2017,9 @@ under the same wallet leaves openings blocked and pages the owner.
 `reset-loss` clears an active trip or accepts named missing rounds. Rebinding
 that loss history to a different account requires a separate operation that
 this release does not provide.
+
+Use a new Snapper wallet when moving to another Kraken account or switching
+between demo and production. Keep the existing wallet with its keeper journal.
 
 Before rolling back to the image that predates migration 0098, set
 `futures_keeper_switch` to `off` and compare the keeper's recorded positions

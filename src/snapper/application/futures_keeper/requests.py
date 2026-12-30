@@ -120,7 +120,7 @@ def _describe_target(instructions: KeeperInstructions, instrument: str) -> JsonO
     try:
         target = read_target(instructions.targets, _settings_scope("live", instrument))
     except ValueError as error:
-        return {"error": str(error)}
+        return {"error": f"{error}. Remove the target entry or set it to null."}
     if target is None:
         return None
     plan = target.plan
@@ -570,7 +570,7 @@ class KeeperDesk:
         try:
             target = read_target(instructions.targets, _settings_scope(mode, request.instrument))
         except ValueError as error:
-            return f"the target is wrong: {error}"
+            return f"the target is wrong: {error}. Remove the entry or set it to null"
         waiting = _waiting_request(state, mode, self.clock())
         if waiting is not None:
             return f"the loop still has the {_name(waiting)}"

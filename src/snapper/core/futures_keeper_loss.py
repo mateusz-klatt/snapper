@@ -74,6 +74,8 @@ def keeper_foreign_position(
             return True
     if position.other_contract_present:
         return True if position.other_contract_repeats >= STEADY_LOOKS else None
+    if position.other_contract_unreadable:
+        return None
     return False if confirmed_keeper_rounds(leg.rounds, position, now) is not None else None
 
 
@@ -106,7 +108,7 @@ def _marked_leg(
 ) -> Decimal | None:
     """Mark one contract only after reconciling its own size to the venue."""
     position = leg.position
-    if position is None or position.other_contract_present:
+    if position is None or position.other_contract_present or position.other_contract_unreadable:
         return None
     held = confirmed_keeper_rounds(leg.rounds, position, now)
     realized = settled_keeper_result(leg.rounds, fallback)

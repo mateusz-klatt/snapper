@@ -14,6 +14,8 @@ from uuid import UUID
 from uuid import uuid7
 
 from sqlalchemy import select
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
@@ -31,6 +33,7 @@ from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_keeper_loss import settled_keeper_result
+from snapper.core.futures_target_keeper import NEWS_TIME
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
@@ -60,6 +63,7 @@ from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_keeper_scope_rounds
 from snapper.data.futures_target_keeper_store import load_records
+from snapper.data.futures_target_keeper_store import lock_keeper_journal
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import Setting
 from snapper.data.repository import Repository
@@ -99,18 +103,33 @@ async def _require_loss_reset_switch_off(session: AsyncSession, mode: KeeperMode
         )
 
 
+async def _lock_loss_reset(session: AsyncSession, wallet: str, mode: KeeperMode) -> None:
+    """Take the scope before the journal, as opening claims do, and fail fast if busy."""
+    postgres = session.get_bind().dialect.name == "postgresql"
+    if postgres:
+        await session.execute(text("SET LOCAL lock_timeout = '1s'"))
+    try:
+        await lock_keeper_loss_scope(session, wallet, mode)
+        await _require_loss_reset_switch_off(session, mode)
+        if postgres:
+            await lock_keeper_journal(session, "SHARE")
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) != "55P03":
+            raise
+        raise KeeperLossResetError(
+            "The keeper journal or guard is busy. Retry the reset"
+        ) from error
+
+
 def _settled_for_loss_reset(item: KeeperRound, mode: KeeperMode, now: datetime) -> bool:
     """Refuse unfinished rounds or uncertain live orders outside the audited P&L exception."""
     if not item.is_over or (item.finished_at is not None and item.finished_at > now):
         return False
-    return (
-        item.has_unknown_result
-        or mode == "dry_run"
-        or all(
-            state.outcome is not None or state.executed == state.size
-            for state in (*item.openings, *item.closings)
-        )
-    )
+    if item.has_unknown_result or mode == "dry_run":
+        return True
+    recent = item.finished_at is None or now - item.finished_at < NEWS_TIME
+    orders = (*item.openings, *item.closings) if recent else item.openings
+    return all(state.outcome is not None or state.executed == state.size for state in orders)
 
 
 def _require_expected_loss_trip(
@@ -419,8 +438,7 @@ class KeeperTables:
         reset_at = now.astimezone(UTC)
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
-            await lock_keeper_loss_scope(session, wallet, mode)
-            await _require_loss_reset_switch_off(session, mode)
+            await _lock_loss_reset(session, wallet, mode)
             state = await read_keeper_loss_state(session, wallet, mode)
             _require_expected_loss_trip(state, request, reset_at)
             rounds = await load_keeper_scope_rounds(session, wallet, mode)
