@@ -181,6 +181,9 @@ from sqlalchemy.sql.visitors import iterate
 from snapper.api.schemas.android_devices import AndroidDeviceInfo
 from snapper.api.schemas.android_devices import AndroidPushConfiguration
 from snapper.api.schemas.android_devices import RegisterAndroidDeviceBody
+from snapper.application.portfolio import walutomat_opening_proof
+from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
+from snapper.application.portfolio.account_view import _parse_balances
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.execution_chain import ExecutionChainRecord
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
@@ -226,8 +229,12 @@ from snapper.application.portfolio.reconciliation_invariants import (
 from snapper.application.portfolio.reconciliation_invariants import (
     validate_portfolio_reconciliation_spot_anchor_lineage,
 )
+from snapper.application.portfolio.spot_anchor_assembly import parse_observed_balances
+from snapper.application.portfolio.spot_anchor_bootstrap import _VENUE_CURSOR_SCHEMES
 from snapper.application.portfolio.spot_anchor_ownership import build_owned_order_population
 from snapper.application.portfolio.spot_anchor_ownership import is_venue_order_id
+from snapper.application.portfolio.walutomat_venue_scan import _population_digest
+from snapper.application.portfolio.walutomat_venue_scan import _WalutomatOpeningBinding
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.auth.domain.permissions import HUMAN_OWNER_PERMISSIONS
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
@@ -960,6 +967,16 @@ type _PnlTimelineFallbackPoolKey = (
         _PnlTimelineOrderOwnerKey,
     ]
 )
+
+
+@dataclass(frozen=True, slots=True)
+class WalutomatOpeningGuard:
+    """Bind the venue scan to its original database population and public key revision."""
+
+    population: SpotOwnedOrderPopulation
+    revision: walutomat_opening_proof.WalutomatOpeningRevision
+    scan_digest: str
+    binding: _WalutomatOpeningBinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -8776,8 +8793,21 @@ class Repository(ABC):
         ...
 
     @abstractmethod
-    async def record_spot_reconciliation_anchor(self, anchor: SpotReconciliationAnchorRow) -> int:
-        """Insert one immutable spot bootstrap anchor idempotently."""
+    async def record_spot_reconciliation_anchor(
+        self,
+        anchor: SpotReconciliationAnchorRow,
+        *,
+        opening_guard: WalutomatOpeningGuard | None = None,
+    ) -> int:
+        """Insert one immutable spot bootstrap anchor idempotently.
+
+        Args:
+            anchor: Canonical account opening evidence.
+            opening_guard: Original evidence required for a new Walutomat window.
+
+        Returns:
+            The inserted or exactly replayed anchor id.
+        """
         ...
 
     @abstractmethod
@@ -36591,19 +36621,193 @@ class SQLAlchemyRepository(Repository):
         if raw != canonical:
             raise ValueError("anchor balances must use canonical sorted decimal strings")
 
-    async def record_spot_reconciliation_anchor(self, anchor: SpotReconciliationAnchorRow) -> int:
+    async def _begin_walutomat_opening(self, s: AsyncSession, wallet: str) -> bool:
+        """Try the execution fence without waiting for another writer.
+
+        Read committed gives each source read a new snapshot after the
+        associated lock is acquired. An exact replay needs no new proof.
+        """
+        if self.dialect_name != "postgresql":
+            await self._begin_execution_insert_transaction(s)
+            return True
+        await s.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        acquired = await s.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))"),
+            {"wid": wallet},
+        )
+        return acquired is True
+
+    async def _fence_walutomat_population(self, s: AsyncSession) -> None:
+        """Exclude in-flight cross-wallet command and event links during the final read.
+
+        The wallet execution fence alone cannot protect absent links. Take
+        these locks only after the network scan and current balance checks.
+        Fail immediately if any source already has a writer.
+        """
+        if self.dialect_name == "postgresql":
+            await s.execute(
+                text(
+                    "LOCK TABLE instruments, orders, trade_commands, venue_events "
+                    "IN SHARE MODE NOWAIT"
+                )
+            )
+
+    @staticmethod
+    def _check_walutomat_binding(
+        anchor: SpotReconciliationAnchorRow, guard: WalutomatOpeningGuard, observed: str
+    ) -> None:
+        """Reject a reviewed digest borrowed from a different account or observation."""
+        binding = guard.binding
+        revision = guard.revision
+        if (
+            binding.scan_digest != guard.scan_digest
+            or binding.wallet_public_id != anchor["wallet_public_id"]
+            or binding.mode != anchor["mode"]
+            or binding.credential_public_id != revision.public_id
+            or binding.credential_revision_timestamp != revision.timestamp
+            or binding.credential_type != revision.credential_type
+            or anchor["venue_cursor_scheme"] != _VENUE_CURSOR_SCHEMES["walutomat"]
+            or anchor["venue_cursor_value"] != str(binding.end_item_id)
+        ):
+            raise RuntimeError("Walutomat opening scan scope mismatch")
+        entries = _parse_balances(observed)
+        totals, reserved, raw = parse_observed_balances(observed)
+        amounts = {
+            asset: Decimal(value) for asset, value in json.loads(anchor["balances_json"]).items()
+        }
+        if (
+            not raw
+            or len(entries) != len(totals)
+            or any(
+                entry.free_decimal is None or Decimal(entry.free_decimal) != totals[entry.currency]
+                for entry in entries
+            )
+            or totals != amounts
+            or totals != dict(binding.totals)
+            or reserved != dict(binding.reserved)
+            or any(not value.is_zero() for value in reserved.values())
+        ):
+            raise RuntimeError("Walutomat opening scan balances mismatch")
+
+    @staticmethod
+    async def _pin_walutomat_opening_sources(
+        s: AsyncSession,
+        anchor: SpotReconciliationAnchorRow,
+        revision: walutomat_opening_proof.WalutomatOpeningRevision,
+    ) -> str:
+        """Lock the selected public credential revision and the latest fresh balance."""
+        wallet = anchor["wallet_public_id"]
+        if (revision.wallet_public_id, revision.exchange, revision.credential_type) != (
+            wallet,
+            "walutomat",
+            "rsa_pem",
+        ):
+            raise RuntimeError("Walutomat opening credential scope mismatch")
+        credential = select(WalletCredential.id).where(
+            WalletCredential.wallet_public_id == wallet,
+            WalletCredential.exchange == revision.exchange,
+            WalletCredential.credential_type == revision.credential_type,
+            WalletCredential.public_id == revision.public_id,
+            WalletCredential.timestamp == revision.timestamp,
+            WalletCredential.known_to == KNOWN_TO_MAX,
+        )
+        if await s.scalar(credential.with_for_update(nowait=True)) is None:
+            raise RuntimeError("Walutomat opening credential changed")
+        now = datetime.now(UTC)
+        observation = (
+            select(VenueAccountObservation.balances_json)
+            .select_from(VenueAccountState)
+            .join(
+                VenueAccountObservation,
+                VenueAccountObservation.id == VenueAccountState.current_attempt_observation_id,
+            )
+            .where(
+                *SQLAlchemyRepository._venue_account_identity_filters(wallet, "walutomat", "live"),
+                VenueAccountState.known_to == KNOWN_TO_MAX,
+                VenueAccountState.public_id == anchor["venue_account_state_public_id"],
+                VenueAccountState.balance_status == "observed",
+                VenueAccountState.sync_status == "observed",
+                VenueAccountState.balance_observed_at <= now,
+                VenueAccountState.balance_observed_at
+                > now - timedelta(seconds=ACCOUNT_FRESHNESS_CEILING_S),
+                VenueAccountState.authoritative_until > now,
+                VenueAccountState.balance_payload_source_observation_id
+                == anchor["balance_observation_id"],
+                VenueAccountObservation.id == anchor["balance_observation_id"],
+                VenueAccountObservation.wallet_public_id == wallet,
+                VenueAccountObservation.exchange == "walutomat",
+                VenueAccountObservation.mode == "live",
+                VenueAccountObservation.balance_status == "observed",
+                VenueAccountObservation.known_to == KNOWN_TO_MAX,
+            )
+        )
+        observed = await s.scalar(observation.with_for_update(nowait=True))
+        if observed is None:
+            raise RuntimeError("Walutomat opening balance observation changed")
+        return observed
+
+    async def _require_walutomat_opening(
+        self,
+        s: AsyncSession,
+        anchor: SpotReconciliationAnchorRow,
+        guard: WalutomatOpeningGuard | None,
+    ) -> None:
+        """Recheck a reviewed window against the sources locked for insertion."""
+        provenance = anchor["provenance"]
+        prefix = "walutomat-window-v1:"
+        if guard is None:
+            if provenance.startswith(prefix) or (anchor["exchange"], anchor["mode"]) == (
+                "walutomat",
+                "live",
+            ):
+                raise RuntimeError("Walutomat opening guard required")
+            return
+        if (anchor["exchange"], anchor["mode"]) != ("walutomat", "live"):
+            raise RuntimeError("Walutomat opening guard scope mismatch")
+        if guard.scan_digest not in walutomat_opening_proof.REVIEWED_WALUTOMAT_OPENING_DIGESTS:
+            raise RuntimeError("Walutomat opening digest is not reviewed")
+        if provenance not in {
+            f"{prefix}{guard.scan_digest}:{window}{suffix}"
+            for window in ("genesis", "windowed")
+            for suffix in ("", ":external_observed")
+        }:
+            raise RuntimeError("Walutomat opening provenance mismatch")
+        observed = await self._pin_walutomat_opening_sources(s, anchor, guard.revision)
+        self._check_walutomat_binding(anchor, guard, observed)
+        await self._fence_walutomat_population(s)
+        population = await self._spot_anchor_owned_order_population_in_session(
+            s, anchor["wallet_public_id"], anchor["exchange"], anchor["mode"]
+        )
+        if (
+            population != guard.population
+            or _population_digest(population) != guard.binding.population_digest
+        ):
+            raise RuntimeError("Walutomat opening order population changed")
+
+    async def record_spot_reconciliation_anchor(
+        self,
+        anchor: SpotReconciliationAnchorRow,
+        *,
+        opening_guard: WalutomatOpeningGuard | None = None,
+    ) -> int:
         """Insert an immutable bootstrap anchor or accept its exact replay.
 
         On the INSERT path the committed execution tip is re-read inside the same
         transaction and the anchor is refused unless its ``source_watermark``
         still equals ``max(scope_sequence)`` for the scope, so a caller-fabricated
-        or stale watermark can never be sealed. The re-read is not fenced against
-        ingest, so a fill MAY commit between it and this insert — such a fill
-        allocates ``> W`` and lands in the replay range, which is exactly where
-        it belongs; the freshness of ``W`` itself is the pure module's quiescence
-        obligation, not this guard's. An exact idempotent replay still succeeds
-        after the tip has legitimately advanced, because the re-read guards only
-        new inserts.
+        or stale watermark can never be sealed. A reviewed Walutomat window
+        also requires the wallet execution fence and an unchanged ownership
+        snapshot. Other openings allow concurrent ingest. A fill committed after
+        their re-read allocates ``> W`` and lands in the replay range. The pure
+        module checks quiescence before insertion. An exact replay still succeeds
+        after the tip advances because these checks apply only to new inserts.
+
+        Args:
+            anchor: Canonical account opening evidence.
+            opening_guard: Original evidence required for a new Walutomat window.
+
+        Returns:
+            The inserted or exactly replayed anchor id.
         """
         canonical_anchor = anchor.copy()
         canonical_anchor["wallet_public_id"] = _canonicalize_reconciliation_wallet_public_id(
@@ -36616,7 +36820,11 @@ class SQLAlchemyRepository(Repository):
             canonical_anchor["mode"],
         )
         lock = self._portfolio_reconciliation_locks.setdefault(identity, asyncio.Lock())
-        async with lock, self.session() as s:
+        budget = 2.0 if opening_guard is not None else None
+        async with asyncio.timeout(budget), lock, self.session() as s:
+            fenced = opening_guard is None or await self._begin_walutomat_opening(
+                s, canonical_anchor["wallet_public_id"]
+            )
             existing = (
                 (
                     await s.execute(
@@ -36639,6 +36847,9 @@ class SQLAlchemyRepository(Repository):
                 if self._spot_anchor_to_row(existing) != canonical_anchor:
                     raise RuntimeError("conflicting spot reconciliation bootstrap anchor")
                 return int(existing.id)
+            if not fenced:
+                raise RuntimeError("Walutomat opening wallet is busy")
+            await self._require_walutomat_opening(s, canonical_anchor, opening_guard)
             committed_tip = int(
                 (
                     await s.execute(
@@ -36925,11 +37136,17 @@ class SQLAlchemyRepository(Repository):
                 await s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             else:
                 await s.execute(text("BEGIN"))
-            order_rows = await self._spot_owned_order_source_rows(s, wallet_public_id, mode)
-            instrument_versions = await self._spot_owned_instrument_versions(
-                s, wallet_public_id, mode
+            return await self._spot_anchor_owned_order_population_in_session(
+                s, wallet_public_id, exchange, mode
             )
-            command_read = await self._spot_owned_command_read(s, wallet_public_id, exchange, mode)
+
+    async def _spot_anchor_owned_order_population_in_session(
+        self, s: AsyncSession, wallet_public_id: str, exchange: str, mode: str
+    ) -> SpotOwnedOrderPopulation:
+        """Rebuild the complete ownership evidence in the caller's transaction."""
+        order_rows = await self._spot_owned_order_source_rows(s, wallet_public_id, mode)
+        instrument_versions = await self._spot_owned_instrument_versions(s, wallet_public_id, mode)
+        command_read = await self._spot_owned_command_read(s, wallet_public_id, exchange, mode)
         return build_owned_order_population(
             exchange,
             order_rows,
