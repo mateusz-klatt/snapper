@@ -11,8 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 
+import psutil
 import pytest
 
+from snapper.application.process_manager import registry
 from snapper.application.process_manager import spawner
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.config.bootstrap import BACKTEST_WORKER_ENV_MARKER
@@ -33,6 +35,32 @@ _CANARY_ENV = {
     "SNAPPER_API_TOKEN": "token-canary",
     "OPENBLAS_NUM_THREADS": "42",
 }
+
+
+def test_worker_discovers_strategies_without_discovering_server_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep worker autodiscovery scoped to strategies and configured extensions.
+
+    Given: A worker configured with one external strategy package.
+    When: It discovers its supported strategy classes.
+    Then: The strategy tree and extension are scanned without walking the server package.
+
+    Args:
+        monkeypatch: Fixture for the package scanner and bootstrap settings.
+    """
+    scan = Mock(return_value=1)
+    monkeypatch.setattr(registry, "import_all_under", scan)
+    monkeypatch.setattr(
+        registry,
+        "get_bootstrap_settings",
+        Mock(return_value=SimpleNamespace(strategy_extra_packages="custom_strategies")),
+    )
+    registry.discover_backtest_strategies()
+    assert [call.args[0] for call in scan.call_args_list] == [
+        "snapper.strategies",
+        "custom_strategies",
+    ]
 
 
 @pytest.mark.parametrize("parameters", [None, {}, {"run_public_id": ""}])
@@ -332,6 +360,86 @@ async def test_worker_rejects_process_local_sqlite(database: str) -> None:
     )
     with pytest.raises(ValueError, match="require file-backed SQLite"):
         await spawner.ProcessSpawnerService().spawn_backtest(config, db_url=database)
+
+
+@pytest.mark.asyncio
+async def test_worker_rejects_non_runner_target() -> None:
+    """Keep the worker-only spawn path tied to its backtest entry point.
+
+    Given: A process configuration targeting a different class.
+    When: It is submitted to the backtest spawner.
+    Then: The launch is rejected before creating a child.
+    """
+    config = ProcessConfigModel(
+        name="unexpected-target",
+        enabled=True,
+        mode=ProcessModeEnum.PROCESS,
+        class_path="other.Target",
+        method="start",
+        parameters={"run_public_id": "run-1"},
+        role=ProcessRoleEnum.BACKTEST,
+    )
+    with pytest.raises(ValueError, match="requires the backtest runner"):
+        await spawner.ProcessSpawnerService().spawn_backtest(config, db_url=_DB_URL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("launch_failed", [False, True])
+async def test_interrupted_spawn_cleans_up_after_os_error(
+    launch_failed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Handle errors while reaping a child created after its caller cancelled.
+
+    Given: The OS either refuses the spawn or returns an interpreter that fails to stop.
+    When: The cancelled launch is cleaned up.
+    Then: A captured pipe is closed if a process exists and no child is registered.
+
+    Args:
+        launch_failed: Whether process creation raised before producing a handle.
+        monkeypatch: Fixture for the worker stop operation.
+    """
+    child = Mock()
+    stopped = Mock(side_effect=OSError("worker stop failed"))
+    monkeypatch.setattr(spawner.ProcessSpawnerService, "stop_backtest", stopped)
+    launch = asyncio.get_running_loop().create_future()
+    if launch_failed:
+        launch.set_exception(OSError("process creation failed"))
+    else:
+        launch.set_result(child)
+    await spawner.ProcessSpawnerService._discard_cancelled_backtest_spawn(launch)
+    assert stopped.call_count == int(not launch_failed)
+    assert child.stdout.close.call_count == int(not launch_failed)
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_stop_backtest_observes_interpreter_exit(
+    platform: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Join the native worker and detect a lingering Windows interpreter.
+
+    Given: A native child and, on Windows, a launcher with an interpreter behind it.
+    When: The operating system reports whether the interpreter exited after a kill.
+    Then: The parent is joined and any orphaned interpreter is reported.
+
+    Args:
+        platform: Operating system whose child topology is simulated.
+        monkeypatch: Fixture for process handles and psutil waits.
+    """
+    parent = Mock(pid=42, poll=Mock(return_value=None))
+    interpreter = Mock()
+    tree = Mock(children=Mock(return_value=[interpreter]))
+    monkeypatch.setattr(spawner, "IS_WINDOWS", platform == "win32")
+    monkeypatch.setattr(psutil, "Process", Mock(return_value=tree))
+    monkeypatch.setattr(psutil, "wait_procs", Mock(return_value=([], [interpreter])))
+    if platform == "win32":
+        with pytest.raises(TimeoutError, match="interpreter did not exit"):
+            spawner.ProcessSpawnerService.stop_backtest(parent)
+        interpreter.kill.assert_called_once()
+    else:
+        spawner.ProcessSpawnerService.stop_backtest(parent)
+        tree.children.assert_not_called()
+    parent.kill.assert_called_once()
+    parent.wait.assert_called_once_with(timeout=2)
 
 
 @pytest.mark.asyncio

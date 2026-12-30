@@ -114,6 +114,39 @@ def _completion_artifacts(public_id: str) -> BacktestRunArtifacts:
 
 
 @pytest.mark.asyncio
+async def test_worker_transitions_reject_artifacts_from_another_run(tmp_path: Path) -> None:
+    """Keep a running revision when its terminal payload targets the wrong run.
+
+    Given: The reserved child owns a running backtest.
+    When: It submits a result or failure event for another run.
+    Then: The transition rolls back and the correct artifacts can still be committed.
+
+    Args:
+        tmp_path: Directory for the disposable SQLite database.
+    """
+    repo = await _make_repo(tmp_path)
+    run_id = await _create_transition_run(repo)
+    assert not await repo.reserve_worker(run_id, NOW, "owner", 1, worker_name="")
+    assert not await repo.record_worker_exit(
+        BacktestRunTransition(run_id, NOW, "owner", 1), "unknown exit", worker_name=""
+    )
+    assert await repo.reserve_worker(run_id, NOW, "owner", 1, worker_name="worker")
+    assert await repo.start_run(run_id, NOW, "worker", 1, worker_name="worker")
+    transition = BacktestRunTransition(run_id, NOW + timedelta(seconds=1), "worker", 2)
+    foreign = _completion_artifacts(str(uuid7()))
+    with pytest.raises(ValueError, match="must belong to the failed run"):
+        await repo.record_worker_failure(
+            transition, "error", worker_name="worker", failure_event=foreign.events[0]
+        )
+    with pytest.raises(ValueError, match="must belong to the completed run"):
+        await repo.complete_run(transition, foreign, worker_name="worker")
+    current = await repo.get_current_run(run_id)
+    assert current is not None and current["status"] == "running"
+    assert await repo.complete_run(transition, _completion_artifacts(run_id), worker_name="worker")
+    assert await repo.get_result(run_id, as_of=transition.bus_time) is not None
+
+
+@pytest.mark.asyncio
 async def test_backtest_cancel_and_completion_have_one_atomic_winner(tmp_path: Path) -> None:
     """Persist all artifacts only when completion wins a competing cancel.
 

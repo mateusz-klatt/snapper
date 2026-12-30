@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 from sqlalchemy.exc import IntegrityError
 
 import snapper.data.repository as repo_module
+from snapper.application.backtest import runner as runner_module
 from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.progress import publish_worker_progress
 from snapper.application.backtest.runner import BacktestRunnerProcess
@@ -180,6 +181,7 @@ class TestBacktestRunnerProcess:
         repository = AsyncMock()
         repository.get_current_run.return_value = _make_run_row()
         repository.start_run.return_value = False
+        repository.finish_cancelled.return_value = False
         mock_bt_repo_cls.return_value = repository
 
         runner = BacktestRunnerProcess(
@@ -221,6 +223,7 @@ class TestBacktestRunnerProcess:
             assert mock_bt_repo.finish_cancelled.await_args.args[0].public_id == "run-1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", [None, "managed-worker"])
     @patch("snapper.application.backtest.runner.get_repository")
     @patch("snapper.application.backtest.runner.DirectDbEngine")
     @patch("snapper.application.backtest.runner.BacktestConfig")
@@ -229,8 +232,20 @@ class TestBacktestRunnerProcess:
         mock_config_cls: MagicMock,
         mock_engine_cls: MagicMock,
         mock_get_repo: MagicMock,
+        owner: str | None,
     ) -> None:
-        """Unique-index conflict cleanly fails the run without starting the engine."""
+        """Reject a concurrent run before the engine starts.
+
+        Given: A direct or managed worker that attempts to claim a pending backtest.
+        When: Another owner holds the single-running slot in the database.
+        Then: The worker settles only its own attempt and skips the engine.
+
+        Args:
+            mock_config_cls: Configuration validator patched for the runner.
+            mock_engine_cls: Engine constructor patched for the runner.
+            mock_get_repo: Database repository factory patched for the runner.
+            owner: Reserved managed occurrence, or None for a direct worker.
+        """
         run = _make_run_row()
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
@@ -252,17 +267,40 @@ class TestBacktestRunnerProcess:
             mock_bt_repo.start_run = AsyncMock(side_effect=conflict)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
-            runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
+            runner = BacktestRunnerProcess(
+                run_public_id="run-1", db_url="sqlite://", worker_name=owner
+            )
             await runner.start()
 
             mock_engine_cls.assert_not_called()
             mock_bt_repo.start_run.assert_awaited_once()
             mock_bt_repo.insert_event.assert_not_awaited()
-            mock_bt_repo.reject_worker_start.assert_awaited_once()
-            assert (
-                "another backtest is already running"
-                in mock_bt_repo.reject_worker_start.await_args.args[-1]
+            write = (
+                mock_bt_repo.reject_worker_start
+                if owner is None
+                else mock_bt_repo.record_worker_failure
             )
+            write.assert_awaited_once()
+            assert "another backtest is already running" in write.await_args.args[-1]
+
+    @pytest.mark.asyncio
+    async def test_interrupted_claim_preserves_occurrence_ownership(self) -> None:
+        """Only a direct caller can settle its own interrupted running claim.
+
+        Given: Cancellation interrupts the claim transaction for a direct or managed run.
+        When: The runner is unwound.
+        Then: The direct owner attempts to settle its claim and the managed owner defers to the supervisor.
+        """
+        row = _make_run_row()
+        for owner in (None, "managed-worker"):
+            repository = AsyncMock(spec=BacktestRepository)
+            repository.start_run.side_effect = asyncio.CancelledError()
+            repository.finish_cancelled.return_value = False
+            worker = BacktestRunnerProcess(row["public_id"], worker_name=owner)
+            with pytest.raises(asyncio.CancelledError):
+                await worker._claim_pending_run(repository, row, NOW)
+            assert repository.finish_cancelled.await_count == int(owner is None)
+            repository.insert_event.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -728,6 +766,57 @@ class TestBacktestRunnerProcess:
             mock_bt_repo.finish_cancelled.assert_awaited_once()
             assert mock_bt_repo.finish_cancelled.await_args.kwargs["allow_running"] is True
             mock_bt_repo.complete_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("termination", ["commit", "cancel", "failure", "lost"])
+async def test_managed_engine_settles_only_an_owned_cancellation(
+    termination: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publish cancellation only when the worker settles the current revision.
+
+    Given: A managed runner owns a run and has started emitting progress.
+    When: Its result loses the commit race, its engine is interrupted, or its engine fails.
+    Then: The durable outcome determines the terminal event and entry-point outcome.
+
+    Args:
+        termination: Fault or rejected completion returned by the worker dependencies.
+        monkeypatch: Fixture for the worker repository and engine stubs.
+    """
+    repository = AsyncMock(spec=BacktestRepository)
+    repository.get_current_run.return_value = _make_run_row()
+    repository.start_run.return_value = True
+    repository.complete_run.return_value = False
+    repository.finish_cancelled.return_value = termination != "lost"
+    repository.record_worker_failure.return_value = (
+        "cancelled" if termination == "failure" else None
+    )
+    monkeypatch.setattr(runner_module, "get_repository", MagicMock())
+    monkeypatch.setattr(runner_module, "BacktestRepository", MagicMock(return_value=repository))
+    config = MagicMock(execution_mode=BacktestExecutionMode.DIRECT_DB, strategy_class="sma_cross")
+    monkeypatch.setattr(
+        runner_module.BacktestConfig, "model_validate", MagicMock(return_value=config)
+    )
+    engine = AsyncMock()
+    engine.run.side_effect = {
+        "commit": None,
+        "cancel": asyncio.CancelledError(),
+        "failure": RuntimeError("engine failure after operator cancellation"),
+        "lost": RuntimeError("engine failure after losing ownership"),
+    }[termination]
+    monkeypatch.setattr(runner_module, "DirectDbEngine", MagicMock(return_value=engine))
+    publish = AsyncMock()
+    worker = BacktestRunnerProcess("run-1", "sqlite://", publish, worker_name="owner")
+
+    if termination == "lost":
+        with pytest.raises(RuntimeError, match="losing ownership"):
+            await worker.start()
+        assert [call.args[1].event for call in publish.await_args_list] == ["started"]
+    else:
+        await worker.start()
+        assert [call.args[1].event for call in publish.await_args_list] == ["started", "cancelled"]
+    assert repository.complete_run.await_count == int(termination == "commit")
+    assert repository.finish_cancelled.await_count == int(termination in {"commit", "cancel"})
 
 
 class TestReconcileStaleRuns:

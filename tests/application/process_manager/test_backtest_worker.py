@@ -11,15 +11,18 @@ from io import BytesIO
 from pathlib import Path
 from statistics import median
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from uuid import uuid7
 
+import psutil
 import pytest
 
 from snapper.application.backtest.progress import _WORKER_PROGRESS_PREFIX
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.worker_limits import BACKTEST_RUNNER_CLASS
+from snapper.application.process_manager import launcher as launcher_module
 from snapper.application.process_manager import spawner
 from snapper.application.process_manager.launcher import BacktestWorkerBusyError
 from snapper.application.process_manager.launcher import BacktestWorkerSpawnError
@@ -280,12 +283,13 @@ async def test_worker_completes_and_persists_result(
     run_id = await _create_busy_run(database, repo, mode=mode, hold=False)
     launcher = ProcessLauncherService(Mock(db_url=database.db_url))
     monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repo))
+    monkeypatch.setattr(launcher, "_record_launch", AsyncMock(return_value=None))
     config = _worker_config("worker-fixture")
     config.parameters = {"run_public_id": run_id}
-    launcher.process_roles[config.name] = ProcessRoleEnum.BACKTEST
     try:
-        await launcher._start_backtest_worker(config)
-        worker = launcher.spawner.processes[config.name]
+        await launcher.start_process(config)
+        (worker,) = launcher.spawner.processes.values()
+        assert worker.name.startswith("backtest_runner_") and worker.name != config.name
         assert await asyncio.to_thread(worker.process.wait, 45) == 0
         assert marker.exists()
         finished = await repo.get_current_run(run_id)
@@ -440,6 +444,79 @@ async def test_backtest_launch_failure_only_settles_its_reserved_run(
 
 
 @pytest.mark.asyncio
+async def test_backtest_launch_preflight_and_interrupted_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject unsafe launches and clean up an interrupted reservation.
+
+    Given: A managed process configuration and an available server slot.
+    When: The request uses thread mode, supplies no run ID or is interrupted during spawn.
+    Then: Only the reserved attempt is settled and the slot becomes available again.
+
+    Args:
+        monkeypatch: Fixture for the database and native spawn stubs.
+    """
+    launcher = ProcessLauncherService(Mock())
+    config = _worker_config("attempt")
+    config.mode = ProcessModeEnum.THREAD
+    with pytest.raises(ValueError, match="require process mode"):
+        await launcher.start_process(config)
+    config.mode = ProcessModeEnum.PROCESS
+    config.parameters = {}
+    with pytest.raises(ValueError, match="requires a run_public_id"):
+        await launcher._start_backtest_worker(config)
+    config.parameters = {"run_public_id": "run-1"}
+    repo = Mock(reserve_worker=AsyncMock(return_value=True), record_worker_exit=AsyncMock())
+    monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repo))
+    monkeypatch.setattr(
+        launcher.spawner, "spawn_backtest", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await launcher._start_backtest_worker(config)
+    assert repo.record_worker_exit.await_args.args[0].public_id == "run-1"
+    assert repo.record_worker_exit.await_args.kwargs["worker_name"] == "attempt"
+    assert not launcher._backtest_launch_lock.locked()
+
+
+@pytest.mark.parametrize("condition", ["expired", "memory", "gone", "healthy"])
+def test_worker_limits_follow_the_native_process(
+    condition: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use elapsed time and RSS to enforce the correct worker limit.
+
+    Given: A native process that is expired, oversized, gone or within its budget.
+    When: The supervisor samples the worker.
+    Then: Only an expired or oversized process returns a stop reason.
+
+    Args:
+        condition: Resource or process state to simulate.
+        monkeypatch: Fixture for the clock and psutil handle.
+    """
+    process = Mock()
+    process.memory_info.return_value.rss = (
+        launcher_module.BACKTEST_WORKER_MAX_MEMORY_BYTES if condition == "memory" else 1024
+    )
+    handle = (
+        Mock(side_effect=psutil.NoSuchProcess(123))
+        if condition == "gone"
+        else Mock(return_value=process)
+    )
+    monkeypatch.setattr(launcher_module, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(launcher_module, "_monotonic", lambda: 10_000.0)
+    monkeypatch.setattr(launcher_module.psutil, "Process", handle)
+    info = Mock(pid=123, started_monotonic=0.0 if condition == "expired" else 9999.0)
+    assert (
+        ProcessLauncherService._backtest_worker_limit(info)
+        == {
+            "expired": "Backtest worker exceeded its runtime limit",
+            "memory": "Backtest worker exceeded its memory limit",
+            "gone": None,
+            "healthy": None,
+        }[condition]
+    )
+
+
+@pytest.mark.asyncio
 async def test_worker_limit_stops_child_then_settles_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -486,7 +563,9 @@ async def test_worker_limit_stops_child_then_settles_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["online", "offline", "wrong_owner", "send_failed"])
 async def test_progress_relay_accepts_only_the_current_run_and_wallet(
+    mode: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Restrict the parent publisher to progress from the tracked worker.
@@ -496,11 +575,15 @@ async def test_progress_relay_accepts_only_the_current_run_and_wallet(
     Then: The shared broker receives only the validated progress frame for this run and wallet.
 
     Args:
+        mode: Coordinator publisher and worker ownership state.
         monkeypatch: Fixture for temporary runtime patches.
     """
     launcher = ProcessLauncherService(Mock())
     publisher = AsyncMock()
-    launcher.set_msg_publisher(publisher)
+    if mode != "offline":
+        launcher.set_msg_publisher(publisher)
+    if mode == "send_failed":
+        publisher.send.side_effect = RuntimeError("broker offline")
     run_id, wallet_id = str(uuid7()), str(uuid7())
     progress = BacktestProgressEmitter(run_id, wallet_id, 10, SequenceTracker())._build(
         "progress", None
@@ -518,12 +601,73 @@ async def test_progress_relay_accepts_only_the_current_run_and_wallet(
     worker.config = {"parameters": {"run_public_id": run_id}}
     repository = Mock(
         get_current_run=AsyncMock(
-            return_value={"wallet_public_id": wallet_id, "process_name": worker.name}
+            return_value={
+                "wallet_public_id": wallet_id,
+                "process_name": "other-worker" if mode == "wrong_owner" else worker.name,
+            }
         )
     )
     monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repository))
 
     await launcher._relay_backtest_progress(worker)
 
-    publisher.send.assert_awaited_once_with(f"backtest.{wallet_id}.{run_id}.progress", progress)
+    if mode in {"online", "send_failed"}:
+        publisher.send.assert_awaited_once_with(f"backtest.{wallet_id}.{run_id}.progress", progress)
+    else:
+        publisher.send.assert_not_awaited()
     assert pipe.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False])
+async def test_manual_worker_stop_checks_run_ownership(
+    owned: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Settle a stopped child only when its registration carries a run ID.
+
+    Given: A tracked backtest child with or without a recoverable run identifier.
+    When: An operator stops the native process by name.
+    Then: The child is released and only a run owned by that child can be settled.
+
+    Args:
+        owned: Whether the child registration associates it with a run.
+        monkeypatch: Fixture for the child termination and status store.
+    """
+    launcher = ProcessLauncherService(Mock())
+    worker = Mock(spec=ProcessInstanceInfo, name="worker")
+    worker.name = "worker"
+    worker.config = {"parameters": {"run_public_id": "run-1"}} if owned else {}
+    worker.process = Mock(returncode=1, poll=Mock(return_value=1))
+    launcher.started_processes[worker.name] = worker
+    launcher.process_roles[worker.name] = ProcessRoleEnum.BACKTEST
+    repo = Mock(record_worker_exit=AsyncMock(return_value=True))
+    monkeypatch.setattr(launcher, "_backtest_repository", Mock(return_value=repo))
+    cleanup = Mock()
+    monkeypatch.setattr(launcher.spawner, "cleanup", cleanup)
+
+    result = await launcher.stop_process_by_name(worker.name)
+    assert result.status.value == "success"
+    assert not launcher.started_processes
+    cleanup.assert_called_once_with(worker.name)
+    assert repo.record_worker_exit.await_count == int(owned)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_stalled_progress_relay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Join progress readers that finish promptly and cancel a stalled relay.
+
+    Given: A progress reader that remains pending past the shutdown grace period.
+    When: The launcher stops all processes.
+    Then: The pending relay is cancelled and awaited before shutdown completes.
+
+    Args:
+        monkeypatch: Fixture for simulating the elapsed shutdown grace period.
+    """
+    launcher = ProcessLauncherService(Mock())
+    relay = asyncio.create_task(asyncio.Event().wait())
+    launcher._backtest_progress_tasks.add(relay)
+    wait = AsyncMock(return_value=(set(), {relay}))
+    monkeypatch.setattr(launcher_module.asyncio, "wait", wait)
+    await launcher.stop_all_processes()
+    wait.assert_awaited_once_with({relay}, timeout=2)
+    assert relay.cancelled()

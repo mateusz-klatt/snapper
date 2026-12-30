@@ -265,12 +265,11 @@ class TestRunnerCancelEmitterBranch:
 
     @pytest.mark.asyncio
     async def test_cancel_before_emitter_construct_skips_terminal(self) -> None:
-        """Given: CancelledError fires before the emitter is built; Then: cancel handler still runs cleanly.
+        """Persist cancellation even before progress reporting is available.
 
-        Exercises the ``if emitter is not None`` False branch: the cancel
-        arrives during ``BacktestConfig.model_validate`` so
-        the local ``emitter`` is still ``None`` when the except handler
-        runs.
+        Given: A direct runner has claimed a pending run.
+        When: Configuration validation raises CancelledError before emitter construction.
+        Then: The runner persists cancellation and propagates it without publishing progress.
         """
         run = {
             "public_id": "run-early-cancel",
@@ -313,17 +312,27 @@ class TestRunnerCancelEmitterBranch:
             mock_repo.session_factory = MagicMock()
             get_repo.return_value = mock_repo
             bt_repo = AsyncMock()
-            bt_repo.get_run = AsyncMock(return_value=run)
-            bt_repo.update_run_status = AsyncMock(return_value=1)
+            bt_repo.get_current_run.return_value = run
+            bt_repo.start_run.return_value = True
+            bt_repo.finish_cancelled.return_value = True
             bt_repo_cls.return_value = bt_repo
 
-            runner = BacktestRunnerProcess(run_public_id="run-early-cancel", db_url="sqlite://")
+            publish = AsyncMock()
+            runner = BacktestRunnerProcess("run-early-cancel", "sqlite://", publish)
             with pytest.raises(asyncio.CancelledError):
                 await runner.start()
+            bt_repo.finish_cancelled.assert_awaited_once()
+            assert bt_repo.finish_cancelled.await_args.args[0].public_id == "run-early-cancel"
+            publish.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_cancel_invokes_emitter_terminal(self) -> None:
-        """Given: a CancelledError mid-run with an active emitter; Then: on_terminal('cancelled') fires."""
+        """Publish the terminal cancellation when an emitter already exists.
+
+        Given: A direct runner has started emitting progress.
+        When: The engine is interrupted.
+        Then: Cancellation is stored and published before it propagates to the caller.
+        """
         run = {
             "public_id": "run-cancel",
             "timestamp": NOW,
@@ -368,17 +377,24 @@ class TestRunnerCancelEmitterBranch:
             mock_repo.get_candles = AsyncMock(return_value=[])
             get_repo.return_value = mock_repo
             bt_repo = AsyncMock()
-            bt_repo.get_run = AsyncMock(return_value=run)
-            bt_repo.update_run_status = AsyncMock(return_value=1)
+            bt_repo.get_current_run.return_value = run
+            bt_repo.start_run.return_value = True
+            bt_repo.finish_cancelled.return_value = True
             bt_repo.insert_event = AsyncMock(return_value="evt-1")
             bt_repo_cls.return_value = bt_repo
             engine = AsyncMock()
             engine.run = AsyncMock(side_effect=asyncio.CancelledError())
             engine_cls.return_value = engine
 
-            runner = BacktestRunnerProcess(run_public_id="run-cancel", db_url="sqlite://")
+            publish = AsyncMock()
+            runner = BacktestRunnerProcess("run-cancel", "sqlite://", publish)
             with pytest.raises(asyncio.CancelledError):
                 await runner.start()
+            bt_repo.finish_cancelled.assert_awaited_once()
+            assert [call.args[1].event for call in publish.await_args_list] == [
+                "started",
+                "cancelled",
+            ]
 
 
 class TestBridgeBacktestDualGateMalformed:
@@ -527,7 +543,7 @@ class TestCreateBacktestConfigHashFallback:
         """Given: compute_fingerprint raises; When: create_backtest runs; Then: config_hash=None is stored."""
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-new"))
-        bt.get_run = AsyncMock(
+        bt.get_current_run = AsyncMock(
             return_value={
                 "public_id": "run-new",
                 "timestamp": NOW,
@@ -578,6 +594,7 @@ class TestCreateBacktestConfigHashFallback:
         body.fill_model = "market"
         body.slippage_bps = 0.0
         body.commission_bps = 0.0
+        body.target_execution_exchange = None
         command.payload = body
 
         principal = AuthPrincipal(
@@ -595,15 +612,17 @@ class TestCreateBacktestConfigHashFallback:
             patch(
                 "snapper.server.backtest_routes.compute_fingerprint",
                 side_effect=RuntimeError("fingerprint broke"),
-            ),
+            ) as fingerprint,
             patch("snapper.server.backtest_routes._bt_repo", return_value=bt),
-            patch("snapper.server.backtest_routes.ProcessConfigModel", MagicMock()),
-            patch("snapper.server.backtest_routes.get_settings") as mock_settings,
+            patch.dict(StrategyFactory.STRATEGY_CLASSES, {"sma_cross": MagicMock()}),
         ):
-            mock_settings.return_value = MagicMock(db_url="sqlite://")
-            await create_backtest(request, command, principal, repo, wallet_id="wallet-1")
-        args, kwargs = bt.create_run.call_args
-        assert kwargs["row"]["config_hash"] is None
+            response = await create_backtest(
+                request, command, principal, repo, wallet_id="wallet-1"
+            )
+        fingerprint.assert_called_once()
+        factory.start_process.assert_awaited_once()
+        assert bt.create_run.await_args.kwargs["row"]["config_hash"] is None
+        assert response.payload.config_hash is None
 
 
 class TestBacktestBaselineParity:

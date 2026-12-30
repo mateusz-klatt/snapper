@@ -1,5 +1,7 @@
 """Tests for backtest REST API endpoints."""
 
+import asyncio
+import json
 from collections.abc import AsyncGenerator
 from contextlib import closing
 from datetime import UTC
@@ -16,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from snapper.api.schemas.backtest import BacktestCreateCommand
 from snapper.application.process_manager.launcher import BacktestWorkerBusyError
 from snapper.application.process_manager.launcher import BacktestWorkerSpawnError
 from snapper.auth.dependencies import require_authentication
@@ -30,6 +33,7 @@ from snapper.server.app import get_repository_dependency
 from snapper.server.backtest_routes import _bt_repo
 from snapper.server.backtest_routes import _normalise_pair
 from snapper.server.backtest_routes import _resolve_as_of
+from snapper.server.backtest_routes import create_backtest
 from snapper.strategies.factory import StrategyFactory
 from snapper.strategies.rsi import RSIReversion
 
@@ -989,6 +993,39 @@ class TestCreateBacktest:
             bt.record_launch_failure.assert_awaited_once()
             assert bt.record_launch_failure.call_args.kwargs["error"] == "Launch failed: no thread"
             client.close()
+
+    @pytest.mark.asyncio
+    async def test_interrupted_create_settles_pending_run_and_propagates_cancel(self) -> None:
+        """Close the pending run when the API request ends during launch.
+
+        Given: The database has created a run for a new worker.
+        When: Launch is interrupted by request cancellation.
+        Then: The launch failure is persisted and the request remains cancelled.
+        """
+        repository = AsyncMock()
+        repository.create_run.return_value = (1, "interrupted-run")
+        repository.record_launch_failure.return_value = None
+        request = MagicMock()
+        request.app.state.rest_tracker = SequenceTracker()
+        request.app.state.process_factory.start_process = AsyncMock(
+            side_effect=asyncio.CancelledError()
+        )
+        market = MagicMock()
+        market.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-uuid-1")
+        principal = AuthPrincipal(username="operator", role=UserRole.OPERATOR)
+        with (
+            patch("snapper.server.backtest_routes._bt_repo", return_value=repository),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await create_backtest(
+                request,
+                BacktestCreateCommand.model_validate_json(json.dumps(_create_body())),
+                principal,
+                market,
+                wallet_id="wallet-1",
+            )
+        repository.record_launch_failure.assert_awaited_once()
+        assert repository.record_launch_failure.await_args.kwargs["public_id"] == "interrupted-run"
 
     @pytest.mark.parametrize(("settled", "code"), [("failed", 500), ("cancelled", 200)])
     def test_create_reports_owned_spawn_failure_or_accepted_cancel(

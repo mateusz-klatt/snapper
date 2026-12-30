@@ -267,6 +267,7 @@ def _watch_candle_handler(
     async def handle(strategy: BaseStrategy, instrument: str, payload: str) -> list[StrategySignal]:
         drain = _replay_drain(strategy)
         async with drain.progress_timeout(replay_publisher.DRAIN_TIMEOUT_S):
+            await _probe_replay_cancel(_replay_state(strategy))
             signals = await inner_class._handle_candle_data(strategy, instrument, payload)
         drain.on_progress()
         return signals

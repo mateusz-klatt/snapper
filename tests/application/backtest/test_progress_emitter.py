@@ -17,12 +17,16 @@ Covers:
 
 from datetime import UTC
 from datetime import datetime
+from io import BytesIO
 
 import pytest
 from pydantic import ValidationError
 
+from snapper.application.backtest.progress import _MAX_WORKER_PROGRESS_LINE
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.progress import noop_publish
+from snapper.application.backtest.progress import publish_worker_progress
+from snapper.application.backtest.progress import receive_worker_progress
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import BacktestProgressData
 
@@ -51,6 +55,37 @@ def _make_emitter(
         throttle_ms=throttle_ms,
     )
     return emitter, collector
+
+
+@pytest.mark.asyncio
+async def test_worker_progress_pipe_recovers_after_oversized_frame(
+    capsysbinary: pytest.CaptureFixture[bytes],
+) -> None:
+    """Relay only complete, bounded frames belonging to the expected run.
+
+    Given: Worker output with a diagnostic, an oversized line and two valid frames.
+    When: The server drains stdout for the expected run.
+    Then: The valid suffix of the oversized line and the foreign frame are ignored.
+
+    Args:
+        capsysbinary: Binary capture of the worker's stdout.
+    """
+    emitter, sent = _make_emitter()
+    await emitter.on_started()
+    topic, progress = sent.calls[0]
+    await publish_worker_progress(topic, progress)
+    frame = capsysbinary.readouterr().out
+    await publish_worker_progress(topic, progress.model_copy(update={"run_public_id": "other"}))
+    foreign = capsysbinary.readouterr().out
+    oversize = b"x" * (_MAX_WORKER_PROGRESS_LINE + 1)
+    exact_oversize = b"x" * _MAX_WORKER_PROGRESS_LINE + b"\n"
+    pipe = BytesIO(
+        b"diagnostic\n" + exact_oversize + oversize + frame + foreign + frame + frame[:-1]
+    )
+    received = _Collector()
+    await receive_worker_progress(pipe, emitter.run_public_id, received)
+    assert received.calls == [(topic, progress)]
+    assert pipe.closed
 
 
 class TestBacktestProgressDataMilestoneInvariant:

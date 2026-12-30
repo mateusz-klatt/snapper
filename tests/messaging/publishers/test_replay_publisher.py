@@ -249,6 +249,11 @@ class TestReplayPublisher:
         Given: A subscriber that acknowledges warmup and ignores every real candle.
         When: The publisher hits its window or sends the final candle.
         Then: The inactivity timeout reports the outstanding candles.
+
+        Args:
+            monkeypatch: Fixture for setting the replay capacity and idle limit.
+            window: Maximum number of outstanding candles.
+            published: Expected number of candles sent before the timeout.
         """
         monkeypatch.setattr(rp, "MAX_IN_FLIGHT_CANDLES", window)
         monkeypatch.setattr(rp, "DRAIN_TIMEOUT_S", 0.05)

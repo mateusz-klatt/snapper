@@ -3508,11 +3508,7 @@ class ProcessLauncherService:
             reason = await asyncio.to_thread(self._backtest_worker_limit, proc_info)
             if reason is not None:
                 proc_info.config["backtest_limit_reason"] = reason
-                if sys.platform == "win32":
-                    await asyncio.to_thread(self.spawner.stop_backtest, proc_info.process)
-                else:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc_info.process.kill()
+                await asyncio.to_thread(self.spawner.stop_backtest, proc_info.process)
             return
         parameters = proc_info.config.get("parameters")
         run_id = parameters.get("run_public_id") if isinstance(parameters, dict) else None

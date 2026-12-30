@@ -168,6 +168,9 @@ async def test_slow_strategy_completes_with_bounded_replay(
     Given: The strategy waits for the publisher to fill the window.
     When: The publisher reaches capacity and strategy processing continues.
     Then: Every candle is evaluated without exceeding the window.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
     """
 
     class SlowStrategy(_DeterministicStrategy):
@@ -199,6 +202,11 @@ async def test_stalled_strategy_fails_during_publish_or_final_flush(
     Given: A strategy awaiting a candle operation that never returns.
     When: Replay exceeds the injected inactivity limit.
     Then: The engine raises a drain error and leaves no result artifacts.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
+        monkeypatch: Fixture for installing the stalled strategy and idle limit.
+        num_candles: One candle exercises the final flush. More candles fill the backlog.
     """
     entered = asyncio.Event()
     monkeypatch.setattr(_StalledStrategy, "entered", entered, raising=False)
@@ -228,6 +236,10 @@ async def test_stored_cancel_interrupts_full_replay_window(
     Given: A full window and a strategy stalled in a candle operation.
     When: A cancel request becomes visible to the run's probe.
     Then: The engine propagates cancellation before the inactivity timeout.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
+        monkeypatch: Fixture for exposing when the strategy starts waiting.
     """
     entered = asyncio.Event()
     monkeypatch.setattr(_StalledStrategy, "entered", entered, raising=False)
@@ -263,6 +275,9 @@ async def test_strategy_can_end_while_publisher_is_waiting(
     Given: A strategy that exits after its first candle operation.
     When: The replay window fills before that operation finishes.
     Then: The engine flushes the buffered candle and returns promptly.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
     """
 
     class EarlyStopStrategy(_DeterministicStrategy):
