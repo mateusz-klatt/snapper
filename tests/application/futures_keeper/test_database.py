@@ -12,11 +12,14 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import CreateSchema
@@ -65,6 +68,7 @@ from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
 from snapper.data.futures_keeper_loss_store import list_keeper_loss_notices
 from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
 from snapper.data.futures_target_keeper_store import insert_keeper_records
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import Control
 from snapper.data.models import FuturesKeeperForeignPosition
@@ -98,6 +102,90 @@ from tests.helpers.live_admission import live_halt_row
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
 SESSION = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+
+
+@pytest.fixture
+def reset_lock_session() -> AsyncMock:
+    """Capture PostgreSQL reset SQL at the session boundary without a database connection."""
+    session = AsyncMock(spec=AsyncSession)
+    dialect = postgresql.dialect()
+    session.get_bind.return_value.dialect = dialect
+    connection = Mock(spec=Connection, dialect=dialect)
+    connection.schema_for_object.return_value = "Keeper Reset"
+    session.connection.return_value.sync_connection = connection
+    session.scalar.return_value = Setting(value="off", is_encrypted=False)
+    return session
+
+
+async def test_loss_reset_postgresql_statements_follow_lock_order(
+    reset_lock_session: AsyncMock,
+) -> None:
+    """Set a finite timeout and lock the scope, switch and journal in order.
+
+    Given: A disabled live mode with its journal in a quoted schema.
+    When: The reset locks its inputs.
+    Then: The exact PostgreSQL lock statements run in order with the canonical scope.
+    """
+    await database._lock_loss_reset(reset_lock_session, SESSION.upper(), "live")
+
+    calls = [call for call in reset_lock_session.method_calls if call[0] in {"execute", "scalar"}]
+    assert [call[0] for call in calls] == ["execute", "execute", "scalar", "execute"]
+    timeout, scope, switch, journal = calls
+    assert str(timeout.args[0]) == "SET LOCAL lock_timeout = '1s'"
+    assert str(scope.args[0]) == (
+        "SELECT pg_advisory_xact_lock(hashtext('futures_keeper_loss'), hashtext(:scope))"
+    )
+    assert scope.args[1] == {"scope": f"{SESSION}:live"}
+    query = switch.args[0]
+    assert query.column_descriptions[0]["entity"] is Setting
+    compiled = query.compile(dialect=postgresql.dialect())
+    assert " ".join(str(compiled).split("\nFROM ", 1)[1].split()) == (
+        "settings WHERE settings.key = %(key_1)s::VARCHAR AND "
+        "settings.known_to = %(known_to_1)s::TIMESTAMP WITH TIME ZONE FOR UPDATE"
+    )
+    assert compiled.params == {"key_1": FUTURES_KEEPER_SWITCH, "known_to_1": KNOWN_TO_MAX}
+    assert str(journal.args[0]) == (
+        'LOCK TABLE "Keeper Reset".futures_keeper_records IN SHARE MODE NOWAIT'
+    )
+    connection = reset_lock_session.connection.return_value.sync_connection
+    connection.schema_for_object.assert_called_once_with(FuturesKeeperRecord.__table__)
+
+
+class _PostgresLockError(Exception):
+    """Synthetic driver error carrying the SQLSTATE inspected by the reset."""
+
+    def __init__(self, sqlstate: str) -> None:
+        """Expose the driver SQLSTATE."""
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("sqlstate", ["55P03", "42501"])
+async def test_loss_reset_postgresql_only_translates_lock_contention(
+    reset_lock_session: AsyncMock, sqlstate: str
+) -> None:
+    """Translate database lock contention and preserve any unrelated error.
+
+    Given: The PostgreSQL journal lock raises a driver error.
+    When: The reset attempts to fence the journal.
+    Then: Lock contention becomes an operator retry message and other errors pass through.
+    """
+    error = DBAPIError(None, None, _PostgresLockError(sqlstate))
+    reset_lock_session.execute.side_effect = [None, None, error]
+
+    if sqlstate == "55P03":
+        with pytest.raises(
+            KeeperLossResetError, match=r"^The keeper journal or guard is busy\. Retry the reset$"
+        ) as caught:
+            await database._lock_loss_reset(reset_lock_session, SESSION, "live")
+        assert caught.value.__cause__ is error
+    else:
+        with pytest.raises(DBAPIError) as original:
+            await database._lock_loss_reset(reset_lock_session, SESSION, "live")
+        assert original.value is error
+    assert str(reset_lock_session.execute.await_args.args[0]) == (
+        'LOCK TABLE "Keeper Reset".futures_keeper_records IN SHARE MODE NOWAIT'
+    )
 
 
 @pytest.fixture
