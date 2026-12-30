@@ -142,6 +142,8 @@ class BootstrapSettingsLoader(BaseSettings):
             out-of-tree workloads can register their processes. The legacy
             environment-variable name is shared by strategy and delegate
             packages. Empty default imports nothing extra.
+        kraken_quote_funding_capture_enabled: Enable minute quote and funding
+            snapshots from the existing Kraken Spot and Futures publishers.
         telemetry_recording_enabled: When True, data-plane messages
             (ping/pong, heartbeat, GET reads) are persisted to the
             telemetry table. Default is False (counters still increment).
@@ -275,6 +277,9 @@ class BootstrapSettingsLoader(BaseSettings):
     zmq_broker_embedded: bool = Field(default=True, alias="ZMQ_BROKER_EMBEDDED")
     strategies_embedded: bool = Field(default=True, alias="STRATEGIES_EMBEDDED")
     strategy_extra_packages: str = Field(default="", alias="STRATEGY_EXTRA_PACKAGES")
+    kraken_quote_funding_capture_enabled: bool = Field(
+        default=False, alias="KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED"
+    )
     telemetry_recording_enabled: bool = Field(default=False, alias="TELEMETRY_RECORDING_ENABLED")
     coordinator_instance_id: int = Field(default=0, alias="SNAPPER_COORDINATOR_INSTANCE_ID")
     coordinator_instance_count: int = Field(default=1, alias="SNAPPER_COORDINATOR_INSTANCE_COUNT")

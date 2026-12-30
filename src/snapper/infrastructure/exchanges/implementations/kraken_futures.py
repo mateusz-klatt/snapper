@@ -1316,6 +1316,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         self._ws_client: FuturesWSClient | None = None
         self._private_ws_client: FuturesWSClient | None = None
         self._tick_queue: asyncio.Queue[TickerUpdate] = asyncio.Queue(maxsize=_TICK_QUEUE_MAX_SIZE)
+        self._quote_funding_capture_enabled = False
         self._trade_queue: asyncio.Queue[TradeUpdate] = asyncio.Queue(maxsize=_QUEUE_MAX_SIZE)
         self._candle_queue: asyncio.Queue[CandleUpdate] = asyncio.Queue(
             maxsize=_TICK_QUEUE_MAX_SIZE
@@ -1584,12 +1585,19 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         Args:
             message: Raw WebSocket message dictionary.
         """
+        received_at = (
+            datetime.now(UTC)
+            if self._quote_funding_capture_enabled
+            and message.get("feed") in ("ticker", "ticker_lite")
+            and self._product_id_from_message(message) in ("PF_XBTUSD", "PF_ETHUSD")
+            else None
+        )
         await asyncio.sleep(0)
         if await self._handle_ws_event(message):
             return
         feed = message.get("feed", "")
         if feed in ("ticker", "ticker_lite"):
-            self._handle_ticker_feed(message)
+            self._handle_ticker_feed(message, received_at)
         elif feed in ("trade", "trade_snapshot"):
             self._handle_trade_feed(feed, message)
 
@@ -1611,23 +1619,35 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             return True
         return event is not None
 
-    def _handle_ticker_feed(self, message: dict[str, Any]) -> None:
+    def _handle_ticker_feed(
+        self, message: dict[str, Any], received_at: datetime | None = None
+    ) -> None:
         """Parse and enqueue one ticker feed message.
 
         Args:
             message: Raw ticker or ticker_lite feed message.
+            received_at: Receipt time for an enabled quote sample.
 
         Returns:
             None.
         """
         try:
             product_id = self._product_id_from_message(message)
-            tick = parse_kraken_futures_ticker(self._ticker_parse_payload(message, product_id))
+            payload = self._ticker_parse_payload(message, product_id)
+            if received_at is not None:
+                tick = parse_kraken_futures_ticker(payload, capture_quote=True)
+                tick.quote_received_at = received_at
+            else:
+                tick = parse_kraken_futures_ticker(payload)
             if product_id:
                 self._health_tracker.mark_data_seen("ticker", product_id)
             _enqueue_or_drop_oldest(self._tick_queue, tick, "Tick")
         except (ValueError, KeyError) as exc:
             logger.debug(f"Skipping unparseable ticker WS message: {exc}")
+
+    def enable_quote_funding_capture(self) -> None:
+        """Record quote metadata for the selected perpetuals on the existing ticker stream."""
+        self._quote_funding_capture_enabled = True
 
     @staticmethod
     def _product_id_from_message(message: dict[str, Any]) -> str:

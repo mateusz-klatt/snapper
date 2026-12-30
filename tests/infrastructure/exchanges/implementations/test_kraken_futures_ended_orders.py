@@ -312,3 +312,74 @@ async def test_fills_are_not_asked_when_the_size_of_the_order_is_unknown() -> No
     with pytest.raises(ValueError, match="not found"):
         await client.get_order("venue-1")
     library.get_fills.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (None, "is not a dict"),
+        ({"result": "error", "orders": []}, "reported result"),
+        ({"orders": {}}, "lacks an 'orders' list"),
+        ({"orders": [{}, {}]}, "returned 2 entries"),
+        ({"orders": [False]}, "has a non-dict entry"),
+        ({"orders": [{"order": "invalid"}]}, "malformed nested order"),
+        ({"orders": [{"status": "notFound", "order": {"order_id": "venue-1"}}]}, "invalid payload"),
+        ({"orders": [{"status": "notFound", "symbol": 12}]}, "invalid payload"),
+        ({"orders": [{"orderId": "other"}]}, "contradictory outer identity"),
+        ({"orders": [{"order": {"orderId": "other"}}]}, "contradictory nested identity"),
+        ({"orders": [{"order": {"symbol": "PF_XBTUSD"}}]}, "lacks matching order identity"),
+    ],
+)
+async def test_order_id_lookup_refuses_invalid_status_evidence(reply: object, message: str) -> None:
+    """Keep a failed order lookup distinct from venue-confirmed absence.
+
+    Given: The status reply contains malformed or mismatched order evidence.
+    When: An order lookup requests the existing venue ID.
+    Then: The client rejects the reply before consulting recent fills.
+    """
+    client, library = _client()
+    library.get_orders_status.return_value = reply
+
+    with pytest.raises(RuntimeError, match=message):
+        await client.get_order("venue-1", "BTC-USD-PERP", expected_amount=1.0)
+    library.get_fills.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        ({"result": "error", "orders": []}, "reported result"),
+        (
+            {"orders": [{"orderId": "other", "order": {"orderId": "venue-1"}}]},
+            "disagrees with its nested order identity",
+        ),
+    ],
+)
+async def test_client_id_lookup_refuses_contradictory_status(reply: _Row, message: str) -> None:
+    """Reject contradictory direct client-ID lookups.
+
+    Given: The venue reports an error or gives conflicting outer and nested order IDs.
+    When: An order lookup requests the client ID.
+    Then: The lookup raises before assuming an order is absent.
+    """
+    client, library = _client()
+    library.get_orders_status.return_value = reply
+
+    with pytest.raises(RuntimeError, match=message):
+        await client.find_order_by_client_id(_CLIENT_ID, "BTC-USD-PERP")
+    library.get_fills.assert_not_called()
+
+
+async def test_client_id_fill_lookup_sums_exact_venue_sizes() -> None:
+    """Preserve the exact sum of decimal fill sizes when the order is absent from status.
+
+    Given: The venue lists fills sized 0.1 and 0.2 for the same client order.
+    When: A client-ID lookup falls back to those fills.
+    Then: The reported fill quantity equals 0.3.
+    """
+    client, _ = _client(fills=[_fill(2, size="0.2"), _fill(1, size="0.1")])
+
+    found = await client.find_order_by_client_id(_CLIENT_ID, "BTC-USD-PERP")
+
+    assert found is not None
+    assert found.filled == 0.3

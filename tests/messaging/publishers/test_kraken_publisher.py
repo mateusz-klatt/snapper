@@ -85,6 +85,7 @@ class _ShadowSettings:
         """
         self.spot_trade_built_shadow_enabled = enabled
         self.spot_candle_source = source
+        self.kraken_quote_funding_capture_enabled = False
         self.candle_identity_window_snapshot = False
         self.spot_completion_follows_consumer = False
         self.trade_built_max_consumer_lag_seconds = 0
@@ -343,13 +344,14 @@ class TestKrakenMarketDataPublisher:
             get_settings() bootstrap — so the trade-built candle aggregator can
             read trade_built_finalize_grace_seconds without raising RuntimeError
             and silently killing the unsupervised aggregator task (the 2026-06-23
-            Spot trade-built candle stall).
+            Spot trade-built candle stall), and quote funding capture stays off.
         """
         publisher = KrakenMarketDataPublisher(symbols=["BTC-USD"])
         settings = cast(AppSettings, _ShadowSettings(False, "trade_built"))
         publisher.settings = settings
         client = publisher._create_exchange_client()
         assert client.settings is settings
+        assert client._quote_funding_capture_enabled is False
 
     def test_get_exchange_name_returns_kraken(self) -> None:
         """Verify exchange name returns 'kraken'.
