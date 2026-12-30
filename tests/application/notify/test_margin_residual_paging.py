@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
 
 from snapper.application.notify.margin_residual_paging import MARGIN_RESIDUAL_INCIDENT_TOPIC
 from snapper.application.notify.margin_residual_paging import MarginResidualIncidentPage
@@ -26,6 +27,7 @@ from snapper.application.trade.margin_residual_close import persist_margin_resid
 from snapper.core.live_margin_residual import LIVE_MARGIN_RESIDUAL_MULTIPLE_POSITIONS
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import AlertEvent
 from snapper.data.models import Control
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -99,7 +101,7 @@ async def test_build_margin_residual_incident_alert_rows_bounds_scope_and_dedup(
     assert "reason" not in payload
     assert payload["incident_reason"] == LIVE_MARGIN_RESIDUAL_MULTIPLE_POSITIONS
     assert len(owner_row["title"]) <= 160
-    assert len(owner_row["body"]) <= 512
+    assert len(owner_row["body"]) == 500
     assert len(owner_row["dedup_key"] or "") <= 128
     assert len(owner_row["thread_key"] or "") <= 64
     assert owner_row["body"].endswith("...")
@@ -213,6 +215,72 @@ async def _seed_malformed_controls(
 
 
 @pytest.mark.asyncio
+async def test_margin_residual_scanner_retries_exhausted_sidecar_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an incident scannable after the production sink exhausts its retries.
+
+    Given: A durable incident for an owner and an outage when the sidecar inserts the page.
+    When: The sidecar scanner runs during the outage and twice after persistence recovers.
+    Then: The later scans leave exactly one stored alert for the owner.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'retry.db').as_posix()}")
+    await repo.create_all()
+    try:
+        now = datetime.now(UTC)
+        owner_id = str(uuid7())
+        incident_id = await persist_margin_residual_incident(
+            repo,
+            MarginResidualIncident(
+                wallet_public_id=str(uuid7()),
+                exchange="kraken",
+                instrument="BTC-EUR",
+                side="buy",
+                requested_quantity="0.00003",
+                reason=LIVE_MARGIN_RESIDUAL_MULTIPLE_POSITIONS,
+                detail="multiple opening margin orders exist",
+                outcome="refused",
+                client_order_id=None,
+                recorded_at=now,
+            ),
+        )
+        assert incident_id is not None
+        monkeypatch.setattr(
+            "snapper.application.notify.margin_residual_paging.resolve_portfolio_drift_recipient_operators",
+            AsyncMock(return_value=[owner_id]),
+        )
+        monkeypatch.setattr(repo, "list_users_with_permission", AsyncMock(return_value=[]))
+        sidecar = NotifySidecar(
+            subscriber=MagicMock(),
+            repo=repo,
+            apns=None,
+            apns_topic="test",
+            tracker=SequenceTracker(),
+            publisher=MagicMock(),
+        )
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", AsyncMock())
+        scanner = sidecar._margin_residual_paging_scanner
+        with monkeypatch.context() as outage:
+            outage.setattr("snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", ())
+            outage.setattr(
+                sidecar, "_insert_alert_event", AsyncMock(side_effect=ConnectionRefusedError)
+            )
+            await scanner.run_once(now)
+        async with repo.session() as session:
+            assert (await session.scalars(select(AlertEvent))).all() == []
+
+        await scanner.run_once(now)
+        await scanner.run_once(now)
+        async with repo.session() as session:
+            alerts = (await session.scalars(select(AlertEvent))).all()
+            assert [(event.user_public_id, event.dedup_key) for event in alerts] == [
+                (owner_id, f"live_wallet_margin_residual.{incident_id}")
+            ]
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_margin_residual_paging_scanner_delivers_controls_and_deduplicates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -288,7 +356,7 @@ async def test_margin_residual_paging_scanner_delivers_controls_and_deduplicates
         emitted: list[str] = []
         fail_once = True
 
-        async def _emit(row: dict[str, object], _now: datetime) -> None:
+        async def _emit(row: AlertEventInsertRow, _now: datetime) -> bool:
             nonlocal fail_once
             if fail_once:
                 fail_once = False
@@ -296,6 +364,7 @@ async def test_margin_residual_paging_scanner_delivers_controls_and_deduplicates
             key = str(row["dedup_key"])
             seen_dedup.add((str(row["user_public_id"]), key))
             emitted.append(key)
+            return True
 
         scanner = MarginResidualPagingScanner(
             repo=repo, emit_alert_row=_emit, interval_seconds=0.01

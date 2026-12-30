@@ -18,6 +18,8 @@ dead end. This module provides:
 import asyncio
 import contextlib
 import json
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC
@@ -30,7 +32,6 @@ from loguru import logger
 from sqlalchemy import select
 
 from snapper.api.schemas.base import StrictDataSchema
-from snapper.application.notify.live_loss_paging import AlertRowEmitter
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
 from snapper.application.notify.portfolio_drift_paging import (
     resolve_portfolio_drift_recipient_operators,
@@ -49,9 +50,11 @@ MARGIN_RESIDUAL_INCIDENT_TOPIC: Final[str] = "bus.margin_residual_incident"
 MARGIN_RESIDUAL_SCAN_INTERVAL_SECONDS: Final[float] = 60.0
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 _MAX_TITLE_LEN: Final[int] = 160
-_MAX_BODY_LEN: Final[int] = 512
+_MAX_BODY_LEN: Final[int] = 500
 _MAX_DEDUP_LEN: Final[int] = 128
 _MAX_THREAD_LEN: Final[int] = 64
+
+type _PersistAlertRow = Callable[[AlertEventInsertRow, datetime], Awaitable[bool]]
 
 
 class MarginResidualIncidentPage(StrictDataSchema[Literal["margin_residual_incident"]]):
@@ -247,14 +250,14 @@ class MarginResidualPagingScanner:
         self,
         *,
         repo: Repository,
-        emit_alert_row: AlertRowEmitter,
+        emit_alert_row: _PersistAlertRow,
         interval_seconds: float = MARGIN_RESIDUAL_SCAN_INTERVAL_SECONDS,
     ) -> None:
         """Wire the scanner to the sidecar's persistence and delivery sink.
 
         Args:
             repo: Repository for ``Control``, recipient, and dedup reads.
-            emit_alert_row: Notify sidecar persistence and fanout sink.
+            emit_alert_row: Notify sidecar sink confirming durable alert persistence.
             interval_seconds: Pause between scans.
         """
         self._repo = repo
@@ -323,7 +326,7 @@ class MarginResidualPagingScanner:
                 dedup_key=row["dedup_key"] or "",
                 since=item.recorded_at,
             ):
-                await self._emit_alert_row(row, now)
+                return await self._emit_alert_row(row, now)
             return True
         except Exception:
             logger.exception(

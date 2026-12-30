@@ -450,7 +450,7 @@ class NotifySidecar(RegisterableProcess):
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
         self._margin_residual_paging_scanner = MarginResidualPagingScanner(
-            repo=repo, emit_alert_row=self._persist_and_fanout_row
+            repo=repo, emit_alert_row=self._persist_margin_residual_alert
         )
 
     def configure_android(self, sender: FcmClient) -> None:
@@ -785,6 +785,24 @@ class NotifySidecar(RegisterableProcess):
         except Exception as exc:
             logger.warning("sidecar: {topic} handler raised: {err}", topic=topic, err=exc)
         return True
+
+    async def _persist_margin_residual_alert(
+        self, alert_row: AlertEventInsertRow, now: datetime
+    ) -> bool:
+        """Report whether the scanner can rely on a durable alert row.
+
+        Returns:
+            True for a confirmed insert or dedup hit, False after unconfirmed exhaustion.
+        """
+        exhausted = False
+
+        def mark_exhausted() -> None:
+            """Keep the incident eligible for another scan."""
+            nonlocal exhausted
+            exhausted = True
+
+        await self._persist_and_fanout_row(alert_row, now, on_exhausted=mark_exhausted)
+        return not exhausted
 
     async def _insert_for_fanout(
         self,
