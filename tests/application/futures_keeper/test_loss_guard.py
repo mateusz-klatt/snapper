@@ -1,14 +1,20 @@
 """Exercise the keeper loss guard with complete passes and a fake venue and database."""
 
+import asyncio
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from typing import Final
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import pytest
 
+from snapper.application.futures_keeper import loop
+from snapper.application.futures_keeper.database import KeeperLossState
 from snapper.application.futures_keeper.database import KeeperLossTrip
 from snapper.application.futures_keeper.loop import LOSS_LIMIT_REACHED
 from snapper.application.futures_keeper.loop import LOSS_RESULT_UNREADABLE
@@ -21,11 +27,15 @@ from snapper.core.futures_target_keeper import MAX_LOOK_AGE
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
+from snapper.core.futures_target_keeper import KeeperLook
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPlan
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import KeeperWait
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
@@ -320,7 +330,7 @@ async def test_unreadable_baseline_cannot_trip_an_open_position(harness: _Harnes
 
     Given: Existing inventory and current market marks below the loss threshold.
     When: Two successive observations cannot read the scoped loss state.
-    Then: The risk outage is recorded and no trip is created or sent to the venue.
+    Then: The keeper holds the outage in memory, skips further database calls and sends nothing.
     """
     _live_eth(harness)
     harness.kraken.marks[ETH] = Decimal(600)
@@ -329,7 +339,8 @@ async def test_unreadable_baseline_cannot_trip_an_open_position(harness: _Harnes
     await harness.step("09:11")
     assert not harness.tables.loss_trips
     assert not harness.kraken.sent
-    assert harness.tables.loss_unknown_since[(WALLET, "live")] == at("09:10")
+    assert not harness.tables.loss_unknown_since
+    assert harness.keeper._desks["live"].loss_unreadable_since == at("09:10")
     harness.tables.failures.clear()
     await harness.step("09:12")
     assert not harness.tables.loss_trips
@@ -441,7 +452,8 @@ async def test_stale_fx_uses_eight_dollar_ceiling(harness: _Harness) -> None:
     harness.kraken.marks[ETH] = Decimal(1000)
     harness.tables.loss_usd_rate = None
     await harness.step("09:10")
-    assert Decimal(-10) < harness.reports()[ETH].result_usd < Decimal(-8)
+    result = harness.reports()[ETH].result_usd
+    assert result is not None and Decimal(-10) < result < Decimal(-8)
     await harness.step("09:11")
     assert harness.tables.loss_trips[WALLET, "live"].limit_usd == Decimal(8)
 
@@ -562,3 +574,181 @@ async def test_same_clock_read_cannot_confirm_a_breach(harness: _Harness) -> Non
     assert not harness.tables.loss_trips
     await harness.step("09:10:15")
     assert harness.tables.loss_trips[WALLET, "live"].tripped_at == at("09:10:15")
+
+
+async def test_hanging_guard_shares_one_budget_and_next_pass_closes(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound additional pass latency and send the ordinary close once it is due.
+
+    Given: The live guard takes most of the budget and the rehearsal guard hangs.
+    When: The loop makes a pass and the scheduled exit becomes due before the next pass.
+    Then: One shared budget bounds added latency and the first subsequent pass sends the close.
+    """
+    _live_eth(harness)
+    clock = asyncio.get_running_loop()
+    read_loss = harness.tables.read_loss_state
+    guard_calls: list[KeeperMode] = []
+    pass_times: list[float] = []
+
+    async def delayed_loss(wallet: str, mode: KeeperMode) -> KeeperLossState:
+        """Consume the same deadline from two different guard scopes."""
+        guard_calls.append(mode)
+        if mode == "dry_run":
+            await asyncio.Event().wait()
+        await asyncio.sleep(0.17)
+        return await read_loss(wallet, mode)
+
+    async def advance(seconds: float) -> None:
+        """Advance directly to the next pass, as if the normal sleep had elapsed."""
+        assert seconds == loop.BUSY_PAUSE
+        pass_times.append(clock.time())
+        if len(pass_times) == 1:
+            assert not harness.kraken.sent
+            assert loop.LOSS_GUARD_TIMEOUT in harness.reports()[ETH].troubles
+            harness.clock.move_to("15:00")
+        else:
+            harness.keeper.stop()
+
+    baseline = clock.time()
+    await harness.keeper._visit(harness.keeper._desks["live"], harness.tables.instructions)
+    await harness.keeper._visit(harness.keeper._desks["dry_run"], harness.tables.instructions)
+    closing_only = clock.time() - baseline
+    start = clock.time()
+    harness.clock.move_to("14:59:59")
+    monkeypatch.setattr(loop, "LOSS_GUARD_PATIENCE", 0.25)
+    monkeypatch.setattr(harness.tables, "read_loss_state", delayed_loss)
+    monkeypatch.setattr(harness.keeper, "_rest", advance)
+    await harness.keeper.run()
+    assert guard_calls[:2] == ["live", "dry_run"]
+    assert 0.24 <= pass_times[0] - start - closing_only < 0.36
+    [sent] = harness.kraken.sent
+    assert (sent.order.purpose, sent.happened_at) == ("close", at("15:00"))
+
+
+async def test_database_failure_skips_guard_calls_for_both_modes(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep normal close handling available after an earlier database failure.
+
+    Given: The keeper knows its position but the settings read fails on the next pass.
+    When: The end of the held round arrives.
+    Then: The ordinary close leaves and neither mode starts a guard database read.
+    """
+    _live_eth(harness)
+    await harness.step("09:10")
+    harness.tables.failures.add("read_instructions")
+    guard = AsyncMock(side_effect=AssertionError("guard started after database failure"))
+    monkeypatch.setattr(harness.tables, "read_loss_state", guard)
+    await harness.step("15:00")
+    guard.assert_not_awaited()
+    [sent] = harness.kraken.sent
+    assert sent.order.purpose == "close"
+
+
+async def test_guard_exception_blocks_openings_and_next_pass_still_closes(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contain a guard programming failure and retain ordinary handling in later passes.
+
+    Given: An open ETH round and a new BTC opening signal.
+    When: Unexpected risk calculation errors break both passes.
+    Then: The first pass reports unknown P&L and blocks openings, and the next still closes ETH.
+    """
+    _live_eth(harness)
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open BTC")
+    monkeypatch.setattr(
+        harness.keeper, "_assess_loss", Mock(side_effect=ValueError("broken risk calculation"))
+    )
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    status = harness.reports()[ETH]
+    assert loop.LOSS_GUARD_FAILED in status.troubles
+    assert (status.size, status.result_usd) == (LOT, None)
+    await harness.step("15:00")
+    [sent] = harness.kraken.sent
+    assert sent.order.purpose == "close"
+
+
+async def test_failed_contract_step_reports_the_last_held_size(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retain the last position on a contract step failure without inventing P&L.
+
+    Given: A held ETH round and a successful position status.
+    When: The next attempt to reconstruct that contract's journal raises.
+    Then: The failure status reports the previously known size and an unknown result.
+    """
+    _live_eth(harness)
+    await harness.step("09:10")
+    decide = loop.decide
+
+    def failing_decide(
+        plan: KeeperPlan | None, rounds: Sequence[KeeperRound], look: KeeperLook
+    ) -> KeeperRecord | KeeperWait:
+        """Fail the held contract's decision while leaving the other contract readable."""
+        if rounds:
+            raise ValueError("unusable round")
+        return decide(plan, rounds, look)
+
+    monkeypatch.setattr(loop, "decide", failing_decide)
+    await harness.step("09:11")
+    status = harness.reports()[ETH]
+    assert status.troubles == (loop.STEP_FAILED,)
+    assert (status.size, status.result_usd) == (LOT, None)
+
+
+@pytest.mark.parametrize(("stopped", "open_orders"), [(True, 0), (False, 1)])
+async def test_ready_risk_evidence_still_respects_ordinary_opening_refusals(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, stopped: bool, open_orders: int
+) -> None:
+    """Preserve ordinary opening refusals after the shared evidence is ready.
+
+    Given: Opening signals on a healthy wallet with an open order or a stopped keeper.
+    When: The keeper reads fresh account evidence after passing the loss check.
+    Then: The existing refusal prevents a claim and leaves both positions flat.
+    """
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    harness.keeper._desks["live"].is_stopped = stopped
+    read_account = harness.kraken.read_account
+
+    async def account_with_orders(instrument: str) -> KeeperAccount:
+        """Show the venue's current open order count."""
+        return replace(await read_account(instrument), open_orders=open_orders)
+
+    monkeypatch.setattr(harness.kraken, "read_account", account_with_orders)
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    assert not harness.tables.records
+    expected = "keeper has stopped" if stopped else "an open order"
+    assert expected in harness.reports()[ETH].note
+
+
+async def test_opening_step_failure_keeps_known_risk_and_blocks_the_other_contract(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contain an unexpected opening decision failure with a valid marked result.
+
+    Given: Both targets want to open and the guard has completed successfully.
+    When: The first contract's opening decision raises unexpectedly.
+    Then: Its status includes a failure and the other contract sends nothing.
+    """
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open both targets")
+    decide = loop.decide
+
+    def fail_with_account(
+        plan: KeeperPlan | None, rounds: Sequence[KeeperRound], look: KeeperLook
+    ) -> KeeperRecord | KeeperWait:
+        """Raise only after the account has been read for an opening."""
+        if look.account is not None:
+            raise ValueError("opening decision failed")
+        return decide(plan, rounds, look)
+
+    monkeypatch.setattr(loop, "decide", fail_with_account)
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    assert (harness.reports()[BTC].troubles, harness.reports()[BTC].result_usd) == (
+        (loop.STEP_FAILED,),
+        NOTHING,
+    )
+    assert "fresh observation" in harness.reports()[ETH].note

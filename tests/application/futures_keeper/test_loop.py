@@ -978,7 +978,9 @@ async def test_loss_limit_counts_to_the_cent(world: _World) -> None:
     """
     world.tables.records = _lost()
     await world.passes("09:02")
-    loss = -world.keeper.statuses[0].result_usd
+    result = world.keeper.statuses[0].result_usd
+    assert result is not None
+    loss = -result
     assert loss > 20
     for limit, troubles in ((loss, (loop.LOSS_LIMIT_REACHED,)), (loss + Decimal("0.01"), ())):
         target = {**TARGET, "loss_limit_usd": str(limit)}

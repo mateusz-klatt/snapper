@@ -25,6 +25,7 @@ from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from functools import partial
 from typing import Final
 
 from loguru import logger
@@ -88,6 +89,7 @@ A connection that hangs must not keep the loop from closing the other positions.
 """
 
 MARK_PATIENCE: Final[float] = 2.0
+LOSS_GUARD_PATIENCE: Final[float] = 5.0
 
 BAD_SETTINGS: Final[str] = "bad_settings"
 """A setting for this contract isn't valid, so nothing is opened.
@@ -115,6 +117,8 @@ LOSS_RESULT_NOTICE_AFTER: Final[timedelta] = timedelta(minutes=5)
 
 LOSS_CONFIRMATION_WINDOW: Final[timedelta] = timedelta(minutes=2)
 LOSS_ACCOUNT_MISMATCH: Final[str] = "loss_account_mismatch"
+LOSS_GUARD_FAILED: Final[str] = "loss_guard_failed"
+LOSS_GUARD_TIMEOUT: Final[str] = "loss_guard_timeout"
 
 KRAKEN_UNREADABLE: Final[str] = "kraken_unreadable"
 """Kraken's position could not be read several times in a row."""
@@ -136,16 +140,16 @@ class KeeperStatus:
         looked_at: When the pass looked at it.
         note: What was done, or what the keeper waits for.
         troubles: Stable codes of everything that a person has to know, or nothing.
-        size: Own position as far as the records know, below zero for a short one.
-        result_usd: Marked keeper result after fees when known, otherwise the finished result.
+        size: Last known own position, below zero for a short one, or None without evidence.
+        result_usd: Marked or finished keeper result after fees, or None when unavailable.
     """
 
     scope: KeeperScope
     looked_at: datetime
     note: str
     troubles: tuple[str, ...]
-    size: Decimal
-    result_usd: Decimal
+    size: Decimal | None
+    result_usd: Decimal | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +185,7 @@ class _Book:
     shown: Decimal | None = None
     repeats: int = 0
     blind_looks: int = 0
+    last_held: Decimal | None = None
 
     @property
     def rounds(self) -> tuple[KeeperRound, ...]:
@@ -195,7 +200,8 @@ class _Book:
             for item in self.rounds
             if not item.is_over
         )
-        return sum(parts, _NOTHING)
+        self.last_held = sum(parts, _NOTHING)
+        return self.last_held
 
     @property
     def is_done(self) -> bool:
@@ -238,6 +244,7 @@ class _Desk:
     is_known: bool = False
     is_current: bool = False
     is_stopped: bool = False
+    guard_trouble: str | None = None
     loss_trip: KeeperLossTrip | None = None
     loss_trip_stored: bool = False
     loss_state_known: bool = False
@@ -292,7 +299,20 @@ class _ObservedBook:
     step: KeeperRecord | KeeperWait
 
 
-async def _ask[T](what: str, call: Awaitable[T], *, patience: float = CALL_PATIENCE) -> T | None:
+@dataclass(slots=True)
+class _DatabaseAnswer:
+    """Track whether a database call failed anywhere in the current pass."""
+
+    failed: bool = False
+
+
+async def _ask[T](
+    what: str,
+    call: Awaitable[T],
+    *,
+    patience: float = CALL_PATIENCE,
+    database: _DatabaseAnswer | None = None,
+) -> T | None:
     """Wait for an answer, or log what went wrong and return None.
 
     The text of a venue error is safe to write down. Other errors can quote amounts, so only
@@ -302,6 +322,8 @@ async def _ask[T](what: str, call: Awaitable[T], *, patience: float = CALL_PATIE
         async with asyncio.timeout(patience):
             return await call
     except Exception as error:
+        if database is not None:
+            database.failed = True
         detail = str(error) if isinstance(error, KeeperVenueError) else type(error).__name__
         logger.warning("Futures keeper: {} failed: {}", what, detail)
         return None
@@ -412,6 +434,8 @@ class FuturesTargetKeeper:
             for mode, venue in venues.items()
         }
         self._end = asyncio.Event()
+        self._database_answer = _DatabaseAnswer()
+        self._guard_deadline = 0.0
         self.statuses: tuple[KeeperStatus, ...] = ()
         """What the last pass did with every contract that it looked at."""
         self.problems: tuple[str, ...] = ()
@@ -466,14 +490,18 @@ class FuturesTargetKeeper:
             True if the next pass has to come soon: the switch is on, something is open or
             not stored yet, or the database didn't answer.
         """
-        answer = await _ask("reading the settings", self._tables.read_instructions())
+        self._database_answer.failed = False
+        answer = await _ask(
+            "reading the settings", self._tables.read_instructions(), database=self._database_answer
+        )
         instructions = _NO_INSTRUCTIONS if answer is None else answer
         if instructions.switch != "off" and any(desk.is_stopped for desk in self._desks.values()):
             await self._turn_off()
         visits = [await self._visit(desk, instructions) for desk in self._desks.values()]
+        await self._finish_guards(visits, instructions)
         statuses: list[KeeperStatus] = []
         for desk, observed in zip(self._desks.values(), visits, strict=True):
-            statuses.extend(await self._finish_visit(desk, observed, instructions))
+            statuses.extend(await self._finish_openings(desk, observed, instructions))
         self.statuses = tuple(statuses)
         has_database = answer is not None and all(desk.is_known for desk in self._desks.values())
         self.problems = _name_problems(statuses, has_database)
@@ -488,67 +516,130 @@ class FuturesTargetKeeper:
     ) -> list[_ObservedBook | KeeperStatus]:
         """Run master’s per-contract closing decisions before doing any loss work."""
         desk.opening_paused = False
+        desk.guard_trouble = None
+        desk.marked_result = None
+        desk.loss_valid_until = None
         await self._load(desk)
         is_done = all(book.is_done for book in desk.books.values())
         if not desk.is_known or (is_done and not instructions.allows(desk.mode)):
             return []
         return [await self._observe_book(desk, book, instructions) for book in desk.books.values()]
 
+    async def _finish_guards(
+        self,
+        visits: Sequence[Sequence[_ObservedBook | KeeperStatus]],
+        instructions: KeeperInstructions,
+    ) -> None:
+        """Share one deadline across both modes and leave further opening work fail closed."""
+        self._guard_deadline = asyncio.get_running_loop().time() + LOSS_GUARD_PATIENCE
+        try:
+            async with asyncio.timeout_at(self._guard_deadline):
+                for desk, observed in zip(self._desks.values(), visits, strict=True):
+                    await self._finish_guard(desk, observed, instructions)
+        except TimeoutError:
+            for desk in self._desks.values():
+                self._guard_unavailable(desk, LOSS_GUARD_TIMEOUT)
+
+    async def _finish_guard(
+        self,
+        desk: _Desk,
+        observed: Sequence[_ObservedBook | KeeperStatus],
+        instructions: KeeperInstructions,
+    ) -> None:
+        """Keep a failed guard from ending the pass or admitting an opening."""
+        if not desk.is_known:
+            return
+        if self._database_answer.failed:
+            self._guard_unavailable(desk, None)
+            return
+        try:
+            await self._finish_visit(desk, observed, instructions)
+        except Exception as error:
+            logger.warning("Futures keeper: loss guard failed: {}", type(error).__name__)
+            self._guard_unavailable(desk, LOSS_GUARD_FAILED)
+
+    def _guard_unavailable(self, desk: _Desk, trouble: str | None) -> None:
+        """Discard opening evidence and retain any breach and the first unknown time."""
+        desk.guard_trouble = trouble
+        desk.loss_state_known = False
+        desk.loss_valid_until = None
+        desk.marked_result = None
+        desk.loss_unreadable_since = desk.loss_unreadable_since or self._clock()
+
+    async def _ask_guard_database[T](self, what: str, call: Callable[[], Awaitable[T]]) -> T | None:
+        """Skip database work after a failure or after the pass exhausts the guard budget."""
+        remaining = self._guard_deadline - asyncio.get_running_loop().time()
+        if self._database_answer.failed or remaining <= 0:
+            return None
+        return await _ask(what, call(), patience=remaining, database=self._database_answer)
+
     async def _finish_visit(
         self,
         desk: _Desk,
         observed: Sequence[_ObservedBook | KeeperStatus],
         instructions: KeeperInstructions,
-    ) -> list[KeeperStatus]:
-        """Read the scoped guard and complete only opening decisions after existing exits."""
-        if not desk.is_known:
-            return []
+    ) -> None:
+        """Finish risk accounting and persistence before evaluating any opening."""
         await self._read_loss_state(desk)
-        desk.account_digest = await _ask(
-            "reading the futures account identity", self._tables.read_account_digest()
+        desk.account_digest = await self._ask_guard_database(
+            "reading the futures account identity", self._tables.read_account_digest
         )
+        if self._database_answer.failed:
+            self._guard_unavailable(desk, None)
+            return
         desk.account_mismatch = (
             desk.account_digest is not None
             and desk.bound_account_digest is not None
             and desk.bound_account_digest != desk.account_digest
         )
-        if not observed:
+        if observed:
+            rate = await self._read_loss_rate(desk)
+            marked = [
+                item if isinstance(item, KeeperStatus) else await self._marked_book(desk, item)
+                for item in observed
+            ]
+            fallback = await self._read_round_loss(desk, marked)
+            self._assess_loss(desk, marked, rate, fallback)
+        else:
             await self._read_round_loss(desk, ())
             desk.loss_unreadable_since = (
                 (desk.loss_unreadable_since or self._clock()) if desk.account_mismatch else None
             )
-            await self._remember_unknown_loss(desk)
-            await self._remember_loss_trip(desk, instructions)
-            return self._finished_loss_status(desk)
-        rate = (
-            await _ask(
-                "reading the stored EUR/USD rate", self._tables.read_loss_usd_rate(self._clock())
-            )
-            if not desk.loss_trip_stored
-            else None
-        )
-        marked = [
-            item if isinstance(item, KeeperStatus) else await self._marked_book(desk, item)
-            for item in observed
-        ]
-        fallback = await self._read_round_loss(desk, marked)
-        self._assess_loss(desk, marked, rate, fallback)
         await self._remember_loss_trip(desk, instructions)
         await self._remember_unknown_loss(desk)
+
+    async def _read_loss_rate(self, desk: _Desk) -> Decimal | None:
+        """Read the rate only for a scope whose limit is still being evaluated."""
+        if desk.loss_trip_stored:
+            return None
+        return await self._ask_guard_database(
+            "reading the stored EUR/USD rate",
+            lambda: self._tables.read_loss_usd_rate(self._clock()),
+        )
+
+    async def _finish_openings(
+        self,
+        desk: _Desk,
+        observed: Sequence[_ObservedBook | KeeperStatus],
+        instructions: KeeperInstructions,
+    ) -> list[KeeperStatus]:
+        """Finish ordinary opening decisions only on evidence collected within budget."""
+        if not observed:
+            return self._finished_loss_status(desk)
         return [
             (
                 item
                 if isinstance(item, KeeperStatus)
                 else await self._handle_opening(desk, item, instructions)
             )
-            for item in marked
+            for item in observed
         ]
 
     async def _read_loss_state(self, desk: _Desk) -> None:
         """Read the scoped latch without clearing a trip already known in memory."""
-        state = await _ask(
+        state = await self._ask_guard_database(
             "reading the keeper loss guard",
-            self._tables.read_loss_state(desk.wallet_public_id, desk.mode),
+            lambda: self._tables.read_loss_state(desk.wallet_public_id, desk.mode),
         )
         desk.loss_state_known = state is not None
         if state is None:
@@ -573,10 +664,22 @@ class FuturesTargetKeeper:
             desk.loss_trip_stored = True
 
     def _finished_loss_status(self, desk: _Desk) -> list[KeeperStatus]:
-        """Leave the loss alert visible after the switch is off and all rounds are closed."""
-        trouble = LOSS_ACCOUNT_MISMATCH if desk.account_mismatch else LOSS_LIMIT_REACHED
+        """Keep guard trouble visible even while the mode is idle."""
+        if desk.guard_trouble is not None:
+            return [
+                KeeperStatus(
+                    book.scope,
+                    self._clock(),
+                    "the futures loss result is unknown",
+                    (desk.guard_trouble,),
+                    book.last_held,
+                    None,
+                )
+                for book in desk.books.values()
+            ]
         if desk.loss_trip is None and not desk.account_mismatch:
             return []
+        trouble = LOSS_ACCOUNT_MISMATCH if desk.account_mismatch else LOSS_LIMIT_REACHED
         return [
             KeeperStatus(
                 book.scope,
@@ -640,11 +743,10 @@ class FuturesTargetKeeper:
             return None
         now = self._clock()
         open_losses = {}
-        if desk.is_current:
-            for item in observed:
-                if isinstance(item, _ObservedBook):
-                    leg = KeeperLossLeg(item.rounds, item.look.position)
-                    open_losses.update(keeper_open_losses(leg, now))
+        for item in observed:
+            if isinstance(item, _ObservedBook):
+                leg = KeeperLossLeg(item.rounds, item.look.position)
+                open_losses.update(keeper_open_losses(leg, now))
         round_groups = (
             (item.rounds for item in observed if isinstance(item, _ObservedBook))
             if observed
@@ -659,8 +761,9 @@ class FuturesTargetKeeper:
         evidence = KeeperLossObservation(
             desk.wallet_public_id, desk.mode, digest, now, open_losses, unknown
         )
-        return await _ask(
-            "recording futures round loss evidence", self._tables.record_loss_rounds(evidence)
+        return await self._ask_guard_database(
+            "recording futures round loss evidence",
+            lambda: self._tables.record_loss_rounds(evidence),
         )
 
     def _assess_loss(
@@ -726,11 +829,9 @@ class FuturesTargetKeeper:
             and desk.account_mismatch == desk.stored_account_mismatch
         ):
             return
-        if since is None and not desk.loss_state_known:
-            return
-        await _ask(
+        await self._ask_guard_database(
             "storing the keeper's unknown loss episode",
-            self._tables.set_loss_unknown(
+            lambda: self._tables.set_loss_unknown(
                 desk.wallet_public_id, desk.mode, since, account_mismatch=desk.account_mismatch
             ),
         )
@@ -741,23 +842,27 @@ class FuturesTargetKeeper:
         if trip is None:
             return
         if not desk.loss_trip_stored:
-            saved = await _ask(
+            saved = await self._ask_guard_database(
                 "storing the keeper loss trip",
-                self._tables.trip_loss(trip, observed_reset_at=desk.loss_reset_at),
+                partial(self._tables.trip_loss, trip, observed_reset_at=desk.loss_reset_at),
             )
             if saved is None:
                 return
             trip = desk.loss_trip = saved
             desk.loss_trip_stored = True
         if desk.mode == "live" and instructions.switch == "on":
-            await _ask("turning the switch off after a loss", self._tables.turn_off_for_loss(trip))
+            await self._ask_guard_database(
+                "turning the switch off after a loss", lambda: self._tables.turn_off_for_loss(trip)
+            )
 
     async def _load(self, desk: _Desk) -> bool:
         """Read the records of a mode, so that the loop also knows what another one did.
 
         Without an answer the loop goes on with what it remembers.
         """
-        found = await _ask("reading the records", self._tables.load(desk.mode))
+        found = await _ask(
+            "reading the records", self._tables.load(desk.mode), database=self._database_answer
+        )
         desk.is_current = found is not None
         if found is None:
             return False
@@ -780,11 +885,18 @@ class FuturesTargetKeeper:
             return self._failed_step(desk, observed.book)
 
     def _failed_step(self, desk: _Desk, book: _Book) -> KeeperStatus:
-        """Report a contract failure without re-reading its possibly invalid records."""
+        """Report a contract failure using the readable journal or last known size."""
         logger.exception("Futures keeper: the step for {} failed", book.scope.instrument)
-        result = _NOTHING if desk.marked_result is None else desk.marked_result
+        size = book.last_held
+        with contextlib.suppress(Exception):
+            size = book.held
         return KeeperStatus(
-            book.scope, self._clock(), "the step failed", (STEP_FAILED,), _NOTHING, result
+            book.scope,
+            self._clock(),
+            "the step failed",
+            (STEP_FAILED,),
+            size,
+            desk.marked_result,
         )
 
     async def _open_step(
@@ -792,6 +904,10 @@ class FuturesTargetKeeper:
     ) -> KeeperRecord | KeeperWait:
         """Admit an opening only against the wallet-wide look and a fresh account read."""
         obstacle = desk.loss_obstacle
+        if self._database_answer.failed or any(
+            scope.guard_trouble is not None for scope in self._desks.values()
+        ):
+            return KeeperWait("the futures loss result is unknown")
         if obstacle is not None:
             return KeeperWait(obstacle)
         now = self._clock()
@@ -822,7 +938,9 @@ class FuturesTargetKeeper:
         """Project the decision and common guard into the contract status."""
         book, brief, rounds, look = observed.book, observed.brief, observed.rounds, observed.look
         look = replace(look, now=self._clock())
-        result = desk.result_usd if desk.marked_result is None else desk.marked_result
+        result: Decimal | None = (
+            desk.result_usd if desk.marked_result is None else desk.marked_result
+        )
         own = (
             (brief.is_wrong, BAD_SETTINGS),
             (desk.is_stopped, REDUCE_ONLY_IGNORED),
@@ -843,6 +961,9 @@ class FuturesTargetKeeper:
             (book.blind_looks >= BLIND_LOOKS, KRAKEN_UNREADABLE),
         )
         troubles = (*find_troubles(rounds, look), *(code for is_true, code in own if is_true))
+        if desk.guard_trouble is not None:
+            troubles = (*troubles, desk.guard_trouble)
+            result = None
         return KeeperStatus(book.scope, look.now, step.reason, troubles, book.held, result)
 
     async def _look(
@@ -852,7 +973,7 @@ class FuturesTargetKeeper:
         signal = None
         if brief.target is not None:
             reading = self._tables.read_wish(brief.target, self._clock())
-            signal = await _ask("reading the signal", reading)
+            signal = await _ask("reading the signal", reading, database=self._database_answer)
         await self._collect_fills(desk, book)
         shown = await _ask("reading the position", desk.venue.read_position(book.scope.instrument))
         position = book.see(shown)
@@ -882,7 +1003,10 @@ class FuturesTargetKeeper:
         book.unsaved.extend(news)
         if not book.unsaved:
             return
-        if await _ask("storing records", self._tables.save(book.unsaved)) is not None:
+        saved = await _ask(
+            "storing records", self._tables.save(book.unsaved), database=self._database_answer
+        )
+        if saved is not None:
             book.stored.extend(book.unsaved)
             book.unsaved.clear()
 
@@ -918,7 +1042,9 @@ class FuturesTargetKeeper:
 
     async def _turn_off(self) -> None:
         """Set the switch to off. If that fails, the next pass tries it again."""
-        await _ask("turning the switch off", self._tables.turn_off())
+        await _ask(
+            "turning the switch off", self._tables.turn_off(), database=self._database_answer
+        )
 
     async def _may_open(
         self,
@@ -942,7 +1068,9 @@ class FuturesTargetKeeper:
             if desk.mode == "live"
             else self._tables.claim_rehearsal_opening
         )
-        claimed = await _ask("claiming a keeper opening order", claim(step))
+        claimed = await _ask(
+            "claiming a keeper opening order", claim(step), database=self._database_answer
+        )
         if not claimed:
             desk.opening_paused = True
             return False
@@ -952,7 +1080,11 @@ class FuturesTargetKeeper:
             item.is_over or (item.first.trading_day, item.first.round_number) == own
             for item in book.rounds
         )
-        newest = await _ask("reading the settings again", self._tables.read_instructions())
+        newest = await _ask(
+            "reading the settings again",
+            self._tables.read_instructions(),
+            database=self._database_answer,
+        )
         await self._read_loss_state(desk)
         now = self._clock()
         is_same = newest is not None and (
