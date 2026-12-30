@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.models import PortfolioMarginCashCaptureRefusal
@@ -31,24 +33,23 @@ async def record_margin_cash_capture_refusal(
         session: Reconciliation transaction holding the wallet write lock.
         refusal: Bounded diagnostic for a validated account poll and verdict.
     """
-    existing = await session.get(PortfolioMarginCashCaptureRefusal, refusal.wallet_public_id)
-    if existing is None:
-        session.add(
-            PortfolioMarginCashCaptureRefusal(
-                wallet_public_id=refusal.wallet_public_id,
-                verdict_observation_id=refusal.verdict_observation_id,
-                method_config_revision_id=refusal.method_config_revision_id,
-                account_state_id=refusal.account_state_id,
-                evaluated_at=refusal.evaluated_at,
-                reason=refusal.reason,
-            )
+    model = PortfolioMarginCashCaptureRefusal
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    values = {
+        "verdict_observation_id": refusal.verdict_observation_id,
+        "method_config_revision_id": refusal.method_config_revision_id,
+        "account_state_id": refusal.account_state_id,
+        "evaluated_at": refusal.evaluated_at,
+        "reason": refusal.reason,
+    }
+    statement = insert(model).values(wallet_public_id=refusal.wallet_public_id, **values)
+    await session.execute(
+        statement.on_conflict_do_update(
+            index_elements=[model.wallet_public_id],
+            set_={key: statement.excluded[key] for key in values},
+            where=statement.excluded.account_state_id > model.account_state_id,
         )
-    elif refusal.account_state_id > existing.account_state_id:
-        existing.verdict_observation_id = refusal.verdict_observation_id
-        existing.method_config_revision_id = refusal.method_config_revision_id
-        existing.account_state_id = refusal.account_state_id
-        existing.evaluated_at = refusal.evaluated_at
-        existing.reason = refusal.reason
+    )
 
 
 async def load_margin_cash_capture_refusals(
@@ -66,9 +67,9 @@ async def load_margin_cash_capture_refusals(
     if not wallet_public_ids:
         return {}
     rows = await session.scalars(
-        select(PortfolioMarginCashCaptureRefusal).where(
-            PortfolioMarginCashCaptureRefusal.wallet_public_id.in_(wallet_public_ids)
-        )
+        select(PortfolioMarginCashCaptureRefusal)
+        .where(PortfolioMarginCashCaptureRefusal.wallet_public_id.in_(wallet_public_ids))
+        .execution_options(populate_existing=True)
     )
     return {
         row.wallet_public_id: MarginCashCaptureRefusal(

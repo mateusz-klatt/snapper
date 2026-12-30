@@ -14,6 +14,7 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -91,6 +92,27 @@ async def test_newest_attempt_replaces_diagnostic_and_retries_preserve_it(
         result = await load_margin_cash_capture_refusals(reader, [_WALLET])
         assert result == {_WALLET: newest}
         assert result[_WALLET].evaluated_at.tzinfo is UTC
+
+
+@pytest.mark.asyncio
+async def test_postgresql_upsert_replaces_only_a_newer_wallet_attempt() -> None:
+    """Keep the monotonic write condition in the PostgreSQL statement.
+
+    Given: A reconciliation transaction on PostgreSQL.
+    When: It records a deferred capture refusal.
+    Then: The statement conflicts by wallet and updates only for a newer account state.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    session.get_bind.return_value.dialect = postgresql.dialect()
+
+    await record_margin_cash_capture_refusal(session, _FIRST)
+
+    assert session.execute.await_count == 1
+    statement = session.execute.await_args.args[0]
+    sql = str(statement.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (wallet_public_id) DO UPDATE" in sql
+    assert f"WHERE excluded.account_state_id > {_TABLE}.account_state_id" in sql
+    session.commit.assert_not_awaited()
 
 
 @pytest.mark.asyncio
