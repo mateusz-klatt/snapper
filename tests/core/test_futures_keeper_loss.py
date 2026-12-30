@@ -1,4 +1,4 @@
-"""Verify wallet-wide mark-to-market loss and attributable force closing."""
+"""Verify wallet-wide mark-to-market loss, position attribution and execution fees."""
 
 from dataclasses import replace
 from datetime import UTC
