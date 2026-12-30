@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
@@ -199,6 +200,12 @@ def test_reset_loss_requires_existing_authorized_admin(
     reset.assert_not_awaited()
 
 
+def _plain_error(text: str) -> str:
+    """Strip ANSI styling and join lines wrapped inside Rich's error panel."""
+    unstyled = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    return " ".join(unstyled.replace("│", "").split())
+
+
 @pytest.mark.parametrize(
     ("wallet", "mode", "reason", "message"),
     [
@@ -221,8 +228,9 @@ def test_invalid_reset_scope_is_refused_before_opening_database(
         [*_RESET, "--wallet", wallet, "--mode", mode, "--operator", "admin", "--reason", reason],
     )
     assert result.exit_code != 0
-    assert message in result.stderr
-    assert "Target database" not in result.stderr
+    error = _plain_error(result.stderr)
+    assert message.strip() in error
+    assert "Target database" not in error
 
 
 @pytest.mark.parametrize(("flags", "mode"), [([], "dry_run"), (["--confirm-real-money"], "live")])
@@ -269,8 +277,9 @@ def test_request_that_the_loop_cannot_read_is_refused(arguments: list[str], mess
     """
     result = CliRunner().invoke(app, arguments)
     assert result.exit_code == 1
-    assert message in result.stderr
-    assert "Target database" not in result.stderr
+    error = _plain_error(result.stderr)
+    assert message.strip() in error
+    assert "Target database" not in error
 
 
 def test_test_that_cannot_begin_fails() -> None:
@@ -378,5 +387,6 @@ def test_reset_refuses_missing_or_ambiguous_targets(targets: list[str], message:
         ],
     )
     assert result.exit_code != 0
-    assert message in result.stderr
-    assert "Target database" not in result.stderr
+    error = _plain_error(result.stderr)
+    assert message.strip() in error
+    assert "Target database" not in error
