@@ -330,6 +330,8 @@ async def read_round_fee(
         return None
     if any(order.outcome is None and order.executed != order.size for order in orders.values()):
         return None
+    if round_.has_unknown_result:
+        return None
     symbol = _SYMBOL[round_.first.scope.instrument]
     window = _Window(int(since.timestamp() * 1000), int(before.timestamp() * 1000) + 1, symbol)
     try:

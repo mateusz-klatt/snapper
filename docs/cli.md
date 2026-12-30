@@ -2262,6 +2262,9 @@ snapper futures-keeper round-fee --wallet WALLET_ID --instrument ETH-USD-PERP --
     `--round-number N` for a manual round. It uses the wallet's stored Kraken
     Futures credential and that credential's environment. The JSON reports
     `history_access_denied` and a `null` real fee if Kraken refuses access.
+    If the keeper finished a round with an unknown result, the command skips
+    credential and history lookups. It returns `unknown` and a `null` real fee.
+    The estimate covers only the executions recorded in the journal.
     The comparison is read-only and for operator review. See the
     [operations runbook](operations.md#futures-target-keeper).
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,

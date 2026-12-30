@@ -5,6 +5,7 @@ import json
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -17,7 +18,9 @@ from snapper.cli import futures_keeper
 from snapper.cli.app import app
 from snapper.config import credentials
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
@@ -99,16 +102,21 @@ async def _seed(repository: SQLAlchemyRepository, *, finished: bool, bound: bool
         records.append(KeeperRecord(opening, FINISHED, TradeSideEnum.BUY, Decimal(0), _AT))
     await store_records(repository, records)
     if bound:
-        async with repository.session() as session:
-            session.add(
-                FuturesKeeperLossRound(
-                    wallet_public_id=_WALLET,
-                    mode="live",
-                    round_public_id=opening.client_order_id,
-                    account_digest=_BINDING,
-                )
+        await _bind_round(repository, opening)
+
+
+async def _bind_round(repository: SQLAlchemyRepository, opening: KeeperOrder) -> None:
+    """Bind the selected journal round to the synthetic account."""
+    async with repository.session() as session:
+        session.add(
+            FuturesKeeperLossRound(
+                wallet_public_id=_WALLET,
+                mode="live",
+                round_public_id=opening.client_order_id,
+                account_digest=_BINDING,
             )
-            await session.commit()
+        )
+        await session.commit()
 
 
 @pytest.mark.parametrize(
@@ -193,6 +201,53 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
         reader.assert_not_awaited()
     else:
         reader.assert_awaited_once()
+
+
+def test_round_fee_cli_keeps_real_fee_unknown_after_a_lost_close(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the known opening estimate when a later empty close confirms a flat account.
+
+    Given: A bound round with an accepted opening, a missing first close and an empty retry.
+    When: The operator requests the fee after the keeper records the round as finished.
+    Then: The CLI estimates only the opening and skips credential and history lookups.
+
+    Args:
+        repository: Isolated wallet journal.
+        monkeypatch: Installs the synthetic credential and records any private history read.
+    """
+    scope = KeeperScope(_WALLET, "live", "ETH-USD-PERP")
+    opening = KeeperOrder(scope, _AT.date(), 8, "open", 1)
+    retry = KeeperOrder(scope, _AT.date(), 8, "close", 2)
+    retried_at = _AT + timedelta(minutes=2)
+    finished_at = retried_at + timedelta(minutes=1)
+    size = Decimal("0.04")
+    price = Decimal("2000")
+    records = [
+        KeeperRecord(opening, SENT, TradeSideEnum.BUY, size, _AT, price, ends_at=retried_at),
+        KeeperRecord(opening, ACCEPTED, TradeSideEnum.BUY, size, _AT, price),
+        KeeperRecord(retry, SENT, TradeSideEnum.SELL, size, retried_at, price),
+        KeeperRecord(retry, EMPTY, TradeSideEnum.SELL, Decimal(0), retried_at),
+        KeeperRecord(opening, FINISHED, TradeSideEnum.BUY, Decimal(0), finished_at),
+    ]
+    asyncio.run(store_records(repository, records))
+    asyncio.run(_bind_round(repository, opening))
+    resolver_read = _install_wallet_credential(repository, monkeypatch, "demo")
+    reader = AsyncMock(return_value=Decimal("0.04"))
+    monkeypatch.setattr(fees, "read_round_fee", reader)
+
+    result = CliRunner().invoke(
+        app, [*_ARGS, "--instrument", "ETH-USD-PERP", "--round-number", "8"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "estimated_fee_usd": "0.040000",
+        "real_fee_usd": None,
+        "real_fee_status": "unknown",
+    }
+    assert not result.stderr
+    resolver_read.assert_not_called()
+    reader.assert_not_called()
 
 
 def _install_wallet_credential(

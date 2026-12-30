@@ -80,7 +80,9 @@ async def describe_round_fee(
         raise KeeperRequestError("No finished live keeper round matches that selection")
     value = sum((state.value_usd for state in (*round_.openings, *round_.closings)), Decimal(0))
     real, status = None, "missing_account_binding"
-    if account_digest is not None:
+    if round_.has_unknown_result:
+        status = "unknown"
+    elif account_digest is not None:
         real, status = await _wallet_fee(repository, settings, round_, account_digest)
     return {
         "estimated_fee_usd": format(value * TAKER_FEE, "f"),

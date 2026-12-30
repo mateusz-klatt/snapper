@@ -16,6 +16,7 @@ from httpx import Request
 from httpx import Response
 
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
@@ -165,6 +166,46 @@ async def _lookup(
     return await history.read_round_fee(
         round_, binding, KrakenHistoryCredential(environment, _KEY, _SECRET)
     )
+
+
+async def test_history_skips_finished_round_with_missing_close(
+    monkeypatch: pytest.MonkeyPatch,
+    round_: KeeperRound,
+    fills: list[dict[str, object]],
+) -> None:
+    """Keep the round fee unknown when a closing execution is missing from the journal.
+
+    Given: History includes the first close but the journal records only an empty retry.
+    When: The keeper finishes the round and requests its actual fee.
+    Then: The client skips history instead of reporting only the opening fee.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Original round with a known opening and closing order.
+        fills: Executions including the first closing order missing from the journal.
+    """
+    opening = round_.first
+    size = round_.openings[0].size
+    retry = replace(round_.closings[0].order, attempt=2)
+    end = round_.closings[0].sent_at + timedelta(minutes=1)
+    records = (
+        KeeperRecord(opening, SENT, TradeSideEnum.BUY, size, _AT),
+        KeeperRecord(opening, ACCEPTED, TradeSideEnum.BUY, size, _AT, Decimal("2879.24")),
+        KeeperRecord(retry, SENT, TradeSideEnum.SELL, size, end),
+        KeeperRecord(retry, EMPTY, TradeSideEnum.SELL, Decimal(0), end),
+        KeeperRecord(opening, FINISHED, TradeSideEnum.BUY, Decimal(0), end),
+    )
+    (finished,) = read_rounds(records)
+    assert finished.has_unknown_result
+    logs = _log(
+        _log_entry("fill-alpha", 0.074),
+        _log_entry("fill-beta", 0),
+        _log_entry("fill-gamma", -0.109),
+    )
+    session = _Session([_events(fills), logs])
+    _install_transport(monkeypatch, session)
+    assert await _lookup(finished) is None
+    assert not session.calls
 
 
 @pytest.mark.parametrize("fees", [(0.074, -0.109), (0, 0)])
