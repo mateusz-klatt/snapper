@@ -87,6 +87,7 @@ from snapper.application.notify.routing import route_alert_to_devices
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.dedup import FULL_FILL_COMMAND_PREFIX
+from snapper.application.notify.rules.kraken_spot_listing import KRAKEN_SPOT_LISTING_DEDUP_PREFIX
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.silent_strategy_paging import SilentStrategyPagingScanner
@@ -1096,6 +1097,7 @@ class NotifySidecar(RegisterableProcess):
                 RECOVERY_REFUSAL_PAGE_PREFIX,
                 STOP_ENDED_KEY_PREFIX,
                 FULL_FILL_COMMAND_PREFIX,
+                KRAKEN_SPOT_LISTING_DEDUP_PREFIX,
             )
         ):
             if await self._repo.insert_alert_event_if_dedup_absent(enriched, deliveries) is None:
