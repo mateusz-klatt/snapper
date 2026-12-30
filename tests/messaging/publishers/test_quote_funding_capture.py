@@ -10,8 +10,11 @@ from types import ModuleType
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from snapper.config.app import AppSettings
 from snapper.core.types import ExchangeEnum
@@ -424,6 +427,75 @@ async def test_capture_keeps_the_existing_sqlite_repository() -> None:
             assert capture_repository is repository
     finally:
         await repository.engine.dispose()
+
+
+@pytest.mark.parametrize("outcome", ["normal", "error", "cancelled"])
+async def test_postgresql_capture_owns_and_disposes_its_engine(
+    outcome: str, writer: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use a dedicated PostgreSQL repository for the full recorder task lifetime.
+
+    Given: A live repository with a lazy PostgreSQL engine and no database server.
+    When: The recorder writes a bucket and then returns, fails, or is cancelled.
+    Then: The recorder uses the same URL with its own application name and pool,
+        and only its engine is disposed when the task ends.
+    """
+    url = "postgresql+asyncpg://recorder@127.0.0.1/snapper_test"
+    live = SQLAlchemyRepository(url, application_name="snapper-live", caller_disposes=True)
+    live_disposed = Mock()
+    dedicated_disposed = Mock()
+    live_session = Mock(side_effect=AssertionError("recorder used the live session"))
+    event.listen(live.engine.sync_engine, "engine_disposed", live_disposed)
+    monkeypatch.setattr(live, "session", live_session)
+    capture = KrakenQuoteFundingCapture(live, is_perpetual=False)
+    waiting_for_cancel = asyncio.Event()
+    capture.observe(_ticker("BTC-USD"), _MINUTE)
+
+    async def record_then_exit() -> None:
+        """Flush a real recorder bucket before taking the requested exit path."""
+        dedicated = capture._repository
+        assert isinstance(dedicated, SQLAlchemyRepository)
+        assert dedicated.engine.pool is not live.engine.pool
+        event.listen(dedicated.engine.sync_engine, "engine_disposed", dedicated_disposed)
+        await capture._write_previous_minute(_CUTOFF)
+        dedicated_disposed.assert_not_called()
+        if outcome == "error":
+            raise RuntimeError("recorder loop failed")
+        if outcome == "cancelled":
+            waiting_for_cancel.set()
+            await asyncio.Future[None]()
+
+    monkeypatch.setattr(capture, "_run", record_then_exit)
+    try:
+        with patch(
+            "snapper.data.repository.create_async_engine", wraps=create_async_engine
+        ) as factory:
+            if outcome == "cancelled":
+                async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                    task = tasks.create_task(capture.run())
+                    await waiting_for_cancel.wait()
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            else:
+                await capture.run()
+
+        factory.assert_called_once()
+        assert factory.call_args.args == (url,)
+        assert factory.call_args.kwargs["connect_args"]["server_settings"] == {
+            "timezone": "UTC",
+            "application_name": "snapper-quote-funding",
+        }
+        writer.assert_awaited_once()
+        assert writer.await_args is not None
+        dedicated = writer.await_args.args[0]
+        assert dedicated is not live
+        dedicated_disposed.assert_called_once_with(dedicated.engine.sync_engine)
+        live_session.assert_not_called()
+        live_disposed.assert_not_called()
+        assert capture._repository is live
+    finally:
+        await live.engine.dispose()
 
 
 async def test_capture_task_contains_unexpected_failures(monkeypatch: pytest.MonkeyPatch) -> None:
