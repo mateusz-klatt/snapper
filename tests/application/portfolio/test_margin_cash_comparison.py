@@ -985,6 +985,38 @@ def test_fill_only_validation_order_and_leading_rollover_guard() -> None:
     assert (matched.status, matched.reason) == ("matched", None)
 
 
+@pytest.mark.parametrize(
+    ("rollover_time", "reason"),
+    [("100", "invalid_decimal"), ("110", "margin_rollover_unproven")],
+)
+def test_conversion_timestamp_uses_rollover_refs_inside_interval(
+    rollover_time: str, reason: str
+) -> None:
+    """Use a rollover ref to classify malformed conversion times only inside the comparison.
+
+    Given: A malformed conversion and a rollover on its ref at or after the opening cut.
+    When: Cash comparison validates the native posting timestamps.
+    Then: The rollover changes the refusal reason only when it is inside the interval.
+    """
+    request = _levered()
+    entry, leave = request.native_window.postings
+    rollover = replace(
+        entry, venue_ledger_id="rollover", ledger_time_text=rollover_time, ledger_type="rollover"
+    )
+    conversion = replace(
+        entry, venue_ledger_id="conversion", ledger_time_text="", ledger_type="collateralconversion"
+    )
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(entry, rollover, conversion, leave)
+            ),
+        ),
+        reason,
+    )
+
+
 def test_unresolved_native_market_metadata_refuses_comparison() -> None:
     """Require the catalog provenance data consumed by the existing asset mapper.
 

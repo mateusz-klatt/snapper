@@ -174,13 +174,11 @@ def _interval_postings(
         if row.leverage is not None and row.refid is not None
     )
     rollover_refs = frozenset(
-        row.refid for row in request.native_window.postings if row.ledger_type == "rollover"
-    )
-    has_interval_rollover = any(
-        row.ledger_type == "rollover"
+        row.refid
+        for row in request.native_window.postings
+        if row.ledger_type == "rollover"
         and (parsed := _try_time(row.ledger_time_text)) is not None
         and start < parsed <= end
-        for row in request.native_window.postings
     )
     for row in request.native_window.postings:
         _require(
@@ -197,7 +195,7 @@ def _interval_postings(
             _require(
                 (row.ledger_type, row.subtype) == ("trade", "tradespot")
                 or row.ledger_type in LEVERAGE_TYPES
-                or (has_interval_rollover and row.refid in leveraged_refs),
+                or (bool(rollover_refs) and row.refid in leveraged_refs),
                 "unsupported_posting",
             )
             postings.append(row)
