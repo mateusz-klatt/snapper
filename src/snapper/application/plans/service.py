@@ -70,6 +70,9 @@ from snapper.application.trade.live_cap_exemption import PendingCapExemption
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.margin_residual_close import (
+    persist_margin_residual_refusal_if_applicable,
+)
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -1170,6 +1173,7 @@ class PlanExecutorService(RegisterableProcess):
                 repository, previous, row, admission, self.tracker.next_sequence("plan_commands")
             )
         except LiveSubmitRefusalError as exc:
+            await persist_margin_residual_refusal_if_applicable(repository, row, exc)
             raise CapsViolationError(exc.refusal_reason) from exc
         except OrderResolutionRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc

@@ -42,6 +42,7 @@ from snapper.application.notify.apns_client import _map_result
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.live_halt_paging import build_live_halt_alert_row
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
+from snapper.application.notify.margin_residual_paging import MARGIN_RESIDUAL_INCIDENT_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
@@ -2979,6 +2980,7 @@ class TestSidecarStart:
             "admin.user_deactivated",
             "admin.membership_revoked",
             LIVE_WALLET_SAFETY_TOPIC,
+            MARGIN_RESIDUAL_INCIDENT_TOPIC,
             RECOVERY_REFUSAL_TOPIC,
             UNMATCHED_FILL_TOPIC,
         }
