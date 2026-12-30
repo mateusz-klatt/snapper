@@ -430,6 +430,18 @@ counts across those rows. The groups contain no row identifiers or amounts.
 Before-window groups describe individual timestamps. A per-currency opening
 cut also needs the complete transaction and balance history at that boundary.
 
+A fee can hide the credit leg when the scan stops at the last pre-window
+entry for each currency. If the two retained API entries are a currency
+exchange and a commission in different currencies with the same transaction,
+order, submission and origin, each pass can read a wider history at the same
+tip and look up that order. The wider history must reproduce the original
+rows and the balance chain. Both exchange legs and the commission must agree
+with the totals of a closed, fully filled order that finished before the
+window. Any conflicting identity, correction, active order, local overlap or
+incomplete evidence preserves the refusal. Only the two retained entries can
+then lose their unknown-order and unknown-submission refusals. The scan
+neither claims the historical order nor records an opening balance.
+
 Once an anchor exists, spot execution replay is live: the dispatch
 feeds the evaluator a transactionally consistent bundle — the anchor, the
 replay range `(W_anchor, W_boundary]` proven contiguous by count, instrument
