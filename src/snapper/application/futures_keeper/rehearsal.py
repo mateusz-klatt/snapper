@@ -21,6 +21,7 @@ from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 
 REHEARSAL_EQUITY_USD: Final[Decimal] = Decimal(1000)
 """Value of the played account. The real one may be empty while we only rehearse."""
@@ -86,11 +87,14 @@ class RehearsalVenue:
         """
         return ()
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Execute an order at Kraken's last price.
 
         Args:
             record: The ``sent`` record of the order.
+            evidence: Live dispatch clocks, unused by a simulated order.
 
         Returns:
             The execution, or no reply if the price could not be read.

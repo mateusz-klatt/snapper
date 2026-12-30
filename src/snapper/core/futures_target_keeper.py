@@ -57,6 +57,8 @@ ACCEPTED: Final[str] = "accepted"
 EXPIRED: Final[str] = "expired"
 """The order was not executed because its deadline had passed, so it may be sent again."""
 
+OPENING_EVIDENCE_EXPIRED: Final[str] = "opening evidence expired before sending"
+
 REFUSED: Final[str] = "refused"
 """Kraken executed nothing for any other reason."""
 
@@ -438,6 +440,7 @@ class KeeperPosition:
         mark_at: Time of the mark when available.
         other_contract_present: Wallet exposure in a contract the keeper cannot value.
         other_contract_repeats: Consecutive looks confirming that exposure.
+        other_contract_unreadable: At least one unsupported contract has an unreadable size.
     """
 
     size: Decimal
@@ -448,6 +451,7 @@ class KeeperPosition:
     mark_at: datetime | None = None
     other_contract_present: bool = False
     other_contract_repeats: int = 0
+    other_contract_unreadable: bool = False
 
     def __post_init__(self) -> None:
         """Refuse a size that is no number.
@@ -468,6 +472,7 @@ class KeeperAccount:
         equity_usd: Value of the futures account.
         last_price: Last price of the contract.
         price_at: When that price was made.
+        ticker_read_at: When the ticker request left, when known separately from the price.
     """
 
     read_at: datetime
@@ -475,6 +480,7 @@ class KeeperAccount:
     equity_usd: Decimal
     last_price: Decimal
     price_at: datetime
+    ticker_read_at: datetime | None = None
 
     def __post_init__(self) -> None:
         """Refuse an amount that is no number.
@@ -532,6 +538,7 @@ class KeeperOrderState:
         value_usd: Value of that size at the price it was executed at.
         fee_usd: Fee for it.
         ends_at: When the position of an opening order has to be closed.
+        evidence_expired: The opening was never sent because its evidence expired.
     """
 
     order: KeeperOrder
@@ -543,6 +550,7 @@ class KeeperOrderState:
     value_usd: Decimal
     fee_usd: Decimal
     ends_at: datetime | None
+    evidence_expired: bool = False
 
     @property
     def possible(self) -> Decimal:
@@ -736,6 +744,7 @@ def _order_state(order: KeeperOrder, events: Mapping[str, KeeperRecord]) -> Keep
     accepted = [events[ACCEPTED]] if ACCEPTED in events else []
     filled, answered = (sum((item.size for item in some), _NOTHING) for some in (fills, accepted))
     best = fills if filled >= answered else accepted
+    expired = events.get(EXPIRED)
     return KeeperOrderState(
         order=order,
         side=first.side,
@@ -746,6 +755,7 @@ def _order_state(order: KeeperOrder, events: Mapping[str, KeeperRecord]) -> Keep
         value_usd=sum((record.value_usd for record in best), _NOTHING),
         fee_usd=sum((record.fee_usd for record in best), _NOTHING),
         ends_at=first.ends_at,
+        evidence_expired=expired is not None and expired.reason == OPENING_EVIDENCE_EXPIRED,
     )
 
 
@@ -1027,8 +1037,9 @@ def _next_attempt(rounds: Sequence[KeeperRound], day: date, number: int) -> int 
     for item in rounds:
         if (item.first.trading_day, item.first.round_number) == (day, number):
             is_unsent = all(state.outcome == EXPIRED for state in item.openings)
-            used = item.openings[-1].order.attempt
-            return used + 1 if is_unsent and used < MAX_OPENING_ATTEMPTS else None
+            last = item.openings[-1].order.attempt
+            used = last - sum(state.evidence_expired for state in item.openings)
+            return last + 1 if is_unsent and used < MAX_OPENING_ATTEMPTS else None
     return 1
 
 

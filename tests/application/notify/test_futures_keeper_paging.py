@@ -796,7 +796,7 @@ async def test_lagging_snapshot_after_keeper_order_does_not_page(
     assert not await run.case.pages()
 
 
-@pytest.mark.parametrize("kind", ["tracked", "unsupported", "disappears"])
+@pytest.mark.parametrize("kind", ["tracked", "unsupported", "disappears", "unreadable"])
 async def test_new_outside_exposure_blocks_before_it_can_page(
     keeper_run: _KeeperPagingRun, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -815,6 +815,8 @@ async def test_new_outside_exposure_blocks_before_it_can_page(
         position = await read_position(instrument)
         if kind == "tracked" and instrument == BTC:
             return replace(position, size=LOT)
+        if kind == "unreadable":
+            return replace(position, other_contract_unreadable=True)
         if kind == "unsupported" and run.venue.clock() == at("09:10:15"):
             old = at("09:09")
             return replace(position, read_at=old, server_time=old, other_contract_present=True)
@@ -840,6 +842,9 @@ async def test_new_outside_exposure_blocks_before_it_can_page(
         [opening] = run.venue.sent
         assert opening.order.scope.instrument == ETH
         assert not run.tables.foreign_positions
+        assert not await run.case.pages()
+    elif kind == "unreadable":
+        assert not run.venue.sent and not run.tables.foreign_positions
         assert not await run.case.pages()
     else:
         confirmed_at = run.venue.clock()
