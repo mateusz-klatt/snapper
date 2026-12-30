@@ -200,12 +200,12 @@ async def run_margin_cash_poll(
         wallet, state_id, attempt["session_id"], attempt["sequence_id"], watch.credential
     )
     cycle = MarginCashCycle(repository, identity, method, attempt["bus_time"], _now)
-    reservation_blocked = False
+    blockers: frozenset[str] | None = None
 
-    def remember_reservation_block() -> None:
+    def remember_reservation_block(reservations: frozenset[str]) -> None:
         """Record the initial refusal without notifying for an already evaluated poll."""
-        nonlocal reservation_blocked
-        reservation_blocked = True
+        nonlocal blockers
+        blockers = reservations
 
     observed_watch = replace(watch, on_reservation_blocked=remember_reservation_block)
     outcome = await _run_cycle(cycle, observed_watch, boundary)
@@ -215,6 +215,6 @@ async def run_margin_cash_poll(
         return MarginCashPublication(True, outcome.evaluation)
     reason = outcome.reason or "awaiting_closing_capture"
     publication = await _fallback(repository, attempt, state_id, method, reason)
-    if reservation_blocked and publication.changed and watch.on_reservation_blocked is not None:
-        watch.on_reservation_blocked()
+    if blockers and publication.changed and watch.on_reservation_blocked is not None:
+        watch.on_reservation_blocked(blockers)
     return publication

@@ -166,7 +166,10 @@ async def test_reservation_block_is_reported_only_for_a_new_eligible_poll(
     assert result is not None and result.changed and result.evaluation is not None
     assert result.evaluation["error"] == "capture_unavailable"
     assert await _run(item, watch=watch, boundary=boundary) == poll.MarginCashPublication(False)
-    assert blocked.call_count == int(scope == "current")
+    if scope == "current":
+        blocked.assert_called_once_with(frozenset({"a"}))
+    else:
+        blocked.assert_not_called()
     item.client.read_cut_account_id.assert_not_awaited()
 
 

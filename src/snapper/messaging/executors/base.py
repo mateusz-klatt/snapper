@@ -29,6 +29,7 @@ from datetime import timedelta
 from decimal import Decimal
 from decimal import InvalidOperation
 from functools import cached_property
+from functools import partial
 from typing import Any
 from typing import ClassVar
 from typing import Literal
@@ -39,6 +40,7 @@ import httpx
 import zmq
 import zmq.asyncio
 from loguru import logger
+from sqlalchemy.exc import SQLAlchemyError
 
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
@@ -169,6 +171,7 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.margin_capture_binding import spot_reservation_clear_after_fill
 from snapper.data.missing_order_rows import CheckpointFillWatermark
 from snapper.data.missing_order_rows import MissingOrderCommand
 from snapper.data.missing_order_rows import get_checkpoint_fill_watermark
@@ -7409,11 +7412,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._schedule_wallet_safety_page(WalletSafetyIssue())
             return None
 
-        def wake_account_observer() -> None:
-            """Ignore a closure reported by a client or credential the executor has replaced."""
-            if self.exchange_client is client and self.loaded_credential_revision() == credential:
-                self._spot_account_reread.last_reservation_committed()
-
         return KrakenWalletAdmission(
             repository,
             client,
@@ -7421,7 +7419,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._schedule_wallet_safety_page,
             pending_order_ids=self._pending_kraken_order_ids,
             dispatch_ttl_s=self._resolve_dispatch_ttl(),
-            on_last_filled_reservation_closed=wake_account_observer,
         )
 
     def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
@@ -8809,14 +8806,37 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             """Allocate the actual settlement event separately from the account attempt."""
             return self._tracker.session_id, self._tracker.next_sequence(f"account.kraken.{wallet}")
 
-        return MarginCashWatch(
-            client,
-            credential,
-            watch(),
-            watch,
-            next_evaluation,
-            on_reservation_blocked=self._spot_account_reread.blocked_on_reservation,
-        )
+        return MarginCashWatch(client, credential, watch(), watch, next_evaluation)
+
+    def _arm_spot_account_reread(
+        self, repository: SQLAlchemyRepository, watch: MarginCashWatch, blockers: frozenset[str]
+    ) -> None:
+        """Tie the next account read to committed facts for the original credential."""
+        wallet = self.wallet_public_id
+
+        def scope_current() -> bool:
+            """Exclude an executor that has been stopped or has switched account scope."""
+            return (
+                self._portfolio_reconciliation_dispatch_open
+                and self.wallet_public_id == wallet
+                and self.exchange_client is watch.client
+                and self.loaded_credential_revision() == watch.credential
+                and self.repository is repository
+            )
+
+        async def reservation_proof() -> bool | None:
+            """Read only committed reservation facts outside the wallet writer."""
+            if not scope_current():
+                return None
+            try:
+                async with repository.session() as session:
+                    clear = await spot_reservation_clear_after_fill(session, wallet, blockers)
+            except SQLAlchemyError as exc:
+                logger.warning("Kraken Spot reservation reread deferred ({})", type(exc).__name__)
+                return None
+            return clear if scope_current() else None
+
+        self._spot_account_reread.blocked_on_reservation(reservation_proof)
 
     async def _reconcile_margin_cash(
         self,
@@ -8829,10 +8849,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Avoid competing for the same evaluation identity after a cash decision."""
         if watch is None:
             return False
+        scoped_watch = replace(
+            watch, on_reservation_blocked=partial(self._arm_spot_account_reread, repository, watch)
+        )
         try:
             async with asyncio.timeout(180):
                 publication = await run_margin_cash_poll(
-                    repository, watch, attempt, state_id, boundary
+                    repository, scoped_watch, attempt, state_id, boundary
                 )
             if publication is None:
                 return False

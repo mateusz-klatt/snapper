@@ -78,7 +78,7 @@ class MarginCashObservation:
     clock: Callable[[], datetime] = _now
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     prepare_ledger: Callable[[], Awaitable[bool]] | None = None
-    on_reservation_blocked: Callable[[], None] | None = None
+    on_reservation_blocked: Callable[[frozenset[str]], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +102,9 @@ def _busy(request: MarginCashObservation) -> bool:
 
 
 async def _binding(
-    request: MarginCashObservation, *, on_reservation_blocked: Callable[[], None] | None = None
+    request: MarginCashObservation,
+    *,
+    on_reservation_blocked: Callable[[frozenset[str]], None] | None = None,
 ) -> MarginCaptureBinding | None:
     """Release the session before any network call or settlement wait."""
     async with request.repository.session() as session:
