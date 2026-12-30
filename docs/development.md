@@ -814,8 +814,11 @@ docker pull klattm/snapper@sha256:<digest>
 docker tag klattm/snapper@sha256:<digest> klattm/snapper:<short commit>
 ```
 
-The image contains no private files: `.dockerignore` keeps `proprietary/` out of the build. The strategies and the
-private seed profiles reach a container as read-only mounts.
+`.dockerignore` allows only the public build inputs and excludes local data,
+private profiles, and key files. Docker tests check the context rules and every
+`COPY` and `ADD` instruction. Compose supplies external strategies through
+read-only mounts. Docker migration targets mount an existing private seed
+directory read-only for profile validation and seeding.
 
 ### Run
 

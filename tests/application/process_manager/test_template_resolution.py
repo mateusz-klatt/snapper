@@ -313,32 +313,25 @@ class TestExtraPackageDiscovery:
         assert probe.__file__.startswith(str(pkg_dir))
 
     def test_missing_extra_package_is_fail_soft(self) -> None:
-        """Verify a broken package mount cannot abort discovery.
+        """Warn when the configured strategy package cannot be found.
 
-        Given: STRATEGY_EXTRA_PACKAGES naming a package whose import
-            raises,
+        Given: STRATEGY_EXTRA_PACKAGES names a package absent from PYTHONPATH,
         When: discover_processes runs,
-        Then: No exception propagates (OSS deployments unaffected).
+        Then: Discovery continues and the warning directs operators to the mount.
         """
-        fake_bootstrap = MagicMock()
-        fake_bootstrap.strategy_extra_packages = "package_that_does_not_exist"
-
-        def _explode(package: str) -> int:
-            if package == "package_that_does_not_exist":
-                raise ModuleNotFoundError(package)
-            return 0
-
+        missing_package = "snapper_missing_strategy_mount_probe"
         with (
             patch(
                 "snapper.application.process_manager.registry.get_bootstrap_settings",
-                return_value=fake_bootstrap,
+                return_value=types.SimpleNamespace(strategy_extra_packages=missing_package),
             ),
-            patch(
-                "snapper.application.process_manager.registry.import_all_under",
-                side_effect=_explode,
-            ),
+            patch("snapper.application.process_manager.registry.logger.warning") as warning,
         ):
             discover_processes()
+
+        warning.assert_called_once()
+        assert f"No module named '{missing_package}'" in warning.call_args.args[0]
+        assert "Check the strategy mount and PYTHONPATH" in warning.call_args.args[0]
 
 
 class TestLauncherSummaryWrapper:

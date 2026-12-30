@@ -1,72 +1,43 @@
-# Development files and caches
-frontend/node_modules/
+# Only send the public inputs used by the unified build. Root data/ and proprietary/ stay out.
+**
+!README.md
+!LICENSE
+!NOTICE
+!alembic.ini
+!pyproject.toml
+!poetry.lock
+!docker/web/Caddyfile
+!frontend/
+!src/snapper/
+!integrations/snapper-delegate/src/
+
+# Exclude local files even when they are inside a build input tree.
+proprietary/
+data/
+**/.git
+**/.env
+**/.env.*
+**/prod.toml
+**/.secrets
+**/secrets
+**/.ssh
+**/*.key
+**/*.pem
+**/*.ppk
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
+**/id_rsa*
+**/id_ed25519*
+**/.DS_Store
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
+**/node_modules
 frontend/dist/
 frontend/.vite/
-node_modules/
-dist/
-
-# Python development artifacts
-.venv/
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
-*.so
-.pytest_cache/
-.coverage
-htmlcov/
-.mypy_cache/
-.ruff_cache/
-*.egg-info/
-build/
-wheels/
-
-# IDE and editor files
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# OS generated files
-.DS_Store
-.DS_Store?
-._*
-.Spotlight-V100
-.Trashes
-ehthumbs.db
-Thumbs.db
-nul
-
-# Git
-.git/
-.gitignore
-
-# Documentation and development
-*.md
-!README.md
-.env
-.env.example
-.pre-commit-config.yaml
-
-# Test and development scripts
-test-*.sh
-scripts/
-tests/
-coverage.xml
-junit*.xml
-
-# Runtime data and local caches at the context root only (data/polygon, dev.db, logs).
-# Docker matches this against the root, so src/snapper/data/ stays in.
-data/
-
-# Private files. No image may contain them, so the build never gets to see them.
-proprietary/
-
-# Temporary files
-*.tmp
-*.temp
-.tmp/
-.gradle/
-android/
