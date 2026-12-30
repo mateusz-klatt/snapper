@@ -410,6 +410,7 @@ async def test_stalled_fallback_releases_wallet_and_abandons_uncommitted_work(
     request = await _request(cash_verdict)
     now = cash_verdict.evaluation["bus_time"]
     with (
+        patch("snapper.data.repository.MARGIN_CASH_WRITE_TIMEOUT_S", 1.0),
         patch.object(AsyncSession, "commit", side_effect=asyncio.Event().wait) as commit,
         pytest.raises(TimeoutError),
     ):

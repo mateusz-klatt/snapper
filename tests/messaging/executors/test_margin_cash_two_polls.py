@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
-from snapper.application.portfolio import margin_cash_observation
 from snapper.application.portfolio import margin_cash_poll
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.config.credentials import CredentialVersion
@@ -39,12 +38,6 @@ from tests.data.test_venue_ledger_repository import _entry as _posting
 from tests.helpers.frozen_time import freeze_time_around_running_loop
 
 seeded_wallet = cash.run
-
-
-@pytest.fixture(autouse=True)
-def allow_slow_pending_capture_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Allow fixture writes to finish under load while testing receipt semantics."""
-    monkeypatch.setattr(margin_cash_observation, "_PENDING_WRITE_TIMEOUT_S", 10)
 
 
 def _venue(key: CredentialVersion, account: str) -> MagicMock:
