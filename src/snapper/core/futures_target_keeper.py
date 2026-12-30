@@ -58,6 +58,7 @@ EXPIRED: Final[str] = "expired"
 """The order was not executed because its deadline had passed, so it may be sent again."""
 
 OPENING_EVIDENCE_EXPIRED: Final[str] = "opening evidence expired before sending"
+OPENING_JOURNAL_CHANGED: Final[str] = "keeper journal changed before sending"
 
 REFUSED: Final[str] = "refused"
 """Kraken executed nothing for any other reason."""
@@ -538,7 +539,7 @@ class KeeperOrderState:
         value_usd: Value of that size at the price it was executed at.
         fee_usd: Fee for it.
         ends_at: When the position of an opening order has to be closed.
-        evidence_expired: The opening was never sent because its evidence expired.
+        admission_expired: The opening was never sent because its admission evidence changed or expired.
     """
 
     order: KeeperOrder
@@ -550,7 +551,7 @@ class KeeperOrderState:
     value_usd: Decimal
     fee_usd: Decimal
     ends_at: datetime | None
-    evidence_expired: bool = False
+    admission_expired: bool = False
 
     @property
     def possible(self) -> Decimal:
@@ -755,7 +756,8 @@ def _order_state(order: KeeperOrder, events: Mapping[str, KeeperRecord]) -> Keep
         value_usd=sum((record.value_usd for record in best), _NOTHING),
         fee_usd=sum((record.fee_usd for record in best), _NOTHING),
         ends_at=first.ends_at,
-        evidence_expired=expired is not None and expired.reason == OPENING_EVIDENCE_EXPIRED,
+        admission_expired=expired is not None
+        and expired.reason in (OPENING_EVIDENCE_EXPIRED, OPENING_JOURNAL_CHANGED),
     )
 
 
@@ -1038,7 +1040,7 @@ def _next_attempt(rounds: Sequence[KeeperRound], day: date, number: int) -> int 
         if (item.first.trading_day, item.first.round_number) == (day, number):
             is_unsent = all(state.outcome == EXPIRED for state in item.openings)
             last = item.openings[-1].order.attempt
-            used = last - sum(state.evidence_expired for state in item.openings)
+            used = last - sum(state.admission_expired for state in item.openings)
             return last + 1 if is_unsent and used < MAX_OPENING_ATTEMPTS else None
     return 1
 
