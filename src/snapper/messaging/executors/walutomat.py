@@ -7,11 +7,13 @@ history and active-order scan for unanchored Walutomat FX accounts.
 import asyncio
 import json
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import ClassVar
 from typing import Final
 
@@ -20,6 +22,7 @@ from loguru import logger
 from snapper.application.portfolio import walutomat_opening_proof
 from snapper.application.portfolio.spot_anchor_bootstrap import SpotAnchorNotCertifiableError
 from snapper.application.portfolio.spot_anchor_bootstrap import build_spot_anchor
+from snapper.application.portfolio.walutomat_scan_receipt import write_walutomat_scan_receipt
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SINCE
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatBalanceEntry
@@ -28,12 +31,15 @@ from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryW
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanInput
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanReport
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVerifiedVenueScanReport
-from snapper.application.portfolio.walutomat_venue_scan import evaluate_walutomat_venue_scan
+from snapper.application.portfolio.walutomat_venue_scan import (
+    evaluate_walutomat_venue_scan_with_receipt,
+)
 from snapper.application.portfolio.walutomat_venue_scan import is_supported_walutomat_decimal
 from snapper.application.portfolio.walutomat_venue_scan import verify_two_walutomat_venue_scans
 from snapper.application.portfolio.walutomat_venue_scan import walutomat_boundary_target
 from snapper.application.process_manager.registry import register_process
 from snapper.config.credentials import CredentialVersion
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
@@ -54,6 +60,18 @@ _OPENING_SCAN_PASS_TIMEOUT_S: Final = 15.0
 
 _OPENING_SCAN_RETRY_COOLDOWN_S: Final = 600.0
 """Minimum monotonic pause (10 minutes) after any incomplete or refused scan attempt."""
+
+
+async def _write_private_opening_receipt(directory: str, digest: str, canonical: bytes) -> None:
+    """Persist audit evidence outside the order and scan coroutines.
+
+    Args:
+        directory: Configured private directory for opening scan receipts.
+        digest: Digest of the verified pair.
+        canonical: Sensitive canonical bytes bound to that digest.
+    """
+    with suppress(Exception):
+        await asyncio.to_thread(write_walutomat_scan_receipt, Path(directory), digest, canonical)
 
 
 def _parse_balance_component(raw: str | None, currency: str) -> Decimal:
@@ -213,6 +231,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         self._last_verified_scan_key: tuple[int, str, str] | None = None
         self._next_opening_scan_retry_at: float | None = None
         self._opening_scan_in_flight: bool = False
+        self._opening_scan_receipt_task: asyncio.Task[None] | None = None
 
     def _create_exchange_client(self) -> WalutomatExchangeClient:
         """Create the Walutomat exchange client.
@@ -339,6 +358,13 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
             ValueError: If the lower timestamp bound has no UTC offset.
             RuntimeError: If the executor has no wallet or exchange client.
         """
+        report, _ = await self._opening_history_scan(mode, end_item_id, since)
+        return report
+
+    async def _opening_history_scan(
+        self, mode: str, end_item_id: int | None, since: datetime
+    ) -> tuple[WalutomatVenueScanReport, bytes]:
+        """Evaluate one bracketed scan and return the report and canonical input."""
         if since.utcoffset() is None:
             raise ValueError("Walutomat opening scan requires a timezone-aware since bound")
         wallet_before = self.wallet_public_id
@@ -373,7 +399,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
             and revision_before == revision_after
         )
         revision = revision_before if identity_stable else None
-        return evaluate_walutomat_venue_scan(
+        return evaluate_walutomat_venue_scan_with_receipt(
             WalutomatVenueScanInput(
                 wallet_public_id=wallet_before,
                 credential_public_id=None if revision is None else revision.public_id,
@@ -414,11 +440,16 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         revision_before = _scoped_walutomat_revision(
             wallet_before, self.loaded_credential_revision()
         )
-        first = await self.run_opening_history_scan(
-            mode=mode,
-            end_item_id=end_item_id,
-            since=since,
-        )
+        directory = get_bootstrap_settings().walutomat_private_scan_receipt_dir
+        canonical = None
+        if directory:
+            first, canonical = await self._opening_history_scan(mode, end_item_id, since)
+        else:
+            first = await self.run_opening_history_scan(
+                mode=mode,
+                end_item_id=end_item_id,
+                since=since,
+            )
         pinned_end = first.end_item_id if end_item_id is None else end_item_id
         second = await self.run_opening_history_scan(
             mode=mode,
@@ -441,7 +472,17 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 both_passes_complete=False,
                 verified_clean=False,
             )
+        if canonical is not None and verified.verified_clean:
+            self._schedule_opening_scan_receipt(directory, first.scan_digest, canonical)
         return verified
+
+    def _schedule_opening_scan_receipt(self, directory: str, digest: str, canonical: bytes) -> None:
+        """Keep at most one private file write active on this executor."""
+        task = self._opening_scan_receipt_task
+        if task is None or task.done():
+            self._opening_scan_receipt_task = asyncio.create_task(
+                _write_private_opening_receipt(directory, digest, canonical)
+            )
 
     async def _seal_reviewed_opening(
         self,

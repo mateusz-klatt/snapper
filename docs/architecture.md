@@ -454,6 +454,15 @@ in `REVIEWED_WALUTOMAT_OPENING_DIGESTS` in `walutomat_opening_proof.py`.
 The set starts empty. A review of one window grants no authority for a later
 tip, a rotated key or a changed account. Keep identifiers and balances private.
 
+Set `WALUTOMAT_PRIVATE_SCAN_RECEIPT_DIR` on the executor to retain private
+review evidence. Create the directory on an operator-only mount or host
+path before starting the executor. The empty default disables capture.
+For two clean passes with the same digest, the executor writes one mode
+`0600` `<digest>.json` file containing the exact bytes hashed by the scan.
+The operator can verify the file with SHA-256 and review row attribution
+locally. A write runs in the background. The observer continues if the
+directory is unavailable or another receipt write is still in progress.
+
 For a reviewed digest the executor runs both passes again, checks that the
 wallet, key revision, history tip, command population and exact balances
 still agree, and requires zero reserves. Only eligible failed or refused

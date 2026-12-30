@@ -209,6 +209,8 @@ class BootstrapSettingsLoader(BaseSettings):
             on the wallet observation cleanup.
         retention_disabled: Raw ``RETENTION_DISABLED``, read here only as a veto
             on the wallet observation cleanup.
+        walutomat_private_scan_receipt_dir: Directory for private Walutomat opening
+            scan evidence. The empty default disables file capture.
 
     The three retention fields stay unparsed strings, so the retention
     resolvers decide and a malformed value cannot fail the whole loader. The
@@ -335,6 +337,9 @@ class BootstrapSettingsLoader(BaseSettings):
     )
     retention_dry_run: str | None = Field(default=None, alias="RETENTION_DRY_RUN")
     retention_disabled: str | None = Field(default=None, alias="RETENTION_DISABLED")
+    walutomat_private_scan_receipt_dir: str = Field(
+        default="", alias="WALUTOMAT_PRIVATE_SCAN_RECEIPT_DIR"
+    )
     position_dust_notional_threshold: Decimal = Field(
         default=DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD,
         alias="POSITION_DUST_NOTIONAL_THRESHOLD",
