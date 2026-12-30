@@ -3734,7 +3734,7 @@ class TestWebsocketTimeoutPaths:
         """Terminal Spot ``_pub_conn`` and ``_priv_conn`` tasks wake empty stream readers.
 
         Given: A connected Spot WebSocket client holding actual ``_pub_conn``/``_priv_conn``
-            connectors attached via ``_connect_ws`` while the stream queue stays empty,
+            connectors attached via ``_ensure_ws_connected`` while the stream queue stays empty,
         When: The active connector task completes and flips ``exception_occur`` to True,
         Then: Empty tick, trade, and native candle consumers unblock and exit cleanly.
         """
@@ -3792,7 +3792,7 @@ class TestWebsocketTimeoutPaths:
                 new=AsyncMock(),
             ),
         ):
-            await kraken_client._connect_ws()
+            await kraken_client._ensure_ws_connected()
             agen: AsyncIterator[object]
             if channel == "ticks":
                 agen = kraken_client.subscribe_ticks(["BTC-USD"])

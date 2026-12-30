@@ -2766,8 +2766,8 @@ class TestResetInWallMode:
         rig.witness(m - 2 * _MINUTE, m + 3 * _MINUTE)
         clock = [float(m) + _SPOT_SETTLE_S + 2.0]
         monkeypatch.setattr(base_module, "wall_clock", lambda: clock[0])
-        rig.emitter._last_close["S1-EUR"] = 100.0
-        rig.emitter._first_live_minute["S1-EUR"] = m - _MINUTE
+        rig.emitter.observe_real_bar(_bar("S1-EUR", m - _MINUTE, 100.0))
+        assert rig.emitter.due_flat_bars(float(m) + _SPOT_SETTLE_S + 2.0) == []
 
         publish_started = asyncio.Event()
         release_publish = asyncio.Event()
@@ -2824,8 +2824,8 @@ class TestResetInWallMode:
         rig.witness(m - 2 * _MINUTE, m + 3 * _MINUTE)
         clock = [float(m) + _MINUTE + _SPOT_SETTLE_S + 2.0]
         monkeypatch.setattr(base_module, "wall_clock", lambda: clock[0])
-        rig.emitter._last_close["S1-EUR"] = 100.0
-        rig.emitter._first_live_minute["S1-EUR"] = m - _MINUTE
+        rig.emitter.observe_real_bar(_bar("S1-EUR", m - _MINUTE, 100.0))
+        assert rig.emitter.due_flat_bars(float(m) + _SPOT_SETTLE_S + 2.0) == []
 
         publish_started = asyncio.Event()
         never_released = asyncio.Event()
@@ -2966,7 +2966,15 @@ class TestResetInWallMode:
         event_loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
         try:
             with pytest.raises(RuntimeError, match="stream boom"):
-                await asyncio.wait_for(rig.publisher._candle_loop(["*"], "1m"), timeout=2.0)
+                await asyncio.wait_for(
+                    rig.publisher._run_candle_stream_with_sweep(
+                        _failing_stream(["*"], "1m"),
+                        rig.publisher._get_data_exchange(),
+                        "x",
+                        "1m",
+                    ),
+                    timeout=2.0,
+                )
             gc.collect()
             await asyncio.sleep(0)
             assert unretrieved == []
