@@ -14,9 +14,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.margin_cash_lineage import validate_margin_cash_lineage
+from snapper.application.portfolio.margin_cash_refusal_reasons import (
+    CONTRADICTORY_MARGIN_CASH_REASONS,
+)
+from snapper.application.portfolio.margin_cash_refusal_reasons import public_margin_cash_reason
 from snapper.application.portfolio.reconciliation_view import PORTFOLIO_RECONCILIATION_STALE_AFTER
 from snapper.application.portfolio.reconciliation_view import _evaluation_for_observation
 from snapper.data import repository as repository_module
+from snapper.data.margin_cash_refusal import MarginCashCaptureRefusal
+from snapper.data.margin_cash_refusal import record_margin_cash_capture_refusal
 from snapper.data.margin_cash_verdict_store import load_margin_cash_read_authority
 from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import VenueAccountObservation
@@ -27,93 +33,6 @@ from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _PortfolioReconciliationWriteContext
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
-
-_CONTRADICTORY_REASONS = frozenset(
-    {
-        "account_capture_checks_failed",
-        "account_capture_credit_not_excluded",
-        "account_capture_open_orders_not_excluded",
-        "account_capture_position_not_flat",
-        "ambiguous_trade_legs",
-        "balance_scale_mismatch",
-        "cash_account_holds_disagree",
-        "cash_account_native_totals_disagree",
-        "cash_checkpoint_source_revoked",
-        "cash_loan_baseline_scope_mismatch",
-        "cash_loan_credit_not_excluded",
-        "cash_loan_posting_seen",
-        "cash_opening_ledger_balance_mismatch",
-        "credit_line_unsupported",
-        "credit_used",
-        "duplicate_balance",
-        "flexline_posting_unsupported",
-        "inventory_coverage",
-        "margin_conversion_rate_unproven",
-        "margin_conversion_unproven",
-        "margin_execution",
-        "margin_fill_order_unproven",
-        "margin_not_excluded",
-        "margin_partial_close_unproven",
-        "margin_position_open",
-        "margin_rollover_unproven",
-        "margin_split_opening_unproven",
-        "margin_third_asset_conversion_unproven",
-        "open_orders_not_excluded",
-        "posting_scale_mismatch",
-        "receipt_posting_not_stored",
-        "rounding_unproven",
-        "source_version_conflict",
-        "stored_posting_missing",
-        "unattributed_trade_legs",
-        "unknown_asset",
-        "unsupported_asset_class",
-        "unsupported_posting",
-        "unsupported_result_asset",
-        "window_chain_overlap_mismatch",
-    }
-)
-
-_PUBLIC_REASONS = _CONTRADICTORY_REASONS | frozenset(
-    {
-        "awaiting_closing_capture",
-        "balances_unavailable",
-        "capture_superseded",
-        "capture_unavailable",
-        "cash_account_balance_not_comparable",
-        "cash_account_currency_mapping_unproven",
-        "cash_capture_expired",
-        "cash_checkpoint_conflict",
-        "cash_comparison_unproven",
-        "cash_history_gap",
-        "cash_loan_baseline_missing",
-        "cash_loan_history_unproven",
-        "cash_loan_observation_expired",
-        "cash_native_history_unproven",
-        "cash_opening_scope_changed",
-        "cash_primary_cut_unproven",
-        "cash_write_timed_out",
-        "cut_local_prefix_moved",
-        "cut_window_before_balance",
-        "ledger_backlog",
-        "ledger_cursor_gap",
-        "ledger_permission_missing",
-        "missing_anchor",
-        "missing_ledger_receipt",
-        "native_cash_asset_catalog_missing",
-        "observation_failed",
-        "open_orders_unavailable",
-        "operator_review_required",
-        "order_interrupted_capture",
-        "receipt_history_limit_exceeded",
-        "receipt_posting_limit_exceeded",
-        "settlement_interrupted",
-        "stored_posting_limit_exceeded",
-        "trade_balance_unavailable",
-        "window_chain_gap",
-        "window_history_unproven",
-        "witness_outside_window",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +79,7 @@ def _incomplete(
         "actual_json": None,
         "difference_json": None,
         "tolerance_json": None,
-        "error": request.reason if request.reason in _PUBLIC_REASONS else "observation_failed",
+        "error": public_margin_cash_reason(request.reason),
         "session_id": request.session_id,
         "sequence_id": request.sequence_id,
         "bus_time": evaluated_at,
@@ -213,15 +132,15 @@ async def _current_poll(
     )
 
 
-async def _prior_verdict_is_current(
+async def _current_certified_verdict_id(
     session: AsyncSession,
     context: _PortfolioReconciliationWriteContext,
     evaluated_at: datetime,
-) -> bool:
-    """Protect both full outcomes until their certificate expires or its source moves."""
+) -> int | None:
+    """Identify a full outcome whose certificate remains authoritative."""
     state = context.existing
     if state is None or state.current_evaluation_status not in ("matched", "mismatched"):
-        return False
+        return None
     current = await session.get(PortfolioReconciliationObservation, state.current_observation_id)
     if current is None:
         raise RuntimeError("Missing current margin reconciliation observation")
@@ -235,14 +154,16 @@ async def _prior_verdict_is_current(
         active_config_public_id=authority.active_config_public_id,
         active_config_revision_id=authority.active_config_revision_id,
     )
-    return (
+    if (
         current.account_authoritative_until is not None
         and evaluated_at <= current.account_authoritative_until
         and evaluated_at - state.timestamp <= PORTFOLIO_RECONCILIATION_STALE_AFTER
         and authority.opening_is_current
         and authority.credential_is_current
         and authority.source_is_current
-    )
+    ):
+        return current.id
+    return None
 
 
 async def record_margin_cash_fallback(
@@ -256,7 +177,7 @@ async def record_margin_cash_fallback(
         evaluated_at: Aware evaluation time for this failed attempt.
 
     Returns:
-        The committed evaluation for publication, or None when no write was needed.
+        The committed evaluation for publication, or None without a new verdict.
 
     Raises:
         RuntimeError: When the repository detects inconsistent predecessor evidence.
@@ -281,8 +202,20 @@ async def record_margin_cash_fallback(
             return None
         if await repository._find_portfolio_reconciliation_replay(session, evaluation) is not None:
             return None
-        current = await _prior_verdict_is_current(session, context, evaluated_at)
-        if current and request.reason not in _CONTRADICTORY_REASONS:
+        verdict_id = await _current_certified_verdict_id(session, context, evaluated_at)
+        if verdict_id is not None and request.reason not in CONTRADICTORY_MARGIN_CASH_REASONS:
+            await record_margin_cash_capture_refusal(
+                session,
+                MarginCashCaptureRefusal(
+                    wallet_public_id=request.wallet_public_id,
+                    verdict_observation_id=verdict_id,
+                    method_config_revision_id=request.method_config_revision_id,
+                    account_state_id=request.state_id,
+                    evaluated_at=evaluated_at,
+                    reason=public_margin_cash_reason(request.reason),
+                ),
+            )
+            await session.commit()
             return None
         await repository._write_locked_portfolio_reconciliation(session, evaluation, context)
         await session.commit()
