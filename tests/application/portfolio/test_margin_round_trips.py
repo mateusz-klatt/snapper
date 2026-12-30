@@ -2128,14 +2128,23 @@ def test_rollover_schedule_exact_boundaries_and_same_time_as_close() -> None:
     reopen_open = replace(_OPEN, refid="open-2")
     reopen_close = replace(_CLOSE, refid="close-2")
     reopen_entry = replace(_ENTRY, refid="open-2", ledger_time_text="28801.000001")
-    reopen_exit = replace(_EXIT, refid="close-2", ledger_time_text="40000")
+    reopen_exit = replace(_EXIT, refid="close-2", ledger_time_text="50000")
+    reopened = replace(
+        _TRIP,
+        trades=(_OPEN, _CLOSE, reopen_open, reopen_close),
+        postings=(_ENTRY, close_at_8h, reopen_entry, reopen_exit),
+    )
     assert evaluate_round_trips(
-        replace(
-            _TRIP,
-            trades=(_OPEN, _CLOSE, reopen_open, reopen_close),
-            postings=(_ENTRY, close_at_8h, after_close, reopen_entry, reopen_exit),
-        )
+        replace(reopened, postings=(*reopened.postings, after_close))
     ) == RoundTripResult("margin_rollover_unproven", False, {})
+    after_reopen = replace(after_close, ledger_time_text="43201.000001")
+    assert evaluate_round_trips(
+        replace(reopened, postings=(*reopened.postings, after_reopen))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+    new_charge = replace(after_reopen, refid="open-2")
+    assert evaluate_round_trips(replace(reopened, postings=(*reopened.postings, new_charge))) == (
+        RoundTripResult(None, True, {"ZEUR": Decimal("1.8599")})
+    )
 
     close_roll = _posting("close", "44401", "rollover", "ZEUR", ("0.0000", "0.0200"))
     assert evaluate_round_trips(
@@ -2336,11 +2345,10 @@ def test_rollover_conversion_shape_and_multi_fill_rollovers() -> None:
 
     Given: A ZEUR rollover with a stray conversion, an EURC rollover missing a conversion,
         and a split-opening / partial-closing position with rollovers on both openings
-        (including one coinciding with a partial close and one with the final close).
+        (including one coinciding with the close consuming its opening).
     When: Evaluated by ``evaluate_round_trips``.
-    Then: Malformed rollover conversions refuse with ``margin_rollover_unproven``, while
-        the multi-fill position with valid EUR and EURC rollovers agrees with exact net
-        movements across currencies.
+    Then: Malformed conversions and a charge after consumption refuse. Charges on openings
+        with quantity at the fee's timestamp agree with exact net movements across currencies.
     """
     eur_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
     stray_conv = _posting("open", "14401", "collateralconversion", "ZEUR", ("-0.0200", "0.0000"))
@@ -2362,8 +2370,7 @@ def test_rollover_conversion_shape_and_multi_fill_rollovers() -> None:
     results = _simulate_results(steps, method="fifo")
     base_req = _build_multi_request(steps, results)
     extra_rollovers = (
-        _posting("f-0", "14400", "rollover", "ZEUR", ("0.0000", "0.0200")),
-        _posting("f-0", "28800", "rollover", "ZEUR", ("0.0000", "0.0200")),
+        _posting("f-0", "18000", "rollover", "ZEUR", ("0.0000", "0.0200")),
         _posting("f-1", "18000", "rollover", "EURC", ("0.000000", "0.024000")),
         _posting("f-1", "18000", "collateralconversion", "EURC", ("0.024000", "0.000000")),
         _posting("f-1", "18000", "collateralconversion", "XETH", ("-0.0002100000", "0")),
@@ -2374,10 +2381,84 @@ def test_rollover_conversion_shape_and_multi_fill_rollovers() -> None:
         None,
         True,
         {
-            "ZEUR": Decimal("20.0000") - Decimal("0.0400") - Decimal("0.0640"),
+            "ZEUR": Decimal("20.0000") - Decimal("0.0200") - Decimal("0.0640"),
             "EURC": Decimal(0),
             "XETH": Decimal("-0.0002100000"),
         },
+    )
+    expired = _posting("f-0", "28800", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    assert evaluate_round_trips(replace(req, postings=(*req.postings, expired))) == RoundTripResult(
+        "margin_rollover_unproven", False, {}
+    )
+
+
+@pytest.mark.parametrize("open_side", ["buy", "sell"])
+@pytest.mark.parametrize("reverse_storage", [False, True])
+def test_rollover_fifo_handles_repeated_partial_closes_and_spanning_close(
+    open_side: Literal["buy", "sell"], reverse_storage: bool
+) -> None:
+    """Apply several closes to the correct opening quantities for longs and shorts.
+
+    Given: Two openings, two small closes, and a close that consumes the rest of the
+        first opening and part of the second.
+    When: Charges arrive after the small closes and after the spanning close.
+    Then: The charge cap uses the original cost for either surviving opening. After the
+        spanning close only the second opening can accrue a charge in either storage order.
+    """
+    close_side: Literal["buy", "sell"] = "sell" if open_side == "buy" else "buy"
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", open_side, Decimal(3), Decimal(300), Decimal(0), "ZEUR"),
+        ("2", open_side, Decimal(3), Decimal(300), Decimal(0), "ZEUR"),
+        ("3", close_side, Decimal("0.5"), Decimal(50), Decimal(0), "ZEUR"),
+        ("4", close_side, Decimal("0.5"), Decimal(50), Decimal(0), "ZEUR"),
+        ("15000", close_side, Decimal(3), Decimal(300), Decimal(0), "ZEUR"),
+        ("30000", close_side, Decimal(2), Decimal(200), Decimal(0), "ZEUR"),
+    ]
+    base = _build_multi_request(steps, {})
+    first_charge = _posting("f-0", "14401", "rollover", "ZEUR", ("0.0000", "0.1000"))
+    second_charge = _posting("f-1", "28802", "rollover", "ZEUR", ("0.0000", "0.1000"))
+    for charge, expected in (
+        (second_charge, RoundTripResult(None, True, {"ZEUR": Decimal("-0.2000")})),
+        (
+            replace(second_charge, refid="f-0"),
+            RoundTripResult("margin_rollover_unproven", False, {}),
+        ),
+    ):
+        postings = (*base.postings, first_charge, charge)
+        request = replace(base, postings=postings)
+        if reverse_storage:
+            request = replace(request, trades=base.trades[::-1], postings=postings[::-1])
+        assert evaluate_round_trips(request) == expected
+
+
+@pytest.mark.parametrize("first_close", [1, 2])
+def test_rollover_fifo_refuses_a_close_that_splits_same_time_openings(first_close: int) -> None:
+    """Require FIFO evidence only where simultaneous openings are split by a close.
+
+    Given: Two simultaneous openings followed by a newer opening in the same market.
+    When: The first close consumes only one simultaneous opening or both of them.
+    Then: Splitting them is ambiguous, while consuming both leaves the newer opening proven.
+    """
+    final_close = 3 - first_close
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal(0), "ZEUR"),
+        ("1.0", "buy", Decimal(1), Decimal(100), Decimal(0), "ZEUR"),
+        ("2", "buy", Decimal(1), Decimal(100), Decimal(0), "ZEUR"),
+        ("3", "sell", Decimal(first_close), Decimal(100 * first_close), Decimal(0), "ZEUR"),
+        ("30000", "sell", Decimal(final_close), Decimal(100 * final_close), Decimal(0), "ZEUR"),
+    ]
+    base = _build_multi_request(steps, {})
+    rollover = _posting("f-2", "14402", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    postings = (*base.postings, rollover)
+    expected = (
+        RoundTripResult("margin_fill_order_unproven", False, {})
+        if first_close == 1
+        else RoundTripResult(None, True, {"ZEUR": Decimal("-0.0200")})
+    )
+    assert evaluate_round_trips(replace(base, postings=postings)) == expected
+    assert (
+        evaluate_round_trips(replace(base, trades=base.trades[::-1], postings=postings[::-1]))
+        == expected
     )
 
 

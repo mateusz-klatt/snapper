@@ -471,16 +471,8 @@ def test_a_refused_trade_with_leverage_keeps_its_reason() -> None:
     _assert_incomplete(replace(request, executions=plain), "unattributed_trade_legs")
 
 
-def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() -> None:
-    """Compare a multi-fill leveraged round trip end-to-end through certified cash replay.
-
-    Given: Two opening buys (3 + 2 XRP) and two closing sells (2 + 3 XRP) with 2x leverage
-        whose posted margin fees and results net -4.5000 ZEUR.
-    When: Evaluated through ``compare_margin_cash`` with matching and mismatched closing
-        totals.
-    Then: The matching closing balance produces ``matched`` and any other balance produces
-        ``mismatched`` (``closing_balance_mismatch``).
-    """
+def _multi_fill_comparison() -> MarginCashComparisonRequest:
+    """Build certified inputs for two leveraged buys and two leveraged sells."""
     base_exec = replace(_EXECUTION, leverage=2, fee_decimal="0.5")
     executions = (
         replace(
@@ -553,12 +545,23 @@ def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() ->
             balance_text="95.5000",
         ),
     )
-    req = replace(
+    return replace(
         _REQUEST,
         closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("95.5000", "0.00000000")),
         executions=executions,
         native_window=replace(_NATIVE, postings=rows),
     )
+
+
+def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() -> None:
+    """Compare a multi-fill leveraged round trip end-to-end through certified cash replay.
+
+    Given: Two opening buys (3 + 2 XRP) and two closing sells (2 + 3 XRP) with 2x leverage
+        whose posted margin fees and results net -4.5000 ZEUR.
+    When: Evaluated through ``compare_margin_cash`` with matching and mismatched closing totals.
+    Then: The matching balance produces ``matched`` and the other produces ``mismatched``.
+    """
+    req = _multi_fill_comparison()
     matched = compare_margin_cash(req)
     assert (matched.status, matched.reason) == ("matched", None)
     assert matched.venue_ledger_ids == ("o1", "o2", "c1", "c2")
@@ -566,6 +569,67 @@ def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() ->
         replace(req, closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("95.5001", "0.00000000")))
     )
     assert (mismatch.status, mismatch.reason) == ("mismatched", "closing_balance_mismatch")
+
+
+@pytest.mark.parametrize(
+    ("refid", "rollover_time", "status", "reason"),
+    [
+        ("o1", "14510.5", "incomplete", "margin_rollover_unproven"),
+        ("o2", "14512.5", "matched", None),
+    ],
+)
+def test_certified_rollover_requires_remaining_quantity_on_its_opening(
+    refid: str, rollover_time: str, status: str, reason: str | None
+) -> None:
+    """Require the identified opening to survive the first FIFO close.
+
+    Given: Two opening buys, a sell that consumes the first buy, and balanced cash evidence.
+    When: A rollover arrives four hours after either buy and before the second sell.
+    Then: Only a rollover on the remaining buy can certify a match.
+    """
+    request = _multi_fill_comparison()
+    first_buy, second_buy, first_sell, second_sell = request.executions
+    entry, additional, partial, final = request.native_window.postings
+    observed_at = _EPOCH + timedelta(seconds=15010)
+    rollover = replace(
+        entry,
+        venue_ledger_id="rollover",
+        refid=refid,
+        ledger_type="rollover",
+        ledger_time_text=rollover_time,
+        fee_text="0.0050",
+        balance_text="98.4950",
+        observed_at=observed_at,
+    )
+    comparison = replace(
+        request,
+        closing=_cut(15000, 8, _CLOSING_RECEIPT, _balances("97.9950", "0.00000000")),
+        executions=(
+            first_buy,
+            second_buy,
+            replace(first_sell, size_decimal="3", counter_amount_decimal="60"),
+            replace(second_sell, size_decimal="2", counter_amount_decimal="40"),
+        ),
+        native_window=replace(
+            request.native_window,
+            wire_end_second=15000,
+            postings=(
+                entry,
+                additional,
+                replace(partial, amount_text="0.0000", balance_text="98.5000"),
+                rollover,
+                replace(
+                    final,
+                    ledger_time_text="14520.5",
+                    amount_text="0.0000",
+                    balance_text="97.9950",
+                    observed_at=observed_at,
+                ),
+            ),
+        ),
+    )
+    result = compare_margin_cash(comparison)
+    assert (result.status, result.reason) == (status, reason)
 
 
 def test_a_supported_rollover_matches_through_certified_cash_replay() -> None:

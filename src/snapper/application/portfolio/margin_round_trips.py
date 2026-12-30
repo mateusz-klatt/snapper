@@ -33,12 +33,14 @@ plus ``_REPORT_UNIT`` per fill so far). Fills of one market at the same time are
 when all of them share one side and no subset ends the position while another fill remains
 at that time.
 
-An open position may also accrue ``rollover`` charges on its opening fills while it stays
-open (taking a charge before a fill at the same timestamp). Each charge for a trade ID must
-have zero amount and a positive fee in euros or EURC (with any conversion checked as for a
-fill, except the traded coin may be up to 10% away from the opening price), arrive at least
-``k * 4 hours`` after the opening fill for the ``k``-th charge, and stay at or below 0.04%
-of that fill's cost plus one posting unit.
+An opening fill may accrue ``rollover`` charges while it still has quantity after earlier
+FIFO closes. A charge at the consuming close's timestamp is checked before that close.
+A close that consumes only part of a group of simultaneous openings leaves FIFO order
+unproven. Each charge must have zero amount and a positive fee in euros or EURC. Conversions
+follow the fill rules, with up to 10% deviation from the opening price for the traded coin.
+Charge ``k`` must occur at least ``k * 4 hours`` after the opening fill and stay at or below
+0.04% of that fill's original cost plus one posting unit. Kraken documents the value
+extended as the fee basis and leaves the calculation after a partial close unspecified.
 
 Other shapes or failed bounds are refused under their own name:
 
@@ -49,11 +51,12 @@ Other shapes or failed bounds are refused under their own name:
   closings fails the result sum or opening-price bounds.
 - ``margin_position_open``: a position remains open at the end of the interval in any other
   residual shape (for example, an unclosed opening or multiple fills leaving a residual).
-- ``margin_fill_order_unproven``: fills of one market at the same time mix purchases and
+- ``margin_fill_order_unproven``: FIFO attribution in a rollover interval requires ordering
+  simultaneous openings, or fills of one market at the same time mix purchases and
   sales, end a position while another fill of that market has the same time, or exceed the
   open position without proving within ``_SUBSET_STEP_LIMIT`` that no subset ended it.
 - ``margin_rollover_unproven``: a rollover charge violates the grouping, asset, timing,
-  opening-fill membership, or 0.04% fee-cap rules.
+  remaining opening quantity, or 0.04% fee-cap rules.
 - ``margin_conversion_unproven``: a row in EURC has no conversion or one with another amount,
   or there is a conversion for a row in euros.
 - ``margin_conversion_rate_unproven``: Kraken took more or less than the limits allow.
@@ -66,11 +69,13 @@ between the costs of its two fills. An error that is the same in both fills stay
 Sources:
     https://support.kraken.com/articles/margin-conversion-eea
     https://support.kraken.com/articles/202966956-settling-or-closing-a-spot-position-on-margin
+    https://support.kraken.com/articles/206161568-what-are-the-fees-opening-and-rollover-for-trading-using-margin-
 """
 
 import math
 import re
 from collections import Counter
+from collections import deque
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -220,6 +225,32 @@ class _ClosingBatch:
 
 
 @dataclass
+class _FifoOpenings:
+    """Keep the remaining sizes of each opening in chronological batches."""
+
+    batches: deque[tuple[str, ...]] = field(default_factory=deque)
+    remaining: dict[str, Decimal] = field(default_factory=dict)
+
+    def add(self, batch: Sequence[_Event]) -> None:
+        """Keep same-time openings together because their individual order is unknown."""
+        self.batches.append(tuple(event.trade.refid for event in batch))
+        self.remaining.update((event.trade.refid, event.trade.size) for event in batch)
+
+    def consume(self, size: Decimal) -> None:
+        """Apply one closing batch without guessing an order among simultaneous openings."""
+        while size > 0:
+            batch = self.batches[0]
+            available = sum((self.remaining[refid] for refid in batch), Decimal(0))
+            if size < available:
+                _require(len(batch) == 1, "margin_fill_order_unproven")
+                self.remaining[batch[0]] = available - size
+                return
+            for refid in self.batches.popleft():
+                del self.remaining[refid]
+            size -= available
+
+
+@dataclass
 class _Position:
     """One margin position tracked from its first opening fill until flat."""
 
@@ -230,6 +261,7 @@ class _Position:
     closing_count: int = 0
     min_open_price: Fraction | None = None
     max_open_price: Fraction | None = None
+    fifo: _FifoOpenings | None = None
 
     @property
     def closings(self) -> tuple[_Event, ...]:
@@ -239,12 +271,12 @@ class _Position:
 
 @dataclass(frozen=True)
 class _ScheduledRollover:
-    """One chronologically queued rollover check capturing position openness at its timestamp."""
+    """One rollover check recording whether the opening survives before same-time closes."""
 
     owner: _Event
     index: int
     rollover: _Rollover
-    is_open: bool
+    opening_is_open: bool
 
 
 @dataclass(frozen=True)
@@ -979,6 +1011,8 @@ def _apply_opening_batch(
 ) -> _Position:
     """Add same-side opening fills to a new or open position regardless of storage order."""
     current = _Position(side=side) if position is None else position
+    if current.fifo is not None:
+        current.fifo.add(batch)
     for event in batch:
         price = Fraction(event.trade.cost) / Fraction(event.trade.size)
         current.open_size += event.trade.size
@@ -1005,6 +1039,8 @@ def _apply_closing_batch(
             if status == "exhausted":
                 raise _RefusedError("margin_fill_order_unproven", upfront=False)
         raise _RefusedError("margin_partial_close_unproven")
+    if position.fifo is not None:
+        position.fifo.consume(batch_size)
     assert position.min_open_price is not None and position.max_open_price is not None
     prior_fills = len(position.openings) + position.closing_count
     position.closing_batches.append(
@@ -1154,7 +1190,7 @@ def _settle_rollover_step(
     owner, index, rollover = scheduled.owner, scheduled.index, scheduled.rollover
     if rollover.error is not None:
         raise _RefusedError(rollover.error)
-    _require(scheduled.is_open, "margin_rollover_unproven")
+    _require(scheduled.opening_is_open, "margin_rollover_unproven")
     _require(
         rollover.charge.asset in _CHARGED_IN.get(owner.trade.quote, ()),
         "margin_rollover_unproven",
@@ -1176,7 +1212,7 @@ def _queue_timed_rollovers(
     request: RoundTripRequest,
     steps: list[_TimelineStep],
 ) -> bool:
-    """Queue rollover charges for ``moment`` ahead of same-time fills; return True if any refuses."""
+    """Queue charges before same-time fills, including closes that consume their openings."""
     ordered = sorted(
         rollovers,
         key=lambda item: (item[0].trade.base, item[0].trade.quote, item[0].trade.refid, item[1]),
@@ -1184,11 +1220,12 @@ def _queue_timed_rollovers(
     failed = False
     for owner, index, rollover in ordered:
         position = open_positions.get((owner.trade.base, owner.trade.quote))
+        fifo = position.fifo if position is not None else None
         scheduled = _ScheduledRollover(
             owner,
             index,
             rollover,
-            position is not None and owner in position.openings,
+            fifo is not None and owner.trade.refid in fifo.remaining,
         )
         sort_key: _StepKey = (
             0,
@@ -1239,7 +1276,8 @@ def _apply_market_batch(
     side = sides.pop()
     position = open_positions.get(market)
     if position is None or side == position.side:
-        open_positions[market] = _apply_opening_batch(position, side, batch)
+        active = _Position(side=side, fifo=_FifoOpenings()) if position is None else position
+        open_positions[market] = _apply_opening_batch(active, side, batch)
         return
     try:
         remaining = _apply_closing_batch(position, batch, result.closed)
