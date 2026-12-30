@@ -19,6 +19,8 @@ from uuid import uuid7
 from loguru import logger
 from sqlalchemy import Select
 from sqlalchemy import and_
+from sqlalchemy import case
+from sqlalchemy import func
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import text
@@ -142,15 +144,18 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-async def _read_input[T](read: Awaitable[T]) -> T:
-    """Give each independent keeper instruction read the same bounded wait."""
-    async with asyncio.timeout(DATABASE_PATIENCE):
-        return await read
+async def _read_input[T](read: Awaitable[T]) -> T | Exception:
+    """Bound each read and retain ordinary failures while propagating cancellation."""
+    try:
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            return await read
+    except Exception as error:
+        return error
 
 
-def _readable[T](result: T | BaseException, default: T) -> T:
+def _readable[T](result: T | Exception, default: T) -> T:
     """Keep the other instructions usable after one read fails."""
-    return default if isinstance(result, BaseException) else result
+    return default if isinstance(result, Exception) else result
 
 
 def _active_live_query(
@@ -415,25 +420,27 @@ class KeeperTables:
             Exception: All settings reads failed and no readable manual request is available.
         """
         fresh = self._settings.get_setting_fresh
-        switch, targets, request, rehearsal, obstacle, manual = await asyncio.gather(
+        switch, targets, request, rehearsal, obstacle, (manual, cutoffs) = await asyncio.gather(
             _read_input(fresh(FUTURES_KEEPER_SWITCH)),
             _read_input(fresh(FUTURES_KEEPER_TARGETS)),
             _read_input(fresh(FUTURES_KEEPER_REQUEST)),
             _read_input(fresh(FUTURES_KEEPER_REHEARSAL)),
             _read_input(self._read_obstacle()),
-            _read_input(self._read_active_manual_requests()),
-            return_exceptions=True,
+            asyncio.gather(
+                _read_input(self._read_active_manual_requests()),
+                _read_input(self._read_durable_flat_cutoffs()),
+            ),
         )
         manual_requests, bad_rows = _readable(manual, ((), False))
         failures = [
             type(result).__name__
-            for result in (switch, targets, request, rehearsal, obstacle, manual)
-            if isinstance(result, BaseException)
+            for result in (switch, targets, request, rehearsal, obstacle, manual, cutoffs)
+            if isinstance(result, Exception)
         ]
         if (
-            isinstance(switch, BaseException)
+            isinstance(switch, Exception)
             and not manual_requests
-            and all(isinstance(result, BaseException) for result in (targets, request, rehearsal))
+            and all(isinstance(result, Exception) for result in (targets, request, rehearsal))
         ):
             raise switch
         if failures:
@@ -446,7 +453,26 @@ class KeeperTables:
             rehearsal=_readable(rehearsal, None),
             manual_requests=manual_requests,
             input_unreadable=bad_rows or bool(failures),
+            flat_cutoffs=_readable(cutoffs, {}),
         )
+
+    async def _read_durable_flat_cutoffs(self) -> dict[KeeperScope, datetime]:
+        """Recover the last flat from accepted close rows and recorded cancellations."""
+        row = FuturesKeeperRequest
+        cancelled = and_(
+            row.action == "open",
+            row.status == "refused",
+            row.refusal_code == "operator_cancelled",
+        )
+        cutoff = func.max(case((row.action == "close", row.created_at), else_=row.resolved_at))
+        query = (
+            select(row.wallet_public_id, row.instrument, cutoff)
+            .where(row.mode == "live", or_(row.action == "close", cancelled))
+            .group_by(row.wallet_public_id, row.instrument)
+        )
+        async with self._repository.session() as session:
+            results = await session.execute(query)
+        return {KeeperScope(wallet, "live", instrument): at for wallet, instrument, at in results}
 
     async def _read_active_manual_requests(self) -> tuple[tuple[ManualKeeperRequest, ...], bool]:
         """Retain usable manual rows and flag damaged rows as an opening obstacle."""

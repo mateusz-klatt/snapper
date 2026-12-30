@@ -2312,9 +2312,10 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
 The live `flat` setting and an active durable close for the same contract are
 ordered by request time. The later one takes precedence. A keyed retry keeps
 an existing setting whose timestamp it cannot read. The durable close can
-still run. A later `flat` for
-another contract can replace the singleton setting and remove its previous
-strategy cutoff. `flat` reports when it replaces an unfinished request.
+still run. A later `flat` for another contract can replace the singleton
+setting. A durable close or recorded cancellation preserves the cutoff for
+its wallet and contract after the request settles. `flat` reports when it
+replaces an unfinished request.
 
 ## Live loss
 

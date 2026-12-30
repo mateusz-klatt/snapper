@@ -346,6 +346,33 @@ async def test_stop_is_an_obstacle(tables: KeeperTables, repository: SQLAlchemyR
     assert (await tables.read_instructions()).obstacle == "the stop is set"
 
 
+async def test_instruction_cancellation_propagates_after_partial_read(
+    tables: KeeperTables, settings: FakeSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Propagate cancellation even after an independent instruction read succeeds.
+
+    Given: The switch read succeeds and the target read is cancelled.
+    When: The keeper reads its instructions concurrently.
+    Then: The caller receives the cancellation.
+    """
+    switch_read = asyncio.Event()
+    fresh = settings.get_setting_fresh
+
+    async def cancel_target_read(key: str) -> JsonValue:
+        """Cancel only the target read after the switch has been read."""
+        if key == FUTURES_KEEPER_TARGETS:
+            await switch_read.wait()
+            raise asyncio.CancelledError
+        value = await fresh(key)
+        if key == FUTURES_KEEPER_SWITCH:
+            switch_read.set()
+        return value
+
+    monkeypatch.setattr(settings, "get_setting_fresh", cancel_target_read)
+    with pytest.raises(asyncio.CancelledError):
+        await tables.read_instructions()
+
+
 async def test_newest_signal_of_the_strategy_counts(
     tables: KeeperTables, repository: SQLAlchemyRepository
 ) -> None:
