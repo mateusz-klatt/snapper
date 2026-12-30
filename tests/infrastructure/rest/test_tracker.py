@@ -557,6 +557,75 @@ class TestRestCallTrackerAcquire:
         assert elapsed >= 0.9
         assert tracker.get_rate(ExchangeEnum.KRAKEN, 1.0) <= 4.0
 
+    @pytest.mark.asyncio
+    async def test_acquire_rejects_non_positive_min_free(self) -> None:
+        """Non-positive ``min_free`` values raise ``ValueError``.
+
+        Given:
+            A fresh ``RestCallTracker``,
+
+        When:
+            ``acquire`` is called with ``min_free=0`` or ``min_free=-1``,
+
+        Then:
+            ``ValueError`` is raised immediately before touching locks or events.
+        """
+        tracker = RestCallTracker()
+        with pytest.raises(ValueError, match="min_free must be >= 1"):
+            await tracker.acquire(ExchangeEnum.WALUTOMAT, min_free=0)
+        with pytest.raises(ValueError, match="min_free must be >= 1"):
+            await tracker.acquire(ExchangeEnum.WALUTOMAT, min_free=-1)
+
+    @pytest.mark.asyncio
+    async def test_acquire_min_free_five_waits_when_fewer_than_five_are_free_leaving_room_for_orders(
+        self,
+    ) -> None:
+        """Scan calls with ``min_free=5`` wait below 5 free slots while orders proceed.
+
+        Given:
+            A tracker with Walutomat's 20 req/s limit and 15 recent calls
+            (5 slots free),
+
+        When:
+            One ``min_free=5`` scan call runs (consuming the 16th slot and
+            leaving 4 free), a second ``min_free=5`` scan call starts, and a
+            foreground ``min_free=1`` order call arrives while the scan waits,
+
+        Then:
+            The first ``min_free=5`` call returns immediately, the second
+            ``min_free=5`` call waits because only 4 slots are free, the
+            foreground ``min_free=1`` order proceeds immediately without
+            blocking behind the sleeping scan, and ``min_free > limit`` does
+            not deadlock on an empty window.
+        """
+        tracker = RestCallTracker(limits={ExchangeEnum.WALUTOMAT: 20.0})
+        now = time.monotonic()
+        tracker._events[ExchangeEnum.WALUTOMAT] = deque(
+            [now - 0.75, now - 0.72, *[now - 0.05 for _ in range(13)]]
+        )
+
+        first_start = time.monotonic()
+        await tracker.acquire(ExchangeEnum.WALUTOMAT, min_free=5)
+        assert time.monotonic() - first_start < 0.05
+
+        scan_task = asyncio.create_task(tracker.acquire(ExchangeEnum.WALUTOMAT, min_free=5))
+        await asyncio.sleep(0.02)
+        assert not scan_task.done()
+
+        order_start = time.monotonic()
+        await tracker.acquire(ExchangeEnum.WALUTOMAT)
+        assert time.monotonic() - order_start < 0.05
+
+        await scan_task
+        assert tracker.get_rate(ExchangeEnum.WALUTOMAT, 1.0) <= 17.0
+
+        tiny_tracker = RestCallTracker(limits={ExchangeEnum.WALUTOMAT: 2.0})
+        await tiny_tracker.acquire(ExchangeEnum.WALUTOMAT, min_free=5)
+        tiny_now = time.monotonic()
+        tiny_tracker._events[ExchangeEnum.WALUTOMAT] = deque([tiny_now - 0.85])
+        await tiny_tracker.acquire(ExchangeEnum.WALUTOMAT, min_free=5)
+        assert tiny_tracker.get_rate(ExchangeEnum.WALUTOMAT, 1.0) == pytest.approx(1.0)
+
 
 class TestExchangeClientBaseWiring:
     """``_record_rest_call`` on the base class delegates to the tracker."""

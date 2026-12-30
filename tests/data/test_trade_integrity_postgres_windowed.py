@@ -2,7 +2,7 @@
 
 The mocked dialect tests pin statement text and binds only. This module runs
 the real windowed statements against a daily range-partitioned ``trades``
-table on the production dialect and proves three things:
+table on the production dialect and proves four things:
 
 - in-window conflicts are findings and out-of-window ones are not, for both
   monitors, and an obligation without an execution time is a finding;
@@ -11,7 +11,9 @@ table on the production dialect and proves three things:
   in-window control partition, under a custom and under a forced generic
   plan, with the parameter types the driver binds;
 - one complete repository call of a 25,000-row windowed page and a full
-  2,000-row worklog batch finishes inside the 45-second monitor budget.
+  2,000-row worklog batch finishes inside the 45-second monitor budget;
+- a row whose transaction is still open when newer ids commit is checked after
+  it commits, also when the monitor went on without it.
 
 Every test SKIPS unless the session database URL (``DB_URL``, the Makefile's
 ``TEST_DB_URL`` pass-through) is a PostgreSQL URL, so the default SQLite
@@ -51,8 +53,10 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from snapper.core.json_types import JsonObject
+from snapper.data.models import TradeIntegrityMonitorCursor
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeIntegrityFinding
+from snapper.data.repository_types import TradeIntegrityRunResult
 from snapper.data.trade_integrity import _M1_WINDOWED_POSTGRES_QUERY
 from snapper.data.trade_integrity import _M2_WINDOWED_POSTGRES_QUERY
 from snapper.data.trade_integrity import _find_m1_postgresql
@@ -203,7 +207,19 @@ def _schema_statements(schema: str) -> list[str]:
             scan_cursor_timestamp timestamptz NOT NULL,
             scan_cursor_id bigint NOT NULL,
             scan_end timestamptz NOT NULL,
-            updated_at timestamptz NOT NULL
+            updated_at timestamptz NOT NULL,
+            scanned_id bigint,
+            ceiling_id bigint,
+            ceiling_xid bigint,
+            recheck_id bigint,
+            recheck_xid bigint,
+            last_allocated_id bigint,
+            scanned_executed_at timestamptz,
+            ceiling_at timestamptz,
+            id_covered_through timestamptz,
+            id_start timestamptz,
+            scanned_timestamp timestamptz,
+            ceiling_writers json
         )
         """,
     ]
@@ -213,6 +229,7 @@ def _schema_statements(schema: str) -> list[str]:
             f"FOR VALUES FROM ('{_day(offset).isoformat()}') "
             f"TO ('{_day(offset + 1).isoformat()}')"
         )
+        statements.append(f"ALTER TABLE {schema}.{_partition_name(offset)} ADD PRIMARY KEY (id)")
     return statements
 
 
@@ -581,11 +598,75 @@ async def test_windowed_and_exact_probes_report_findings_on_postgresql(
     )
 
 
+def _repository(engine: AsyncEngine) -> SQLAlchemyRepository:
+    """Build a repository on the private schema without its own engine."""
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    repository.engine = engine
+    repository.session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+    return repository
+
+
+@pytest.mark.parametrize("wait_minutes", [2, 11])
+async def test_row_committed_after_newer_ids_is_still_checked(
+    schema_engine: AsyncEngine, wait_minutes: int
+) -> None:
+    """Find a conflict whose lower id commits after the ceiling was fixed.
+
+    Given: An open transaction holding a conflicting trade, and a newer committed trade.
+    When: M1 runs before the wait limit or after it, and then the transaction commits.
+    Then: No pass passes the open id for good, and the conflict is found after the commit.
+    """
+    instrument = str(uuid4())
+    repository = _repository(schema_engine)
+
+    async def tick(minutes: float) -> TradeIntegrityRunResult:
+        """Run one M1 pass the given minutes after the reference time."""
+        return await repository.run_trade_integrity_monitor(
+            monitor="m1",
+            now=_BUDGET_NOW + timedelta(minutes=minutes),
+            sweep_limit=100,
+            worklog_limit=100,
+        )
+
+    async def insert(session: AsyncSession, trade_id: str, shift: timedelta) -> None:
+        """Insert one trade received inside the first sweep."""
+        await _insert_trade(
+            session,
+            public_id=str(uuid4()),
+            instrument_public_id=instrument,
+            trade_id=trade_id,
+            executed_at=_CANDIDATE_TIME + shift,
+        )
+        await session.execute(
+            text("UPDATE trades SET timestamp = :bus WHERE trade_id = :trade_id"),
+            {"bus": _BUDGET_NOW - timedelta(hours=1), "trade_id": trade_id},
+        )
+
+    async with repository.session() as older, repository.session() as newer:
+        await insert(older, "torn", timedelta(0))
+        await insert(older, "torn", timedelta(seconds=1))
+        await insert(newer, "newest", timedelta(0))
+        await newer.commit()
+
+        assert (await tick(0)).sweep_rows == 0
+        waiting = await tick(wait_minutes)
+        assert (waiting.sweep_rows, waiting.lagged) == (
+            (0, True) if wait_minutes < 10 else (1, True)
+        )
+        assert waiting.findings == ()
+        await older.commit()
+
+    found = await tick(wait_minutes + 0.5)
+    assert [finding.trade_id for finding in found.findings] == ["torn"]
+
+
 async def _stage_budget_rows(engine: AsyncEngine) -> None:
     """Stage one full windowed page and one full batch of clean obligations.
 
     The 25,000 swept rows have bus times inside the first sweep of
-    ``_BUDGET_NOW`` and execution times over three days. The 2,000 owed rows
+    ``_BUDGET_NOW`` and execution times over three days. The 2,001 owed rows
     have bus times before the sweep and execution times over all 25
     partitions, and each has a worklog obligation with its own values, so
     every exact probe reads every partition and finds nothing.
@@ -636,7 +717,7 @@ async def _stage_budget_rows(engine: AsyncEngine) -> None:
                 "session_id": _SESSION_ID,
                 "instrument": instrument,
                 "first_day": _day(_FIRST_DAY_OFFSET),
-                "rows": _BUDGET_WORKLOG_ROWS,
+                "rows": _BUDGET_WORKLOG_ROWS + 1,
             },
         )
         await connection.execute(
@@ -659,25 +740,23 @@ async def test_complete_call_with_full_page_and_worklog_fits_the_budget(
     """Finish one complete repository call inside the 45-second monitor budget.
 
     Given: A first sweep of 25,000 clean rows and 2,000 clean worklog
-        obligations spread over 25 daily partitions.
+        obligations spread over 25 daily partitions, after a pass that fixed
+        the ceiling and took one more obligation.
     When: The repository runs one complete pass of the monitor with the
         default page, a full worklog batch and the derived statement timeout.
     Then: The pass reads the whole page and batch, finds nothing and finishes
         inside 45 seconds.
     """
     await _stage_budget_rows(schema_engine)
-    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
-    repository.engine = schema_engine
-    repository.session_factory = async_sessionmaker(
-        schema_engine,
-        expire_on_commit=False,
-        class_=AsyncSession,
+    repository = _repository(schema_engine)
+    await repository.run_trade_integrity_monitor(
+        monitor=monitor, now=_BUDGET_NOW, sweep_limit=_BUDGET_SWEEP_ROWS, worklog_limit=1
     )
 
     started = time.perf_counter()
     result = await repository.run_trade_integrity_monitor(
         monitor=monitor,
-        now=_BUDGET_NOW,
+        now=_BUDGET_NOW + timedelta(seconds=30),
         sweep_limit=_BUDGET_SWEEP_ROWS,
         worklog_limit=_BUDGET_WORKLOG_ROWS,
         statement_timeout_seconds=_BUDGET_SECONDS - 2.0,
@@ -688,3 +767,227 @@ async def test_complete_call_with_full_page_and_worklog_fits_the_budget(
     assert result.findings == ()
     assert (result.sweep_rows, result.worklog_rows) == (_BUDGET_SWEEP_ROWS, _BUDGET_WORKLOG_ROWS)
     assert elapsed < _BUDGET_SECONDS
+
+
+async def _tick(
+    repository: SQLAlchemyRepository, minutes: float, limit: int = 10
+) -> TradeIntegrityRunResult:
+    """Run a bounded M1 page on the isolated partition tree."""
+    return await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=_BUDGET_NOW + timedelta(minutes=minutes),
+        sweep_limit=limit,
+        worklog_limit=10,
+        statement_timeout_seconds=5,
+    )
+
+
+async def _insert_recent(session: AsyncSession, instrument: str, trade_id: str, day: int) -> None:
+    """Write a trade with a fresh bus time, normally allocating its own id."""
+    public_id = str(uuid4())
+    await _insert_trade(
+        session,
+        public_id=public_id,
+        instrument_public_id=instrument,
+        trade_id=trade_id,
+        executed_at=_CANDIDATE_TIME + timedelta(days=day),
+    )
+    await session.execute(
+        text("UPDATE trades SET timestamp = :bus WHERE public_id = CAST(:pid AS uuid)"),
+        {"pid": public_id, "bus": _BUDGET_SWEEP_START + timedelta(seconds=day)},
+    )
+
+
+@pytest.mark.parametrize(
+    ("keys", "pages"),
+    [
+        pytest.param([20, 30, 10], [[10, 30], [20]], id="minimum-after-two"),
+        pytest.param([42, 42, 42], [[42, 42], [42]], id="three-partitions"),
+    ],
+)
+async def test_pages_span_disordered_ids_and_daily_partitions(
+    schema_engine: AsyncEngine, keys: list[int], pages: list[list[int]]
+) -> None:
+    """Traverse all eligible partitions even on a full page of the same id.
+
+    Given: Three distinct partitions with ids unrelated to receipt order.
+    When: Two PostgreSQL passes use two-row pages in separate sessions.
+    Then: Every row is read and the tie key survives only the full page.
+    """
+    repo = _repository(schema_engine)
+    instrument = str(uuid4())
+    async with repo.session() as session:
+        for index, key in enumerate(keys):
+            await _insert_recent(session, instrument, f"key-{index}", index)
+            await session.execute(
+                text("UPDATE trades SET id=:key WHERE trade_id=:tid"),
+                {"key": key, "tid": f"key-{index}"},
+            )
+        await session.execute(text("SELECT setval('trades_id_seq', :last)"), {"last": max(keys)})
+        await session.commit()
+    start = await _tick(repo, 0, 2)
+    first = await _tick(repo, 1, 2)
+    assert (first.sweep_rows, first.cursor_id, first.covered_through) == (
+        len(pages[0]),
+        pages[0][-1],
+        start.covered_through,
+    )
+    async with repo.session() as session:
+        state = await session.get(TradeIntegrityMonitorCursor, "m1")
+        assert state is not None
+        assert (state.scanned_id, state.scanned_executed_at) == (
+            keys[1],
+            _CANDIDATE_TIME + timedelta(days=1),
+        )
+        state.scan_end = state.covered_through = state.scan_cursor_timestamp = (
+            _BUDGET_NOW + timedelta(hours=2)
+        )
+        await session.commit()
+    last = await _tick(repo, 180, 2)
+    assert (last.sweep_rows, last.cursor_id, last.pass_completed) == (
+        len(pages[1]),
+        max(keys),
+        True,
+    )
+    assert last.covered_through == _BUDGET_NOW
+    async with repo.session() as session:
+        state = await session.get(TradeIntegrityMonitorCursor, "m1")
+        assert state is not None and state.scanned_executed_at is None
+
+
+@pytest.mark.parametrize("reset", [False, True])
+async def test_restore_cannot_jump_over_future_allocations(
+    schema_engine: AsyncEngine, reset: bool
+) -> None:
+    """Read newly allocated low ids despite higher archived physical ids.
+
+    Given: An explicit restore ahead of an unused or visibly reset sequence.
+    When: Later live writes allocate consecutive ids without worklog entries.
+    Then: An uncalled sequence excludes the next id and M1 detects the live pair.
+    """
+    repo = _repository(schema_engine)
+    instrument = str(uuid4())
+    async with repo.session() as session:
+        await _insert_recent(session, instrument, "archived", 0)
+        await session.execute(text("UPDATE trades SET id=9000"))
+        await session.execute(
+            text("SELECT setval('trades_id_seq', :n, false)"), {"n": 100 if reset else 1}
+        )
+        await session.commit()
+    await _tick(repo, 0)
+    old = await _tick(repo, 1)
+    assert (old.cursor_id, old.sweep_rows) == (99 if reset else 0, 1)
+    if reset:
+        async with repo.session() as session:
+            await session.execute(text("SELECT setval('trades_id_seq', 1, false)"))
+            await session.commit()
+        restarted = await _tick(repo, 2)
+        assert restarted.cursor_id == 0 and restarted.lagged
+        recovered = await _tick(repo, 2.5)
+        assert recovered.sweep_rows == 1 and not recovered.lagged
+    async with repo.session() as session:
+        await _insert_recent(session, instrument, "live", 1)
+        await _insert_recent(session, instrument, "live", 2)
+        await session.commit()
+    assert (await _tick(repo, 3)).sweep_rows == 0
+    found = await _tick(repo, 4)
+    assert found.sweep_rows == 2
+    assert {item.trade_id for item in found.findings} == {"live"}
+
+
+async def test_one_writer_allocates_on_both_sides_of_a_frozen_ceiling(
+    schema_engine: AsyncEngine,
+) -> None:
+    """A later open transaction cannot defer the first replay indefinitely.
+
+    Given: An uncommitted allocation before the ceiling and a pair after it.
+    When: The sweep runs ahead, then the first writer commits while another stays open.
+    Then: Replay stops at the original ceiling and a fresh scan catches the later pair.
+    """
+    repo = _repository(schema_engine)
+    instrument = str(uuid4())
+    await _tick(repo, -2)
+    assert (await _tick(repo, -1)).pass_completed
+    async with repo.session() as slow, repo.session() as middle, repo.session() as quick:
+        await _insert_recent(slow, instrument, "before", 0)
+        await _insert_recent(quick, instrument, "visible", 1)
+        await quick.commit()
+        await _tick(repo, 0)
+        assert not (await _tick(repo, 1)).pass_completed
+        await _insert_recent(middle, instrument, "middle", 2)
+        await _insert_recent(slow, instrument, "later", 3)
+        await _insert_recent(slow, instrument, "later", 4)
+        await _insert_recent(quick, instrument, "visible-later", 5)
+        await quick.commit()
+        early = await _tick(repo, 11)
+        assert (early.sweep_rows, early.lagged, early.pass_completed) == (2, True, False)
+        assert (await _tick(repo, 12)).sweep_rows == 0
+        await slow.commit()
+        replay = await _tick(repo, 13)
+        assert (replay.cursor_id, replay.sweep_rows, replay.pass_completed) == (2, 2, True)
+        assert (await _tick(repo, 14)).sweep_rows == 0
+        await middle.commit()
+        result = await _tick(repo, 15)
+        assert result.sweep_rows == 4
+        assert {item.trade_id for item in result.findings} == {"later"}
+
+
+async def test_sequence_writer_without_xid_cannot_escape_the_mark(
+    schema_engine: AsyncEngine,
+) -> None:
+    """Wait for a live sequence owner even before a permanent xid is assigned.
+
+    Given: A primed sequence and an outstanding allocation with only a virtual xid.
+    When: The monitor fixes a ceiling and takes its next snapshot before the writer inserts.
+    Then: The scan waits for the virtual writer and checks the committed lower id.
+    """
+    repo = _repository(schema_engine)
+    async with repo.session() as writer:
+        await writer.execute(text("SELECT nextval('trades_id_seq')"))
+        await writer.commit()
+        await _tick(repo, -2)
+        assert (await _tick(repo, -1)).pass_completed
+        held = await writer.scalar(text("SELECT nextval('trades_id_seq')"))
+        assert await writer.scalar(text("SELECT pg_current_xact_id_if_assigned() IS NULL"))
+        await _tick(repo, 0)
+        waiting = await _tick(repo, 1)
+        assert not waiting.pass_completed and waiting.sweep_rows == 0
+        async with repo.session() as observer:
+            cursor = await observer.get(TradeIntegrityMonitorCursor, "m1")
+            assert cursor is not None and cursor.ceiling_writers
+        await _insert_recent(writer, str(uuid4()), "waiting", 0)
+        await writer.execute(text("UPDATE trades SET id=:held"), {"held": held})
+        assert not (await _tick(repo, 1.5)).pass_completed
+        await writer.commit()
+    found = await _tick(repo, 2)
+    assert (found.pass_completed, found.sweep_rows, found.cursor_id) == (True, 1, held)
+
+
+async def test_three_later_partitions_share_an_allocated_id(schema_engine: AsyncEngine) -> None:
+    """Keep the partition tie through multiple allocation pages after bootstrap.
+
+    Given: A completed bootstrap and three later partitions with one physical id.
+    When: The steady allocation scan opens a fresh session for every one-row page.
+    Then: Every execution day is probed in order and the final short page clears the key.
+    """
+    repo = _repository(schema_engine)
+    await _tick(repo, 0)
+    assert (await _tick(repo, 1)).pass_completed
+    async with repo.session() as writer:
+        for day in (2, 0, 1):
+            await _insert_recent(writer, str(uuid4()), f"duplicate-{day}", day)
+        await writer.execute(text("UPDATE trades SET id=3"))
+        await writer.commit()
+    assert (await _tick(repo, 2)).cursor_id == 0
+    for day in range(3):
+        page = await _tick(repo, 3 + day, 1)
+        assert page.sweep_rows == 1 and not page.pass_completed
+        async with repo.session() as session:
+            cursor = await session.get(TradeIntegrityMonitorCursor, "m1")
+            assert cursor is not None and cursor.scanned_timestamp is None
+            assert cursor.scanned_executed_at == _CANDIDATE_TIME + timedelta(days=day)
+    final = await _tick(repo, 6, 1)
+    assert final.pass_completed and final.sweep_rows == 0
+    async with repo.session() as session:
+        cursor = await session.get(TradeIntegrityMonitorCursor, "m1")
+        assert cursor is not None and cursor.scanned_executed_at is None

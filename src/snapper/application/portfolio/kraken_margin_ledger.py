@@ -5,12 +5,16 @@ which must be the executor's existing Kraken client. It does not change
 reconciliation verdicts. Evidence statuses are stored on the cursor row.
 """
 
+from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import Protocol
 from uuid import uuid7
 
@@ -35,6 +39,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPag
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerReadPausedError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerCollectRequest
 from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerPageQuery
@@ -165,6 +170,24 @@ class MarginLedgerObservationRequest:
     paused: bool
     pause_check: Callable[[], bool] | None = None
     credential_revision: CredentialVersion | None = None
+    retry_timeout: Callable[[], Awaitable[bool]] | None = None
+    retry_scope: Callable[[], AbstractContextManager[None]] = nullcontext
+
+
+@dataclass(frozen=True)
+class MarginLedgerPass:
+    """Reference to the committed receipt for one ledger observation.
+
+    The window can be a continuation of an earlier pass. Its end describes
+    the requested interval, even when a gap or backlog prevented coverage.
+    """
+
+    observation_id: str
+    scope: VenueLedgerNativeScope
+    window_end_second: int
+    evidence_status: str | None
+    pass_started_at: datetime
+    observed_at: datetime
 
 
 @dataclass(frozen=True)
@@ -197,27 +220,47 @@ class _ReadyPass:
     window: _WindowState
 
 
-async def run_kraken_margin_ledger_observation(request: MarginLedgerObservationRequest) -> None:
+def earliest_margin_ledger_pass(completed_at: datetime) -> datetime:
+    """Allow a new settled window to reach past the last account read.
+
+    Args:
+        completed_at: UTC completion time of the account capture.
+
+    Returns:
+        The capture time plus the settlement delay and one second to allow
+        for the wire boundary being rounded down to a whole second.
+    """
+    return completed_at + timedelta(seconds=_LEDGER_SETTLEMENT_DELAY_SECONDS + 1)
+
+
+async def run_kraken_margin_ledger_observation(
+    request: MarginLedgerObservationRequest,
+) -> MarginLedgerPass | None:
     """Ingest one budget-limited Kraken ledger window for a margin-ledger account.
 
     Args:
         request: Account scope, the executor's Kraken client, and pass clocks.
+
+    Returns:
+        The committed receipt reference, including any evidence failure, or
+        ``None`` when the observer skipped the pass.
     """
     ready = await _ready_pass(request)
     if ready is None or _paused(request):
-        return
+        return None
     try:
         trade = await _read_trade_balance(request)
     except PrivateRestBusyError, CircuitBreakerOpenError:
-        return
+        return None
     spent = _KRAKEN_ACCOUNT_ID_CALL_COST + trade.points
     outcome = await _collect(request, ready.window, spent)
     try:
-        await _persist(request, ready, trade, outcome, spent)
+        receipt = await _persist(request, ready, trade, outcome, spent)
     except VenueLedgerPostingChangedError:
         outcome = replace(outcome, status="ledger_cursor_gap", entries=(), next_cursor=None)
-        await _persist(request, ready, trade, outcome, spent)
+        receipt = await _persist(request, ready, trade, outcome, spent)
     _log_outcome(request.exchange, outcome)
+    return receipt
 
 
 async def _ready_pass(request: MarginLedgerObservationRequest) -> _ReadyPass | None:
@@ -427,6 +470,8 @@ async def _collect(
             raise KrakenLedgerReadPausedError from exc
         except ccxt.BadRequest as exc:
             raise ValueError("Kraken rejected the ledger page request") from exc
+        except ccxt.RequestTimeout as exc:
+            raise KrakenLedgerRequestTimeoutError("Kraken ledger page timed out") from exc
         except ccxt.NetworkError as exc:
             raise TimeoutError("Kraken ledger page did not return") from exc
 
@@ -438,6 +483,8 @@ async def _collect(
             call_cost=KRAKEN_LEDGER_CALL_COST,
             cursor=window.resume_token,
             seen_cursors=window.seen_tokens,
+            retry_timeout=request.retry_timeout,
+            retry_scope=request.retry_scope,
         ),
         fetch_page,
     )
@@ -449,7 +496,7 @@ async def _persist(
     trade: _TradeRead,
     outcome: NativeLedgerWindowOutcome,
     spent: int,
-) -> None:
+) -> MarginLedgerPass:
     """Store the validated postings and receipt atomically with the checkpoint."""
     observation_id = str(uuid7())
     observed_at = datetime.now(UTC)
@@ -513,6 +560,14 @@ async def _persist(
             ),
         ),
     )
+    return MarginLedgerPass(
+        observation_id=observation_id,
+        scope=ready.scope,
+        window_end_second=window.end,
+        evidence_status=status,
+        pass_started_at=request.pass_started_at,
+        observed_at=observed_at,
+    )
 
 
 def _progress_cursor(
@@ -573,7 +628,12 @@ def _entry_rows(
 def _log_outcome(exchange: str, outcome: NativeLedgerWindowOutcome) -> None:
     """Log the result without exposing venue IDs or pagination tokens."""
     if outcome.status == "ok":
-        logger.info("[{}] kraken margin ledger window drained in {} pages", exchange, outcome.calls)
+        logger.info(
+            "[{}] kraken margin ledger window drained in {} pages over {} calls",
+            exchange,
+            len(outcome.pages),
+            outcome.calls,
+        )
         return
     logger.warning(
         "[{}] kraken margin ledger status {} entries={}",

@@ -155,10 +155,13 @@ device delivery.
 
 Configured servers advertise preview schema 2 with the
 `X-Snapper-Android-Preview: 2` response header on the authenticated configuration
-endpoint. An upgraded Android app opts in over HTTPS by providing a new
+endpoint. If the header is absent, clients use the original registration and
+delivery protocol. An upgraded Android app defaults to generic notifications
+and opts a binding into private previews only after the device owner enables
+the app's preview setting. It then sends an
 `X-Snapper-Android-Preview-Key` registration header with a random 32-byte key in
-canonical unpadded base64url. The server stores it encrypted with that exact
-binding. Changing the preview key or choice requires replacing the binding.
+canonical unpadded base64url over HTTPS. The server stores it encrypted with that
+exact binding. Changing the preview key or choice requires replacing the binding.
 That replacement carries forward current alert preferences only for the same
 active account, Firebase project, installation and FID.
 Preview registration requires the caller's `read:notifications` permission.
@@ -166,8 +169,11 @@ Android delivery rechecks the recipient's current role for that permission
 before it includes any preview.
 
 Schema 2 adds an encrypted `preview` field to the existing data map and sets
-`schema_version` to `2`. AES-256-GCM protects compact UTF-8 JSON with the same
-localized `title` and `body` as APNs. The field contains a fresh 12-byte nonce
+`schema_version` to `2`. AES-256-GCM protects compact UTF-8 JSON containing only
+`title` and `body`. Android resolves them from the admitted alert revision and
+the user's current locale using the same backend catalog and stored-text
+fallback as APNs. APNs carries rendered text in `aps.alert`. Android puts the
+text inside the device-encrypted field. The field contains a fresh 12-byte nonce
 followed by ciphertext and its authentication tag, encoded in unpadded base64url.
 Associated data is UTF-8 with newline separators and no trailing newline. Its
 seven fields are `snapper_alert_hint`, `2`, `configuration_id`, `binding_id`,
@@ -184,9 +190,10 @@ Admission checks cannot recall a provider request already in flight and do not
 guarantee exactly-once delivery.
 
 Native handling requires explicit consent, notification permission and the current
-accepted durable binding. A generic invitation appears on a secure lock screen,
-and the opted-in device can show the private preview when unlocked. Opening the
-exact alert requires current foreground authentication and permission checks.
+accepted durable binding. Clients that support schema 2 must show a generic
+public notification on a secure lock screen and can show the private preview
+when unlocked. Opening the exact alert requires current foreground
+authentication and permission checks.
 A background service must not read protected session cookies or construct an
 authenticated repository. One Firebase project per process remains the
 conservative lifecycle boundary.

@@ -2,6 +2,8 @@
 
 import asyncio
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC
 from datetime import datetime
 from unittest.mock import AsyncMock
@@ -17,8 +19,11 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from snapper.infrastructure.exchanges.implementations.kraken import _optional_position_text
 from snapper.infrastructure.exchanges.implementations.kraken import _parse_native_position_entry
+from snapper.infrastructure.exchanges.kraken_call_counter import STARTER
+from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 
 
@@ -464,9 +469,11 @@ async def test_account_reply_comes_back_as_kraken_sent_it(reply: KrakenAccountRe
     endpoint = AsyncMock(return_value={"error": [], "result": rows})
     name = f"privatePost{reply}"
     assert callable(getattr(ccxt.kraken(), name))
-    with patch.object(client._get_ledger_ccxt_client(), name, endpoint, create=True):
+    with patch.object(kr, "read_cut_payload", endpoint):
         assert await client.read_account_reply(reply) == rows
-    endpoint.assert_awaited_once_with({})
+    endpoint.assert_awaited_once_with(
+        client._get_ledger_ccxt_client(), reply, {}, started_at=client._private_rest_started
+    )
     client._shutdown_rest_pool()
 
 
@@ -481,9 +488,7 @@ async def test_account_reply_never_queues_before_an_order() -> None:
     endpoint = AsyncMock()
     await client._private_rest_lock.acquire()
     with (
-        patch.object(
-            client._get_ledger_ccxt_client(), "privatePostBalanceEx", endpoint, create=True
-        ),
+        patch.object(kr, "read_cut_payload", endpoint),
         pytest.raises(PrivateRestBusyError),
     ):
         await client.read_account_reply("BalanceEx")
@@ -641,8 +646,9 @@ async def test_six_ledger_timeouts_do_not_open_or_delay_trading_circuit() -> Non
             wraps=client._record_unretried_network_failure,
         ) as record:
             for _ in range(6):
-                with pytest.raises(TimeoutError, match="ledger timeout"):
+                with pytest.raises(TimeoutError, match="ledger timeout") as caught:
                     await client.read_venue_ledger_page(1, 2, 0)
+                assert type(caught.value) is TimeoutError
             record.assert_not_called()
         assert client._circuit_failures == 0
         assert client._circuit_open_until == 0.0
@@ -875,3 +881,349 @@ async def test_equity_uses_eur_on_the_private_ledger_client() -> None:
     assert ledger.trade_params == [{"asset": "ZEUR"}]
     assert balance.eb == "1"
     assert client._ccxt_client.trade_params == []
+
+
+@pytest.mark.parametrize("liability", [None, "not-a-number", "0.001", "0"])
+async def test_loss_sampler_keeps_its_existing_equity_contract(liability: object) -> None:
+    """Isolate the loss sampler from optional evidence used by a cash cut.
+
+    Given a valid EUR summary with an additional liability field,
+    When the loss sampler requests equity,
+    Then the original equity fields are available from the same single read.
+    """
+    payload = _trade_body()
+    summary = payload["result"]
+    assert isinstance(summary, dict)
+    summary["cl"] = liability
+    client, ledger, _ = _client(_ledger_body(), payload)
+    balance = await client.read_eur_trade_balance()
+    assert balance.eb == "1"
+    assert balance.cl is None
+    assert ledger.trade_params == [{"asset": "ZEUR"}]
+    assert summary["cl"] == liability
+
+
+async def test_loss_sampler_keeps_exchange_errors() -> None:
+    """Discard only the unrelated field in the EUR response.
+
+    Given a denied TradeBalance call,
+    When the loss sampler reads the response,
+    Then the error is propagated without a second call.
+    """
+    client, ledger, _ = _client(_ledger_body(), {"error": ["EGeneral:Permission denied"]})
+    with pytest.raises(KrakenLedgerPermissionMissingError):
+        await client.read_eur_trade_balance()
+    assert ledger.trade_params == [{"asset": "ZEUR"}]
+
+
+async def test_observer_bounds_all_ledger_calls_and_preserves_history_cost() -> None:
+    """Bound each request after acquiring the nonce lock and charge the full history cost.
+
+    Given a cold account ID, a trade summary and one ledger page,
+    When the account observer reads each on the executor's client,
+    Then all three take the cancellable transport and the page retains its normal counter cost.
+    """
+    client = _real_ledger_client(_ledger_body())
+    identity = "AA00 0000 0000 0001"
+    endpoint = AsyncMock(
+        side_effect=[
+            {"error": [], "result": {"iban": identity}},
+            _trade_body(),
+            {"error": [], "result": {"ledger": {}, "count": None}},
+        ]
+    )
+    ticks = iter([0.0])
+    client._call_counter = KrakenCallCounter(STARTER, lambda: next(ticks, 60.0))
+    history = client._call_counter.limit.points("privatePostLedgers")
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            kr.background_ledger_reads(lambda: False),
+        ):
+            assert await client.read_wallet_account_id(queue=False) == identity
+            assert (await client.read_trade_balance()).eb == "1"
+            page = await client.read_venue_ledger_cursor_page(10, 20, "opaque+/=")
+            assert not page.entries
+        assert [item.args[1] for item in endpoint.await_args_list] == [
+            "GetApiKeyInfo",
+            "TradeBalance",
+            "Ledgers",
+        ]
+        endpoint.assert_awaited_with(
+            client._get_ledger_ccxt_client(),
+            "Ledgers",
+            {"start": 10, "end": 20, "with_cursor": "true", "cursor": "opaque+/="},
+            started_at=client._private_rest_started,
+        )
+        assert history > 1
+        assert client._call_counter.level == 2 + history
+        assert kr._OBSERVER_GUARD.get() is None
+    finally:
+        client._shutdown_rest_pool()
+
+
+@pytest.mark.parametrize(
+    ("transport_error", "expected_error"),
+    [
+        (ccxt.RequestTimeout("response deadline"), KrakenLedgerRequestTimeoutError),
+        (TimeoutError("local deadline"), TimeoutError),
+    ],
+)
+async def test_observer_cursor_distinguishes_venue_request_timeout(
+    transport_error: Exception, expected_error: type[TimeoutError]
+) -> None:
+    """Preserve which timeout can be retried through the real private wrapper.
+
+    Given a cursor request sent by the observer through the dedicated transport,
+    When the request times out or a plain timeout escapes the transport,
+    Then only the request timeout comes back with the retryable type.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock(side_effect=transport_error)
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            kr.background_ledger_reads(lambda: False),
+            pytest.raises(expected_error) as caught,
+        ):
+            await client.read_venue_ledger_cursor_page(10, 20, "continue")
+        assert type(caught.value) is expected_error
+        endpoint.assert_awaited_once_with(
+            client._get_ledger_ccxt_client(),
+            "Ledgers",
+            {"start": 10, "end": 20, "with_cursor": "true", "cursor": "continue"},
+            started_at=client._private_rest_started,
+        )
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()
+
+
+async def test_observer_waits_for_an_idle_slot_without_joining_private_queue() -> None:
+    """A busy key at the start of a pass need not discard that pass.
+
+    Given another task holding the private key,
+    When it finishes while a ledger page is waiting,
+    Then the page is sent once without ever waiting in front of an order.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock(return_value={"error": [], "result": {"ledger": {}, "count": None}})
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            kr.background_ledger_reads(lambda: False),
+        ):
+            async with client._private_rest_lock:
+                page = asyncio.create_task(client.read_venue_ledger_cursor_page(10, 20))
+                await asyncio.sleep(0.02)
+                assert not page.done()
+                assert client._private_rest_waiters == 0
+                endpoint.assert_not_awaited()
+            assert (await page).next_cursor is None
+        endpoint.assert_awaited_once()
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()
+
+
+async def test_completed_order_during_pacing_still_prevents_dispatch() -> None:
+    """Catch orders whose entire lifetime fits inside a background pacing wait.
+
+    Given a private call held back for the REST counter,
+    When an order starts and ends while that call is waiting,
+    Then the next lock attempt notices the changed generation and sends nothing.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock()
+    changed = False
+
+    async def dispatch_order(delay: float) -> None:
+        nonlocal changed
+        assert delay > 0
+        assert not client._private_rest_lock.locked()
+        changed = True
+
+    client._call_counter = KrakenCallCounter(STARTER, lambda: 0.0)
+    client._call_counter.fill()
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            patch.object(kr, "_turn_sleep", dispatch_order),
+            kr.background_ledger_reads(lambda: changed),
+            pytest.raises(PrivateRestBusyError, match="interrupted"),
+        ):
+            await client.read_venue_ledger_cursor_page(10, 20)
+        endpoint.assert_not_awaited()
+        assert changed
+        assert kr._OBSERVER_GUARD.get() is None
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()
+
+
+async def test_ledger_retry_expires_while_waiting_for_counter_room() -> None:
+    """Stop an approved retry that expires during normal private pacing.
+
+    Given a retry has more than three seconds left and its key needs counter room,
+    When the first 250 millisecond sleep resumes after the cutoff,
+    Then the retry never reaches transport and the counter records no request.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock()
+    now = 0.0
+    counter = KrakenCallCounter(STARTER, lambda: now)
+    client._call_counter = counter
+    now = 17.0
+    cutoff = now + 4.0
+
+    async def advance_clock(delay: float) -> None:
+        """Resume the scheduler after both the cutoff and the counter wait."""
+        nonlocal now
+        assert delay == 0.25
+        assert not client._private_rest_lock.locked()
+        now = cutoff + delay
+
+    sleep = AsyncMock(side_effect=advance_clock)
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            patch.object(kr, "_turn_sleep", sleep),
+            patch.object(counter, "add", wraps=counter.add) as debit,
+            kr.background_ledger_reads(lambda: False),
+            kr.ledger_retry_dispatch(lambda: now < cutoff),
+            pytest.raises(PrivateRestBusyError),
+        ):
+            assert cutoff - now > 3.0
+            await client.read_venue_ledger_cursor_page(10, 20, "continue")
+        sleep.assert_awaited_once_with(0.25)
+        endpoint.assert_not_awaited()
+        debit.assert_not_called()
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()
+
+
+async def test_ledger_retry_expires_after_nonce_lock_acquisition() -> None:
+    """Release the acquired nonce lock when admission expires before scheduling.
+
+    Given the retry is current and the call counter has room,
+    When the real nonce lock acquisition returns after the cutoff,
+    Then the caller releases the lock without starting or charging the request.
+    """
+    client = _real_ledger_client(_ledger_body())
+    now = 0.0
+    counter = KrakenCallCounter(STARTER, lambda: now)
+    client._call_counter = counter
+    now = 30.0
+    cutoff = now + 4.0
+    acquire = client._acquire_turn_lock
+    endpoint = AsyncMock()
+
+    async def acquire_after_cutoff(*, observer: bool) -> float:
+        """Advance the cutoff clock after the real lock has been acquired."""
+        nonlocal now
+        waited = await acquire(observer=observer)
+        assert client._private_rest_lock.locked()
+        now = cutoff + 0.25
+        return waited
+
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            patch.object(client, "_acquire_turn_lock", acquire_after_cutoff),
+            patch.object(counter, "add", wraps=counter.add) as debit,
+            kr.background_ledger_reads(lambda: False),
+            kr.ledger_retry_dispatch(lambda: now < cutoff),
+            pytest.raises(PrivateRestBusyError),
+        ):
+            await client.read_venue_ledger_cursor_page(10, 20, "continue")
+        assert now > cutoff
+        endpoint.assert_not_awaited()
+        debit.assert_not_called()
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()
+
+
+@pytest.mark.parametrize("expires_before_send", [False, True])
+async def test_ledger_retry_rechecks_cutoff_at_the_wire_boundary(expires_before_send: bool) -> None:
+    """Charge the request at dispatch under the nonce lock.
+
+    Given a retry acquires an idle private slot before its cutoff,
+    When the transport checks permission immediately before sending,
+    Then a current retry sends the frozen query once and an expired retry sends nothing.
+    """
+    client = _real_ledger_client(_ledger_body())
+    now = 0.0
+    counter = KrakenCallCounter(STARTER, lambda: now)
+    client._call_counter = counter
+    now = 30.0
+    cutoff = now + 4.0
+    wire = MagicMock()
+
+    async def transport(
+        signer: object,
+        operation: str,
+        params: dict[str, object],
+        *,
+        started_at: float,
+        before_send: Callable[[], None] | None = None,
+    ) -> dict[str, object]:
+        """Hold the nonce lock until the last dispatch check has run."""
+        nonlocal now
+        assert signer is client._get_ledger_ccxt_client()
+        assert started_at == client._private_rest_started
+        assert client._private_rest_lock.locked()
+        assert counter.level == 0
+        if expires_before_send:
+            now = cutoff + 0.25
+        assert before_send is not None
+        before_send()
+        wire(operation, params)
+        return {"error": [], "result": {"ledger": {}, "count": None}}
+
+    endpoint = AsyncMock(side_effect=transport)
+    expectation = pytest.raises(PrivateRestBusyError) if expires_before_send else nullcontext()
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            patch.object(counter, "add", wraps=counter.add) as debit,
+            kr.background_ledger_reads(lambda: False),
+            kr.ledger_retry_dispatch(lambda: now < cutoff),
+            expectation,
+        ):
+            assert (await client.read_venue_ledger_cursor_page(10, 20, "continue")).entries == ()
+        endpoint.assert_awaited_once()
+        if expires_before_send:
+            wire.assert_not_called()
+            debit.assert_not_called()
+        else:
+            wire.assert_called_once_with(
+                "Ledgers", {"start": 10, "end": 20, "with_cursor": "true", "cursor": "continue"}
+            )
+            debit.assert_called_once_with(counter.limit.points("privatePostLedgers"))
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()
+
+
+async def test_order_arriving_after_lock_acquisition_prevents_send() -> None:
+    """Recheck the order generation inside the shielded invocation.
+
+    Given an idle private slot when the request starts,
+    When a new order arrives between lock acquisition and the scheduled send,
+    Then no background request escapes and the nonce lock is released.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock()
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            kr.background_ledger_reads(client._private_rest_lock.locked),
+            pytest.raises(PrivateRestBusyError, match="interrupted"),
+        ):
+            await client.read_trade_balance()
+        endpoint.assert_not_awaited()
+        assert not client.private_rest_busy()
+    finally:
+        client._shutdown_rest_pool()

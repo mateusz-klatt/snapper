@@ -19,7 +19,14 @@ def _encode(key: bytes) -> str:
 
 
 def decode_preview_key(value: str) -> bytes | None:
-    """Accept only the canonical unpadded representation of a 32-byte key."""
+    """Accept only the canonical unpadded representation of a 32-byte key.
+
+    Args:
+        value: Preview key as received from Android or recovered from storage.
+
+    Returns:
+        The decoded key, or None for malformed or noncanonical text.
+    """
     if _KEY_PATTERN.fullmatch(value) is None:
         return None
     key = urlsafe_b64decode(value + "=")
@@ -27,7 +34,14 @@ def decode_preview_key(value: str) -> bytes | None:
 
 
 def decrypt_preview_key(encrypted: str | None) -> bytes | None:
-    """A missing or unusable key leaves the registration eligible for generic delivery."""
+    """Recover the preview key without requiring one for generic delivery.
+
+    Args:
+        encrypted: Ciphertext stored on the notification binding, if present.
+
+    Returns:
+        The key bytes, or None when the ciphertext is missing or unusable.
+    """
     if encrypted is None:
         return None
     try:
@@ -37,7 +51,14 @@ def decrypt_preview_key(encrypted: str | None) -> bytes | None:
 
 
 def prepare_preview_registration(key: bytes | None) -> AndroidPreviewRegistration | None:
-    """Give storage only the ciphertext and a key comparison for legitimate retries."""
+    """Encrypt the key and support idempotent retries of the same registration.
+
+    Args:
+        key: Validated key from an opted-in installation, if provided.
+
+    Returns:
+        Ciphertext and an opaque key comparator, or None for generic registration.
+    """
     if key is None:
         return None
 

@@ -189,8 +189,13 @@ class TestDirectDbEngine:
             assert closes["BTC-USD"] == 100.0
 
     @pytest.mark.asyncio
-    async def test_engine_skips_warmup_signals(self) -> None:
-        """Signals during warm-up period are not recorded."""
+    async def test_engine_rejects_warmup_only_data(self) -> None:
+        """Reject a run even when the strategy emits a warmup signal.
+
+        Given: The only candle precedes the requested start.
+        When: The strategy emits a signal during warmup.
+        Then: The run fails without recording signals, trades or equity.
+        """
         mock_strategy_class = MagicMock()
         mock_instance = MagicMock(spec=BaseStrategy)
         mock_instance.required_candle_history.return_value = 0
@@ -223,8 +228,11 @@ class TestDirectDbEngine:
 
             engine = DirectDbEngine(repo, NOW)
             collector = ResultCollector()
-            await engine.run("run-1", config, collector)
+            with pytest.raises(ValueError, match="No candles in the requested backtest period"):
+                await engine.run("run-1", config, collector)
 
+            mock_instance._handle_candle_data.assert_awaited_once()
+            assert collector.equity_points == []
             assert len(collector.signals) == 0
             assert len(collector.trades) == 0
 
@@ -441,8 +449,13 @@ class TestDirectDbEngine:
         assert portfolio.cash == 10000.0
 
     @pytest.mark.asyncio
-    async def test_empty_data_produces_zero_trades(self) -> None:
-        """Empty candle data produces zero artifacts."""
+    async def test_engine_rejects_empty_data(self) -> None:
+        """Surface missing input before calculating performance.
+
+        Given: A repository without candles for the requested feed.
+        When: Direct replay exhausts the stream.
+        Then: The engine fails with guidance and leaves the collector empty.
+        """
         mock_strategy_class = MagicMock()
         mock_instance = MagicMock()
         mock_instance.required_candle_history.return_value = 0
@@ -468,11 +481,13 @@ class TestDirectDbEngine:
 
             engine = DirectDbEngine(repo, NOW)
             collector = ResultCollector()
-            portfolio, closes = await engine.run("run-1", config, collector)
+            with pytest.raises(ValueError, match="exchange, instrument, timeframe"):
+                await engine.run("run-1", config, collector)
 
-            assert len(collector.trades) == 0
-            assert len(collector.equity_points) == 0
-            assert portfolio.cash == 10000.0
+            mock_instance._handle_candle_data.assert_not_awaited()
+            assert collector.signals == []
+            assert collector.trades == []
+            assert collector.equity_points == []
 
 
 class TestCooperativeCancel:

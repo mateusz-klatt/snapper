@@ -14,11 +14,14 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from typing import Final
+from typing import Literal
 from typing import Protocol
 from typing import TypedDict
 from typing import cast
 
+from sqlalchemy import Table
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,12 +44,11 @@ class KeeperRepository(Protocol):
     """The part of the repository that the store needs."""
 
     def session(self) -> AbstractAsyncContextManager[AsyncSession]:
-        """Open a session."""
-        ...
+        """Open a session.
 
-    @property
-    def dialect_name(self) -> str:
-        """Return the database dialect name."""
+        Returns:
+            The asynchronous session context.
+        """
         ...
 
 
@@ -125,9 +127,6 @@ def _by_scope(rows: Iterable[FuturesKeeperRecord]) -> dict[KeeperScope, list[Kee
 async def store_records(repository: KeeperRepository, records: Sequence[KeeperRecord]) -> int:
     """Store the records that are not stored yet, and commit.
 
-    An opening order may leave only after this has returned 1 for its ``sent`` record alone.
-    After an error nobody knows whether the record is stored, so the order must not leave.
-
     Args:
         repository: Database of the records.
         records: Records to store, at least one.
@@ -135,18 +134,46 @@ async def store_records(repository: KeeperRepository, records: Sequence[KeeperRe
     Returns:
         How many of them were new.
     """
+    async with repository.session() as session:
+        if session.get_bind().dialect.name == "postgresql":
+            await lock_keeper_journal(session, "ROW EXCLUSIVE")
+        new = await insert_keeper_records(session, records)
+        await session.commit()
+    return new
+
+
+async def lock_keeper_journal(
+    session: AsyncSession, mode: Literal["SHARE", "ROW EXCLUSIVE"]
+) -> None:
+    """Lock the PostgreSQL journal without waiting behind a conflicting transaction."""
+    connection = (await session.connection()).sync_connection
+    assert connection is not None
+    names = connection.dialect.identifier_preparer
+    schema = connection.schema_for_object(cast(Table, FuturesKeeperRecord.__table__))
+    table = names.quote(FuturesKeeperRecord.__tablename__)
+    qualified = f"{names.quote_schema(schema)}.{table}" if schema is not None else table
+    await session.execute(text(f"LOCK TABLE {qualified} IN {mode} MODE NOWAIT"))
+
+
+async def insert_keeper_records(session: AsyncSession, records: Sequence[KeeperRecord]) -> int:
+    """Insert new keeper records in the caller's transaction.
+
+    Args:
+        session: Session that owns the transaction.
+        records: Records to store, at least one.
+
+    Returns:
+        How many of them were new.
+    """
     recorded_at = datetime.now(UTC)
-    insert = pg_insert if repository.dialect_name == "postgresql" else sqlite_insert
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
     statement = (
         insert(FuturesKeeperRecord)
         .values([_to_row(record, recorded_at) for record in records])
         .on_conflict_do_nothing(index_elements=["client_order_id", "event"])
         .returning(FuturesKeeperRecord.event)
     )
-    async with repository.session() as session:
-        new = (await session.scalars(statement)).all()
-        await session.commit()
-    return len(new)
+    return len((await session.scalars(statement)).all())
 
 
 async def load_records(
@@ -169,6 +196,27 @@ async def load_records(
     async with repository.session() as session:
         rows = (await session.scalars(query)).all()
     return _by_scope(rows)
+
+
+async def load_keeper_scope_rounds(
+    session: AsyncSession, wallet_public_id: str, mode: KeeperMode
+) -> tuple[KeeperRound, ...]:
+    """Read all keeper rounds for one wallet and mode under the caller's fence.
+
+    Args:
+        session: The transaction performing the scoped loss reset.
+        wallet_public_id: Canonical wallet identity.
+        mode: Keeper mode, either live or dry run.
+
+    Returns:
+        Rounds reconstructed separately for each contract in the selected scope.
+    """
+    query = select(FuturesKeeperRecord).where(
+        FuturesKeeperRecord.wallet_public_id == wallet_public_id,
+        FuturesKeeperRecord.mode == mode,
+    )
+    rows = (await session.scalars(query)).all()
+    return tuple(round_ for records in _by_scope(rows).values() for round_ in read_rounds(records))
 
 
 async def load_current_rounds(

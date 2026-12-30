@@ -80,6 +80,53 @@ async def test_create_and_get_run_cross_asset(tmp_path: Path) -> None:
     assert run is not None
     assert run["exchange"] == "kraken_futures"
     assert run["target_execution_exchange"] == "kraken"
+    claimed_at = NOW + timedelta(seconds=2)
+    await repo.update_run_status(pid, "running", claimed_at, "s1", 2)
+    await repo.update_run_status(
+        pid, "failed", claimed_at + timedelta(seconds=1), "s1", 3, error="No candles"
+    )
+    saved = await repo.record_launch_failure(pid, NOW, "s1", 4, "Late launcher error")
+    assert saved is not None
+    assert saved["status"] == "failed"
+    assert saved["error"] == "No candles"
+    assert saved["target_execution_exchange"] == "kraken"
+    assert await repo.get_run(pid, as_of=NOW) == run
+
+
+@pytest.mark.asyncio
+async def test_launch_failure_claims_only_the_pending_revision(tmp_path: Path) -> None:
+    """Keep the original launch failure when a launcher retries.
+
+    Given: A pending run in a fresh database.
+    When: Two launchers report a failure and a separate run is missing.
+    Then: The first diagnostic survives and the missing run is never created.
+    """
+    repo = await _make_repo(tmp_path)
+    _, pid = await repo.create_run(
+        {
+            "wallet_public_id": "w-1",
+            "strategy_name": "test",
+            "instrument_public_id": "inst-1",
+            "exchange": "kraken",
+            "timeframe": "1h",
+            "start_date": NOW,
+            "end_date": NOW,
+            "session_id": "s1",
+            "sequence_id": 1,
+            "timestamp": NOW,
+        },
+        bus_time=NOW,
+        session_id="s1",
+        sequence_id=1,
+    )
+    failure = NOW + timedelta(seconds=1)
+    assert await repo.record_launch_failure(pid, failure, "s1", 2, "No thread") is None
+    saved = await repo.record_launch_failure(pid, failure, "s1", 3, "Duplicate")
+    assert saved is not None
+    assert saved["error"] == "No thread"
+    assert saved["status"] == "failed"
+    assert saved == await repo.get_run(pid, as_of=failure)
+    assert await repo.record_launch_failure("missing", failure, "s1", 4, "Missing") is None
 
 
 @pytest.mark.asyncio

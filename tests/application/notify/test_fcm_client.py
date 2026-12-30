@@ -1,7 +1,6 @@
 """Synthetic OAuth and FID transport tests; no credential file or network is used."""
 
 import json
-from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -17,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from pydantic import SecretStr
 
 from snapper.api.schemas.android_devices import AndroidPushConfiguration
+from snapper.application.notify.fcm_client import FcmAdmission
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
 from snapper.application.notify.fcm_client import FcmPreview
@@ -62,9 +62,9 @@ def _hint() -> FcmHint:
     return FcmHint(str(uuid4()), str(uuid4()), str(uuid4()), _NOW + timedelta(hours=24))
 
 
-async def _admitted() -> bool:
+async def _admitted() -> FcmAdmission:
     """Represent a successfully revalidated registration."""
-    return True
+    return FcmAdmission()
 
 
 @pytest.mark.asyncio
@@ -148,7 +148,12 @@ async def test_preview_matches_android_known_answer(
     credentials: FcmServiceAccount,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Use the Android wire fixture to pin text, key, nonce, identities and expiry."""
+    """Use the Android wire fixture to pin text, key, nonce, identities and expiry.
+
+    Given: The same synthetic key, nonce, alert text and binding as the Android fixture.
+    When: FCM serializes a v2 preview.
+    Then: The packet matches the fixture and has no plaintext preview.
+    """
     prefix = "00000000-0000-4000-8000-00000000000"
     configured = configuration.model_copy(update={"configuration_id": prefix + "1"})
     expires = datetime(1970, 1, 1, 0, 0, 2, tzinfo=UTC)
@@ -156,13 +161,13 @@ async def test_preview_matches_android_known_answer(
     now = expires - timedelta(seconds=1)
     async with httpx.AsyncClient() as http:
         client = FcmClient(configured, credentials, http, lambda: _NOW)
-        original = client._payload("synthetic-fid", hint, now)
+        original = client._payload("synthetic-fid", hint, now, None)
         with monkeypatch.context() as context:
             context.setattr(
                 "snapper.application.notify.fcm_client.os.urandom", lambda size: bytes(range(size))
             )
             preview = FcmPreview(bytes(range(32)), "Zlecenie zrealizowane", "Próba: 2 EUR")
-            actual = client._payload("synthetic-fid", replace(hint, preview=preview), now)
+            actual = client._payload("synthetic-fid", hint, now, preview)
     expected_preview = (
         "AAECAwQFBgcICQoLPCCicrGJpzm3Y83n1IodA-qzp06CHj4QUR2K8nwHZZAtMsyTy7gwolb0DS475"
         "UkCzmtAyA-EgafGR49H2a5g6tf5ae1Iu6KO"
@@ -195,25 +200,34 @@ async def test_invalid_or_oversized_preview_keeps_exact_v1(
     title: str,
     body: str,
 ) -> None:
-    """An unusable private preview cannot make an otherwise valid hint undeliverable."""
+    """Keep the original v1 wire contract when a preview is unusable.
+
+    Given: Invalid key material, invalid text, or an oversized preview.
+    When: The client assembles the provider payload.
+    Then: The payload is identical to a notification with no preview requested.
+    """
     hint = _hint()
-    candidate = replace(hint, preview=FcmPreview(key, title, body))
     async with httpx.AsyncClient() as http:
         client = FcmClient(configuration, credentials, http, lambda: _NOW)
-        expected = client._payload("synthetic-fid", hint, _NOW)
-        assert client._payload("synthetic-fid", candidate, _NOW) == expected
+        expected = client._payload("synthetic-fid", hint, _NOW, None)
+        assert (
+            client._payload("synthetic-fid", hint, _NOW, FcmPreview(key, title, body)) == expected
+        )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "role_allows_preview", [True, False, None], ids=["read", "revoked", "unknown"]
-)
+@pytest.mark.parametrize("role_allows_preview", [True, False], ids=["read", "revoked"])
 async def test_preview_permission_is_checked_after_oauth(
     configuration: AndroidPushConfiguration,
     credentials: FcmServiceAccount,
-    role_allows_preview: bool | None,
+    role_allows_preview: bool,
 ) -> None:
-    """After OAuth, fall back to a generic hint if current read access is not proven."""
+    """Wait for OAuth before choosing the message variant.
+
+    Given: A bound hint waiting for provider authorization.
+    When: The final admission permits or denies access to the private preview.
+    Then: The provider receives only the data-only variant admission allows.
+    """
     oauth_finished = False
     messages: list[dict[str, str]] = []
 
@@ -229,21 +243,15 @@ async def test_preview_permission_is_checked_after_oauth(
         messages.append(json.loads(request.content)["message"]["data"])
         return httpx.Response(200, json={"name": "receipt"})
 
-    async def has_permission() -> bool:
+    async def admit() -> FcmAdmission:
         """Observe the current policy only after the OAuth round trip."""
         assert oauth_finished
-        return role_allows_preview is True
+        preview = FcmPreview(bytes(range(32)), "Title", "Body") if role_allows_preview else None
+        return FcmAdmission(preview)
 
-    preview = FcmPreview(
-        bytes(range(32)),
-        "Title",
-        "Body",
-        has_permission if role_allows_preview is not None else None,
-    )
-    hint = replace(_hint(), preview=preview)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         client = FcmClient(configuration, credentials, http, lambda: _NOW)
-        result = await client.send("synthetic-fid", hint, _admitted)
+        result = await client.send("synthetic-fid", _hint(), admit)
     assert result.outcome == "accepted"
     assert len(messages) == 1
     assert ("preview" in messages[0]) is (role_allows_preview is True)
@@ -303,9 +311,9 @@ async def test_authority_revoked_during_oauth_prevents_send(
             200, json={"access_token": "synthetic", "token_type": "Bearer", "expires_in": 3600}
         )
 
-    async def revoked() -> bool:
+    async def revoked() -> None:
         """Model account/configuration retirement committed during OAuth."""
-        return False
+        return None
 
     client = FcmClient(
         configuration,
@@ -565,10 +573,10 @@ async def test_late_401_does_not_discard_a_newer_cached_authorization(
         lambda: _NOW,
     )
 
-    async def admission() -> bool:
+    async def admission() -> FcmAdmission:
         """Represent a newer concurrent authorization response already committed in memory."""
         client._token = SecretStr("new")
-        return True
+        return FcmAdmission()
 
     assert (await client.send("fid", _hint(), admission)).outcome == "permanent"
     assert await client._access_token() == "new"

@@ -27,6 +27,7 @@ import re
 from collections.abc import Callable
 from collections.abc import Collection
 from collections.abc import Mapping
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -48,7 +49,9 @@ from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import MAX_CLOCK_GAP
 from snapper.core.futures_target_keeper import MAX_EVENT_LENGTH
+from snapper.core.futures_target_keeper import OPENING_EVIDENCE_EXPIRED
 from snapper.core.futures_target_keeper import ORDER_DEADLINE
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SEND_WINDOW
@@ -64,6 +67,7 @@ from snapper.core.futures_target_keeper_venue import UNCLEAR_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
@@ -161,9 +165,11 @@ class _NoReply:
 
     Attributes:
         error: Name of the exception.
+        cancelled_in_queue: The worker was cancelled before it could start the request.
     """
 
     error: str
+    cancelled_in_queue: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,6 +319,58 @@ def _signed_size(row: _Part) -> Decimal:
     return size if side == "long" else size.copy_negate()
 
 
+def _other_position_flags(rows: Sequence[_Part]) -> tuple[bool, bool]:
+    """Report proven nonzero exposure and unreadable sizes in unsupported contracts."""
+    sizes = [
+        row.fields.get("size")
+        for row in rows
+        if row.text("symbol").upper() not in _SYMBOLS.values()
+    ]
+    known = [size for size in sizes if isinstance(size, Decimal) and size.is_finite() and size >= 0]
+    return any(known), len(known) < len(sizes)
+
+
+def _read_position_reply(reply: _Part, read_at: datetime, symbol: str) -> KeeperPosition:
+    """Decode the requested contract without relying on other contracts' quantities."""
+    wallet_rows = reply.rows("openPositions")
+    rows = [row for row in wallet_rows if row.is_about(symbol)]
+    if len(rows) > 1:
+        raise reply.error("the contract has more than one position")
+    row = rows[0] if rows else None
+    size = _signed_size(row) if row is not None else _NOTHING
+    server_time = reply.time("serverTime")
+    mark = _mark_observation(row, read_at, server_time)
+    mark_price, mark_at = mark if mark is not None else (None, None)
+    outside, unreadable = _other_position_flags(wallet_rows)
+    return KeeperPosition(
+        size,
+        read_at,
+        server_time,
+        repeats=1,
+        mark_price=mark_price,
+        mark_at=mark_at,
+        other_contract_present=outside,
+        other_contract_unreadable=unreadable,
+    )
+
+
+def _mark_observation(
+    row: _Part | None, read_at: datetime, server_time: datetime
+) -> tuple[Decimal, datetime] | None:
+    """Bound the observation time of a positive native mark by both valid clocks.
+
+    The earlier of the request send time and the response's server clock is
+    conservative under tolerated clock skew. The last trade time is unrelated
+    to the mark observation.
+    """
+    mark = None if row is None else row.fields.get("markPrice")
+    if not isinstance(mark, Decimal) or not mark.is_finite() or mark <= _NOTHING:
+        return None
+    if abs(server_time - read_at) > MAX_CLOCK_GAP:
+        return None
+    return mark, min(server_time, read_at)
+
+
 def _read_fill(row: _Part, order: KeeperOrder) -> KeeperRecord:
     """Return the record of one fill. Kraken's list doesn't name the fee."""
     if not row.is_about(_SYMBOLS[order.scope.instrument]):
@@ -354,7 +412,9 @@ def _check_identity() -> None:
         raise ValueError("an order may only leave inside a private egress identity")
 
 
-def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, str]:
+def _order_form(
+    record: KeeperRecord, symbol: str, now: datetime, valid_until: datetime | None = None
+) -> dict[str, str]:
     """Return the texts that Kraken gets with an order.
 
     Everything is written here, because the library would send ``True`` with a capital letter
@@ -368,9 +428,24 @@ def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, s
         "cliOrdId": record.order.client_order_id,
     }
     if record.order.purpose == "open":
-        deadline = (now + ORDER_DEADLINE).astimezone(UTC)
+        deadline = now + ORDER_DEADLINE
+        if valid_until is not None:
+            deadline = min(deadline, valid_until)
+        deadline = deadline.astimezone(UTC)
         return form | {"processBefore": f"{deadline:%Y-%m-%dT%H:%M:%S.%fZ}"}
     return form | {"reduceOnly": "true"}
+
+
+def _expired_opening(
+    record: KeeperRecord, evidence: OpeningEvidence, now: datetime
+) -> KeeperAnswer:
+    """Record an evidence-specific expiry when no POST could have left."""
+    evidence.log(now, "evidence expired before POST")
+    return KeeperAnswer(
+        KeeperRecord(
+            record.order, EXPIRED, record.side, _NOTHING, now, reason=OPENING_EVIDENCE_EXPIRED
+        )
+    )
 
 
 def _is_harmless(event: _Part) -> bool:
@@ -553,11 +628,18 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         """
         symbol = _symbol_of("openpositions", instrument)
         read_at, reply = await self._read("openpositions")
-        rows = reply.rows_of("openPositions", symbol)
-        if len(rows) > 1:
-            raise reply.error("the contract has more than one position")
-        size = _signed_size(rows[0]) if rows else _NOTHING
-        return KeeperPosition(size, read_at, reply.time("serverTime"), repeats=1)
+        return _read_position_reply(reply, read_at, symbol)
+
+    async def read_positions(self) -> dict[str, KeeperPosition]:
+        """Use a single venue snapshot for read-only wallet admission.
+
+        Returns:
+            Both keeper contract positions read at the same time.
+        """
+        read_at, reply = await self._read("openpositions")
+        return {
+            name: _read_position_reply(reply, read_at, symbol) for name, symbol in _SYMBOLS.items()
+        }
 
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Read open orders, the value of the account and the last price.
@@ -575,7 +657,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         symbol = _symbol_of("openorders", instrument)
         read_at, orders = await self._read("openorders")
         _, accounts = await self._read("accounts")
-        _, tickers = await self._read("tickers", symbol)
+        ticker_read_at, tickers = await self._read("tickers", symbol)
         ticker = tickers.part("ticker")
         if not ticker.is_about(symbol):
             raise ticker.error("the price belongs to another contract")
@@ -585,7 +667,31 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             equity_usd=accounts.part("accounts").part("flex").number("portfolioValue"),
             last_price=ticker.amount("last"),
             price_at=ticker.time("lastTime"),
+            ticker_read_at=ticker_read_at,
         )
+
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Read the mark using only the contract's public ticker.
+
+        Args:
+            instrument: Canonical name of the contract.
+
+        Returns:
+            The native mark and its observation time, or ``None`` when unavailable.
+        """
+        symbol = _symbol_of("tickers", instrument)
+        _, mark = await self._read_ticker_with_mark(symbol)
+        return mark
+
+    async def _read_ticker_with_mark(
+        self, symbol: str
+    ) -> tuple[_Part, tuple[Decimal, datetime] | None]:
+        """Validate the public ticker identity and keep its mark separate from trade prices."""
+        read_at, reply = await self._read("tickers", symbol)
+        ticker = reply.part("ticker")
+        if not ticker.is_about(symbol):
+            raise ticker.error("the price belongs to another contract")
+        return ticker, _mark_observation(ticker, read_at, reply.time("serverTime"))
 
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Look for executions of some orders in Kraken's list of the last 100 fills.
@@ -610,7 +716,9 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             if isinstance(name, str) and name in wanted
         )
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
         An opening order that couldn't leave within the send window is dropped. If a first try
@@ -620,6 +728,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
 
         Args:
             record: The ``sent`` record of the order.
+            evidence: Live opening clocks and absolute cutoff, absent for closes.
 
         Returns:
             What Kraken did with the order, as far as that is certain.
@@ -633,19 +742,28 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         _check_identity()
         tries: list[datetime] = []
 
-        def post(client: FuturesClient) -> Response | None:
+        def post(client: FuturesClient) -> Response | KeeperAnswer | None:
             """Count the try and send the order."""
             tries.append(self._clock())
-            return self._post_order(client, record, symbol)
+            return self._post_order(client, record, symbol, evidence)
 
         response = await self._call("sendorder", "private_mutation", post)
+        now = self._clock()
         if isinstance(response, _NoReply):
+            if (
+                response.cancelled_in_queue
+                and record.order.purpose == "open"
+                and evidence is not None
+                and now > evidence.valid_until
+            ):
+                return _expired_opening(record, evidence, now)
             logger.warning("sendorder: no reply, {}", response.error)
             return KeeperAnswer(None, NO_REPLY)
-        now = self._clock()
-        if response is None and len(tries) > 1:
+        if (response is None or isinstance(response, KeeperAnswer)) and len(tries) > 1:
             logger.warning("sendorder: the first route failed, and it was too late for another")
             return KeeperAnswer(None, NO_REPLY)
+        if isinstance(response, KeeperAnswer):
+            return response
         if response is None:
             dropped = KeeperRecord(
                 record.order, EXPIRED, record.side, _NOTHING, now, reason=_TOO_LATE
@@ -659,17 +777,30 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             return KeeperAnswer(None, UNCLEAR_REPLY)
 
     def _post_order(
-        self, client: FuturesClient, record: KeeperRecord, symbol: str
-    ) -> Response | None:
+        self,
+        client: FuturesClient,
+        record: KeeperRecord,
+        symbol: str,
+        evidence: OpeningEvidence | None,
+    ) -> Response | KeeperAnswer | None:
         """Send an order now, or return None if its turn came too late.
 
         This runs once more when the first route failed before anything was sent, so the time
         is checked for every try and each one gets its own deadline.
         """
         now = self._clock()
-        if record.order.purpose == "open" and now - record.happened_at > SEND_WINDOW:
+        if record.order.purpose == "close":
+            return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
+        deadline = evidence.valid_until if evidence is not None else None
+        if evidence is not None and deadline is not None and now > deadline:
+            return _expired_opening(record, evidence, now)
+        if now - record.happened_at > SEND_WINDOW:
             return None
-        return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
+        try:
+            return _request(client, "POST", "sendorder", _order_form(record, symbol, now, deadline))
+        finally:
+            if evidence is not None:
+                evidence.log(now, "POST")
 
     async def _read(self, request: str, symbol: str | None = None) -> tuple[datetime, _Part]:
         """Return a complete reply, and our clock right before its request left.
@@ -725,7 +856,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             async with asyncio.timeout(_TIME_LIMIT.total_seconds()):
                 return await asyncio.wrap_future(running)
         except Exception as error:
-            return _NoReply(type(error).__name__)
+            return _NoReply(type(error).__name__, cancelled_in_queue=running.cancel())
         finally:
             if running.running() and thread is self._thread:
                 thread.shutdown(wait=False)

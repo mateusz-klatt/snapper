@@ -8,7 +8,6 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
-from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -115,10 +114,16 @@ class FcmPreview:
     key: bytes = field(repr=False)
     title: str = field(repr=False)
     body: str = field(repr=False)
-    admitted: Callable[[], Awaitable[bool]] | None = field(default=None, repr=False)
 
     def protect(self, data: dict[str, str]) -> dict[str, str]:
-        """Encrypt and bind a v2 preview, or send the complete unchanged v1 hint."""
+        """Encrypt a preview and bind it to the full hint identity.
+
+        Args:
+            data: The complete generic FCM data map.
+
+        Returns:
+            The v2 data map if the preview fits, otherwise the original v1 map.
+        """
         if len(self.key) != 32:
             return data
         try:
@@ -145,6 +150,13 @@ class FcmPreview:
 
 
 @dataclass(frozen=True, slots=True)
+class FcmAdmission:
+    """Admit one send with private text only when opted in and currently authorized."""
+
+    preview: FcmPreview | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FcmHint:
     """Immutable opaque references captured in the durable outbox."""
 
@@ -152,14 +164,6 @@ class FcmHint:
     binding_id: str
     alert_public_id: str
     expires_at: datetime
-    preview: FcmPreview | None = field(default=None, repr=False)
-
-    async def with_admitted_preview(self) -> FcmHint:
-        """Keep the generic hint available when preview read authority is absent."""
-        preview = self.preview
-        if preview is None or (preview.admitted is not None and await preview.admitted()):
-            return self
-        return replace(self, preview=None)
 
 
 class FcmClient:
@@ -220,14 +224,14 @@ class FcmClient:
             return self._token.get_secret_value()
 
     async def send(
-        self, fid: str, hint: FcmHint, admitted: Callable[[], Awaitable[bool]]
+        self, fid: str, hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Send one opaque hint, never a provider-rendered notification payload.
 
         Args:
             fid: Opaque Firebase installation ID from the bound registration.
             hint: Immutable registration references and original delivery expiry.
-            admitted: Fresh asynchronous binding and authority check after OAuth acquisition.
+            admit: Fresh binding and authority check that supplies the optional preview after OAuth.
 
         Returns:
             A typed provider outcome without automatic message replay.
@@ -237,9 +241,9 @@ class FcmClient:
             return FcmSendResult("expired", "expired")
         try:
             token = await self._access_token()
-            if not await admitted():
+            admission = await admit()
+            if admission is None:
                 return FcmSendResult("cancelled", "binding_or_scope_changed")
-            hint = await hint.with_admitted_preview()
             now = self._clock()
             if hint.expires_at <= now:
                 return FcmSendResult("expired", "expired")
@@ -247,7 +251,7 @@ class FcmClient:
                 f"https://fcm.googleapis.com/v1/projects/{self.configuration.project_id}/messages:send",
                 follow_redirects=False,
                 headers={"Authorization": f"Bearer {token}"},
-                json=self._payload(fid, hint, now),
+                json=self._payload(fid, hint, now, admission.preview),
             )
         except httpx.HTTPStatusError as error:
             return _authorization_failure(error.response, self._clock())
@@ -258,7 +262,9 @@ class FcmClient:
                 self._token = None
         return classify_fcm_response(response, now)
 
-    def _payload(self, fid: str, hint: FcmHint, now: datetime) -> dict[str, object]:
+    def _payload(
+        self, fid: str, hint: FcmHint, now: datetime, preview: FcmPreview | None
+    ) -> dict[str, object]:
         """Prepare data-only FCM delivery and keep private content out of plaintext."""
         seconds = min(86400, max(0, int((hint.expires_at - now).total_seconds())))
         data = {
@@ -273,7 +279,7 @@ class FcmClient:
         return {
             "message": {
                 "fid": fid,
-                "data": hint.preview.protect(data) if hint.preview is not None else data,
+                "data": preview.protect(data) if preview is not None else data,
                 "android": {
                     "ttl": f"{seconds}s",
                     "priority": "normal",

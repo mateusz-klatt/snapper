@@ -17,6 +17,7 @@ from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.candle_aggregator import LateCandleDrop
 from snapper.messaging.publishers.candle_aggregator import SeededIncompleteWindow
+from snapper.messaging.publishers.candle_aggregator import _HtfBucket
 
 _BASE = datetime(2026, 6, 14, tzinfo=UTC)
 
@@ -1753,3 +1754,143 @@ class TestFullGrid:
             aggregator.fold(_candle("ETH-EUR", _at(10, minute)))
         assert aggregator.flush(_at(10, 26)) == []
         assert aggregator.pop_grid_voids() == [("ETH-EUR", "5m", _at(10, 20))]
+
+
+class TestPerSymbolBucketIndex:
+    """Verify the per-symbol bucket index stays synchronized with ``_buckets``."""
+
+    def test_index_tracks_partial_close_and_symbol_cleanup(self) -> None:
+        """Remove a symbol from the index once its last active bucket closes.
+
+        Given: Two symbols active across 5m and 1h timeframes,
+        When: Only the 5m bar closes for A, then the 1h bar also closes for A,
+        Then: A stays indexed while 1h remains open, drops once empty, and B stays intact.
+        """
+        agg = CandleAggregator(["5m", "1h"])
+        assert not agg.requires_full_grid()
+        agg.fold(_candle("A", _at(10, 0)))
+        agg.fold(_candle("B", _at(10, 0)))
+        agg.fold(_candle("B", _at(10, 1)))
+        agg.fold(_candle("A", _at(10, 5)))
+        agg.fold(_candle("A", _at(10, 6)))
+        assert set(agg._buckets_by_symbol["A"]) == {
+            ("A", "5m", int(_at(10, 5).timestamp())),
+            ("A", "1h", int(_at(10, 0).timestamp())),
+        }
+        assert set(agg._buckets_by_symbol["B"]) == {
+            ("B", "5m", int(_at(10, 0).timestamp())),
+            ("B", "1h", int(_at(10, 0).timestamp())),
+        }
+
+        agg.fold(_candle("A", _at(11, 0)))
+        agg.fold(_candle("A", _at(11, 1)))
+        key_5m = ("A", "5m", int(_at(11, 0).timestamp()))
+        key_1h = ("A", "1h", int(_at(11, 0).timestamp()))
+        assert set(agg._buckets_by_symbol["A"]) == {key_5m, key_1h}
+        expected_5m = agg._to_candle_update(agg._buckets[key_5m], None)
+        expected_1h = agg._to_candle_update(agg._buckets[key_1h], None)
+        assert agg._emit_closed("A", ended_by=_at(12, 0)) == [
+            ("5m", expected_5m),
+            ("1h", expected_1h),
+        ]
+        assert agg._remove_bucket(key_1h) is None
+        assert "A" not in agg._buckets_by_symbol
+        assert "B" in agg._buckets_by_symbol
+        assert set(agg._buckets_by_symbol["B"]).issubset(agg._buckets.keys())
+
+    def test_emit_closed_and_purge_below_when_symbol_has_no_indexed_buckets(self) -> None:
+        """Handle symbols absent from the per-symbol bucket index cleanly.
+
+        Given: An aggregator with closed state or no buckets for a symbol,
+        When: ``_emit_closed`` and ``_purge_buckets_below`` run for that symbol,
+        Then: Both return early without error and leave existing state unchanged.
+        """
+        agg = CandleAggregator(["5m", "1h"], forward_fill=True)
+        agg.fold(_candle("A", _at(10, 0)))
+        agg.fold(_candle("A", _at(11, 0)))
+        agg.fold(_candle("A", _at(11, 1)))
+        agg._remove_bucket(("A", "1h", int(_at(11, 0).timestamp())))
+        assert agg._emit_closed("A") == []
+        agg._purge_buckets_below("A", "5m", int(_at(12, 0).timestamp()))
+        assert agg._buckets == {}
+        assert agg._buckets_by_symbol == {}
+
+    def test_purge_below_and_break_synchronize_symbol_index(self) -> None:
+        """Purging overflow buckets and feed-break resets keep the symbol index consistent.
+
+        Given: Two symbols holding buckets across 5m and 1h timeframes,
+        When: ``_purge_buckets_below`` removes old 5m buckets and a feed break voids pre-epoch
+            windows,
+        Then: Remaining keys match ``_buckets`` and cleared symbols leave ``_buckets_by_symbol``.
+        """
+        agg = CandleAggregator(["5m", "1h"], live_epoch=_at(10, 0))
+        agg.seed_1m("5m", _candle("A", _at(10, 0)))
+        agg.seed_1m("1h", _candle("A", _at(10, 0)))
+        agg.seed_1m("5m", _candle("A", _at(10, 10)))
+        agg.seed_1m("5m", _candle("B", _at(10, 0)))
+        agg._purge_buckets_below("A", "5m", int(_at(10, 10).timestamp()))
+        assert set(agg._buckets_by_symbol["A"]) == {
+            ("A", "5m", int(_at(10, 10).timestamp())),
+            ("A", "1h", int(_at(10, 0).timestamp())),
+        }
+
+        voided = agg.suspend_across_feed_break(_at(11, 0))
+        assert voided
+        assert agg._buckets == {}
+        assert agg._buckets_by_symbol == {}
+
+    def test_failed_second_index_write_rolls_back_and_recovers_on_reseed(self) -> None:
+        """A failure between map updates rolls back cleanly for reseed and break cleanup.
+
+        Given: An aggregator whose primary ``_buckets`` assignment raises ``MemoryError`` once,
+        When: A finalized minute tries to open a bucket for a new symbol and a second bucket
+            for an existing symbol,
+        Then: Both maps stay clean right after each failure without empty symbol entries,
+            a later seed restores the bucket, and a feed break removes it completely.
+        """
+
+        class _FailingDict[K, V](dict[K, V]):
+            """Dictionary that injects a one-shot ``MemoryError`` on assignment."""
+
+            def __init__(self, initial: dict[K, V] | None = None) -> None:
+                """Initialize the dictionary with optional seed entries."""
+                super().__init__(initial or {})
+                self.fail_next = False
+
+            def __setitem__(self, k: K, v: V) -> None:
+                """Raise once when armed, then delegate to ``dict.__setitem__``."""
+                if self.fail_next:
+                    self.fail_next = False
+                    raise MemoryError("simulated index allocation failure")
+                super().__setitem__(k, v)
+
+        agg = CandleAggregator(["5m"], live_epoch=_at(10, 0))
+        failing_primary: _FailingDict[tuple[str, str, int], _HtfBucket] = _FailingDict()
+        failing_primary.fail_next = True
+        agg._buckets = failing_primary
+        agg.fold(_candle("A", _at(10, 0)))
+        with pytest.raises(MemoryError):
+            agg.fold(_candle("A", _at(10, 1)))
+        assert agg._buckets == {}
+        assert agg._buckets_by_symbol == {}
+
+        agg.seed_1m("5m", _candle("A", _at(10, 0)))
+        key_a0 = ("A", "5m", int(_at(10, 0).timestamp()))
+        assert set(agg._buckets) == {key_a0}
+        assert set(agg._buckets_by_symbol["A"]) == {key_a0}
+
+        failing_primary.fail_next = True
+        with pytest.raises(MemoryError):
+            agg.seed_1m("5m", _candle("A", _at(10, 5)))
+        assert set(agg._buckets) == {key_a0}
+        assert set(agg._buckets_by_symbol["A"]) == {key_a0}
+
+        agg.seed_1m("5m", _candle("A", _at(10, 5)))
+        key_a5 = ("A", "5m", int(_at(10, 5).timestamp()))
+        assert set(agg._buckets) == {key_a0, key_a5}
+        assert set(agg._buckets_by_symbol["A"]) == {key_a0, key_a5}
+
+        voided = agg.suspend_across_feed_break(_at(11, 0))
+        assert voided
+        assert agg._buckets == {}
+        assert agg._buckets_by_symbol == {}

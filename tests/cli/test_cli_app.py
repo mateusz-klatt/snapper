@@ -4186,7 +4186,12 @@ class TestBacktestRerunPreservesPhase2Fields:
         {"sma_cross": MagicMock()},
     )
     def test_rerun_propagates_non_default_fields(self, cli_runner: CliRunner) -> None:
-        """Non-default execution_mode / slippage / commission survive a rerun."""
+        """Replay the requested engine as well as the original cost model.
+
+        Given: A ZMQ backtest with custom slippage and commission.
+        When: The CLI reruns it.
+        Then: The replay engine processes the run with the recorded settings.
+        """
         original = {
             "strategy_name": "sma_cross",
             "instrument_public_id": "BTC-USD",
@@ -4215,7 +4220,8 @@ class TestBacktestRerunPreservesPhase2Fields:
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
             patch("snapper.cli.app.get_repository") as mock_get_repo,
             patch("snapper.cli.app.BacktestRepository", return_value=mock_bt_repo),
-            patch("snapper.cli.app.DirectDbEngine", return_value=mock_engine),
+            patch("snapper.cli.app.DirectDbEngine") as direct_engine,
+            patch("snapper.cli.app.ZmqReplayEngine", return_value=mock_engine) as replay_engine,
         ):
             mock_boot.return_value.db_url = ASYNC_MEMORY_DB_URL
             mock_repo = MagicMock()
@@ -4226,6 +4232,9 @@ class TestBacktestRerunPreservesPhase2Fields:
             mock_get_repo.return_value = mock_repo
             result = cli_runner.invoke(app, ["backtest-rerun", "run-1"])
             assert result.exit_code == 0
+            direct_engine.assert_not_called()
+            replay_engine.assert_called_once()
+            mock_engine.run.assert_awaited_once()
             create_call = mock_bt_repo.create_run.await_args
             assert create_call is not None
             row_arg = create_call.kwargs.get("row") or create_call.args[0]
@@ -4240,8 +4249,17 @@ class TestBacktestRun:
     @patch.dict(
         "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"sma_cross": MagicMock()}
     )
-    def test_run_success(self, cli_runner: CliRunner) -> None:
-        """Successful backtest run prints metrics."""
+    @pytest.mark.parametrize(
+        ("mode", "engine_name"),
+        [("direct_db", "DirectDbEngine"), ("zmq_replay", "ZmqReplayEngine")],
+    )
+    def test_run_success(self, cli_runner: CliRunner, mode: str, engine_name: str) -> None:
+        """Check the selected execution path.
+
+        Given: A valid backtest request with an explicit execution mode.
+        When: The CLI runs the backtest.
+        Then: The corresponding engine runs once and the CLI prints the resulting metrics.
+        """
         mock_bt_repo = AsyncMock()
         mock_bt_repo.create_run = AsyncMock(return_value=(1, "run-new"))
         mock_bt_repo.insert_signals_batch = AsyncMock()
@@ -4274,7 +4292,7 @@ class TestBacktestRun:
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
             patch("snapper.cli.app.get_repository") as mock_get_repo,
             patch("snapper.cli.app.BacktestRepository", return_value=mock_bt_repo),
-            patch("snapper.cli.app.DirectDbEngine", return_value=mock_engine),
+            patch(f"snapper.cli.app.{engine_name}", return_value=mock_engine),
             patch("snapper.cli.app.ResultCollector", return_value=mock_collector),
             patch("snapper.cli.app.compute_metrics", return_value=mock_metrics),
         ):
@@ -4296,6 +4314,8 @@ class TestBacktestRun:
                     "BTC-USD",
                     "--exchange",
                     "kraken",
+                    "--execution-mode",
+                    mode,
                     "--start",
                     "2026-01-01",
                     "--end",
@@ -4304,6 +4324,7 @@ class TestBacktestRun:
             )
             assert result.exit_code == 0
             assert "completed" in result.output.lower()
+            mock_engine.run.assert_awaited_once()
             mock_bt_repo.insert_signals_batch.assert_called_once()
             mock_bt_repo.insert_trades_batch.assert_called_once()
             mock_bt_repo.insert_equity_points_batch.assert_called_once()

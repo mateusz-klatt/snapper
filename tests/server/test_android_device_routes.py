@@ -235,7 +235,12 @@ def _command() -> RegisterAndroidDeviceCommand:
 async def test_invalid_preview_key_is_rejected_without_reflecting_input(
     api: tuple[FastAPI, httpx.AsyncClient], values: list[str]
 ) -> None:
-    """A malformed or ambiguous preview key receives only a stable error code."""
+    """Reject malformed or ambiguous preview keys.
+
+    Given: An Android registration request with an invalid preview header.
+    When: The server validates registration.
+    Then: It returns only a stable error code and creates no device.
+    """
     app, client = api
     app.dependency_overrides[get_android_push_runtime] = _runtime
     response = await client.post(
@@ -252,7 +257,12 @@ async def test_invalid_preview_key_is_rejected_without_reflecting_input(
 async def test_preview_key_is_private_and_immutable_per_registration(
     api: tuple[FastAPI, httpx.AsyncClient],
 ) -> None:
-    """Keep the ciphertext on its opted-in binding and allow an exact idempotent retry."""
+    """Keep the ciphertext private and the preview choice immutable.
+
+    Given: A user registers an opted-in Android binding.
+    When: The user retries or replaces that registration.
+    Then: An exact replay succeeds and only a replacement can change the preview choice.
+    """
     app, client = api
     app.dependency_overrides[get_android_push_runtime] = _runtime
     repo = app.dependency_overrides[get_repository_dependency]()
@@ -294,7 +304,12 @@ async def test_preview_key_is_private_and_immutable_per_registration(
 async def test_preview_registration_requires_notification_read_permission(
     api: tuple[FastAPI, httpx.AsyncClient],
 ) -> None:
-    """Self-account management still permits v1 without granting notification preview access."""
+    """Require notification read access for private previews.
+
+    Given: A caller can manage their account but lacks notification read permission.
+    When: They try to register an Android device with and without a preview key.
+    Then: Only the generic registration succeeds.
+    """
     app, client = api
     app.dependency_overrides[get_android_push_runtime] = _runtime
     app.dependency_overrides[require_authentication] = lambda: AuthPrincipal(
@@ -337,7 +352,12 @@ async def _save_fill_preference(client: httpx.AsyncClient, device: str) -> str:
 async def test_same_device_keeps_preferences_on_preview_opt_in_and_opt_out(
     api: tuple[FastAPI, httpx.AsyncClient],
 ) -> None:
-    """Preview rotations copy active preferences to the new registration's distinct identity."""
+    """Preserve active preferences when the same device changes its preview setting.
+
+    Given: An Android binding with an alert preference.
+    When: The device opts into and then out of private previews.
+    Then: The replacement bindings keep the preference using new identities.
+    """
     app, client = api
     app.dependency_overrides[get_android_push_runtime] = _runtime
     store = AndroidDeviceStore(app.dependency_overrides[get_repository_dependency]())
@@ -378,7 +398,12 @@ async def test_same_device_keeps_preferences_on_preview_opt_in_and_opt_out(
 async def test_unrelated_binding_replacements_do_not_copy_preferences(
     api: tuple[FastAPI, httpx.AsyncClient], replacement_kind: str
 ) -> None:
-    """Keep preferences tied to an active binding except for same-device preview rotation."""
+    """Keep preferences tied to the original binding during unrelated replacements.
+
+    Given: A binding with an alert preference and an unrelated replacement.
+    When: The replacement becomes active.
+    Then: The new registration does not inherit the original preference.
+    """
     app, client = api
     app.dependency_overrides[get_android_push_runtime] = _runtime
     store = AndroidDeviceStore(app.dependency_overrides[get_repository_dependency]())
