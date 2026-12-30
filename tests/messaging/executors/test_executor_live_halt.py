@@ -53,9 +53,11 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 from tests.helpers.live_halt import HALT_INSTRUMENT
@@ -1842,21 +1844,19 @@ async def test_first_submit_reduce_only_margin_exit_retries_after_unreadable_mod
         TimeoutError("socket read timed out"),
     ],
 )
-async def test_timed_out_cancel_skips_read_back_and_lets_queued_exit_submit(
+async def test_unanswered_spot_cancel_leaves_attempt_dispatched_and_lets_exit_submit(
     halt_repo: SQLAlchemyRepository,
-    executor: _HaltExecutor,
-    venue: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
     timeout_error: Exception,
 ) -> None:
-    """Skip synchronous get_order read-back after a cancel timeout so a queued exit sends.
+    """Report an unknown Spot cancel and let the next exit reach the venue.
 
     Given: A latched stop with an open 2x long position, a resting buy whose cancel
         times out without a venue refusal, and a reduce-only exit queued right behind it.
     When: ``_process_cancel`` handles the timed-out cancel and ``_process_order`` handles
         the queued exit immediately afterwards.
-    Then: ``venue.get_order`` is not called during the cancel failure, the cancel command
-        remains ``dispatched`` for reconciliation, and the exit submits within the TTL.
+    Then: The executor publishes UNKNOWN, leaves the command dispatched for reconciliation,
+        and submits the exit without an inline order lookup after the cancel timeout.
     """
     await seed_position(halt_repo, 1.0, leverage=2)
     await add_rows(halt_repo, halt_order("resting-buy"))
@@ -1866,14 +1866,37 @@ async def test_timed_out_cancel_skips_read_back_and_lets_queued_exit_submit(
     )
     exit_cmd.reduce_only = True
     exit_order = await _queued(halt_repo, exit_cmd)
+    executor = KrakenOrderExecutor(wallet_public_id=HALT_WALLET)
+    executor.repository = halt_repo
+    executor._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
     monkeypatch.setattr(executor, "_resolve_dispatch_ttl", lambda: 30.0)
-    venue.cancel_order = AsyncMock(side_effect=timeout_error)
-    venue.get_order = AsyncMock(side_effect=AssertionError("unexpected post-timeout read-back"))
+    monkeypatch.setattr(executor, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(
+        executor, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
+    monkeypatch.setattr(executor, "_publish_order_status", AsyncMock(return_value=True))
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_cancel_event", publish)
+    client = KrakenExchangeClient(api_key="key", api_secret="secret", enable_rate_limit=False)
+    executor.exchange_client = client
+    cancel_order = AsyncMock(side_effect=timeout_error)
+    lookup = AsyncMock(side_effect=AssertionError("unexpected post-timeout read-back"))
+    create = AsyncMock(return_value=_snapshot("order"))
+    monkeypatch.setattr(client._ccxt_client, "cancel_order", cancel_order)
+    monkeypatch.setattr(client._ccxt_client, "fetch_order", lookup)
+    monkeypatch.setattr(client, "create_order", create)
 
-    await executor._process_cancel(cancel)
-    await executor._process_order(exit_order)
+    try:
+        await executor._process_cancel(cancel)
+        await executor._process_order(exit_order)
+    finally:
+        await client.disconnect()
 
-    venue.get_order.assert_not_awaited()
+    cancel_order.assert_awaited_once()
+    lookup.assert_not_awaited()
+    publish.assert_awaited_once_with(
+        cancel, OrderEventEnum.UNKNOWN, reason="Kraken CancelOrder outcome unknown"
+    )
     assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
-    venue.create_order.assert_awaited_once()
+    create.assert_awaited_once()
     assert executor.pending_orders["manual-exit"].exchange_order_id == "venue-order"

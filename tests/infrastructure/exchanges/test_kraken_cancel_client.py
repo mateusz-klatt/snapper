@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import ccxt
-import httpx
 import pytest
 import requests
 from kraken.spot import Trade
@@ -21,12 +20,13 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_TIMEOUT_MS
 from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_TIMEOUT_S
 from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_ccxt_cancel_method
-from snapper.infrastructure.exchanges.kraken_cancel_client import is_unanswered_cancel_error
+from snapper.infrastructure.exchanges.kraken_cancel_client import interpret_spot_cancel_send
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_ccxt_call
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
 from snapper.infrastructure.exchanges.kraken_cancel_client import scoped_ccxt_cancel_timeout
@@ -178,26 +178,30 @@ def test_run_bounded_spot_sdk_cancel_overrides_and_restores_spot_client_timeout(
         (ccxt.RequestTimeout("kraken POST CancelOrder"), True),
         (ccxt.NetworkError("connection reset"), True),
         (ccxt.ExchangeNotAvailable("502 gateway"), True),
-        (httpx.ReadTimeout("futures cancel timeout"), True),
-        (httpx.ConnectError("walutomat connect error"), True),
         (requests.exceptions.ReadTimeout("native cancel timeout"), True),
+        (requests.exceptions.ConnectTimeout("connection never opened"), False),
+        (requests.exceptions.HTTPError("HTTP refusal"), False),
         (RestPoolDispatchError("kraken", "cancel_order", "pool full"), True),
+        (ccxt.RateLimitExceeded("EAPI:Rate limit exceeded"), False),
         (ccxt.OrderNotFound("EOrder:Unknown order"), False),
         (ccxt.InvalidOrder("EOrder:Cancel pending"), False),
         (ccxt.ExchangeError("EGeneral:Invalid arguments"), False),
         (RuntimeError("EOrder:Unknown order"), False),
     ],
 )
-def test_is_unanswered_cancel_error_distinguishes_timeouts_from_refusals(
-    error: BaseException, expected: bool
+def test_spot_cancel_send_distinguishes_lost_replies_from_refusals(
+    error: Exception, expected: bool
 ) -> None:
     """Classify transport timeouts separately from definitive venue cancel refusals.
 
     Given: A candidate exception raised during ``cancel_order``.
-    When: ``is_unanswered_cancel_error`` classifies the exception.
-    Then: Timeouts and transport errors return True while venue refusals return False.
+    When: The Spot cancel adapter interprets the send outcome.
+    Then: A lost reply is ambiguous. A refusal or proven setup failure keeps its error.
     """
-    assert is_unanswered_cancel_error(error) is expected
+    error_type = AmbiguousOrderCancelError if expected else type(error)
+    with pytest.raises(error_type) as raised, interpret_spot_cancel_send():
+        raise error
+    assert (raised.value.__cause__ if expected else raised.value) is error
 
 
 async def test_kraken_cancel_order_uses_short_ccxt_and_native_timeouts(
@@ -291,7 +295,7 @@ async def test_hanging_cancel_socket_times_out_at_cancel_bound_instead_of_30s(
 
     Given: A local silent TCP server and ``KRAKEN_CANCEL_TIMEOUT_MS`` narrowed to 150 ms.
     When: ``KrakenExchangeClient.cancel_order`` sends ``CancelOrder`` to the silent socket.
-    Then: ``ccxt.RequestTimeout`` is raised well under 2 s and ``timeout`` restores to 30000 ms.
+    Then: An ambiguous cancel is raised well under 2 s and ``timeout`` restores to 30000 ms.
     """
     monkeypatch.setattr(kraken_cancel_client, "KRAKEN_CANCEL_TIMEOUT_MS", 150)
     secret = base64.b64encode(b"secret").decode()
@@ -309,10 +313,40 @@ async def test_hanging_cancel_socket_times_out_at_cancel_bound_instead_of_30s(
             )
             client._ccxt_client.urls["api"]["private"] = f"http://{host}:{port}"
             started = time.monotonic()
-            with pytest.raises(ccxt.RequestTimeout):
+            with pytest.raises(AmbiguousOrderCancelError) as raised:
                 await client.cancel_order("O-HANG", "BTC-EUR")
             elapsed = time.monotonic() - started
+        assert isinstance(raised.value.__cause__, ccxt.RequestTimeout)
         assert elapsed < 2.0
         assert client._ccxt_client.timeout == 30_000
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.parametrize(
+    "error", [ccxt.OrderNotFound("order unavailable"), ValueError("Unknown native symbol")]
+)
+async def test_failed_lookup_after_cancel_reply_leaves_outcome_unknown(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Keep the outcome unresolved when the lookup after a cancel answer fails.
+
+    Given: A successful CancelOrder and a failed order lookup.
+    When: The adapter reads the order back after cancelling.
+    Then: It preserves the lookup error and does not issue a second cancel.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret", enable_rate_limit=False)
+    cancel = AsyncMock(return_value={"count": 1})
+    lookup = AsyncMock(side_effect=error)
+    monkeypatch.setattr(client._ccxt_client, "cancel_order", cancel)
+    monkeypatch.setattr(client._ccxt_client, "fetch_order", lookup)
+    try:
+        with pytest.raises(
+            AmbiguousOrderCancelError, match="order could not be verified"
+        ) as raised:
+            await client.cancel_order("O-ACK", "BTC-EUR")
+        assert raised.value.__cause__ is error
+        cancel.assert_awaited_once_with("O-ACK", "BTC/EUR")
+        lookup.assert_awaited_once_with("O-ACK", "BTC/EUR")
     finally:
         await client.disconnect()

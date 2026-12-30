@@ -1,4 +1,4 @@
-"""Short socket-timeout helpers for idempotent Kraken Spot order cancellations."""
+"""Socket limits and outcome classification for Kraken Spot cancellations."""
 
 import inspect
 from collections.abc import Callable
@@ -8,12 +8,13 @@ from typing import Final
 from typing import Literal
 
 import ccxt
-import httpx
 import requests
 from ccxt.base.exchange import Exchange as CcxtExchange
 from kraken.base_api import SpotClient
 
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
+from snapper.infrastructure.exchanges.kraken_rest_egress import is_provable_presend_connect_error
 
 KRAKEN_CANCEL_TIMEOUT_S: Final[int] = 5
 """Per-socket-operation timeout in seconds for Kraken Spot cancel and post-cancel read-back."""
@@ -105,28 +106,50 @@ def run_bounded_spot_sdk_cancel[ResultT](client: object, call: Callable[[], Resu
         client.TIMEOUT = previous
 
 
-def is_unanswered_cancel_error(error: BaseException) -> bool:
-    """Return whether a cancel failed without a venue refusal.
-
-    When a cancel attempt times out or loses transport connectivity, the venue
-    did not refuse the order as unknown or ended. Skipping the synchronous
-    post-failure order read-back avoids stalling queued exit submissions behind
-    a second hanging venue request while leaving the durable cancel command in
-    flight for reconciliation.
-
-    Args:
-        error: Exception raised by ``cancel_order``.
-
-    Returns:
-        True for timeouts and transport failures, False for venue refusals.
-    """
+def _cancel_may_have_reached_kraken(error: Exception) -> bool:
+    """Distinguish a missing mutation reply from a refusal or proven setup failure."""
+    if isinstance(error, ccxt.RateLimitExceeded) or is_provable_presend_connect_error(error):
+        return False
     return isinstance(
         error,
         TimeoutError
         | ccxt.NetworkError
-        | ccxt.ExchangeNotAvailable
-        | httpx.TimeoutException
-        | httpx.TransportError
-        | requests.exceptions.RequestException
+        | requests.exceptions.Timeout
+        | requests.exceptions.ConnectionError
+        | requests.exceptions.ChunkedEncodingError
+        | requests.exceptions.ContentDecodingError
         | RestPoolDispatchError,
     )
+
+
+@contextmanager
+def interpret_spot_cancel_send() -> Iterator[None]:
+    """Keep a possibly sent cancel unresolved if the REST call failed without a reply.
+
+    A pool dispatch error can follow enqueueing, so the worker may still send it.
+    The outcome does not permit a retry of the mutation.
+
+    Yields:
+        None.
+    """
+    try:
+        yield
+    except Exception as exc:
+        if _cancel_may_have_reached_kraken(exc):
+            raise AmbiguousOrderCancelError("Kraken CancelOrder outcome unknown") from exc
+        raise
+
+
+@contextmanager
+def verify_spot_cancel_reply() -> Iterator[None]:
+    """Keep a cancel unresolved when its reply is followed by a failed order lookup.
+
+    Yields:
+        None.
+    """
+    try:
+        yield
+    except Exception as exc:
+        raise AmbiguousOrderCancelError(
+            "Kraken answered CancelOrder but its order could not be verified"
+        ) from exc
