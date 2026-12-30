@@ -51,6 +51,7 @@ def test_worker_discovers_strategies_without_discovering_server_modules(
     """
     scan = Mock(return_value=1)
     monkeypatch.setattr(registry, "import_all_under", scan)
+    monkeypatch.setattr(registry, "import_module", Mock())
     monkeypatch.setattr(
         registry,
         "get_bootstrap_settings",

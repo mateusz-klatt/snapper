@@ -187,7 +187,12 @@ class _UndeclaredStrategy(BaseStrategy):
 
 
 def test_base_default_does_not_declare_backtest_history() -> None:
-    """Keep the full history for a strategy with no warmup declaration."""
+    """Keep the full history for a strategy with no warmup declaration.
+
+    Given: A strategy that does not declare its warmup.
+    When: The declared number of bars is read.
+    Then: No limit is returned.
+    """
     strategy = object.__new__(_UndeclaredStrategy)
     assert declared_warmup_bars(strategy) is None
 
@@ -205,7 +210,12 @@ class _AlignedStrategy(_UndeclaredStrategy):
 
 
 def test_aligned_strategies_keep_full_history() -> None:
-    """Keep enough history for a strategy when the latest bars may fall on different dates."""
+    """Keep the full history when the latest bars may fall on different dates.
+
+    Given: A strategy that needs both legs at the same timestamp.
+    When: The declared number of bars is read.
+    Then: No limit is returned.
+    """
     strategy = object.__new__(_AlignedStrategy)
     assert declared_warmup_bars(strategy) is None
 

@@ -33,7 +33,12 @@ def test_other_roles_keep_inherited_limits(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_audit_policy_blocks_process_creation_only() -> None:
-    """Allow ordinary worker operations while rejecting process launches."""
+    """Allow ordinary worker operations while rejecting process launches.
+
+    Given: The audit policy of a backtest worker.
+    When: A file is opened and a process is launched.
+    Then: Only the process launch is refused.
+    """
     worker_limits.prevent_worker_process_creation("open", ())
     with pytest.raises(PermissionError, match="cannot launch another process"):
         worker_limits.prevent_worker_process_creation("subprocess.Popen", ())

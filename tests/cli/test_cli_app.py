@@ -4821,6 +4821,7 @@ class TestEgressCommand:
         """
         real_import = builtins.__import__
         original_module = sys.modules.get("snapper.cli.app")
+        monkeypatch.setattr(sys.modules["snapper.cli"], "app", app_module)
         sys.modules.pop("snapper.cli.app", None)
         sys.modules.pop("snapper.egress.__main__", None)
 
