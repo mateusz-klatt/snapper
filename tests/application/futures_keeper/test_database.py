@@ -191,6 +191,20 @@ async def test_instructions_come_from_the_database(
     assert await tables.read_instructions() == expected
 
 
+async def test_startup_mismatch_requires_an_executor_selection(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Keep operator-only tables from publishing an account identity notice.
+
+    Given: A keeper desk with access to the settings and journal but no startup credential selection.
+    When: The startup mismatch notifier is invoked for this desk.
+    Then: The desk has no account proof and publishes no notice.
+    """
+    assert await tables.read_account_digest() is None
+    await tables.note_startup_account_mismatch(MIDNIGHT)
+    assert await list_keeper_loss_notices(repository, MIDNIGHT) == ()
+
+
 async def test_empty_database_switches_nothing_on(
     tables: KeeperTables, settings: FakeSettings
 ) -> None:
@@ -1176,8 +1190,9 @@ async def test_old_reset_replay_keeps_new_trip_and_current_unknown_interval(
     assert (current.trip, current.unknown_since) == (newer, at("09:08"))
 
 
+@pytest.mark.parametrize("has_active_trip", [False, True])
 async def test_unknown_finished_round_requires_explicit_audited_acceptance(
-    tables: KeeperTables, repository: SQLAlchemyRepository
+    tables: KeeperTables, repository: SQLAlchemyRepository, has_active_trip: bool
 ) -> None:
     """Audit the unknown P&L exception even when no loss trip could be measured.
 
@@ -1196,13 +1211,17 @@ async def test_unknown_finished_round_requires_explicit_audited_acceptance(
     assert await tables.record_loss_rounds(observation) == {}
     different_account = replace(observation, account_digest="2" * 64)
     assert await tables.record_loss_rounds(different_account) == {}
-    request = KeeperLossResetRequest(str(uuid4()), "verified flat at venue", None, (round_id,))
+    trip = await tables.trip_loss(_loss_trip()) if has_active_trip else None
+    expected_trip = None if trip is None else trip.tripped_at
+    request = KeeperLossResetRequest(
+        str(uuid4()), "verified flat at venue", expected_trip, (round_id,)
+    )
     wrong_round = replace(request, accept_unknown_rounds=(str(uuid4()),))
     with pytest.raises(KeeperLossResetError, match="no longer has unknown"):
         await tables.reset_loss(wallet, "live", wrong_round, now=at("09:08"))
     await tables.reset_loss(wallet, "live", request, now=at("09:08"))
     assert await tables.record_loss_rounds(observation) == {round_id: Decimal(0)}
-    with pytest.raises(KeeperLossResetError, match="already accepted"):
+    with pytest.raises(KeeperLossResetError, match="already accepted|no active loss trip"):
         await tables.reset_loss(wallet, "live", request, now=at("09:09"))
     async with repository.session() as session:
         persisted = await session.get(FuturesKeeperLossRound, (wallet, "live", round_id))
@@ -1259,3 +1278,28 @@ async def test_postgres_loss_store_reset_and_switch_use_the_same_episode(
             )
             == "off"
         )
+
+
+async def test_last_open_loss_survives_stale_marks_and_finished_round_replays(
+    tables: KeeperTables,
+) -> None:
+    """Preserve the latest proven open loss as the basis for an unknown finish.
+
+    Given: A round with a current mark followed by a stale observation.
+    When: The finish becomes unknown and another open mark arrives afterwards.
+    Then: The stored fallback remains the last proven loss before the finish.
+    """
+    opening = _opening()
+    scope = opening.order.scope
+    round_id = opening.order.client_order_id
+    mark = KeeperLossObservation(
+        scope.wallet_public_id, scope.mode, ACCOUNT_DIGEST, at("09:04"), {round_id: Decimal(-3)}, ()
+    )
+    assert await tables.record_loss_rounds(mark) == {}
+    older = replace(mark, at=at("09:03"), open_losses={round_id: Decimal(-1)})
+    assert await tables.record_loss_rounds(older) == {}
+    finished = replace(mark, at=at("09:05"), open_losses={}, unknown_rounds=(round_id,))
+    assert await tables.record_loss_rounds(finished) == {round_id: Decimal(-3)}
+    late = replace(mark, at=at("09:06"), open_losses={round_id: Decimal(-7)})
+    assert await tables.record_loss_rounds(late) == {}
+    assert await tables.record_loss_rounds(finished) == {round_id: Decimal(-3)}

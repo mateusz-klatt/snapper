@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from snapper.application.futures_keeper import requests
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
@@ -904,3 +905,18 @@ async def test_status_names_old_unknown_round_before_enabling_keeper(office: Off
         "account_mismatch": False,
         "unknown_rounds": [opening.order.client_order_id],
     } in await office.desk.loss_status(state)
+
+
+async def test_obsolete_close_request_has_no_strategy_window_with_invalid_target(
+    office: Office,
+) -> None:
+    """Leave a malformed legacy target out of a rehearsal close request's window.
+
+    Given: An older close request for ETH and a now invalid ETH target.
+    When: The desk checks whether the close still silences opening signals.
+    Then: The request supplies no strategy window.
+    """
+    _rehearse(office, "09:30")
+    office.tables.instructions = replace(office.tables.instructions, targets={ETH: "wrong"})
+    await office.tables.save_request(office.request(None, mode="dry_run"))
+    assert requests._find_ban(await office.desk.read(), office.clock()) is None

@@ -15,12 +15,14 @@ import pytest
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.core.execution_route_authority import client_selection_digest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSideEnum
+from snapper.data import futures_keeper_loss_store
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 from snapper.data.futures_keeper_loss_store import list_keeper_loss_notices
 from snapper.data.futures_target_keeper_store import load_records
@@ -351,7 +353,8 @@ async def test_keeper_reuses_startup_identity_through_rotation_and_refuses_new_a
     Then: The same account keeps its trip, and normal startup refusal records an owner notice.
     """
     async with native_authority_scenario(tmp_path, monkeypatch) as scenario:
-        wallet = scenario.selection.wallet_public_id
+        original_selection = scenario.selection
+        wallet = original_selection.wallet_public_id
         settings = FakeSettings()
         tables = module.KeeperTables(scenario.repository, settings, selection=scenario.selection)
         assert await tables.read_account_digest() is None
@@ -373,6 +376,13 @@ async def test_keeper_reuses_startup_identity_through_rotation_and_refuses_new_a
         same = module.KeeperTables(scenario.repository, settings, selection=scenario.selection)
         await same.note_startup_account_mismatch(scenario.clock.current)
         assert await same.read_account_digest() == digest
+        with monkeypatch.context() as damaged_index:
+            damaged_index.setattr(
+                futures_keeper_loss_store,
+                "client_selection_digest",
+                lambda _: client_selection_digest(original_selection),
+            )
+            assert await same.read_account_digest() is None
         assert (await same.read_loss_state(wallet, "live")).trip == trip
         assert {
             notice.kind
@@ -411,3 +421,22 @@ async def test_keeper_reuses_startup_identity_through_rotation_and_refuses_new_a
                 scenario.repository, scenario.clock.current
             )
         } == {"trip", "account"}
+
+
+async def test_native_startup_failure_without_context_retains_the_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave startup errors alone when there is no keeper account context.
+
+    Given: The native startup preparation fails before a keeper database is installed.
+    When: The futures executor handles the error.
+    Then: It preserves the failure and never attempts to publish a mismatch.
+    """
+    executor = KrakenFuturesOrderExecutor()
+    prepare = AsyncMock(side_effect=RuntimeError("startup refused"))
+    notify = AsyncMock()
+    monkeypatch.setattr(ExchangeExecutorService, "_prepare_connected_execution_source", prepare)
+    monkeypatch.setattr(module.KeeperTables, "note_startup_account_mismatch", notify)
+    with pytest.raises(RuntimeError, match="startup refused"):
+        await executor._prepare_connected_execution_source("kraken_futures")
+    notify.assert_not_awaited()

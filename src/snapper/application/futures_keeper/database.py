@@ -98,19 +98,17 @@ async def _require_loss_reset_switch_off(session: AsyncSession, mode: KeeperMode
         )
 
 
-def _settled_for_loss_reset(
-    item: KeeperRound, mode: KeeperMode, now: datetime, accepted: set[str]
-) -> bool:
-    """Require resolved rounds and no uncertain live orders for the realized baseline."""
+def _settled_for_loss_reset(item: KeeperRound, mode: KeeperMode, now: datetime) -> bool:
+    """Refuse unfinished rounds or uncertain live orders outside the audited P&L exception."""
     if not item.is_over or (item.finished_at is not None and item.finished_at > now):
         return False
-    if item.has_unknown_result:
-        return item.first.client_order_id in accepted
-    if item.held:
-        return False
-    return mode == "dry_run" or all(
-        state.outcome is not None or state.executed == state.size
-        for state in (*item.openings, *item.closings)
+    return (
+        item.has_unknown_result
+        or mode == "dry_run"
+        or all(
+            state.outcome is not None or state.executed == state.size
+            for state in (*item.openings, *item.closings)
+        )
     )
 
 
@@ -150,10 +148,10 @@ async def _loss_reset_baseline(
         session, state.trip.wallet_public_id, state.trip.mode, unknown
     )
     accepted = accepted | prior
-    if not all(_settled_for_loss_reset(item, state.trip.mode, now, accepted) for item in rounds):
-        raise KeeperLossResetError("The keeper scope still has an unresolved round or order")
     baseline = settled_keeper_result(rounds, dict.fromkeys(accepted, Decimal(0)))
-    if baseline is None:
+    if baseline is None or not all(
+        _settled_for_loss_reset(item, state.trip.mode, now) for item in rounds
+    ):
         raise KeeperLossResetError("The keeper scope still has an unresolved round or order")
     return baseline
 
