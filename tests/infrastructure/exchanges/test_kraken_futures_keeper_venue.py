@@ -52,6 +52,7 @@ from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
 from snapper.core.futures_target_keeper import MAX_EVENT_LENGTH
+from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import OPENING_EVIDENCE_EXPIRED
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
@@ -1782,6 +1783,30 @@ async def test_expiring_before_route_retry_keeps_first_opening_unknown(
     with _as_vpn_executor():
         assert await scene.venue.send(_sent(), evidence=evidence) == KeeperAnswer(None, NO_REPLY)
     assert scene.kraken.paths == ["sendorder"]
+
+
+@pytest.mark.parametrize("wait", [1, 1.001])
+async def test_last_trade_age_caps_post_and_processing_deadline(scene: _Scene, wait: float) -> None:
+    """Keep the age of the last trade independent of the ticker request clock.
+
+    Given: A new ticker read containing a trade with one second of useful life left.
+    When: The worker reaches the opening exactly at, or just after, that trade's expiry.
+    Then: The exact boundary caps processBefore and a later opening never leaves.
+    """
+    evidence = OpeningEvidence(
+        _NOW, _NOW, None, _NOW, _NOW, price_at=_NOW - MAX_PRICE_AGE + timedelta(seconds=1)
+    )
+    answer = await _send_after_waiting(scene, _sent(), wait, evidence)
+    assert answer.problem is None and answer.record is not None
+    if wait == 1:
+        assert answer.record.event == ACCEPTED
+        assert scene.kraken.paths == ["openpositions", "sendorder"]
+        assert "processBefore=2026-01-05T08%3A30%3A16.250000Z" in str(
+            scene.kraken.requests[-1].body
+        )
+    else:
+        assert answer.record.event == EXPIRED and answer.record.reason == OPENING_EVIDENCE_EXPIRED
+        assert scene.kraken.paths == ["openpositions"]
 
 
 async def test_old_opening_evidence_does_not_limit_a_close(scene: _Scene) -> None:

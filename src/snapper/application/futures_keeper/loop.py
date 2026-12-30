@@ -56,6 +56,7 @@ from snapper.core.futures_target_keeper import MAX_LOOK_AGE
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import NEWS_TIME
 from snapper.core.futures_target_keeper import OPENING_EVIDENCE_EXPIRED
+from snapper.core.futures_target_keeper import OPENING_JOURNAL_CHANGED
 from snapper.core.futures_target_keeper import UNREAD
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperLook
@@ -136,6 +137,7 @@ STEP_FAILED: Final[str] = "step_failed"
 """The loop met an error that it doesn't know."""
 
 _NOTHING: Final[Decimal] = Decimal(0)
+_OPENING_NOT_SENT: Final[str] = "the order did not leave"
 _LOSS_TRIP_REASON: Final[str] = "the futures loss guard has tripped"
 _NO_INSTRUCTIONS: Final[KeeperInstructions] = KeeperInstructions("off", None, None, None)
 
@@ -281,6 +283,8 @@ class _Desk:
     opening_paused: bool = False
     position_read_at: datetime | None = None
     mark_read_at: datetime | None = None
+    valued_records: frozenset[KeeperRecord] = frozenset()
+    valued_sizes: dict[str, Decimal] = field(default_factory=dict)
     loss_unreadable_since: datetime | None = None
     stored_loss_unreadable_since: datetime | None = None
     foreign_position_since: datetime | None = None
@@ -319,6 +323,7 @@ class _ObservedBook:
     book: _Book
     brief: _Brief
     rounds: tuple[KeeperRound, ...]
+    records: frozenset[KeeperRecord]
     look: KeeperLook
     step: KeeperRecord | KeeperWait
 
@@ -796,6 +801,7 @@ class FuturesTargetKeeper:
         try:
             brief = _read_brief(instructions, book.scope)
             rounds, look = await self._look(desk, book, instructions, brief, positions)
+            records = frozenset((*book.stored, *book.unsaved))
             step = decide(brief.plan, rounds, look)
             if isinstance(step, KeeperRecord):
                 if desk.is_stopped:
@@ -804,7 +810,7 @@ class FuturesTargetKeeper:
                     await self._store(book, [step])
                     if step.event != FINISHED:
                         await self._send(desk, book, step)
-            return _ObservedBook(book, brief, rounds, look, step)
+            return _ObservedBook(book, brief, rounds, records, look, step)
         except Exception:
             desk.opening_paused = True
             return self._failed_step(desk, book)
@@ -894,6 +900,12 @@ class FuturesTargetKeeper:
             else None
         )
         desk.position_read_at, desk.mark_read_at = _position_clocks(legs)
+        desk.valued_records = frozenset(record for item in books for record in item.records)
+        desk.valued_sizes = {
+            item.book.scope.instrument: item.look.position.size
+            for item in books
+            if item.look.position is not None
+        }
         self._record_loss_evidence(desk, now, result)
 
     def _record_loss_evidence(
@@ -1047,10 +1059,10 @@ class FuturesTargetKeeper:
     async def _read_opening_look(
         self, desk: _Desk, observed: _ObservedBook, account: KeeperAccount
     ) -> KeeperLook:
-        """Refresh an aging flat-wallet position once before making an opening decision."""
+        """Refresh aging wallet positions once before making an opening decision."""
         position = observed.look.position
         if self._position_age_expired(desk, self._clock()):
-            updated = await self._refresh_flat_position(desk, observed.book)
+            updated = await self._refresh_opening_position(desk, observed.book)
             if updated is not None:
                 position = updated
         result = desk.result_usd if desk.marked_result is None else desk.marked_result
@@ -1058,29 +1070,26 @@ class FuturesTargetKeeper:
             observed.look, now=self._clock(), account=account, result_usd=result, position=position
         )
 
-    async def _refresh_flat_position(self, desk: _Desk, book: _Book) -> KeeperPosition | None:
-        """Renew only an unchanged flat snapshot, whose marked result needs no new price."""
+    async def _refresh_opening_position(self, desk: _Desk, book: _Book) -> KeeperPosition | None:
+        """Renew unchanged sizes for admission while retaining the clocks of the valued marks."""
         reader = desk.venue
-        if not isinstance(reader, KeeperWalletPositionReader) or not all(
-            item.is_done for item in desk.books.values()
-        ):
+        if not isinstance(reader, KeeperWalletPositionReader):
             return None
         positions = await _ask("refreshing wallet positions for opening", reader.read_positions())
         now = self._clock()
         if (
             positions is None
-            or positions.keys() != desk.books.keys()
+            or positions.keys() != desk.valued_sizes.keys()
             or any(
-                position.size
+                position.size != desk.valued_sizes[instrument]
                 or position.other_contract_present
                 or position.other_contract_unreadable
                 or not current_keeper_position(position, now)
-                for position in positions.values()
+                for instrument, position in positions.items()
             )
         ):
             return None
         desk.position_read_at = min(position.read_at for position in positions.values())
-        desk.mark_read_at = None
         return positions[book.scope.instrument]
 
     def _status(
@@ -1204,6 +1213,7 @@ class FuturesTargetKeeper:
             desk.mark_read_at,
             None if account is None else account.read_at,
             None if account is None else account.ticker_read_at or account.price_at,
+            None if account is None else account.price_at,
         )
 
     async def _turn_off(self) -> None:
@@ -1243,12 +1253,13 @@ class FuturesTargetKeeper:
         book.stored.append(step)
         try:
             async with asyncio.timeout(OPENING_RECHECK_PATIENCE):
-                if await self._confirmed_opening(desk, book, step, instructions):
+                refusal = await self._opening_refusal(desk, step, instructions)
+                if refusal is None:
                     if self._clock() <= evidence.valid_until:
                         return True
                     self._expire_opening(desk, book, step, evidence=evidence)
                 else:
-                    self._expire_opening(desk, book, step)
+                    self._expire_opening(desk, book, step, reason=refusal)
                 await self._store(book, ())
         except TimeoutError:
             self._database_answer.failed = True
@@ -1256,28 +1267,27 @@ class FuturesTargetKeeper:
                 self._expire_opening(desk, book, step)
         return False
 
-    async def _confirmed_opening(
+    async def _opening_refusal(
         self,
         desk: _Desk,
-        book: _Book,
         step: KeeperRecord,
         instructions: KeeperInstructions,
-    ) -> bool:
+    ) -> str | None:
         """Recheck the journal, settings and loss guard within the post-claim deadline."""
-        own = (step.order.trading_day, step.order.round_number)
-        is_alone = await self._load(desk) and all(
-            item.is_over or (item.first.trading_day, item.first.round_number) == own
-            for item in book.rounds
+        if not await self._load(desk):
+            return _OPENING_NOT_SENT
+        current = frozenset(
+            record for book in desk.books.values() for record in (*book.stored, *book.unsaved)
         )
-        if not is_alone:
-            return False
+        if current != desk.valued_records | {step}:
+            return OPENING_JOURNAL_CHANGED
         newest = await _ask(
             "reading the settings again",
             self._tables.read_instructions(),
             database=self._database_answer,
         )
         if newest is None or newest.seen_by(desk.mode) != instructions.seen_by(desk.mode):
-            return False
+            return _OPENING_NOT_SENT
         state = await _ask(
             "reading the keeper loss guard after the opening claim",
             self._tables.read_loss_state(desk.wallet_public_id, desk.mode),
@@ -1285,9 +1295,11 @@ class FuturesTargetKeeper:
         )
         self._apply_loss_state(desk, state)
         return (
-            desk.bound_account_digest in (None, desk.account_digest)
+            None
+            if desk.bound_account_digest in (None, desk.account_digest)
             and desk.loss_obstacle is None
             and not self._end.is_set()
+            else _OPENING_NOT_SENT
         )
 
     def _expire_opening(
@@ -1297,11 +1309,11 @@ class FuturesTargetKeeper:
         step: KeeperRecord,
         *,
         evidence: OpeningEvidence | None = None,
+        reason: str = _OPENING_NOT_SENT,
     ) -> None:
         """Queue the expired claim for persistence, even if revalidation ran out of time."""
         desk.opening_paused = True
         now = self._clock()
-        reason = "the order did not leave"
         if evidence is not None:
             evidence.log(now, "evidence expired after claim")
             reason = OPENING_EVIDENCE_EXPIRED

@@ -37,6 +37,41 @@ _TRADES = {
 }
 
 
+@pytest.mark.parametrize(
+    ("filled", "reported"), [(None, False), ("invalid", False), ("-1", False), ("0.25", True)]
+)
+def test_ccxt_order_requires_valid_quantity_evidence(filled: object, reported: bool) -> None:
+    """Use a fetched fill only when its normalized and native quantities agree.
+
+    Given: The native order states a fill of 0.25 and CCXT supplies a normalized quantity.
+    When: The client converts the fetched order to a snapshot.
+    Then: The fill is marked reported only when both quantities are valid and match.
+    """
+    client = KrakenExchangeClient()
+    order = {
+        "id": "O1",
+        "status": "open",
+        "amount": "1",
+        "filled": filled,
+        "remaining": "0.75",
+        "info": {"vol": "1", "vol_exec": "0.25"},
+    }
+
+    assert client._convert_ccxt_order(order).filled_reported is reported
+
+
+def test_ledger_asset_uses_the_balance_currency_mapping() -> None:
+    """Use one currency identity for ledger and balance evidence.
+
+    Given: A ledger entry names Bitcoin with the Kraken currency code XXBT.
+    When: The client resolves the ledger asset.
+    Then: It carries the same BTC identity as the balance path.
+    """
+    client = KrakenExchangeClient()
+
+    assert client.ledger_asset("XXBT") == "BTC"
+
+
 @pytest.mark.parametrize("side", [OrderSideEnum.BUY, OrderSideEnum.SELL])
 @pytest.mark.parametrize("prefer_quote_fee", [True, False])
 async def test_order_fee_flags_are_scoped(side: OrderSideEnum, prefer_quote_fee: bool) -> None:
