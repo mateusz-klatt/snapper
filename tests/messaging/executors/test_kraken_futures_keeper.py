@@ -351,10 +351,13 @@ async def test_keeper_reuses_startup_identity_through_rotation_and_refuses_new_a
     Then: The same account keeps its trip, and normal startup refusal records an owner notice.
     """
     async with native_authority_scenario(tmp_path, monkeypatch) as scenario:
-        await capture_native_account_read(scenario)
         wallet = scenario.selection.wallet_public_id
         settings = FakeSettings()
         tables = module.KeeperTables(scenario.repository, settings, selection=scenario.selection)
+        assert await tables.read_account_digest() is None
+        await tables.note_startup_account_mismatch(scenario.clock.current)
+        assert not scenario.adapter.calls
+        await capture_native_account_read(scenario)
         original_calls = len(scenario.adapter.calls)
         digest = await tables.read_account_digest()
         assert digest is not None and len(digest) == 64

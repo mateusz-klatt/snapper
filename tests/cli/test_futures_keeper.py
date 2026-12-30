@@ -23,6 +23,7 @@ from snapper.cli import futures_keeper
 from snapper.cli.app import app
 from snapper.core.json_types import JsonObject
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 from snapper.data.models import User
 from snapper.data.repository import SQLAlchemyRepository
 
@@ -159,7 +160,7 @@ def test_reset_loss_audits_the_one_requested_scope(
     wallet, passed_mode, request = call.args
     assert (wallet, passed_mode) == (_WALLET, mode)
     assert request.reason == "verified flat"
-    assert request.expected_trip_at.isoformat() == _TRIP_TIMESTAMP
+    assert request.expected_trip_at == datetime.fromisoformat(_TRIP_TIMESTAMP)
     operator = request.operator_public_id
     assert str(UUID(operator)) == operator
     assert "Target database dialect=sqlite" in result.stderr
@@ -301,3 +302,79 @@ def test_unexpected_error_shows_no_details(monkeypatch: pytest.MonkeyPatch) -> N
     assert result.exit_code == 1
     assert "Could not complete the futures keeper command: RuntimeError" in result.stderr
     assert "fake-secret" not in result.output
+
+
+def test_reset_names_a_trip_and_explicit_finished_round(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pass the loss trip and accepted round from status into one audited command.
+
+    Given: An operator naming the trip timestamp and a finished round UUID.
+    When: The CLI sends the reset to the keeper desk.
+    Then: The desk receives those exact targets with the operator's reason.
+    """
+    round_id = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+    reset = AsyncMock(return_value="Loss guard reset.")
+    monkeypatch.setattr(KeeperDesk, "reset_loss", reset)
+    result = CliRunner().invoke(
+        app,
+        [
+            *_RESET,
+            "--wallet",
+            _WALLET,
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+            "--reason",
+            "Reviewed Kraken history",
+            "--expected-trip",
+            _TRIP_TIMESTAMP,
+            "--accept-round",
+            round_id,
+        ],
+    )
+    assert result.exit_code == 0
+    call = reset.await_args
+    assert call is not None
+    request = call.args[2]
+    assert isinstance(request, KeeperLossResetRequest)
+    assert request.expected_trip_at == datetime.fromisoformat(_TRIP_TIMESTAMP)
+    assert request.accept_unknown_rounds == (round_id,)
+
+
+@pytest.mark.parametrize(
+    ("targets", "message"),
+    [
+        ([], "name the active trip"),
+        (["--expected-trip", "not-a-trip"], "use the ISO timestamp or round ID"),
+        (["--expected-trip", "2026-12-30T09:00:00"], "must include its timezone"),
+        (
+            ["--expected-trip", _TRIP_TIMESTAMP, "--expected-trip", _TRIP_TIMESTAMP],
+            "only one expected trip",
+        ),
+    ],
+)
+def test_reset_refuses_missing_or_ambiguous_targets(targets: list[str], message: str) -> None:
+    """Check that the reset always names valid and unambiguous evidence.
+
+    Given: A missing, malformed, naive or repeated trip target.
+    When: The operator submits the reset command.
+    Then: The CLI refuses before connecting to the database.
+    """
+    result = CliRunner().invoke(
+        app,
+        [
+            *_RESET,
+            "--wallet",
+            _WALLET,
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+            "--reason",
+            "Reviewed Kraken history",
+            *targets,
+        ],
+    )
+    assert result.exit_code != 0
+    assert message in result.stderr
+    assert "Target database" not in result.stderr

@@ -524,3 +524,41 @@ async def test_healthy_eth_only_uses_the_existing_order(harness: _Harness) -> No
         PRICE,
     )
     assert sent.happened_at == at("09:03")
+
+
+async def test_changed_bound_account_blocks_flat_wallet_and_keeps_latch_visible(
+    harness: _Harness,
+) -> None:
+    """Refuse openings and retain the notice when a different account starts flat.
+
+    Given: A stored trip for the original account and a verified different account.
+    When: The keeper visits the selected live mode and then the operator disables it.
+    Then: The stored trip remains and the account mismatch is visible in both passes.
+    """
+    trip = _saved_live_trip(harness)
+    harness.tables.account_digest = "2" * 64
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    assert "does not match" in harness.reports()[ETH].note
+    assert (WALLET, "live") in harness.tables.loss_account_mismatch
+    harness.tables.instructions = replace(harness.tables.instructions, switch="off")
+    await harness.step("09:11")
+    assert harness.tables.loss_trips[WALLET, "live"] == trip
+    assert "loss_account_mismatch" in harness.reports()[ETH].troubles
+
+
+async def test_same_clock_read_cannot_confirm_a_breach(harness: _Harness) -> None:
+    """Require two distinct observation times before latching a breach.
+
+    Given: A held ETH position in breach.
+    When: Two visits share one timestamp and another occurs 15 seconds later.
+    Then: Only the later distinct observation persists the trip.
+    """
+    _live_eth(harness)
+    harness.kraken.marks[ETH] = Decimal(600)
+    await harness.step("09:10")
+    await harness.step("09:10")
+    assert not harness.tables.loss_trips
+    await harness.step("09:10:15")
+    assert harness.tables.loss_trips[WALLET, "live"].tripped_at == at("09:10:15")

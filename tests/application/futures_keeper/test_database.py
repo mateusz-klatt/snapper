@@ -1159,6 +1159,11 @@ async def test_old_reset_replay_keeps_new_trip_and_current_unknown_interval(
     reset = await tables.reset_loss(trip.wallet_public_id, trip.mode, request, now=at("09:06"))
     cleared = await tables.read_loss_state(trip.wallet_public_id, trip.mode)
     assert cleared.unknown_since is None
+    with pytest.raises(KeeperLossResetError, match="another account"):
+        await tables.trip_loss(
+            replace(trip, tripped_at=at("09:07"), account_digest="2" * 64),
+            observed_reset_at=reset.reset_at,
+        )
     newer = replace(trip, tripped_at=at("09:07"))
     await tables.trip_loss(newer, observed_reset_at=reset.reset_at)
     await tables.set_loss_unknown(trip.wallet_public_id, trip.mode, at("09:08"))
@@ -1187,6 +1192,9 @@ async def test_unknown_finished_round_requires_explicit_audited_acceptance(
     )
     assert await tables.record_loss_rounds(observation) == {}
     request = KeeperLossResetRequest(str(uuid4()), "verified flat at venue", None, (round_id,))
+    wrong_round = replace(request, accept_unknown_rounds=(str(uuid4()),))
+    with pytest.raises(KeeperLossResetError, match="no longer has unknown"):
+        await tables.reset_loss(wallet, "live", wrong_round, now=at("09:08"))
     await tables.reset_loss(wallet, "live", request, now=at("09:08"))
     assert await tables.record_loss_rounds(observation) == {round_id: Decimal(0)}
     with pytest.raises(KeeperLossResetError, match="already accepted"):
