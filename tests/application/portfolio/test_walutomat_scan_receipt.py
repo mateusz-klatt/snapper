@@ -1,8 +1,10 @@
 """Verify private and atomic publication of Walutomat scan receipts."""
 
+import os
 import stat
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,8 +13,10 @@ from snapper.application.portfolio.walutomat_scan_receipt import write_walutomat
 
 _CANONICAL = b'{"evidence":"synthetic private value"}'
 _DIGEST = sha256(_CANONICAL).hexdigest()
+_POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="receipt mode requires POSIX")
 
 
+@_POSIX_ONLY
 def test_publishes_complete_private_bytes_atomically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -43,6 +47,7 @@ def test_publishes_complete_private_bytes_atomically(
     assert destination.read_bytes() == _CANONICAL
 
 
+@_POSIX_ONLY
 def test_publishing_same_digest_keeps_original_file(tmp_path: Path) -> None:
     """Keep the original receipt through repeated publication.
 
@@ -61,6 +66,7 @@ def test_publishing_same_digest_keeps_original_file(tmp_path: Path) -> None:
     assert destination.read_bytes() == _CANONICAL
 
 
+@_POSIX_ONLY
 def test_publishing_does_not_follow_an_existing_destination_symlink(tmp_path: Path) -> None:
     """Leave both an incumbent link and its unrelated target alone.
 
@@ -96,6 +102,53 @@ def test_rejects_malformed_or_mismatched_digest(tmp_path: Path, digest: str) -> 
     assert list(tmp_path.iterdir()) == []
 
 
+def test_unsupported_platform_refuses_before_creating_a_staged_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the canonical bytes off filesystems without POSIX mode control.
+
+    Given: A valid receipt on a platform without POSIX file permissions.
+    When: The operator requests publication.
+    Then: The writer refuses before opening a file.
+    """
+    tempfile = Mock()
+    monkeypatch.setattr(walutomat_scan_receipt, "_POSIX_PRIVATE_RECEIPTS", False)
+    monkeypatch.setattr(walutomat_scan_receipt, "NamedTemporaryFile", tempfile)
+
+    with pytest.raises(OSError, match="require POSIX file permissions"):
+        write_walutomat_scan_receipt(tmp_path, _DIGEST, _CANONICAL)
+
+    tempfile.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+@_POSIX_ONLY
+def test_filesystem_emulating_private_mode_is_refused_before_bytes_are_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the file mode itself before passing private bytes to the writer.
+
+    Given: A writeable filesystem that reports success without giving mode 0600.
+    When: The writer tries to set private permissions.
+    Then: It observes an empty staged file and refuses to publish a receipt.
+    """
+    chmod = os.fchmod
+
+    def retain_group_access(descriptor: int, mode: int) -> None:
+        """Return success with group access still enabled."""
+        assert mode == 0o600
+        assert os.fstat(descriptor).st_size == 0
+        chmod(descriptor, 0o640)
+
+    monkeypatch.setattr(walutomat_scan_receipt.os, "fchmod", retain_group_access)
+
+    with pytest.raises(OSError, match="^Could not publish the Walutomat scan receipt$"):
+        write_walutomat_scan_receipt(tmp_path, _DIGEST, _CANONICAL)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+@_POSIX_ONLY
 @pytest.mark.parametrize("operation", ["fsync", "link"])
 def test_filesystem_failure_removes_staging_and_keeps_errors_private(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str

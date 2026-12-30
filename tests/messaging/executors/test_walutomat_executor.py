@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import time
 from collections import deque
 from dataclasses import replace
@@ -628,6 +629,9 @@ async def test_opening_scan_receipt_contains_the_exact_clean_pair_input(
 
     assert task is not None
     await task
+    if os.name != "posix":
+        assert not list(tmp_path.iterdir())
+        return
     (receipt,) = tmp_path.iterdir()
     canonical = receipt.read_bytes()
     assert (
