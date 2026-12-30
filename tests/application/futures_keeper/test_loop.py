@@ -17,8 +17,11 @@ from loguru import logger
 import snapper.infrastructure.exchanges.kraken_futures_keeper_venue as connection
 from snapper.application.futures_keeper import loop
 from snapper.application.futures_keeper.database import DATABASE_PATIENCE
+from snapper.application.futures_keeper.database import LoadedKeeperCredential
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperRequest
+from snapper.config.credentials import CredentialVersion
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
@@ -120,6 +123,88 @@ def _opened(
     order = KeeperOrder(scope_of(), MIDNIGHT.astimezone(ZONE).date(), number, "open", 1)
     sent = KeeperRecord(order, SENT, BUY, LOT, sent_at, PRICE, reason="test", ends_at=ends_at)
     return [sent, replace(sent, event=ACCEPTED, ends_at=None)]
+
+
+def test_manual_dispatch_needs_a_durable_opening(world: _World) -> None:
+    """A strategy target cannot authorize a manual dispatch on its own.
+
+    Given: A configured strategy target with no durable manual opening for its scope.
+    When: The keeper seeks authority to dispatch a manual opening.
+    Then: There is no request handle or deadline with which to dispatch it.
+    """
+    instructions = world.tables.instructions
+    scope = scope_of()
+    target = loop.read_target(instructions.targets, scope)
+    assert target is not None
+    assert loop._manual_dispatch(instructions, scope, target, enforce_reservation=True) is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("07:30", "07:31", (True, True), "07:35"),
+        ("07:38", "07:39", (True, True), "07:40"),
+        ("07:38", "07:39", (True, False), "07:40"),
+        ("07:38", "07:39", (False,), None),
+        ("07:40", "07:40", (), None),
+    ],
+)
+async def test_live_manual_open_rechecks_credential_and_sends_only_with_its_cutoff(
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[str, str, tuple[bool, ...], str | None],
+) -> None:
+    """Keep live manual sends inside their original lifetime and strategy reservation.
+
+    Given: A durable live opening, a malformed legacy request and a loaded credential revision.
+    When: Its exact claim is checked after claiming it and again at the venue handoff.
+    Then: Only a still-current request outside a strategy reservation reaches the venue,
+        with a deadline clipped by the original expiry and the strategy reservation.
+
+    Args:
+        world: Local keeper, fake tables and fake venue.
+        monkeypatch: Fixture for the current credential check and venue call.
+        case: Request and pass times, consecutive binding results and expected deadline.
+    """
+    asked_at, pass_at, binding_results, expected_deadline = case
+    loaded = LoadedKeeperCredential(
+        CredentialVersion(WALLET, WALLET, "kraken_futures", "api_key_secret", at("07:00")),
+        "production",
+    )
+    world.keeper = FuturesTargetKeeper(
+        world.tables, world.kraken, WALLET, world.clock, loaded_credential=loaded
+    )
+    world.tables.signal = None
+    world.tables.instructions = replace(world.tables.instructions, request="close everything")
+    request = KeeperRequest(
+        instrument=ETH, mode="live", side=BUY, size=LOT, asked_at=at(asked_at), asked_by=WALLET
+    )
+    opened = await world.tables.enqueue_manual_open(
+        request, idempotency_key="manual-open", reference_price=PRICE, now=at(asked_at)
+    )
+    check = AsyncMock(side_effect=binding_results)
+    send = AsyncMock(wraps=world.kraken.send)
+    monkeypatch.setattr(world.tables, "manual_open_is_current", check)
+    monkeypatch.setattr(world.kraken, "send", send)
+
+    await world.passes(pass_at)
+
+    assert check.await_count == len(binding_results)
+    for check_call in check.await_args_list:
+        assert check_call.kwargs == {
+            "manual_request_id": opened.public_id,
+            "loaded_credential": loaded,
+        }
+        assert check_call.args == (world.tables.records[0],)
+    if expected_deadline is None:
+        send.assert_not_awaited()
+    else:
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        assert send.await_args.kwargs["expires_at"] == at(expected_deadline)
+        assert callable(send.await_args.kwargs["may_dispatch"])
+    assert bool(world.kraken.sent) == (bool(binding_results) and all(binding_results))
+    assert loop.BAD_SETTINGS not in world.troubles()
 
 
 async def test_day_with_one_position(world: _World) -> None:

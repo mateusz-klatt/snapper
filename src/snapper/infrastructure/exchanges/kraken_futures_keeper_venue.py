@@ -35,6 +35,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from http import HTTPStatus
+from threading import Event
 from threading import Lock
 from typing import Final
 from typing import cast
@@ -64,6 +65,7 @@ from snapper.core.futures_target_keeper_venue import UNCLEAR_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
@@ -148,6 +150,8 @@ _SIDES: Final[Mapping[str, TradeSide]] = {"buy": TradeSideEnum.BUY, "sell": Trad
 _NOTHING: Final[Decimal] = Decimal(0)
 
 _TOO_LATE: Final[str] = "not sent, the order waited too long for its turn"
+_DISPATCH_DENIED: Final[str] = "not sent, the manual opening was no longer authorized"
+_DISPATCH_CHECK_TIMEOUT: Final[float] = 5.0
 
 
 def _our_clock() -> datetime:
@@ -164,6 +168,39 @@ class _NoReply:
     """
 
     error: str
+
+
+@dataclass(frozen=True, slots=True)
+class _NotSent:
+    """The worker declined this attempt before making a venue request."""
+
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchCheck:
+    """Ask the application's event loop for a fresh decision from the transport thread."""
+
+    loop: asyncio.AbstractEventLoop
+    check: ManualDispatchCheck
+    cancelled: Event
+
+    def allows(self, remaining: float) -> bool:
+        """Wait briefly for permission, or refuse if the caller or check has stopped."""
+        if self.cancelled.is_set():
+            return False
+        check = self.check()
+        try:
+            pending = asyncio.run_coroutine_threadsafe(check, self.loop)
+        except RuntimeError:
+            check.close()
+            return False
+        try:
+            allowed = pending.result(timeout=min(_DISPATCH_CHECK_TIMEOUT, remaining))
+        except Exception:
+            pending.cancel()
+            return False
+        return allowed is True
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,7 +391,14 @@ def _check_identity() -> None:
         raise ValueError("an order may only leave inside a private egress identity")
 
 
-def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, str]:
+def _opening_is_late(now: datetime, send_until: datetime, expires_at: datetime | None) -> bool:
+    """Check the ordinary send window and the earlier manual cutoff."""
+    return now > send_until or (expires_at is not None and now >= expires_at)
+
+
+def _order_form(
+    record: KeeperRecord, symbol: str, now: datetime, expires_at: datetime | None
+) -> dict[str, str]:
     """Return the texts that Kraken gets with an order.
 
     Everything is written here, because the library would send ``True`` with a capital letter
@@ -368,7 +412,10 @@ def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, s
         "cliOrdId": record.order.client_order_id,
     }
     if record.order.purpose == "open":
-        deadline = (now + ORDER_DEADLINE).astimezone(UTC)
+        deadline = now + ORDER_DEADLINE
+        if expires_at is not None:
+            deadline = min(deadline, expires_at)
+        deadline = deadline.astimezone(UTC)
         return form | {"processBefore": f"{deadline:%Y-%m-%dT%H:%M:%S.%fZ}"}
     return form | {"reduceOnly": "true"}
 
@@ -610,16 +657,24 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             if isinstance(name, str) and name in wanted
         )
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self,
+        record: KeeperRecord,
+        *,
+        expires_at: datetime | None = None,
+        may_dispatch: ManualDispatchCheck | None = None,
+    ) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
-        An opening order that couldn't leave within the send window is dropped. If a first try
-        failed before that, the order doesn't count as dropped but as unknown. A closing order
-        leaves at any age, as long as its turn comes within the time limit. After that limit or
-        a cancellation nobody knows whether the order has left.
+        An opening order that couldn't leave within its send window or before its manual
+        deadline is dropped. If a first try failed before that, the order counts as unknown.
+        A closing order leaves at any age, as long as its turn comes within the time limit.
+        After that limit or a cancellation nobody knows whether the order has left.
 
         Args:
             record: The ``sent`` record of the order.
+            expires_at: Optional aware deadline for a live manual opening.
+            may_dispatch: Fresh authorization before each live manual venue attempt.
 
         Returns:
             What Kraken did with the order, as far as that is certain.
@@ -631,24 +686,36 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         """
         symbol = _check_sendable(record)
         _check_identity()
-        tries: list[datetime] = []
+        tries = 0
+        cancelled = Event()
+        dispatch = (
+            None
+            if may_dispatch is None
+            else _DispatchCheck(asyncio.get_running_loop(), may_dispatch, cancelled)
+        )
 
-        def post(client: FuturesClient) -> Response | None:
+        def post(client: FuturesClient) -> Response | _NotSent:
             """Count the try and send the order."""
-            tries.append(self._clock())
-            return self._post_order(client, record, symbol)
+            nonlocal tries
+            tries += 1
+            return self._post_order(
+                client, record, symbol, expires_at=expires_at, dispatch=dispatch
+            )
 
-        response = await self._call("sendorder", "private_mutation", post)
+        try:
+            response = await self._call("sendorder", "private_mutation", post)
+        finally:
+            cancelled.set()
         if isinstance(response, _NoReply):
             logger.warning("sendorder: no reply, {}", response.error)
             return KeeperAnswer(None, NO_REPLY)
         now = self._clock()
-        if response is None and len(tries) > 1:
-            logger.warning("sendorder: the first route failed, and it was too late for another")
-            return KeeperAnswer(None, NO_REPLY)
-        if response is None:
+        if isinstance(response, _NotSent):
+            if tries > 1:
+                logger.warning("sendorder: the first route failed, and the next was skipped")
+                return KeeperAnswer(None, NO_REPLY)
             dropped = KeeperRecord(
-                record.order, EXPIRED, record.side, _NOTHING, now, reason=_TOO_LATE
+                record.order, EXPIRED, record.side, _NOTHING, now, reason=response.reason
             )
             return KeeperAnswer(dropped)
         try:
@@ -659,17 +726,30 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             return KeeperAnswer(None, UNCLEAR_REPLY)
 
     def _post_order(
-        self, client: FuturesClient, record: KeeperRecord, symbol: str
-    ) -> Response | None:
-        """Send an order now, or return None if its turn came too late.
-
-        This runs once more when the first route failed before anything was sent, so the time
-        is checked for every try and each one gets its own deadline.
-        """
+        self,
+        client: FuturesClient,
+        record: KeeperRecord,
+        symbol: str,
+        *,
+        expires_at: datetime | None,
+        dispatch: _DispatchCheck | None,
+    ) -> Response | _NotSent:
+        """Check the current time and manual authority after routing, then send the order."""
         now = self._clock()
-        if record.order.purpose == "open" and now - record.happened_at > SEND_WINDOW:
-            return None
-        return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
+        if record.order.purpose == "open":
+            send_until = record.happened_at + SEND_WINDOW
+            if _opening_is_late(now, send_until, expires_at):
+                return _NotSent(_TOO_LATE)
+            if dispatch is not None:
+                remaining = (min(send_until, expires_at or send_until) - now).total_seconds()
+                if not dispatch.allows(remaining):
+                    return _NotSent(_DISPATCH_DENIED)
+                now = self._clock()
+                if _opening_is_late(now, send_until, expires_at):
+                    return _NotSent(_TOO_LATE)
+                if dispatch.cancelled.is_set():
+                    return _NotSent(_DISPATCH_DENIED)
+        return _request(client, "POST", "sendorder", _order_form(record, symbol, now, expires_at))
 
     async def _read(self, request: str, symbol: str | None = None) -> tuple[datetime, _Part]:
         """Return a complete reply, and our clock right before its request left.

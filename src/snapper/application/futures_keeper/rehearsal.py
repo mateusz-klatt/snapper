@@ -7,6 +7,7 @@ reply, an old price or a clock that is wrong. Only the position and the orders a
 from collections.abc import Callable
 from collections.abc import Collection
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Final
 
@@ -20,6 +21,7 @@ from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
 
 REHEARSAL_EQUITY_USD: Final[Decimal] = Decimal(1000)
 """Value of the played account. The real one may be empty while we only rehearse."""
@@ -74,11 +76,19 @@ class RehearsalVenue:
         """
         return ()
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self,
+        record: KeeperRecord,
+        *,
+        expires_at: datetime | None = None,
+        may_dispatch: ManualDispatchCheck | None = None,
+    ) -> KeeperAnswer:
         """Execute an order at Kraken's last price.
 
         Args:
             record: The ``sent`` record of the order.
+            expires_at: Live manual deadline, unused in a rehearsal.
+            may_dispatch: Live manual authorization, unused in a rehearsal.
 
         Returns:
             The execution, or no reply if the price could not be read.

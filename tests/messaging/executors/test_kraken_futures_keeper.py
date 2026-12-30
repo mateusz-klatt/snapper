@@ -11,9 +11,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from snapper.application.futures_keeper.database import LoadedKeeperCredential
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.config.credentials import CredentialVersion
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperPosition
@@ -158,6 +160,8 @@ async def test_nothing_reaches_kraken_while_the_switch_is_off(desk: _Desk) -> No
     Then: Kraken got no request, and the heartbeat has nothing to say.
     """
     desk.executor._credentials = {"api_key": KEY, "api_secret": SECRET, "environment": "demo"}
+    revision = CredentialVersion(WALLET, WALLET, "kraken_futures", "api_key_secret", at("09:00"))
+    desk.executor._credential_version = revision
 
     def has_passed() -> bool:
         """Move the clock, and report whether a pass has ended since."""
@@ -167,6 +171,7 @@ async def test_nothing_reaches_kraken_while_the_switch_is_off(desk: _Desk) -> No
     await desk.run_until(has_passed)
     assert desk.kraken.identities == set()
     assert desk.kraken.made_with == [(KEY, SECRET, True)]
+    assert desk.keeper._loaded_credential == LoadedKeeperCredential(revision, "demo")
     assert desk.executor._heartbeat_warning_reasons(0.0, 0.0, {}) == []
 
 

@@ -13,8 +13,11 @@ Two rules hold for every implementation:
   unknown word nobody knows what happened, so the answer has no record.
 """
 
+from collections.abc import Callable
 from collections.abc import Collection
+from collections.abc import Coroutine
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 from typing import Protocol
 
@@ -34,6 +37,10 @@ ID_IN_USE: Final[str] = "id_in_use"
 
 REDUCE_ONLY_IGNORED: Final[str] = "reduce_only_ignored"
 """A closing order was executed, but Kraken doesn't confirm that it could only reduce."""
+
+
+type ManualDispatchCheck = Callable[[], Coroutine[None, None, bool]]
+"""Check whether the already-claimed live manual opening still may be sent."""
 
 
 class KeeperVenueError(Exception):
@@ -92,7 +99,13 @@ class KeeperVenue(Protocol):
             is no proof that nothing was executed, because the list may be late.
         """
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self,
+        record: KeeperRecord,
+        *,
+        expires_at: datetime | None = None,
+        may_dispatch: ManualDispatchCheck | None = None,
+    ) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
         Every problem on the way ends in the answer, never in an exception. The caller has
@@ -100,6 +113,8 @@ class KeeperVenue(Protocol):
 
         Args:
             record: The ``sent`` record of the order.
+            expires_at: Optional aware deadline for a live manual opening.
+            may_dispatch: Optional fresh authorization before each live manual venue attempt.
 
         Returns:
             What Kraken did with the order, as far as that is certain.

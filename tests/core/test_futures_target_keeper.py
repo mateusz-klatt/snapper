@@ -704,6 +704,27 @@ def test_waiting_round_does_not_hold_up_another_one() -> None:
     )
 
 
+@pytest.mark.parametrize("correct_client_id", [True, False])
+def test_bound_close_checks_the_first_opening_client_id(correct_client_id: bool) -> None:
+    """Use the first opening ID even when the day and round number already match.
+
+    Given: A partially filled manual round and an exact-day close wish.
+    When: The close names the first opening or names a different attempt.
+    Then: Only the first opening releases a close for the parent fill quantity.
+    """
+    order = KeeperOrder(SCOPE, DAY, 1, "open", 1)
+    sent, accepted = (replace(row, order=order) for row in _held("0.005"))
+    opening = order if correct_client_id else replace(order, attempt=2)
+    wish = KeeperWish(None, _at("09:10"), "owner close", 1, close_opening=opening)
+    step = decide(PLAN, read_rounds([sent, accepted]), _look("09:12", "0.020", wish))
+    if correct_client_id:
+        assert isinstance(step, KeeperRecord)
+        assert step.order == replace(order, purpose="close")
+        assert step.size == Decimal("0.005")
+    else:
+        assert isinstance(step, KeeperWait)
+
+
 def test_records_without_an_end_are_closed() -> None:
     """Hold nothing whose end is unknown.
 

@@ -57,6 +57,7 @@ from snapper.api.schemas.settings import SettingRead
 from snapper.api.schemas.settings import SettingResponse
 from snapper.api.schemas.settings import SettingUpdate
 from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
@@ -94,10 +95,18 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 
 def _require_general_setting(key: str) -> None:
-    """Reserve process configuration, push credentials and evidence for their writers."""
+    """Reserve process configuration, credentials, keeper enablement and evidence."""
     if key == CREDENTIALS_KEY:
         raise HTTPException(
             status_code=409, detail="Android push credentials require dedicated provisioning"
+        )
+    if key == FUTURES_KEEPER_OWNER_WEB_ENABLED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Owner futures keeper web enablement requires operator provisioning "
+                "after the drill passes"
+            ),
         )
     if key.startswith(PROCESS_CONFIG_PREFIX):
         raise HTTPException(status_code=409, detail="Process settings require the process API")

@@ -1817,6 +1817,35 @@ orders is missing. A difference within the bounds makes the account `incomplete`
 instead of `mismatched`, unless another instrument is mismatched. From 15 minutes
 after the planned end of its position on, the keeper's share no longer counts.
 
+## Owner Futures keeper
+
+The web controls require an active owner browser session and the
+`operate:futures_keeper_live` permission. Writes require CSRF validation.
+The deployment operator enables the web controls after the live drill by
+setting `futures_keeper_owner_web_enabled` to JSON `true`.
+
+- `GET /api/futures-keeper/live/state` returns the verified wallet binding,
+  limits, availability and the owner's active requests.
+- `POST /api/futures-keeper/live/open` requires `confirmed_real_money: true`
+  and the binding from the preview. The keeper checks the live status, stop,
+  current credential and strategy priority before dispatch. The opening
+  deadline is the earlier of the request expiry and the strategy reservation.
+  The USD notional limit uses the current quote. The final execution price
+  is determined by Kraken.
+- `POST /api/futures-keeper/live/close` requires `confirmed_close: true` and
+  the handle of the owner's opening. The keeper sizes a reduce-only close
+  from that opening's recorded round and the current position.
+- `GET /api/futures-keeper/live/requests/{request_public_id}` returns the
+  owner's durable request status.
+
+An HTTP `202` is a committed request receipt. Use the status endpoint to
+track execution. After an uncertain opening response, retain the original
+payload and idempotency key. A replay after the original reference timestamp
+is more than five minutes behind server time can recover an existing receipt.
+If the server has no receipt for the key at that point, the original quote
+timestamp prevents a new opening. A reduce-only retry uses the same opening
+handle and idempotency key.
+
 ## Portfolio P&L
 
 The P&L surfaces require `read:positions`; the current `viewer` set contains

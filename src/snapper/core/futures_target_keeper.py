@@ -408,6 +408,7 @@ class KeeperWish:
         reason: Why, for the records.
         round_number: Round that the wish belongs to.
         size: Size of a test by hand. The strategy leaves it to the plan.
+        close_opening: Exact first opening order for a durable manual close.
     """
 
     side: TradeSide | None
@@ -415,6 +416,7 @@ class KeeperWish:
     reason: str
     round_number: int = 0
     size: Decimal | None = None
+    close_opening: KeeperOrder | None = None
 
     def __post_init__(self) -> None:
         """Refuse a size that is no number.
@@ -813,6 +815,8 @@ def _reason_to_close(current: KeeperRound, look: KeeperLook) -> str | None:
         return "the time of the position is over"
     wish = look.wish
     if wish is None or wish.round_number != current.first.round_number:
+        return None
+    if wish.close_opening is not None and wish.close_opening != current.first:
         return None
     return None if wish.side == current.side else wish.reason
 

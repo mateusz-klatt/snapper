@@ -24,6 +24,7 @@ from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import WALLET
@@ -76,7 +77,13 @@ class _Venue:
         """Return the fills that Kraken has listed."""
         return tuple(fill for fill in self.kraken.fills if fill.order in orders)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self,
+        record: KeeperRecord,
+        *,
+        expires_at: datetime | None = None,
+        may_dispatch: ManualDispatchCheck | None = None,
+    ) -> KeeperAnswer:
         """Execute an order, or end the process before or after that."""
         if self.faults.happens("restart before sending"):
             raise _Restart

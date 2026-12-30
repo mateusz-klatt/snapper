@@ -70,6 +70,7 @@ class Permission(StrEnum):
     MANAGE_PAIRED_EXECUTION = "manage:paired_execution"
     STOP_LIVE_TRADING = "stop:live_trading"
     RESET_LIVE_HALT = "reset:live_halt"
+    OPERATE_FUTURES_KEEPER_LIVE = "operate:futures_keeper_live"
 
 
 RESOURCE_PERMISSIONS: dict[str, frozenset[Permission]] = {
@@ -110,7 +111,12 @@ resource when at least one listed permission is effective for the token.
 """
 
 
-HUMAN_OWNER_PERMISSIONS: frozenset[Permission] = frozenset({Permission.RESET_LIVE_HALT})
+HUMAN_OWNER_PERMISSIONS: frozenset[Permission] = frozenset(
+    {
+        Permission.RESET_LIVE_HALT,
+        Permission.OPERATE_FUTURES_KEEPER_LIVE,
+    }
+)
 """Capabilities that only a human owner role may hold.
 
 No AI, delegate or service principal may ever receive one, through a role or
@@ -326,12 +332,13 @@ _PERMISSION_SCOPE_V4_ADDITIONS: frozenset[Permission] = frozenset(
         Permission.INITIALIZE_PNL_ANCHORS,
         Permission.STOP_LIVE_TRADING,
         Permission.RESET_LIVE_HALT,
+        Permission.OPERATE_FUTURES_KEEPER_LIVE,
     }
 )
-"""Capabilities introduced with global read-only administration and the live halt.
+"""Newer capabilities omitted when reconstructing a version-two full role.
 
-A version-two grant cannot name them, so they are set aside when such a grant
-is compared with its old full role.
+A version-two grant cannot name them. This preserves the compatibility
+expansion when a legacy grant exactly matches its old full role.
 """
 
 

@@ -1210,6 +1210,23 @@ class TestGenerateSwiftEnum:
         assert 'case impersonateOperator = "impersonate:operator"' in result
         assert "case read:" not in result
 
+    def test_handles_hyphenated_contract_values(self) -> None:
+        """Hyphenated contract literals map to valid lowerCamelCase Swift cases.
+
+        Given: Hyphenated uppercase and kebab-case enum string literals.
+        When: generate_swift_enum renders the Swift enum declaration.
+        Then: Each case uses a valid lowerCamelCase identifier preserving the wire raw value.
+        """
+        lines = generate_swift_enum(
+            "KeeperContract",
+            ["BTC-USD-PERP", "ETH-USD-PERP", "reduce-only"],
+        )
+        result = "\n".join(lines)
+        assert 'case btcUsdPerp = "BTC-USD-PERP"' in result
+        assert 'case ethUsdPerp = "ETH-USD-PERP"' in result
+        assert 'case reduceOnly = "reduce-only"' in result
+        assert "case BTC-" not in result
+
 
 class TestGetAnyCodableHelper:
     """Tests for get_any_codable_helper function."""

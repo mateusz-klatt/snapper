@@ -16,6 +16,7 @@ from snapper.api.schemas.settings import SettingRead
 from snapper.api.schemas.settings import SettingUpdate
 from snapper.api.schemas.settings import SettingUpdateBody
 from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.application.process_manager.strategy_visibility import STRATEGIES_SHOW_BUILTIN_KEY
 from snapper.auth.domain.roles import UserRole
@@ -198,6 +199,7 @@ class TestSettingsRoutes:
         "key",
         [
             CREDENTIALS_KEY,
+            FUTURES_KEEPER_OWNER_WEB_ENABLED,
             "process_strategy",
             "oneshot-cash-wallet",
             "oneshot-buy-probe",
@@ -208,7 +210,7 @@ class TestSettingsRoutes:
     async def test_generic_mutations_refuse_reserved_settings(
         self, mutation: str, key: str
     ) -> None:
-        """Generic mutations refuse credentials, process configuration and one-shot evidence.
+        """Generic mutations refuse settings reserved for their dedicated writers.
 
         Given: A key reserved for a dedicated writer.
         When: Setting or removing it.

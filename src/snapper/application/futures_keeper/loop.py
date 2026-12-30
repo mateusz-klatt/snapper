@@ -28,11 +28,14 @@ from typing import Final
 from loguru import logger
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.database import LoadedKeeperCredential
 from snapper.application.futures_keeper.rehearsal import RehearsalVenue
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import choose_wish
+from snapper.application.futures_keeper.settings import is_strategy_window_active
+from snapper.application.futures_keeper.settings import next_strategy_reservation_start
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_target_keeper import BLIND_LOOKS
@@ -186,6 +189,33 @@ class _Book:
         return replace(position, repeats=self.repeats)
 
 
+@dataclass(frozen=True, slots=True)
+class _ManualDispatch:
+    """Durable request handle and the latest time its opening may leave."""
+
+    public_id: str
+    expires_at: datetime | None
+
+
+def _manual_dispatch(
+    instructions: KeeperInstructions,
+    scope: KeeperScope,
+    target: KeeperTarget | None,
+    *,
+    enforce_reservation: bool,
+) -> _ManualDispatch | None:
+    """Keep the original request expiry and strategy priority bound for a live open."""
+    manual = instructions.active_manual_request(scope)
+    if manual is None or manual.action != "open":
+        return None
+    expiry = manual.expires_at
+    if enforce_reservation:
+        if target is None or expiry is None or is_strategy_window_active(target, manual.asked_at):
+            return None
+        expiry = min(expiry, next_strategy_reservation_start(target, manual.asked_at))
+    return _ManualDispatch(manual.public_id, expiry)
+
+
 @dataclass(slots=True)
 class _Desk:
     """One mode with its venue and its books.
@@ -242,11 +272,24 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     except Exception as error:
         logger.warning("Futures keeper: the target of {} is wrong: {}", scope.instrument, error)
         is_wrong = True
+    manual = instructions.active_manual_request(scope)
+    manual_req = None if manual is None else manual.to_keeper_request()
+    setting_req: KeeperRequest | None = None
     try:
-        request = read_request(instructions.request_for(scope.mode), scope)
+        parsed = read_request(instructions.request_for(scope.mode), scope)
+        if scope.mode == "dry_run" or (parsed is not None and parsed.side is None):
+            setting_req = parsed
     except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
-        is_wrong = True
+        if scope.mode == "dry_run" or manual_req is None:
+            is_wrong = True
+    if scope.mode == "dry_run" or (
+        setting_req is not None
+        and (manual_req is None or setting_req.asked_at >= manual_req.asked_at)
+    ):
+        request = setting_req
+    else:
+        request = manual_req
     return _Brief(target, request, is_wrong)
 
 
@@ -280,6 +323,8 @@ class FuturesTargetKeeper:
         kraken: KeeperVenue,
         wallet_public_id: str,
         clock: Callable[[], datetime],
+        *,
+        loaded_credential: LoadedKeeperCredential | None = None,
     ) -> None:
         """Remember where everything comes from. Nothing is read before the first pass.
 
@@ -288,9 +333,11 @@ class FuturesTargetKeeper:
             kraken: The real venue.
             wallet_public_id: Wallet with the futures account.
             clock: Returns the current time.
+            loaded_credential: Exact credential context when constructed by the live executor.
         """
         self._tables = tables
         self._clock = clock
+        self._loaded_credential = loaded_credential
         venues: dict[KeeperMode, KeeperVenue] = {
             "live": kraken,
             "dry_run": RehearsalVenue(kraken, self._played_position),
@@ -378,7 +425,8 @@ class FuturesTargetKeeper:
         """Handle all contracts of a mode, unless it is off and nothing is left to do."""
         await self._load(desk)
         is_done = all(book.is_done for book in desk.books.values())
-        if not desk.is_known or (is_done and not instructions.allows(desk.mode)):
+        has_manual = desk.mode == "live" and bool(instructions.manual_requests)
+        if not desk.is_known or (is_done and not instructions.allows(desk.mode) and not has_manual):
             return []
         return [await self._handle(desk, book, instructions) for book in desk.books.values()]
 
@@ -428,7 +476,12 @@ class FuturesTargetKeeper:
         if isinstance(step, KeeperRecord) and desk.is_stopped:
             step = KeeperWait("the keeper has stopped, because Kraken ignored reduce-only")
         if isinstance(step, KeeperRecord):
-            await self._carry_out(desk, book, step, instructions)
+            await self._carry_out(desk, book, step, instructions, brief.target)
+        if desk.mode == "live" and instructions.active_manual_request(book.scope) is not None:
+            await _ask(
+                "syncing manual requests",
+                self._tables.sync_manual_requests(book.scope, book.rounds, self._clock()),
+            )
         limit = None if brief.plan is None else -brief.plan.loss_limit_usd
         own = (
             (brief.is_wrong, BAD_SETTINGS),
@@ -483,17 +536,38 @@ class FuturesTargetKeeper:
             book.unsaved.clear()
 
     async def _carry_out(
-        self, desk: _Desk, book: _Book, step: KeeperRecord, instructions: KeeperInstructions
+        self,
+        desk: _Desk,
+        book: _Book,
+        step: KeeperRecord,
+        instructions: KeeperInstructions,
+        target: KeeperTarget | None,
     ) -> None:
         """Store the record of a step and send its order, if it has one."""
         is_opening = step.event != FINISHED and step.order.purpose == "open"
-        if is_opening and not await self._may_open(desk, book, step, instructions):
+        is_live_manual = is_opening and desk.mode == "live" and step.order.round_number > 0
+        manual = None
+        if is_live_manual:
+            manual = _manual_dispatch(
+                instructions,
+                book.scope,
+                target,
+                enforce_reservation=self._loaded_credential is not None,
+            )
+            if self._loaded_credential is not None and manual is None:
+                return
+        if is_opening and not await self._may_open(desk, book, step, instructions, manual):
             return
         if not is_opening:
             await self._store(book, [step])
         if step.event == FINISHED:
             return
-        answer = await _ask("sending an order", desk.venue.send(step))
+        sending = (
+            desk.venue.send(step)
+            if manual is None or self._loaded_credential is None
+            else self._send_manual_open(desk.venue, step, manual)
+        )
+        answer = await _ask("sending an order", sending)
         if answer is None:
             answer = KeeperAnswer(None, NO_REPLY)
         if answer.record is not None:
@@ -507,7 +581,12 @@ class FuturesTargetKeeper:
         await _ask("turning the switch off", self._tables.turn_off())
 
     async def _may_open(
-        self, desk: _Desk, book: _Book, step: KeeperRecord, instructions: KeeperInstructions
+        self,
+        desk: _Desk,
+        book: _Book,
+        step: KeeperRecord,
+        instructions: KeeperInstructions,
+        manual: _ManualDispatch | None,
     ) -> bool:
         """Commit the record of an opening order and report whether the order may leave.
 
@@ -519,9 +598,7 @@ class FuturesTargetKeeper:
         off or asked for something in this mode since the pass began.
         """
         if desk.mode == "live":
-            claimed = await _ask(
-                "claiming a live opening order", self._tables.claim_live_opening(step)
-            )
+            claimed = await _ask("claiming a live opening order", self._claim_open(step, manual))
         else:
             claimed = (
                 await _ask("storing a rehearsal opening order", self._tables.save([step])) == 1
@@ -539,11 +616,73 @@ class FuturesTargetKeeper:
         is_same = newest is not None and (
             newest.seen_by(desk.mode) == instructions.seen_by(desk.mode)
         )
-        is_wanted = is_same and not self._end.is_set()
-        if is_alone and is_wanted and now - step.happened_at <= SEND_WINDOW:
+        manual_expired = (
+            manual is not None and manual.expires_at is not None and now >= manual.expires_at
+        )
+        is_wanted = is_same and not self._end.is_set() and not manual_expired
+        if (
+            is_alone
+            and is_wanted
+            and now - step.happened_at <= SEND_WINDOW
+            and await self._manual_open_still_current(step, manual)
+        ):
             return True
         dropped = KeeperRecord(
-            step.order, EXPIRED, step.side, _NOTHING, now, reason="the order did not leave"
+            step.order,
+            EXPIRED,
+            step.side,
+            _NOTHING,
+            self._clock(),
+            reason="the order did not leave",
         )
         await self._store(book, [dropped])
         return False
+
+    def _claim_open(self, step: KeeperRecord, manual: _ManualDispatch | None) -> Awaitable[bool]:
+        """Claim a live opening with its actual credential context when available."""
+        if manual is not None and self._loaded_credential is not None:
+            return self._tables.claim_live_opening(
+                step,
+                manual_request_id=manual.public_id,
+                claim_clock=self._clock,
+                loaded_credential=self._loaded_credential,
+            )
+        return self._tables.claim_live_opening(
+            step,
+            manual_request_id=None if manual is None else manual.public_id,
+            claim_clock=self._clock,
+        )
+
+    async def _send_manual_open(
+        self, venue: KeeperVenue, step: KeeperRecord, manual: _ManualDispatch
+    ) -> KeeperAnswer:
+        """Send a claimed manual opening only while its authority remains current."""
+
+        async def may_dispatch() -> bool:
+            """Check the exact claim, credential, STOP and time after routing."""
+            return await self._manual_open_still_current(step, manual)
+
+        return await venue.send(step, expires_at=manual.expires_at, may_dispatch=may_dispatch)
+
+    async def _manual_open_still_current(
+        self, step: KeeperRecord, manual: _ManualDispatch | None
+    ) -> bool:
+        """Recheck the loaded credential and expiry after the durable claim."""
+        if manual is None or self._loaded_credential is None:
+            return True
+        current = await _ask(
+            "rechecking the manual opening credential",
+            self._tables.manual_open_is_current(
+                step,
+                manual_request_id=manual.public_id,
+                loaded_credential=self._loaded_credential,
+            ),
+        )
+        now = self._clock()
+        return (
+            current is True
+            and not self._end.is_set()
+            and manual.expires_at is not None
+            and now < manual.expires_at
+            and now - step.happened_at <= SEND_WINDOW
+        )

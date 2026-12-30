@@ -17,6 +17,7 @@ and in-flight requests retain their slot across restarts until explicitly
 resolved; only overdue ``queued`` open requests auto-expire.
 """
 
+from collections.abc import Callable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
@@ -564,6 +565,7 @@ async def bind_open_round(
     round_binding: KeeperRoundBinding,
     *,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> FuturesKeeperRequest:
     """Attach the exact manual round and first ``SENT`` client ID onto a claimed open request.
 
@@ -576,14 +578,16 @@ async def bind_open_round(
         public_id: UUID of the claimed ``open`` request.
         round_binding: Exact trading day, positive round number, and first ``SENT`` UUID.
         now: Optional explicit aware UTC timestamp for expiry recheck.
+        clock: Optional fresh send-admission clock read after taking the locks. When provided,
+            it takes precedence over ``now`` and checks expiry even for an existing binding.
 
     Returns:
         Updated ``FuturesKeeperRequest`` row.
 
     Raises:
         KeeperRequestConflictError: When not an ``open`` request in ``claimed`` or
-            ``venue_unknown`` state, when already bound to another round, or when
-            the opening expiry deadline has passed before first binding.
+            ``venue_unknown`` state, when already bound to another round, or when expiry has
+            passed before first binding or the requested fresh admission check.
     """
     row = await _load_locked_request(session, public_id)
     if row.action != "open" or row.status not in ("claimed", "venue_unknown"):
@@ -591,8 +595,8 @@ async def bind_open_round(
             REQUEST_INVALID_STATE_TRANSITION,
             "round binding requires an open request in claimed or venue_unknown status",
         )
-    if row.first_sent_client_order_id is None and row.expires_at is not None:
-        current = await _clock(session, now)
+    if row.expires_at is not None and (clock is not None or row.first_sent_client_order_id is None):
+        current = await _clock(session, clock() if clock is not None else now)
         if current >= row.expires_at.astimezone(UTC):
             raise KeeperRequestConflictError(
                 REQUEST_EXPIRED,

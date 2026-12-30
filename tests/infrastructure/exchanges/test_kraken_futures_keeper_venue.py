@@ -7,6 +7,7 @@ test can reach Kraken. All numbers are invented.
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -67,6 +68,7 @@ from snapper.core.futures_target_keeper_venue import UNCLEAR_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
@@ -316,10 +318,16 @@ def _as_executor() -> AbstractContextManager[None]:
     )
 
 
-async def _send(scene: _Scene, record: KeeperRecord) -> KeeperAnswer:
+async def _send(
+    scene: _Scene,
+    record: KeeperRecord,
+    *,
+    expires_at: datetime | None = None,
+    may_dispatch: ManualDispatchCheck | None = None,
+) -> KeeperAnswer:
     """Send an order as the executor does it."""
     with _as_executor():
-        return await scene.venue.send(record)
+        return await scene.venue.send(record, expires_at=expires_at, may_dispatch=may_dispatch)
 
 
 _READERS: dict[str, Callable[[KeeperVenue], Awaitable[object]]] = {
@@ -795,17 +803,40 @@ async def test_an_opening_order_has_a_deadline(scene: _Scene) -> None:
     )
 
 
+@pytest.mark.parametrize(("bound_seconds", "deadline_second"), [(5, 20), (60, 25)])
+async def test_a_manual_open_uses_the_earliest_deadline(
+    scene: _Scene, bound_seconds: int, deadline_second: int
+) -> None:
+    """Keep the deadline from the native send when it ends before the manual request.
+
+    Given: A manual request whose aware deadline is before or after the usual send deadline.
+    When: The order leaves.
+    Then: Kraken receives the earlier deadline in UTC.
+    """
+    local_zone = timezone(timedelta(hours=1))
+    expires_at = _NOW.astimezone(local_zone) + timedelta(seconds=bound_seconds)
+
+    answer = await _send(scene, _sent(), expires_at=expires_at)
+
+    assert answer.record is not None
+    assert answer.record.event == ACCEPTED
+    [request] = scene.kraken.requests
+    assert str(request.body).endswith(
+        f"&processBefore=2026-01-05T08%3A30%3A{deadline_second}.250000Z"
+    )
+
+
 async def test_a_closing_order_can_only_reduce(scene: _Scene) -> None:
     """The texts of a closing order are exactly these.
 
-    Given: Two closing orders for the other contract, one larger than we may open and a tiny one.
+    Given: A large closing order with a passed deadline and a tiny one without a deadline.
     When: They are sent.
     Then: Both are reduce-only in small letters, without a deadline and without an exponent.
     """
     order = replace(_CLOSE, scope=replace(_SCOPE, instrument=_BTC))
     scene.reply("sendorder", _status("filled", _execution(0.001, 60000.5, reduce_only=True)))
 
-    await _send(scene, _sent(order, "1E+1"))
+    await _send(scene, _sent(order, "1E+1"), expires_at=_NOW - timedelta(seconds=1))
     await _send(scene, _sent(order, "1E-7"))
 
     assert [request.body for request in scene.kraken.requests] == [
@@ -1358,9 +1389,11 @@ async def _queue[ResultT](
     return reading, waiting
 
 
-async def _send_after_waiting(scene: _Scene, record: KeeperRecord, seconds: float) -> KeeperAnswer:
+async def _send_after_waiting(
+    scene: _Scene, record: KeeperRecord, seconds: float, *, expires_at: datetime | None = None
+) -> KeeperAnswer:
     """Send an order while another request runs for so many seconds."""
-    reading, sending = await _queue(scene, _send(scene, record))
+    reading, sending = await _queue(scene, _send(scene, record, expires_at=expires_at))
     scene.clock.advance(seconds)
     scene.kraken.release.set()
     assert (await reading).read_at == _NOW
@@ -1399,6 +1432,187 @@ async def test_an_opening_order_may_wait_for_twenty_seconds(scene: _Scene) -> No
     assert str(scene.kraken.requests[-1].body).endswith(
         "&processBefore=2026-01-05T08%3A30%3A45.250000Z"
     )
+
+
+@pytest.mark.parametrize("wait_seconds", [5, 5.25])
+async def test_a_manual_open_expires_while_queued(scene: _Scene, wait_seconds: float) -> None:
+    """A manual deadline can run out while the send window still has time.
+
+    Given: A reading holds the worker on which an opening would be sent.
+    When: The worker takes the order at or after the manual deadline.
+    Then: The opening is definitely expired and no sendorder request leaves.
+    """
+    answer = await _send_after_waiting(
+        scene, _sent(), wait_seconds, expires_at=_NOW + timedelta(seconds=5)
+    )
+
+    assert scene.kraken.paths == ["openpositions"]
+    assert answer.problem is None
+    assert answer.record is not None
+    assert answer.record.event == EXPIRED
+    assert answer.record.happened_at == _NOW + timedelta(seconds=wait_seconds)
+
+
+async def test_a_queued_open_checks_current_authority_after_its_turn(scene: _Scene) -> None:
+    """A STOP or credential change while queued blocks the first native request.
+
+    Given: The application still authorizes a live manual opening while a reading holds the worker.
+    When: The authority changes before releasing the held reading, with time left on the opening.
+    Then: The dispatch check observes the change and the venue sees no sendorder.
+    """
+    allowed = True
+    checked_at: list[datetime] = []
+
+    async def current() -> bool:
+        """Observe current authorization from the application loop."""
+        checked_at.append(scene.clock())
+        return allowed
+
+    reading, sending = await _queue(
+        scene,
+        _send(scene, _sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current),
+    )
+    assert checked_at == []
+    allowed = False
+    scene.clock.advance(2)
+    scene.kraken.release.set()
+    await reading
+    answer = await sending
+
+    assert checked_at == [_NOW + timedelta(seconds=2)]
+    assert scene.kraken.paths == ["openpositions"]
+    assert answer.problem is None
+    assert answer.record is not None
+    assert (answer.record.event, answer.record.reason) == (EXPIRED, module._DISPATCH_DENIED)
+
+
+@pytest.mark.parametrize("expires_during_check", [False, True])
+async def test_an_authorized_open_uses_the_clock_after_its_check(
+    scene: _Scene, expires_during_check: bool
+) -> None:
+    """Authorization time cannot extend the opening deadline.
+
+    Given: An authorization check for an opening that is within its send window.
+    When: The check completes before the manual cutoff or exactly at it.
+    Then: Only the earlier check lets the opening leave, using the updated clock.
+    """
+    scene.reply("sendorder", _status("filled", _execution(0.018, 3000.5)))
+
+    async def current() -> bool:
+        """Take two or fifteen seconds to approve the opening."""
+        scene.clock.advance(15 if expires_during_check else 2)
+        return True
+
+    answer = await _send(
+        scene, _sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current
+    )
+
+    assert answer.record is not None
+    if expires_during_check:
+        assert answer.record.event == EXPIRED
+        assert scene.kraken.paths == []
+    else:
+        assert answer.record.event == ACCEPTED
+        assert scene.kraken.paths == ["sendorder"]
+        assert str(scene.kraken.requests[0].body).endswith(
+            "&processBefore=2026-01-05T08%3A30%3A27.250000Z"
+        )
+
+
+async def test_a_manual_open_check_times_out_before_any_request(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled authority check refuses the opening within a bounded wait.
+
+    Given: A manual opening that waits for an application check which does not return.
+    When: Its per-attempt check runs out of time while the order remains otherwise valid.
+    Then: The worker sends nothing, returns conclusive expiry, and cancels the check.
+    """
+    cancelled = asyncio.Event()
+    blocker = asyncio.Event()
+    monkeypatch.setattr(module, "_DISPATCH_CHECK_TIMEOUT", 0.1)
+
+    async def current() -> bool:
+        """Wait until the transport cancels the stalled check."""
+        try:
+            await blocker.wait()
+            return True
+        finally:
+            cancelled.set()
+
+    answer = await _send(
+        scene, _sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current
+    )
+
+    await asyncio.wait_for(cancelled.wait(), 2)
+    assert scene.kraken.paths == []
+    assert answer.problem is None
+    assert answer.record is not None
+    assert (answer.record.event, answer.record.reason) == (EXPIRED, module._DISPATCH_DENIED)
+
+
+async def test_cancelling_a_manual_send_during_its_check_blocks_transport(scene: _Scene) -> None:
+    """A pending approval cannot outlive the caller's authority to transmit.
+
+    Given: The transport worker is waiting for the manual opening check to return.
+    When: Its caller cancels and the still-running check then approves the opening.
+    Then: The retired worker does not make a venue request.
+    """
+    worker = scene.venue._thread
+    checked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def current() -> bool:
+        """Approve the opening only after the send coroutine has been cancelled."""
+        checked.set()
+        await release.wait()
+        return True
+
+    sending = asyncio.create_task(
+        _send(scene, _sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current)
+    )
+    await asyncio.wait_for(checked.wait(), 2)
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sending
+    release.set()
+    await asyncio.wait_for(asyncio.to_thread(worker.shutdown, wait=True), 2)
+
+    assert scene.kraken.paths == []
+
+
+async def test_a_manual_open_cannot_schedule_a_check_on_a_closed_loop(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed authority handoff cannot send or leak its coroutine.
+
+    Given: The worker cannot schedule the authority check because the app loop closed.
+    When: It reaches a live manual opening with time remaining.
+    Then: It closes the unscheduled check and returns conclusive expiry without a request.
+    """
+    closed = asyncio.new_event_loop()
+    closed.close()
+    schedule = asyncio.run_coroutine_threadsafe
+
+    def schedule_on_closed_loop(
+        check: Coroutine[None, None, bool], loop: asyncio.AbstractEventLoop
+    ) -> concurrent.futures.Future[bool]:
+        """Simulate shutdown while the worker is attempting to schedule the check."""
+        return schedule(check, closed)
+
+    async def current() -> bool:
+        """Approve the opening if the application loop can still run the check."""
+        return True
+
+    monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", schedule_on_closed_loop)
+    answer = await _send(
+        scene, _sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current
+    )
+
+    assert scene.kraken.paths == []
+    assert answer.problem is None
+    assert answer.record is not None
+    assert (answer.record.event, answer.record.reason) == (EXPIRED, module._DISPATCH_DENIED)
 
 
 async def test_a_closing_order_leaves_at_any_age(scene: _Scene) -> None:
@@ -1496,6 +1710,157 @@ async def test_a_second_route_gets_a_fresh_clock(scene: _Scene, vpn: _VpnRoute) 
         ]
         * 2
     )
+
+
+async def test_a_manual_fallback_has_the_same_deadline(scene: _Scene, vpn: _VpnRoute) -> None:
+    """Keep the original manual deadline across routes.
+
+    Given: A VPN that fails before dispatch with three seconds left on the manual request.
+    When: The direct route posts the order.
+    Then: Both attempts use the original bound even though the direct attempt starts later.
+    """
+    scene.kraken.on_request = lambda: scene.clock.advance(6)
+    scene.reply("sendorder", ConnectTimeout(), _status("filled", _execution(0.018, 3000.5)))
+
+    with _as_vpn_executor():
+        answer = await scene.venue.send(_sent(), expires_at=_NOW + timedelta(seconds=9))
+
+    assert answer.record is not None
+    assert answer.record.event == ACCEPTED
+    assert [str(item.body).rpartition("=")[2] for item in scene.kraken.requests] == [
+        "2026-01-05T08%3A30%3A24.250000Z",
+        "2026-01-05T08%3A30%3A24.250000Z",
+    ]
+    assert scene.kraken.proxies == [{"http": vpn.proxy_url, "https": vpn.proxy_url}, {}]
+
+
+@pytest.mark.parametrize(
+    ("first_failure", "still_authorized"),
+    [(ConnectTimeout, True), (ConnectTimeout, False), (ReadTimeout, True)],
+    ids=("approved-fallback", "denied-fallback", "lost-first-reply"),
+)
+async def test_a_manual_fallback_rechecks_the_current_authority(
+    scene: _Scene,
+    vpn: _VpnRoute,
+    first_failure: type[ConnectTimeout] | type[ReadTimeout],
+    still_authorized: bool,
+) -> None:
+    """A second route cannot reuse the permission to make the first request.
+
+    Given: An authorized manual opening whose first route fails at setup or while awaiting reply.
+    When: The adapter decides whether to consider another route inside the send window.
+    Then: Only a setup failure followed by fresh approval reaches the direct route.
+    """
+    checked_at: list[datetime] = []
+    scene.kraken.on_request = lambda: scene.clock.advance(6)
+    scene.reply("sendorder", first_failure(), _status("filled", _execution(0.018, 3000.5)))
+
+    async def current() -> bool:
+        """Allow the VPN attempt, then observe any STOP or credential change."""
+        checked_at.append(scene.clock())
+        return len(checked_at) == 1 or still_authorized
+
+    with _as_vpn_executor():
+        answer = await scene.venue.send(
+            _sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current
+        )
+
+    expected_checks = (
+        [_NOW, _NOW + timedelta(seconds=6)] if first_failure is ConnectTimeout else [_NOW]
+    )
+    assert checked_at == expected_checks
+    assert "released" in vpn.events
+    if first_failure is ConnectTimeout and still_authorized:
+        assert answer.record is not None
+        assert answer.record.event == ACCEPTED
+        assert scene.kraken.paths == ["sendorder", "sendorder"]
+    else:
+        assert answer == KeeperAnswer(None, NO_REPLY)
+        assert scene.kraken.paths == ["sendorder"]
+
+
+async def test_a_cancelled_manual_send_does_not_authorize_its_fallback(
+    scene: _Scene, vpn: _VpnRoute
+) -> None:
+    """A running transport cannot try again once its caller abandons the manual send.
+
+    Given: One approved VPN request held by the mock before it reports a setup failure.
+    When: The caller cancels the send and the worker reaches the fallback with time remaining.
+    Then: The fallback asks neither the application nor the venue for another attempt.
+    """
+    scene.reply("sendorder", ConnectTimeout())
+    scene.kraken.held = "sendorder"
+    checks: list[datetime] = []
+
+    async def current() -> bool:
+        """Approve an attempt while its caller is waiting."""
+        checks.append(scene.clock())
+        return True
+
+    with _as_vpn_executor():
+        sending = asyncio.create_task(
+            scene.venue.send(_sent(), expires_at=_NOW + timedelta(seconds=15), may_dispatch=current)
+        )
+        assert await asyncio.to_thread(scene.kraken.started.wait, 10)
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+
+    scene.clock.advance(2)
+    scene.kraken.release.set()
+    worker = scene.kraken.threads[0]
+    await asyncio.to_thread(worker.join, 10)
+    assert not worker.is_alive()
+    assert checks == [_NOW]
+    assert scene.kraken.paths == ["sendorder"]
+    assert "released" in vpn.events
+
+
+async def test_an_expired_manual_fallback_leaves_the_first_attempt_unknown(
+    scene: _Scene, vpn: _VpnRoute
+) -> None:
+    """A refused fallback cannot show that the first order attempt stayed local.
+
+    Given: The first route fails when the manual deadline is reached.
+    When: The worker attempts the direct route inside the ordinary send window.
+    Then: The fallback sends nothing and the outcome of the first attempt remains unknown.
+    """
+    scene.kraken.on_request = lambda: scene.clock.advance(6)
+    scene.reply("sendorder", ConnectTimeout())
+
+    with _as_vpn_executor():
+        answer = await scene.venue.send(_sent(), expires_at=_NOW + timedelta(seconds=6))
+
+    assert answer == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["sendorder"]
+    assert "released" in vpn.events
+
+
+async def test_a_retired_worker_still_honors_the_manual_deadline(
+    scene: _Scene, vpn: _VpnRoute, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expiring the async wait cannot extend the order deadline in its worker.
+
+    Given: A manual opening whose first route is still running when the caller's wait ends.
+    When: That route fails and the retired worker reaches the fallback after the deadline.
+    Then: The fallback makes no request and the previously returned outcome remains unknown.
+    """
+    scene.reply("sendorder", ConnectTimeout())
+    monkeypatch.setattr(module, "_TIME_LIMIT", timedelta(seconds=0.2))
+    scene.kraken.held = "sendorder"
+
+    with _as_vpn_executor():
+        answer = await scene.venue.send(_sent(), expires_at=_NOW + timedelta(seconds=5))
+    assert scene.kraken.paths == ["sendorder"]
+    scene.clock.advance(6)
+    scene.kraken.release.set()
+    old = scene.kraken.threads[0]
+    await asyncio.to_thread(old.join, 10)
+
+    assert not old.is_alive()
+    assert answer == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["sendorder"]
+    assert "released" in vpn.events
 
 
 async def test_a_running_closing_order_may_leave_after_the_limit(
