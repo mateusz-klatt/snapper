@@ -55,6 +55,7 @@ from snapper.data.futures_keeper_loss_store import read_keeper_account_digest
 from snapper.data.futures_keeper_loss_store import read_keeper_loss_state
 from snapper.data.futures_keeper_loss_store import record_keeper_loss_rounds
 from snapper.data.futures_keeper_loss_store import store_keeper_loss_reset
+from snapper.data.futures_keeper_loss_store import write_keeper_foreign_position
 from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_keeper_scope_rounds
@@ -463,6 +464,28 @@ class KeeperTables:
             await session.commit()
         return changed
 
+    async def set_foreign_position(
+        self, wallet_public_id: str, observed_at: datetime, *, present: bool
+    ) -> bool:
+        """Store or clear a live outside-position episode under the opening claim fence.
+
+        Args:
+            wallet_public_id: Wallet whose live venue position is being observed.
+            observed_at: Time of the outside or fully attributable observation.
+            present: Whether the observation contained an outside position.
+
+        Returns:
+            True when the observation was committed.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            await lock_keeper_loss_scope(session, wallet_public_id, "live")
+            await write_keeper_foreign_position(
+                session, wallet_public_id, observed_at, present=present
+            )
+            await session.commit()
+        return True
+
     async def turn_off_for_loss(self, trip: KeeperLossTrip) -> bool:
         """Switch off live mode only while the exact live trip is still active.
 
@@ -546,7 +569,7 @@ class KeeperTables:
                 return False
             await lock_keeper_loss_scope(session, scope.wallet_public_id, mode)
             loss = await read_keeper_loss_state(session, scope.wallet_public_id, mode)
-            if loss.trip is not None:
+            if loss.trip is not None or loss.foreign_position_since is not None:
                 return False
             inserted = await insert_keeper_records(session, [record])
             await session.commit()

@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import client_selection_digest
 from snapper.core.futures_target_keeper import KeeperMode
+from snapper.data.models import FuturesKeeperForeignPosition
 from snapper.data.models import FuturesKeeperLossRound
 from snapper.data.models import FuturesKeeperLossTrip
 from snapper.data.models import FuturesKeeperLossUnknown
@@ -80,6 +81,7 @@ class KeeperLossState:
     unknown_since: datetime | None = None
     account_digest: str | None = None
     account_mismatch: bool = False
+    foreign_position_since: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +108,7 @@ class KeeperLossNotice:
     round_public_id: str | None = None
 
 
-type KeeperLossNoticeKind = Literal["trip", "unknown", "account", "round"]
+type KeeperLossNoticeKind = Literal["trip", "unknown", "account", "round", "foreign_position"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,8 +231,23 @@ async def read_keeper_loss_state(
     unknown = await session.get(FuturesKeeperLossUnknown, (wallet, mode))
     unknown_since = None if unknown is None else unknown.since
     account_mismatch = unknown is not None and unknown.account_mismatch
+    foreign_since = (
+        await session.scalar(
+            select(FuturesKeeperForeignPosition.since).where(
+                FuturesKeeperForeignPosition.wallet_public_id == wallet,
+                FuturesKeeperForeignPosition.cleared_at.is_(None),
+            )
+        )
+        if mode == "live"
+        else None
+    )
     if row is None:
-        return KeeperLossState(None, unknown_since=unknown_since, account_mismatch=account_mismatch)
+        return KeeperLossState(
+            None,
+            unknown_since=unknown_since,
+            account_mismatch=account_mismatch,
+            foreign_position_since=foreign_since,
+        )
     active = row.reset_at is None
     reset = await _latest_episode(session, wallet, mode, reset_only=True) if active else row
     return KeeperLossState(
@@ -241,6 +258,7 @@ async def read_keeper_loss_state(
         unknown_since=unknown_since,
         account_digest=row.account_digest,
         account_mismatch=account_mismatch,
+        foreign_position_since=foreign_since,
     )
 
 
@@ -374,6 +392,30 @@ async def _loss_round_rows(
     return {row.round_public_id: row for row in rows}
 
 
+async def write_keeper_foreign_position(
+    session: AsyncSession, wallet_public_id: str, observed_at: datetime, *, present: bool
+) -> None:
+    """Store the episode independently of whether it still blocks openings."""
+    wallet = str(UUID(wallet_public_id))
+    if not present:
+        await session.execute(
+            update(FuturesKeeperForeignPosition)
+            .where(
+                FuturesKeeperForeignPosition.wallet_public_id == wallet,
+                FuturesKeeperForeignPosition.cleared_at.is_(None),
+                FuturesKeeperForeignPosition.since <= observed_at,
+            )
+            .values(cleared_at=observed_at)
+        )
+        return
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    await session.execute(
+        insert(FuturesKeeperForeignPosition)
+        .values(wallet_public_id=wallet, since=observed_at)
+        .on_conflict_do_nothing()
+    )
+
+
 async def record_keeper_loss_rounds(
     session: AsyncSession, observation: KeeperLossObservation
 ) -> dict[str, Decimal]:
@@ -473,6 +515,14 @@ async def list_keeper_loss_notices(
     ).where(
         ~FuturesKeeperLossUnknown.account_mismatch,
         FuturesKeeperLossUnknown.since <= now - timedelta(minutes=5),
+        ~select(FuturesKeeperForeignPosition.wallet_public_id)
+        .where(
+            FuturesKeeperLossUnknown.mode == "live",
+            FuturesKeeperForeignPosition.wallet_public_id
+            == FuturesKeeperLossUnknown.wallet_public_id,
+            FuturesKeeperForeignPosition.cleared_at.is_(None),
+        )
+        .exists(),
     )
     mismatches = select(
         FuturesKeeperLossUnknown.wallet_public_id,
@@ -488,9 +538,16 @@ async def list_keeper_loss_notices(
         FuturesKeeperLossRound.mode,
         FuturesKeeperLossRound.round_public_id,
     ).where(FuturesKeeperLossRound.unknown_at <= now)
+    foreign_positions = select(
+        FuturesKeeperForeignPosition.wallet_public_id,
+        literal("foreign_position"),
+        FuturesKeeperForeignPosition.since,
+        literal("live"),
+        no_round,
+    ).where(FuturesKeeperForeignPosition.since <= now)
     async with repository.session() as session:
         rows: Result[str, str, datetime, str, str | None] = await session.execute(
-            union_all(trips, unknown, mismatches, rounds)
+            union_all(trips, unknown, mismatches, rounds, foreign_positions)
         )
         return tuple(
             KeeperLossNotice(

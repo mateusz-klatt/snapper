@@ -832,9 +832,9 @@ async def test_other_wallet_loss_cannot_veto_a_healthy_active_rehearsal(
     assert office.tables.instructions.rehearsal == answer.document
 
 
-@pytest.mark.parametrize("unreadable", [True, False])
+@pytest.mark.parametrize("obstacle", ["unreadable", "unknown", "outside"])
 async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(
-    office: Office, unreadable: bool
+    office: Office, obstacle: str
 ) -> None:
     """Keep an unverified active wallet from passing the preliminary gate.
 
@@ -842,9 +842,12 @@ async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(
     When: An administrator asks for a test.
     Then: The desk refuses it and keeps the mode request empty.
     """
-    if unreadable:
+    if obstacle == "unreadable":
         office.tables.failures.add("read_loss_state")
         reason = "the wallet's loss guard could not be read"
+    elif obstacle == "outside":
+        await office.tables.set_foreign_position(WALLET, office.clock(), present=True)
+        reason = "a futures position was opened outside the keeper"
     else:
         await office.tables.set_loss_unknown(WALLET, "live", office.clock())
         reason = "the wallet's loss result is unknown"
@@ -903,6 +906,7 @@ async def test_status_names_old_unknown_round_before_enabling_keeper(office: Off
         "mode": "live",
         "active_trip_at": None,
         "account_mismatch": False,
+        "foreign_position_since": None,
         "unknown_rounds": [opening.order.client_order_id],
     } in await office.desk.loss_status(state)
 

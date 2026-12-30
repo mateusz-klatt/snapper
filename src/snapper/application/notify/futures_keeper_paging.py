@@ -3,8 +3,8 @@
 The loop of the keeper may be the very thing that failed. So this scanner runs in the
 notifier and uses nothing but the stored records. The first page goes out 15 minutes after
 the end of a live round. Another one follows every 15 minutes, until the records say that
-nothing is left. A live loss trip or overdue unreadable risk episode gets one
-page per recipient when its durable evidence is eligible, with repeated trip pages while a round remains open.
+nothing is left. A loss trip, outside position or overdue unreadable risk episode gets one
+page per recipient when eligible. Trip pages repeat while a round remains open.
 
 The stored pages are the only memory, so a restart neither loses nor repeats a page.
 """
@@ -134,6 +134,15 @@ def _loss_notice_text(notice: KeeperLossNotice) -> tuple[str, str]:
             (
                 f"New {notice.mode} keeper openings are blocked. Check which Kraken account and "
                 "environment the executor is using."
+            ),
+        )
+    if notice.kind == "foreign_position":
+        return (
+            "Futures position opened outside the keeper",
+            (
+                "A position opened outside the keeper makes the combined futures loss unknown. "
+                "New live keeper openings are blocked. Check the Kraken Futures wallet "
+                "for positions opened by hand."
             ),
         )
     if notice.kind == "round":

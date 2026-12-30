@@ -24,6 +24,7 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_keeper_loss import FOREIGN_POSITION_REASON
 from snapper.core.futures_keeper_loss import keeper_loss_limit
 from snapper.core.futures_target_keeper import ALARM_AFTER
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
@@ -361,6 +362,11 @@ class KeeperDesk:
             "mode": mode,
             "active_trip_at": None if loss.trip is None else loss.trip.tripped_at.isoformat(),
             "account_mismatch": loss.account_mismatch,
+            "foreign_position_since": (
+                None
+                if loss.foreign_position_since is None
+                else loss.foreign_position_since.isoformat()
+            ),
             "unknown_rounds": [
                 item.first.client_order_id
                 for scope, rounds in state.rounds.items()
@@ -595,6 +601,8 @@ class KeeperDesk:
             limits = _configured_keeper_limits(state.instructions, mode)
         except Exception:
             return "the wallet's loss guard could not be read"
+        if loss.foreign_position_since is not None:
+            return FOREIGN_POSITION_REASON
         result = state.result_usd(wallet, mode) - loss.baseline_usd
         if loss.trip is not None or result <= -keeper_loss_limit(limits, rate):
             return "the loss limit is reached"

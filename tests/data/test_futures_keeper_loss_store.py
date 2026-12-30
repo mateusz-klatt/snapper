@@ -138,6 +138,7 @@ def test_sqlite_migration_is_reversible_until_the_first_trip(
                 "ck_futures_keeper_loss_trips_reset",
             }
             assert inspection.has_table("futures_keeper_loss_unknown")
+            assert inspection.has_table("futures_keeper_foreign_positions")
             conn.execute(
                 sa.insert(_TABLE).values(
                     mode="live",
@@ -177,11 +178,13 @@ def test_postgresql_downgrade_blocks_concurrent_trip_insert(
         "scalar",
         "scalar",
         "scalar",
+        "scalar",
     ]
     assert str(connection.execute.call_args.args[0]) == (
-        "LOCK TABLE futures_keeper_loss_trips, futures_keeper_loss_unknown, futures_keeper_loss_rounds IN ACCESS EXCLUSIVE MODE"
+        "LOCK TABLE futures_keeper_loss_trips, futures_keeper_loss_unknown, futures_keeper_loss_rounds, futures_keeper_foreign_positions IN ACCESS EXCLUSIVE MODE"
     )
     assert [entry.args[0] for entry in operations.drop_table.call_args_list] == [
+        "futures_keeper_foreign_positions",
         "futures_keeper_loss_rounds",
         "futures_keeper_loss_unknown",
         _TABLE.name,

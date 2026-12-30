@@ -16,6 +16,7 @@ depends_on: str | Sequence[str] | None = None
 _TRIPS = "futures_keeper_loss_trips"
 _UNKNOWN = "futures_keeper_loss_unknown"
 _ROUNDS = "futures_keeper_loss_rounds"
+_FOREIGN = "futures_keeper_foreign_positions"
 
 
 def upgrade() -> None:
@@ -77,22 +78,40 @@ def upgrade() -> None:
         ),
     )
 
+    op.create_table(
+        _FOREIGN,
+        sa.Column("wallet_public_id", UUIDColumn(), primary_key=True),
+        sa.Column("since", TZDateTime(), primary_key=True),
+        sa.Column("cleared_at", TZDateTime()),
+    )
+    op.create_index(
+        "uq_futures_keeper_foreign_position_active",
+        _FOREIGN,
+        ["wallet_public_id"],
+        unique=True,
+        sqlite_where=sa.text("cleared_at IS NULL"),
+        postgresql_where=sa.text("cleared_at IS NULL"),
+    )
+
 
 def downgrade() -> None:
     """Drop the empty structures while preserving audit and unresolved risk evidence.
 
     Raises:
-        RuntimeError: If either table still holds evidence.
+        RuntimeError: If any loss table still holds evidence.
     """
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
         bind.execute(
-            sa.text(f"LOCK TABLE {_TRIPS}, {_UNKNOWN}, {_ROUNDS} IN ACCESS EXCLUSIVE MODE")
+            sa.text(
+                f"LOCK TABLE {_TRIPS}, {_UNKNOWN}, {_ROUNDS}, {_FOREIGN} IN ACCESS EXCLUSIVE MODE"
+            )
         )
-    for name in (_TRIPS, _UNKNOWN, _ROUNDS):
+    for name in (_TRIPS, _UNKNOWN, _ROUNDS, _FOREIGN):
         table = sa.table(name, sa.column("wallet_public_id"))
         if bind.scalar(sa.select(table.c.wallet_public_id).limit(1)) is not None:
             raise RuntimeError(f"Cannot downgrade while {name} has rows")
+    op.drop_table(_FOREIGN)
     op.drop_table(_ROUNDS)
     op.drop_table(_UNKNOWN)
     op.drop_table(_TRIPS)

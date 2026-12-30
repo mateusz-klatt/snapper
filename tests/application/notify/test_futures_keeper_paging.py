@@ -46,6 +46,7 @@ from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
 from snapper.data.futures_keeper_loss_store import record_keeper_loss_rounds
+from snapper.data.futures_keeper_loss_store import write_keeper_foreign_position
 from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import AlertEvent
@@ -660,3 +661,44 @@ async def test_missing_round_pages_once_and_changed_account_pages_immediately(ca
         "Futures keeper account identity changed",
         "Futures keeper round result is unknown",
     }
+
+
+async def test_outside_position_is_paged_once_per_episode_after_notifier_restart(
+    case: _Case,
+) -> None:
+    """Deliver one specific owner page per outside-position episode.
+
+    Given: A wallet with both general unreadable risk and a confirmed outside position.
+    When: The notifier scans, restarts, then catches an episode that has already cleared.
+    Then: Only the specific notice pages immediately, and each episode pages once.
+    """
+    async with case.repo.session() as session:
+        await write_keeper_loss_unknown(session, case.wallet, "live", END - timedelta(minutes=6))
+        await write_keeper_foreign_position(session, case.wallet, END, present=True)
+        await session.commit()
+    await case.notifier().scanner.run_once(END)
+    await case.notifier().scanner.run_once(END + timedelta(minutes=5))
+
+    next_episode = END + timedelta(minutes=8)
+    async with case.repo.session() as session:
+        await write_keeper_foreign_position(session, case.wallet, next_episode, present=False)
+        await write_keeper_loss_unknown(session, case.wallet, "live", None)
+        await write_keeper_foreign_position(session, case.wallet, next_episode, present=True)
+        await write_keeper_foreign_position(
+            session, case.wallet, next_episode + timedelta(seconds=1), present=False
+        )
+        await session.commit()
+    caught_up = next_episode + timedelta(seconds=2)
+    await case.notifier().scanner.run_once(caught_up)
+    await case.notifier().scanner.run_once(next_episode + timedelta(minutes=5))
+
+    pages = await case.pages()
+    assert [page.timestamp for page in pages] == [END, caught_up]
+    assert all(
+        page.title == "Futures position opened outside the keeper"
+        and "A position opened outside the keeper makes the combined futures loss unknown."
+        in page.body
+        and "opened by hand" in page.body
+        for page in pages
+    )
+    assert all(page.is_safety_critical and page.user_public_id == case.admin for page in pages)

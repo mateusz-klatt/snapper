@@ -12,8 +12,13 @@ from snapper.core.futures_target_keeper import TAKER_FEE
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import confirmed_keeper_rounds
+from snapper.core.futures_target_keeper import current_keeper_position
 from snapper.core.futures_target_keeper import fresh_keeper_timestamp
+from snapper.core.futures_target_keeper import keeper_position_in_range
 from snapper.core.types import TradeSideEnum
+
+FOREIGN_POSITION_CODE: Final = "loss_foreign_position"
+FOREIGN_POSITION_REASON: Final = "a futures position was opened outside the keeper"
 
 OWNER_LOSS_EUR: Final = Decimal(10)
 OWNER_LOSS_FALLBACK_USD: Final = Decimal(8)
@@ -42,6 +47,25 @@ def keeper_loss_limit(limits: Sequence[Decimal], usd_per_euro: Decimal | None) -
         OWNER_LOSS_FALLBACK_USD if usd_per_euro is None else OWNER_LOSS_EUR * usd_per_euro
     )
     return min((*limits, owner_ceiling))
+
+
+def keeper_foreign_position(leg: KeeperLossLeg, now: datetime) -> bool | None:
+    """Distinguish outside exposure from attributable or uncertain positions.
+
+    Args:
+        leg: Current venue position and keeper records for one contract.
+        now: Time at which the joint look is evaluated.
+
+    Returns:
+        True for proven outside exposure, False when the position is attributed, or
+        None when stale or unresolved evidence cannot open or clear an episode.
+    """
+    position = leg.position
+    if position is None or not current_keeper_position(position, now):
+        return None
+    if position.other_contract_present or not keeper_position_in_range(leg.rounds, position.size):
+        return True
+    return False if confirmed_keeper_rounds(leg.rounds, position, now) is not None else None
 
 
 def marked_keeper_result(

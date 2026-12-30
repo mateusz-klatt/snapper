@@ -59,6 +59,7 @@ from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.models import Base
 from snapper.data.models import Control
+from snapper.data.models import FuturesKeeperForeignPosition
 from snapper.data.models import FuturesKeeperLossRound
 from snapper.data.models import FuturesKeeperLossTrip
 from snapper.data.models import FuturesKeeperLossUnknown
@@ -548,6 +549,7 @@ async def postgres_repository() -> AsyncIterator[SQLAlchemyRepository]:
                     for model in (
                         Control,
                         FuturesKeeperRecord,
+                        FuturesKeeperForeignPosition,
                         FuturesKeeperLossRound,
                         FuturesKeeperLossTrip,
                         FuturesKeeperLossUnknown,
@@ -1279,6 +1281,22 @@ async def test_postgres_loss_store_reset_and_switch_use_the_same_episode(
             == "off"
         )
 
+    opening = _opening()
+    opening = replace(opening, order=replace(opening.order, round_number=1))
+    await tables.set_foreign_position(trip.wallet_public_id, at("09:12"), present=True)
+    assert not await tables.claim_live_opening(opening)
+    assert await list_keeper_loss_notices(postgres_repository, at("09:12")) == (
+        KeeperLossNotice(trip.wallet_public_id, "foreign_position", at("09:12")),
+    )
+    await tables.set_foreign_position(trip.wallet_public_id, at("09:13"), present=False)
+    assert (
+        await tables.read_loss_state(trip.wallet_public_id, "live")
+    ).foreign_position_since is None
+    assert await list_keeper_loss_notices(postgres_repository, at("09:13")) == (
+        KeeperLossNotice(trip.wallet_public_id, "foreign_position", at("09:12")),
+    )
+    assert await tables.claim_live_opening(opening)
+
 
 async def test_last_open_loss_survives_stale_marks_and_finished_round_replays(
     tables: KeeperTables,
@@ -1303,3 +1321,27 @@ async def test_last_open_loss_survives_stale_marks_and_finished_round_replays(
     late = replace(mark, at=at("09:06"), open_losses={round_id: Decimal(-7)})
     assert await tables.record_loss_rounds(late) == {}
     assert await tables.record_loss_rounds(finished) == {round_id: Decimal(-3)}
+
+
+async def test_outside_position_episode_fences_live_claim_until_it_clears(
+    tables: KeeperTables,
+) -> None:
+    """Keep the outside-position fence independent of mode and loss trips.
+
+    Given: A live keeper wallet with a durable outside-position observation.
+    When: The same episode is observed again and later clears.
+    Then: New live claims wait for clearing and the episode retains its first timestamp.
+    """
+    opening = _opening()
+    wallet = opening.order.scope.wallet_public_id
+    first = at("09:03")
+    await tables.set_foreign_position(wallet, first, present=True)
+    await tables.set_foreign_position(wallet, at("09:04"), present=True)
+    live = await tables.read_loss_state(wallet, "live")
+    assert live.trip is None and live.foreign_position_since == first
+    assert (await tables.read_loss_state(wallet, "dry_run")).foreign_position_since is None
+    assert not await tables.claim_live_opening(opening)
+    await tables.set_foreign_position(wallet, at("09:02"), present=False)
+    assert not await tables.claim_live_opening(opening)
+    await tables.set_foreign_position(wallet, at("09:05"), present=False)
+    assert await tables.claim_live_opening(opening)

@@ -4701,6 +4701,25 @@ class FuturesKeeperLossUnknown(Base):
     account_mismatch: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class FuturesKeeperForeignPosition(Base):
+    """Retain an outside-position episode for paging after the live wallet recovers."""
+
+    __tablename__ = "futures_keeper_foreign_positions"
+    __table_args__ = (
+        Index(
+            "uq_futures_keeper_foreign_position_active",
+            "wallet_public_id",
+            unique=True,
+            sqlite_where=text("cleared_at IS NULL"),
+            postgresql_where=text("cleared_at IS NULL"),
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    since: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    cleared_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+
+
 class FuturesKeeperLossRound(Base):
     """Last open loss and explicit acceptance of missing finished-round P&L."""
 

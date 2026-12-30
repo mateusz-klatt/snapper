@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from snapper.core.futures_keeper_loss import KeeperLossLeg
+from snapper.core.futures_keeper_loss import keeper_foreign_position
 from snapper.core.futures_keeper_loss import marked_keeper_result
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
@@ -281,6 +282,21 @@ def test_untracked_contract_makes_wallet_loss_unknown() -> None:
     assert marked_keeper_result([KeeperLossLeg((), position)], _NOW) is None
 
 
+def test_missing_or_unresolved_positions_do_not_prove_outside_exposure() -> None:
+    """Keep the outside-position reason tied to fresh, attributable evidence.
+
+    Given: A missing venue snapshot, a stale one, and an unresolved keeper opening.
+    When: The keeper checks why the combined result is unknown.
+    Then: None of those observations prove or rule out an outside position.
+    """
+    sent, _ = _opened()
+    fresh = _position("0.01")
+    stale = replace(fresh, read_at=_NOW - 2 * MAX_LOOK_AGE)
+    assert keeper_foreign_position(KeeperLossLeg((), None), _NOW) is None
+    assert keeper_foreign_position(KeeperLossLeg((), stale), _NOW) is None
+    assert keeper_foreign_position(KeeperLossLeg(read_rounds([sent]), fresh), _NOW) is None
+
+
 @pytest.mark.parametrize("filled", ["0.01", "0.004", "0"])
 def test_historical_round_with_all_executions_accounted_for_has_known_result(filled: str) -> None:
     """Keep fully accounted historical rounds usable without a retained open loss.
@@ -301,3 +317,27 @@ def test_historical_round_with_all_executions_accounted_for_has_known_result(fil
     assert (
         marked_keeper_result([KeeperLossLeg((round_,), _position("0"))], _NOW) == round_.result_usd
     )
+
+
+def test_accepted_only_live_round_estimates_both_fees_until_real_fills_arrive() -> None:
+    """Value the live journal's accepted-only round and replace each fee once.
+
+    Given: Opening and closing sent and accepted records with size and price and a finished record.
+    When: Fee-bearing fills arrive one at a time for the same orders.
+    Then: P&L stays known and the actual fee replaces each estimate in both valuations.
+    """
+    records = _closed(_opened(), finished_at=_CLOSE_SENT)
+    opening_fill = replace(records[1], event=f"{FILL_PREFIX}opening", fee=Decimal("0.003"))
+    closing_fill = replace(records[3], event=f"{FILL_PREFIX}closing", fee=Decimal("0.004"))
+    cases = (
+        (records, Decimal("0.019"), Decimal("-2.019")),
+        ((*records, opening_fill), Decimal("0.012"), Decimal("-2.012")),
+        ((*records, opening_fill, closing_fill), Decimal("0.007"), Decimal("-2.007")),
+    )
+    for journal, fees, result in cases:
+        rounds = read_rounds(journal)
+        [round_] = rounds
+        assert round_.is_over and not round_.has_unknown_result
+        assert round_.fees_usd == fees > 0
+        assert round_.result_usd == result
+        assert marked_keeper_result([KeeperLossLeg(rounds, _position("0"))], _NOW) == result

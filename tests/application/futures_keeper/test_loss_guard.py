@@ -20,6 +20,8 @@ from snapper.application.futures_keeper.loop import LOSS_LIMIT_REACHED
 from snapper.application.futures_keeper.loop import LOSS_RESULT_UNREADABLE
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.loop import KeeperStatus
+from snapper.core.futures_keeper_loss import FOREIGN_POSITION_CODE
+from snapper.core.futures_keeper_loss import FOREIGN_POSITION_REASON
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
@@ -40,6 +42,7 @@ from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
@@ -752,3 +755,155 @@ async def test_opening_step_failure_keeps_known_risk_and_blocks_the_other_contra
         NOTHING,
     )
     assert "fresh observation" in harness.reports()[ETH].note
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+async def test_outside_position_blocks_wallet_until_attribution_is_restored(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, unsupported: bool
+) -> None:
+    """Hold the live opening gate during one outside-position episode.
+
+    Given: A position outside the keeper in BTC or an unsupported contract and a new ETH signal.
+    When: The keeper observes it, restarts during a venue outage, and later sees a flat wallet.
+    Then: The risk is unknown until attribution recovers and no breach or close is created.
+    """
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: _LOSS_TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    outside = True
+    stale = False
+    read_position = harness.kraken.read_position
+
+    async def positions(instrument: str) -> KeeperPosition:
+        """Show exposure with or without a tracked contract name."""
+        observed = await read_position(instrument)
+        if outside and unsupported:
+            return replace(observed, other_contract_present=True)
+        if outside and instrument == BTC:
+            return replace(observed, size=_BTC_SIZE)
+        if stale:
+            return replace(observed, read_at=at("09:09:59"), server_time=at("09:09:59"))
+        return observed
+
+    monkeypatch.setattr(harness.kraken, "read_position", positions)
+    if unsupported:
+        harness.tables.failures.add("set_foreign_position")
+    await harness.step("09:10")
+    assert not harness.kraken.sent
+    assert not harness.tables.loss_trips
+    status = harness.reports()[ETH]
+    assert status.result_usd is None
+    assert FOREIGN_POSITION_CODE in status.troubles
+    assert any(FOREIGN_POSITION_REASON in reason for reason in harness.keeper.problems)
+    if unsupported:
+        assert not harness.tables.foreign_positions
+        harness.tables.failures.clear()
+        await harness.step("09:10:01")
+    assert FOREIGN_POSITION_REASON in harness.reports()[ETH].note
+    assert harness.tables.foreign_positions == {WALLET: at("09:10")}
+
+    harness.restart()
+    outside = False
+    stale = True
+    await harness.step("09:10:02")
+    assert not harness.kraken.sent
+    assert harness.tables.foreign_positions == {WALLET: at("09:10")}
+
+    harness.kraken.failures.add("read_position")
+    await harness.step("09:11")
+    assert not harness.kraken.sent
+    assert harness.tables.foreign_positions == {WALLET: at("09:10")}
+    assert FOREIGN_POSITION_CODE in harness.reports()[ETH].troubles
+
+    stale = False
+    harness.kraken.failures.clear()
+    await harness.step("09:12")
+    [opening] = harness.kraken.sent
+    assert opening.order.scope.instrument == ETH and opening.order.purpose == "open"
+    assert not harness.tables.foreign_positions
+    assert FOREIGN_POSITION_CODE not in harness.reports()[ETH].troubles
+
+
+async def test_slow_healthy_opening_gets_a_new_post_claim_budget(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the live claim usable after ordinary proxy latency consumes the first deadline.
+
+    Given: Guard work takes four seconds and the ordinary account read takes two seconds.
+    When: The post-claim recheck is healthy and market evidence is still current.
+    Then: The keeper sends exactly once and persists no expiry.
+    """
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: _LOSS_TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    record_loss = harness.tables.record_loss_rounds
+    read_account = harness.kraken.read_account
+
+    async def delayed_guard(observation: KeeperLossObservation) -> dict[str, Decimal]:
+        """Spend most of the guard deadline in the live loss read."""
+        if observation.mode == "live":
+            await asyncio.sleep(4)
+            harness.clock.now += timedelta(seconds=4)
+        return await record_loss(observation)
+
+    async def delayed_account(instrument: str) -> KeeperAccount:
+        """Finish account evidence after the earlier guard deadline."""
+        account = await read_account(instrument)
+        await asyncio.sleep(2)
+        harness.clock.now += timedelta(seconds=2)
+        return account
+
+    monkeypatch.setattr(harness.tables, "record_loss_rounds", delayed_guard)
+    monkeypatch.setattr(harness.kraken, "read_account", delayed_account)
+    await harness.step("09:10")
+    assert len(harness.kraken.sent) == 1
+    assert [record.event for record in harness.tables.records] == [SENT, ACCEPTED]
+
+
+@pytest.mark.parametrize("blocked", ["state", "expiry"])
+async def test_hanging_database_after_opening_claim_is_bounded_and_retry_safe(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, blocked: str
+) -> None:
+    """Keep a claimed order unsent if the database hangs during the final verification.
+
+    Given: A new live opening claim and a database that stalls while checking or expiring it.
+    When: The final opening budget expires.
+    Then: Nothing reaches Kraken and the queued expiry is persisted on the next healthy pass.
+    """
+    harness.tables.instructions = replace(harness.tables.instructions, targets={ETH: _LOSS_TARGET})
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open ETH")
+    read_loss = harness.tables.read_loss_state
+    save = harness.tables.save
+
+    async def delayed_loss(wallet: str, mode: KeeperMode) -> KeeperLossState:
+        """Stall only the latest read after the claim or simulate a conflicting trip."""
+        if harness.tables.records:
+            if blocked == "state":
+                await asyncio.Event().wait()
+            return KeeperLossState(
+                KeeperLossTrip(
+                    wallet, mode, at("09:10"), Decimal("-10"), Decimal("8"), ACCOUNT_DIGEST
+                )
+            )
+        return await read_loss(wallet, mode)
+
+    async def delayed_save(records: Sequence[KeeperRecord]) -> int:
+        """Stall an attempted expiry write without delaying the claim."""
+        if blocked == "expiry" and any(record.event == EXPIRED for record in records):
+            await asyncio.Event().wait()
+        return await save(records)
+
+    monkeypatch.setattr(loop, "OPENING_RECHECK_PATIENCE", 0.06)
+    monkeypatch.setattr(harness.tables, "read_loss_state", delayed_loss)
+    monkeypatch.setattr(harness.tables, "save", delayed_save)
+    clock = asyncio.get_running_loop()
+    started = clock.time()
+    await harness.step("09:10")
+    assert clock.time() - started < 0.25
+    assert not harness.kraken.sent
+    assert [record.event for record in harness.tables.records] == [SENT]
+    assert harness.keeper._desks["live"].books[ETH].unsaved[0].event == EXPIRED
+
+    monkeypatch.setattr(harness.tables, "read_loss_state", read_loss)
+    monkeypatch.setattr(harness.tables, "save", save)
+    harness.tables.signal = None
+    await harness.step("09:11")
+    assert [record.event for record in harness.tables.records] == [SENT, EXPIRED]

@@ -147,6 +147,7 @@ class FakeTables(KeeperTables):
         self.account_digest: str | None = ACCOUNT_DIGEST
         self.round_losses: dict[str, Decimal] = {}
         self.unknown_loss_rounds: set[str] = set()
+        self.foreign_positions: dict[str, datetime] = {}
         self.loss_unknown_since: dict[tuple[str, KeeperMode], datetime] = {}
         self.loss_usd_rate: Decimal | None = Decimal(10)
         self.active_wallets: tuple[str, ...] = (WALLET,)
@@ -223,6 +224,7 @@ class FakeTables(KeeperTables):
             last_trip_at=trip.tripped_at if trip is not None else None,
             account_digest=trip.account_digest if trip is not None else None,
             account_mismatch=key in self.loss_account_mismatch,
+            foreign_position_since=self.foreign_positions.get(key[0]) if mode == "live" else None,
         )
 
     @override
@@ -248,6 +250,18 @@ class FakeTables(KeeperTables):
         """Return a synthetic conversion unless the test simulates unavailable FX."""
         self.answer("read_loss_usd_rate")
         return self.loss_usd_rate
+
+    @override
+    async def set_foreign_position(
+        self, wallet_public_id: str, observed_at: datetime, *, present: bool
+    ) -> bool:
+        """Keep the original start time until an attributable snapshot clears it."""
+        self.answer("set_foreign_position")
+        if present:
+            self.foreign_positions.setdefault(wallet_public_id, observed_at)
+        else:
+            self.foreign_positions.pop(wallet_public_id, None)
+        return True
 
     @override
     async def set_loss_unknown(

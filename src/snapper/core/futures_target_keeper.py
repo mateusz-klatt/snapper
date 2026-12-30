@@ -807,6 +807,39 @@ def fresh_keeper_timestamp(at: datetime, now: datetime, max_age: timedelta) -> b
     )
 
 
+def current_keeper_position(position: KeeperPosition, now: datetime) -> bool:
+    """Check position age and the venue's clock.
+
+    Args:
+        position: A position read from the venue.
+        now: Clock of the current guard evaluation.
+
+    Returns:
+        Whether the position and its venue clock are current enough for ownership checks.
+    """
+    return (
+        fresh_keeper_timestamp(position.read_at, now, MAX_LOOK_AGE)
+        and position.server_time.utcoffset() is not None
+        and _clock_gap(position) <= MAX_CLOCK_GAP
+    )
+
+
+def keeper_position_in_range(rounds: Sequence[KeeperRound], size: Decimal) -> bool:
+    """Check whether keeper orders can explain a signed venue position.
+
+    Args:
+        rounds: Keeper journal for the contract.
+        size: Current signed base size shown by the venue.
+
+    Returns:
+        Whether the size falls within the amounts the keeper could still hold.
+    """
+    parts = [_signed(item, item.possible) for item in rounds if not item.is_over]
+    lowest = sum((min(part, _NOTHING) for part in parts), _NOTHING)
+    highest = sum((max(part, _NOTHING) for part in parts), _NOTHING)
+    return lowest <= size <= highest
+
+
 def confirmed_keeper_rounds(
     rounds: Sequence[KeeperRound], position: KeeperPosition | None, now: datetime
 ) -> tuple[KeeperRound, ...] | None:
@@ -822,9 +855,7 @@ def confirmed_keeper_rounds(
         position, or None when ownership, freshness, or outstanding closing
         executions cannot be established.
     """
-    if position is None or not fresh_keeper_timestamp(position.read_at, now, MAX_LOOK_AGE):
-        return None
-    if position.server_time.utcoffset() is None or _clock_gap(position) > MAX_CLOCK_GAP:
+    if position is None or not current_keeper_position(position, now):
         return None
     unfinished = tuple(item for item in rounds if not item.is_over)
     if any(
@@ -1071,16 +1102,12 @@ def find_troubles(rounds: Sequence[KeeperRound], look: KeeperLook) -> tuple[str,
         if look.now - (item.finished_at or item.last_sent_at) < NEWS_TIME
     ]
     size = _steady_size(rounds, look)
-    parts = [_signed(item, item.possible) for item in unfinished]
-    lowest, highest = (
-        sum((pick(part, _NOTHING) for part in parts), _NOTHING) for pick in (min, max)
-    )
     held = sum((_signed(item, item.held) for item in unfinished), _NOTHING)
     gap = _NO_TIME if look.position is None else _clock_gap(look.position)
     checks = (
         (any(item.is_overdue(look.clock) for item in unfinished), "still_open"),
         (any(item.last_closing >= ALARM_CLOSINGS for item in unfinished), "closing_fails"),
-        (size is not None and not lowest <= size <= highest, "foreign_position"),
+        (size is not None and not keeper_position_in_range(unfinished, size), "foreign_position"),
         (size == 0 and held != 0, "position_missing"),
         (any(_is_unanswered(item, look.now) for item in unfinished), "opening_unanswered"),
         (any(_has_failed(item, look.now) for item in news), "opening_failed"),
