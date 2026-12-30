@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.portfolio import margin_cash_processing as processing
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
@@ -158,7 +159,7 @@ async def _fallback(
     async with run.repository.session() as session:
         state = await session.get(VenueAccountState, cycle.pending.venue_account_state_id)
         assert state is not None
-    return await record_margin_cash_fallback(
+    result = await record_margin_cash_fallback(
         run.repository,
         MarginCashFallback(
             run.scope.wallet_public_id,
@@ -171,6 +172,7 @@ async def _fallback(
         ),
         now,
     )
+    return None if isinstance(result, PreservedMarginCashVerdict) else result
 
 
 def _request(run: _Run, cycle: _RecordedCycle, sequence: int) -> processing._Processing:

@@ -220,9 +220,9 @@ async def test_reservation_block_arms_without_replacing_a_current_verdict(
         blocked,
     )
     attempt = _attempt(request.sequence_id)
-    attempt.update(
-        wallet_public_id=request.wallet_public_id, session_id=request.session_id, bus_time=now
-    )
+    attempt["wallet_public_id"] = request.wallet_public_id
+    attempt["session_id"] = request.session_id
+    attempt["bus_time"] = now
     boundary = replace(
         _BOUNDARY,
         wallet_public_id=request.wallet_public_id,
