@@ -8683,7 +8683,11 @@ class Repository(ABC):
 
     @abstractmethod
     async def record_certified_margin_cash_verdict(
-        self, evaluation: PortfolioReconciliationEvaluationRow, evidence: MarginCashVerdictWrite
+        self,
+        evaluation: PortfolioReconciliationEvaluationRow,
+        evidence: MarginCashVerdictWrite,
+        *,
+        retry_conflicts: bool = True,
     ) -> int:
         """Publish the certified Kraken cash verdict and its cut in one fenced transaction."""
         ...
@@ -39276,13 +39280,19 @@ class SQLAlchemyRepository(Repository):
             raise retry_result
 
     async def record_certified_margin_cash_verdict(
-        self, evaluation: PortfolioReconciliationEvaluationRow, evidence: MarginCashVerdictWrite
+        self,
+        evaluation: PortfolioReconciliationEvaluationRow,
+        evidence: MarginCashVerdictWrite,
+        *,
+        retry_conflicts: bool = True,
     ) -> int:
         """Append a closing cut, its certificate, and the linked verdict atomically.
 
         Args:
             evaluation: Full margin reconciliation derived from the cash replay.
             evidence: Prepared closing capture and its exact certificate.
+            retry_conflicts: Retry one database error for direct callers. The receipt
+                processor disables this when it owns both attempts and replay.
 
         Returns:
             ID of the new or exactly replayed reconciliation state.
@@ -39307,6 +39317,8 @@ class SQLAlchemyRepository(Repository):
             result = await self._try_record_portfolio_reconciliation(canonical, evidence)
             if isinstance(result, int):
                 return result
+            if not retry_conflicts:
+                raise result
             retry_result = await self._try_record_portfolio_reconciliation(canonical, evidence)
             if isinstance(retry_result, int):
                 return retry_result

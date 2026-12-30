@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio import margin_cash_processing as processing
@@ -44,11 +46,15 @@ async def test_verdict_timeout_preserves_one_prepared_identity(
     write = run.repository.record_certified_margin_cash_verdict
 
     async def unreliable(
-        evaluation: PortfolioReconciliationEvaluationRow, evidence: MarginCashVerdictWrite
+        evaluation: PortfolioReconciliationEvaluationRow,
+        evidence: MarginCashVerdictWrite,
+        *,
+        retry_conflicts: bool,
     ) -> int:
+        assert not retry_conflicts
         attempts.append((evaluation, evidence))
         if lost_reply == 1 or len(attempts) > 1:
-            state_id = await write(evaluation, evidence)
+            state_id = await write(evaluation, evidence, retry_conflicts=retry_conflicts)
             if lost_reply == 0:
                 return state_id
         raise TimeoutError("verdict reply unavailable")
@@ -150,9 +156,13 @@ async def test_verdict_retry_stops_at_order_freshness_or_attempt_limit(
     calls = 0
 
     async def time_out(
-        evaluation: PortfolioReconciliationEvaluationRow, evidence: MarginCashVerdictWrite
+        evaluation: PortfolioReconciliationEvaluationRow,
+        evidence: MarginCashVerdictWrite,
+        *,
+        retry_conflicts: bool,
     ) -> int:
         nonlocal calls
+        assert not retry_conflicts
         calls += 1
         raise TimeoutError("verdict write unavailable")
 
@@ -174,4 +184,101 @@ async def test_verdict_retry_stops_at_order_freshness_or_attempt_limit(
         )
     assert calls == attempts
     assert result == MarginCashProcessingResult("incomplete", reason)
+    await checks._assert_unpublished(run, closing.pending.public_id)
+
+
+@pytest.mark.parametrize(
+    ("first_error", "second_error", "expected"),
+    [
+        (OperationalError, TimeoutError, "cash_write_timed_out"),
+        (TimeoutError, IntegrityError, "cash_receipt_processing_failed"),
+        (IntegrityError, OperationalError, "cash_receipt_processing_failed"),
+        (OperationalError, None, None),
+        (IntegrityError, None, None),
+    ],
+)
+async def test_mixed_verdict_failures_share_two_physical_writes(
+    run: cash._Run,
+    closing: cash._RecordedCycle,
+    first_error: type[Exception],
+    second_error: type[Exception] | None,
+    expected: str | None,
+) -> None:
+    """Bound retries at the actual transaction boundary even when error types change.
+
+    Given: The first physical write fails in the repository.
+    When: The next attempt times out, encounters a database conflict or succeeds.
+    Then: Two separate sessions see exactly the same evidence and no third write starts.
+    """
+    write = run.repository._write_portfolio_reconciliation
+    sessions: list[AsyncSession] = []
+
+    async def mixed(
+        session: AsyncSession,
+        evaluation: PortfolioReconciliationEvaluationRow,
+        margin_evidence: MarginCashVerdictWrite,
+    ) -> int:
+        sessions.append(session)
+        assert len(sessions) <= 2
+        assert probes.await_count == len(sessions)
+        failure = first_error if len(sessions) == 1 else second_error
+        if failure is TimeoutError:
+            raise TimeoutError("write reply unavailable")
+        if failure is not None:
+            raise failure(None, None, RuntimeError("forced database error"))
+        return await write(session, evaluation, margin_evidence)
+
+    with (
+        patch.object(processing, "_committed_replay", wraps=processing._committed_replay) as probes,
+        patch.object(run.repository, "_write_portfolio_reconciliation", side_effect=mixed) as calls,
+    ):
+        result = await cash._process(run, closing.receipt, closing.pending.public_id, 2)
+    assert len(sessions) == 2 and sessions[0] is not sessions[1]
+    assert calls.await_args_list[0].args[1:] == calls.await_args_list[1].args[1:]
+    assert probes.await_count == (3 if second_error is not None else 2)
+    if expected is not None:
+        assert result == MarginCashProcessingResult("incomplete", expected)
+        await checks._assert_unpublished(run, closing.pending.public_id)
+    else:
+        assert result.status == "matched" and not result.replayed
+
+
+async def test_retry_cannot_outlive_the_shared_verdict_deadline(
+    run: cash._Run, closing: cash._RecordedCycle
+) -> None:
+    """Cancel the second attempt even if its own transaction timeout never fires.
+
+    Given: A first write with an unknown outcome and no committed replay.
+    When: The second writer blocks indefinitely without enforcing its local timeout.
+    Then: The receipt deadline cancels the writer and no third attempt starts.
+    """
+    attempts = 0
+    cancelled = asyncio.Event()
+
+    async def stalled(
+        evaluation: PortfolioReconciliationEvaluationRow,
+        evidence: MarginCashVerdictWrite,
+        *,
+        retry_conflicts: bool,
+    ) -> int:
+        nonlocal attempts
+        assert not retry_conflicts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("first reply lost")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+        raise AssertionError("a stalled writer cannot finish")
+
+    with (
+        patch.object(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 0.1),
+        patch.object(run.repository, "record_certified_margin_cash_verdict", new=stalled),
+        patch.object(processing, "_committed_replay", return_value=None),
+    ):
+        async with asyncio.timeout(10):
+            result = await cash._process(run, closing.receipt, closing.pending.public_id, 2)
+    assert attempts == 2 and cancelled.is_set()
+    assert result == MarginCashProcessingResult("incomplete", "cash_write_timed_out")
     await checks._assert_unpublished(run, closing.pending.public_id)

@@ -60,6 +60,7 @@ from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMar
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
 from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
+from snapper.application.portfolio.margin_cash_cycle import margin_cash_key_current
 from snapper.application.portfolio.margin_cash_poll import MarginCashPublication
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
@@ -8828,15 +8829,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         async def reservation_proof() -> bool | None:
             """Read only committed reservation facts outside the wallet writer."""
-            if not scope_current():
+            key = watch.credential
+            interrupted = self._margin_order_guard()
+            if key is None or not scope_current():
                 return None
+            if interrupted():
+                return False
             try:
                 async with repository.session() as session:
                     clear = await spot_reservation_clear_after_fill(session, wallet, blockers)
+                if clear and not await margin_cash_key_current(repository, key):
+                    return None
             except Exception as exc:
                 logger.warning("Kraken Spot reservation reread deferred ({})", type(exc).__name__)
                 return None
-            return clear if scope_current() else None
+            if not scope_current():
+                return None
+            return clear and not interrupted()
 
         self._spot_account_reread.blocked_on_reservation(reservation_proof)
 

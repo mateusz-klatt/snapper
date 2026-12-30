@@ -27,6 +27,8 @@ from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1161,22 +1163,23 @@ def _reason(reason: str, *, step: str, error_type: str) -> str:
 async def _write_cash_verdict(
     request: _Processing, prepared: _PreparedVerdict
 ) -> MarginCashProcessingResult:
-    """Resolve an ambiguous timeout before retrying the same closing evidence once.
+    """Resolve a failed transaction before retrying the same closing evidence once.
 
     The first writer has already released its wallet fence. Look up the exact
     durable receipt in a new transaction before attempting another write. A
     retry retains the evaluation identity, rechecks all sources under the fence
-    and gets no extension of the original account's authority.
+    and gets no extension of the original account's authority. The outer
+    deadline allows two write intervals and one shared interval for replay.
     """
     repository = request.repository
     retried = False
     while True:
         try:
             state_id = await repository.record_certified_margin_cash_verdict(
-                prepared.evaluation, prepared.evidence
+                prepared.evaluation, prepared.evidence, retry_conflicts=False
             )
             break
-        except TimeoutError:
+        except (TimeoutError, IntegrityError, OperationalError) as exc:
             budget = repository_module.MARGIN_CASH_WRITE_TIMEOUT_S
             async with asyncio.timeout(budget):
                 replay = await _committed_replay(
@@ -1189,7 +1192,9 @@ async def _write_cash_verdict(
             if retried or remaining.total_seconds() <= budget:
                 raise
             retried = True
-            logger.warning("Kraken cash verdict timed out before confirmation, retrying once")
+            logger.warning(
+                "Kraken cash verdict unconfirmed ({}), retrying once", type(exc).__name__
+            )
     return MarginCashProcessingResult(
         prepared.evidence.certificate["evaluation_status"],
         prepared.reason,
@@ -1249,7 +1254,8 @@ async def process_margin_cash_receipt(
                 raise
             return MarginCashProcessingResult("opening_recorded")
         step = "write_verdict"
-        return await _write_cash_verdict(request, prepared)
+        async with asyncio.timeout(3 * repository_module.MARGIN_CASH_WRITE_TIMEOUT_S):
+            return await _write_cash_verdict(request, prepared)
     except TimeoutError as exc:
         logger.warning(
             "Kraken cash receipt processing timed out at {} ({})",
