@@ -1243,13 +1243,20 @@ class TestGenerateSwiftTypes:
     """Tests for generate_swift_types function."""
 
     def test_generates_swift_file(self, tmp_path: Path) -> None:
-        """Generates Swift types file."""
+        """Generate typed Swift records and preserve the keeper contract wire literal.
+
+        Given: Enum, literal contract, plain text, and record definitions.
+        When: The Swift generator builds their API types.
+        Then: The hard-coded contract produces a Swift case and the plain text has no enum.
+        """
         schema_path = tmp_path / "schema.json"
         schema_path.write_text(
             json.dumps(
                 {
                     "definitions": {
                         "Status": {"type": "string", "enum": ["active"]},
+                        "KeeperContract": {"type": "string", "const": "BTC-USD-PERP"},
+                        "KeeperReceiptKey": {"type": "string"},
                         "User": {
                             "type": "object",
                             "properties": {"id": {"type": "integer"}},
@@ -1265,6 +1272,8 @@ class TestGenerateSwiftTypes:
         content = output_path.read_text()
         assert "enum Status" in content
         assert "struct User" in content
+        assert 'case btcUsdPerp = "BTC-USD-PERP"' in content
+        assert "enum KeeperReceiptKey" not in content
 
     def test_generates_nested_enum(self, tmp_path: Path) -> None:
         """Generates enum from object property."""

@@ -29,6 +29,7 @@ from snapper.config.settings_routes import get_setting_categories
 from snapper.config.settings_routes import remove_setting
 from snapper.config.settings_routes import set_push_beta_users
 from snapper.config.settings_routes import set_setting
+from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -528,6 +529,24 @@ class TestSettingsRoutes:
                 _csrf=None,
             )
         assert exc_info.value.status_code == 404
+
+    async def test_removal_requires_the_dedicated_financial_owner_policy_flow(self) -> None:
+        """Protect the financial owner policy at the generic settings boundary.
+
+        Given: An administrator using the generic remove endpoint.
+        When: The requested key controls financial owner assignments.
+        Then: The endpoint requires an explicit empty replacement policy.
+        """
+        with pytest.raises(HTTPException) as error:
+            await remove_setting(
+                self._make_rest_request(),
+                FINANCIAL_OWNER_SETTING_KEY,
+                self._make_user(),
+                None,
+                MagicMock(),
+            )
+        assert error.value.status_code == 409
+        assert "explicit empty financial owner policy" in str(error.value.detail)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("existed", [True, False])
