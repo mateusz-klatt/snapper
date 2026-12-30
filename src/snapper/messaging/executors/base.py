@@ -8644,40 +8644,39 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return None
         return recorded_walutomat_order_ownership_guarantee_version()
 
-    async def _bootstrap_spot_anchor(
+    async def _gather_spot_anchor_observation(
         self, work: _PortfolioReconciliationWork, evaluated_at: datetime
-    ) -> None:
-        """Gather the remaining evidence, certify, and seal one bootstrap anchor.
-
-        Every read that yields no usable data returns early (no anchor, retry next
-        cycle); a pure-module refusal is logged with its named reasons. Only a
-        fully proven observation is sealed.
+    ) -> SpotAnchorObservation | None:
+        """Gather the full anchor evidence without sealing or retaining it.
 
         Args:
             work: The reconciliation work carrying the ``H0`` capture and boundary.
-            evaluated_at: The reconciliation instant, reused as the anchor timestamp.
+            evaluated_at: The reconciliation instant for precision and margin checks.
+
+        Returns:
+            One complete observation, or None when a required read was unavailable.
         """
         repository = self._require_sqlalchemy_repository()
         client = self.exchange_client
         capture = work.cursor_capture
         boundary = work.boundary
         if client is None or capture is None or boundary is None:
-            return
+            return None
         wallet, exchange, mode, session_id, sequence_id = work.identity
         if self._spot_anchor_page_refuses_early(capture.tip):
             logger.info(
                 f"[{exchange}] spot anchor skipped: the history window holds a MARKET_FX or "
                 f"COMMISSION row without an order id, or a correcting entry"
             )
-            return
+            return None
         reads = await self._read_spot_anchor_balances(repository, client, work.state_id, exchange)
         if reads is None:
-            return
+            return None
         tip_1 = await client.read_account_history_tip(_SPOT_ANCHOR_HISTORY_LIMIT)
         venue_cursor_confirmed_at = datetime.now(UTC)
         if tip_1 is None:
             logger.info(f"[{exchange}] spot anchor skipped: confirming history read unavailable")
-            return
+            return None
         assets = sorted(reads.balances_1)
         evidence = await repository.get_spot_asset_precision_evidence(
             exchange, assets, evaluated_at
@@ -8704,10 +8703,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             repository, client, work.identity, boundary.source_watermark, capture.tip
         )
         if owned is None:
-            return
+            return None
         state_row = reads.state_row
         anchor_timestamp = datetime.now(UTC)
-        observation = SpotAnchorObservation(
+        return SpotAnchorObservation(
             public_id=str(uuid7()),
             wallet_public_id=wallet,
             exchange=exchange,
@@ -8757,15 +8756,24 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ),
             witness_refusals=owned.witnesses.refusals,
         )
+
+    async def _bootstrap_spot_anchor(
+        self, work: _PortfolioReconciliationWork, evaluated_at: datetime
+    ) -> None:
+        """Only seal a fully proven observation gathered in this cycle."""
+        observation = await self._gather_spot_anchor_observation(work, evaluated_at)
+        if observation is None:
+            return
+        exchange = observation.exchange
         try:
             anchor_row = build_spot_anchor(observation)
         except SpotAnchorNotCertifiableError as exc:
             logger.info(f"[{exchange}] spot anchor not certifiable: {list(exc.refusals)}")
             return
-        await repository.record_spot_reconciliation_anchor(anchor_row)
+        await self._require_sqlalchemy_repository().record_spot_reconciliation_anchor(anchor_row)
         logger.info(
             f"[{exchange}] spot reconciliation anchor sealed at watermark "
-            f"{boundary.source_watermark}"
+            f"{observation.source_watermark}"
         )
 
     def _margin_cash_watch(self, client: ExchangeClientBase, mode: str) -> MarginCashWatch | None:

@@ -17,6 +17,9 @@ from typing import Final
 
 from loguru import logger
 
+from snapper.application.portfolio import walutomat_opening_proof
+from snapper.application.portfolio.spot_anchor_bootstrap import SpotAnchorNotCertifiableError
+from snapper.application.portfolio.spot_anchor_bootstrap import build_spot_anchor
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SINCE
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatBalanceEntry
@@ -35,12 +38,14 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.repository import WalutomatOpeningGuard
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.infrastructure.exchanges.implementations.walutomat import _parse_walutomat_decimal
 from snapper.infrastructure.exchanges.implementations.walutomat import walutomat_scan_reads
+from snapper.messaging.executors.base import _PORTFOLIO_RECONCILIATION_TIMEOUT_S
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import _PortfolioReconciliationWork
 
@@ -182,6 +187,21 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
     """
 
     PRIVATE_TERMINAL_STREAM: ClassVar[bool] = False
+
+    @staticmethod
+    def _spot_anchor_second_read(
+        entries: list[NativeBalanceEntry],
+    ) -> tuple[dict[str, Decimal], dict[str, Decimal] | None]:
+        """Require one exact, independently usable Walutomat balance per currency."""
+        snapshots = _native_balance_snapshots(entries)
+        if any(entry.numeric_provenance != "venue_raw" for entry in entries) or any(
+            row.available != row.total for row in snapshots.values()
+        ):
+            return {}, None
+        return (
+            {currency: row.total for currency, row in snapshots.items()},
+            {currency: row.reserved for currency, row in snapshots.items()},
+        )
 
     def __init__(self, wallet_public_id: str = "") -> None:
         """Initialize the Walutomat order executor and single-flight scan state.
@@ -423,13 +443,76 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
             )
         return verified
 
+    async def _seal_reviewed_opening(
+        self,
+        work: _PortfolioReconciliationWork,
+        evaluated_at: datetime,
+        revision: CredentialVersion,
+        verified: WalutomatVerifiedVenueScanReport,
+    ) -> bool:
+        """Bind this scan to new seal reads and the last database check at insertion."""
+        binding = verified.first._opening_binding
+        if binding is None:
+            return False
+        client = self.exchange_client
+        repository = self._require_sqlalchemy_repository()
+        observation = await self._gather_spot_anchor_observation(work, evaluated_at)
+        if (
+            observation is None
+            or observation.ownership is None
+            or self.exchange_client is not client
+            or self.repository is not repository
+            or self.wallet_public_id != revision.wallet_public_id
+            or self.loaded_credential_revision() != revision
+        ):
+            return False
+        proven = walutomat_opening_proof.reviewed_walutomat_opening(verified, observation, revision)
+        if proven is None:
+            logger.info("[walutomat] opening scan does not match the current observation")
+            return False
+        try:
+            anchor = build_spot_anchor(proven)
+        except SpotAnchorNotCertifiableError as exc:
+            logger.info(f"[walutomat] spot anchor not certifiable: {list(exc.refusals)}")
+            return False
+        guard = WalutomatOpeningGuard(
+            population=observation.ownership,
+            revision=revision,
+            scan_digest=verified.first.scan_digest,
+            binding=binding,
+        )
+        await repository.record_spot_reconciliation_anchor(anchor, opening_guard=guard)
+        logger.info("[walutomat] sealed a reviewed opening, awaiting independent reconciliation")
+        return True
+
+    async def _finish_opening_scan(
+        self,
+        work: _PortfolioReconciliationWork,
+        evaluated_at: datetime,
+        revision: CredentialVersion,
+        verified: WalutomatVerifiedVenueScanReport,
+    ) -> bool:
+        """A clean scan is only a diagnostic unless reviewed for this precise opening."""
+        summary_json = json.dumps(
+            verified.to_public_log_summary(), sort_keys=True, separators=(",", ":")
+        )
+        logger.info(f"[walutomat] opening history scan result: {summary_json}")
+        if not verified.verified_clean:
+            return False
+        reviewed = walutomat_opening_proof.REVIEWED_WALUTOMAT_OPENING_DIGESTS
+        if verified.first.scan_digest not in reviewed:
+            return not reviewed
+        async with asyncio.timeout(_PORTFOLIO_RECONCILIATION_TIMEOUT_S):
+            return await self._seal_reviewed_opening(work, evaluated_at, revision, verified)
+
     async def _maybe_bootstrap_spot_anchor(
         self,
         work: _PortfolioReconciliationWork,
         evaluated_at: datetime,
     ) -> None:
-        """Run the standard anchor bootstrap and at most one single-flight opening scan."""
-        await super()._maybe_bootstrap_spot_anchor(work, evaluated_at)
+        """Use only the current two-pass scan for a reviewed, wallet-scoped opening."""
+        if not walutomat_opening_proof.REVIEWED_WALUTOMAT_OPENING_DIGESTS:
+            await super()._maybe_bootstrap_spot_anchor(work, evaluated_at)
         capture = work.cursor_capture
         wallet_id = self.wallet_public_id
         revision = _scoped_walutomat_revision(wallet_id, self.loaded_credential_revision())
@@ -462,17 +545,11 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 mode=work.identity[2],
                 end_item_id=capture.tip.item_id,
             )
-            if verified.verified_clean:
+            if await self._finish_opening_scan(work, evaluated_at, revision, verified):
                 self._last_verified_scan_key = scan_key
                 self._next_opening_scan_retry_at = None
             else:
                 self._next_opening_scan_retry_at = time.monotonic() + _OPENING_SCAN_RETRY_COOLDOWN_S
-            summary_json = json.dumps(
-                verified.to_public_log_summary(),
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            logger.info(f"[walutomat] opening history scan result: {summary_json}")
         except Exception as exc:
             self._next_opening_scan_retry_at = time.monotonic() + _OPENING_SCAN_RETRY_COOLDOWN_S
             reason = "scan_timeout" if isinstance(exc, TimeoutError) else "opening_scan_failed"
