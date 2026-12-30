@@ -203,6 +203,30 @@ def test_runtime_stage_bakes_delegate_integration_source() -> None:
     assert "chown -R snapper:snapper /app/data" in runtime
 
 
+def test_runtime_public_files_are_readable_after_a_private_checkout() -> None:
+    """Keep local checkout modes from breaking the non-root runtime.
+
+    Given: The builder checked out files as 0600 and directories as 0700.
+    When: The final stage copies public configuration, migrations and delegate code.
+    Then: The image grants read and traversal permission before switching to snapper.
+    """
+    runtime = "\n".join(_runtime_stage_lines())
+    copied = runtime.rindex("COPY ")
+    user = runtime.index("USER snapper", copied)
+    setup = runtime[copied:user]
+    assert "chmod 0644 LICENSE NOTICE alembic.ini /etc/caddy/Caddyfile" in setup
+    assert (
+        "chmod -R u=rwX,go=rX /app/src/snapper/data/migrations /app/integrations/snapper-delegate/src"
+        in setup
+    )
+    assert "chown -R snapper:snapper /app/data" in setup
+    assert "test -r alembic.ini" in runtime[user:]
+    assert "test -r /etc/caddy/Caddyfile" in runtime[user:]
+    assert "test -r src/snapper/data/migrations/env.py" in runtime[user:]
+    assert "test -r src/snapper/data/migrations/versions/0001_init.py" in runtime[user:]
+    assert "test -r integrations/snapper-delegate/src/snapper_delegate/pid1.py" in runtime[user:]
+
+
 def test_docker_build_context_does_not_exclude_delegate_source() -> None:
     """Spec — Docker ignore rules preserve the baked integration.
 
