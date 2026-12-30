@@ -119,6 +119,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
+from snapper.infrastructure.exchanges.contracts import observed_quote_size
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
@@ -5258,7 +5259,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             "trade": self._handle_trade_data,
         }
         if channel == "ticker":
-            self._handle_ticker_data(data, message_dict.get("time"))
+            if self._quote_funding_capture_enabled and "time" in message_dict:
+                self._handle_ticker_data(data, message_dict["time"], venue_time_present=True)
+            else:
+                self._handle_ticker_data(data, message_dict.get("time"))
             return
         handler = data_handlers.get(channel)
         if handler:
@@ -5326,7 +5330,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         for fallback_queue in self._candle_queues.values():
             _enqueue_or_drop_oldest(fallback_queue, candle_data, "candle")
 
-    def _handle_ticker_data(self, data: Any, venue_time: object = None) -> None:
+    def _handle_ticker_data(
+        self, data: Any, venue_time: object = None, *, venue_time_present: bool = False
+    ) -> None:
         """Parse and enqueue ticker data.
 
         When ``_raw_ticker_capture`` is set (by
@@ -5356,7 +5362,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         Args:
             data: Raw ticker data from WebSocket.
             venue_time: Envelope time for the batch, when Kraken sent one.
+            venue_time_present: Whether the envelope sent the time field during capture.
         """
+        received_at = datetime.now(UTC) if self._quote_funding_capture_enabled else None
         if not isinstance(data, list):
             return
         capture = self._raw_ticker_capture
@@ -5364,6 +5372,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._capture_raw_ticker_frames(data, capture)
             return
         stamp = kraken_venue_time(venue_time)
+        invalid_envelope_time = stamp is None and (venue_time_present or venue_time is not None)
         for frame in data:
             if not isinstance(frame, dict):
                 continue
@@ -5374,14 +5383,34 @@ class KrakenExchangeClient(ExchangeClientBase):
             if isinstance(wire_symbol, str) and wire_symbol:
                 self._health_tracker.mark_data_seen("ticker", wire_symbol)
             for ticker_data in ticker_list:
+                if received_at is not None:
+                    self._capture_ticker_quote(
+                        ticker_data, frame, received_at, invalid_envelope_time
+                    )
                 if ticker_data.venue_timestamp is None:
                     ticker_data.venue_timestamp = stamp
-                if self._quote_funding_capture_enabled and ticker_data.symbol in (
-                    "BTC-USD",
-                    "ETH-USD",
-                ):
-                    ticker_data.quote_received_at = datetime.now(UTC)
                 _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
+
+    @staticmethod
+    def _capture_ticker_quote(
+        ticker: TickerUpdate,
+        frame: Mapping[str, object],
+        received_at: datetime,
+        invalid_envelope_time: bool,
+    ) -> None:
+        """Keep the batch receipt time and distinguish a reported zero size from absence."""
+        if ticker.symbol not in ("BTC-USD", "ETH-USD"):
+            return
+        ticker.quote_received_at = received_at
+        ticker.quote_invalid_venue_time = ticker.venue_timestamp is None and (
+            "timestamp" in frame or invalid_envelope_time
+        )
+        ticker.quote_bid_size = observed_quote_size(
+            ticker.bid_qty if frame.get("bid_qty") is not None else None
+        )
+        ticker.quote_ask_size = observed_quote_size(
+            ticker.ask_qty if frame.get("ask_qty") is not None else None
+        )
 
     def enable_quote_funding_capture(self) -> None:
         """Record quote receipt for the selected spot pairs on the existing ticker stream."""

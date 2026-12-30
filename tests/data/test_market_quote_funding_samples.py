@@ -32,11 +32,13 @@ from snapper.data.repository import SQLAlchemyRepository
 
 _TABLE = cast(Table, MarketQuoteFundingSample.__table__)
 _MINUTE = datetime(2026, 12, 30, 2, 1, tzinfo=UTC)
+_SPOT_RECEIVED_AT = _MINUTE + timedelta(seconds=5)
+_PERP_RECEIVED_AT = _MINUTE + timedelta(seconds=22)
 _SPOT = QuoteFundingSample(
     asset="BTC",
     minute_at=_MINUTE,
     is_perpetual=False,
-    received_at=_MINUTE + timedelta(seconds=5),
+    received_at=_SPOT_RECEIVED_AT,
     venue_at=None,
     bid=89_000.0,
     bid_size=0.1,
@@ -47,7 +49,7 @@ _PERP = QuoteFundingSample(
     asset="BTC",
     minute_at=_MINUTE,
     is_perpetual=True,
-    received_at=_MINUTE + timedelta(seconds=22),
+    received_at=_PERP_RECEIVED_AT,
     venue_at=_MINUTE + timedelta(seconds=21),
     bid=89_005.0,
     bid_size=12.0,
@@ -146,7 +148,7 @@ async def test_stale_and_duplicate_delivery_cannot_overwrite_newer_leg(
     )
     fresh_spot = replace(
         _SPOT,
-        received_at=_SPOT.received_at + timedelta(seconds=17),
+        received_at=_SPOT_RECEIVED_AT + timedelta(seconds=17),
         bid=88_765.0,
     )
     await write_quote_funding_samples(
@@ -160,7 +162,7 @@ async def test_stale_and_duplicate_delivery_cannot_overwrite_newer_leg(
 
     fresh_perp = replace(
         _PERP,
-        received_at=_PERP.received_at + timedelta(seconds=15),
+        received_at=_PERP_RECEIVED_AT + timedelta(seconds=15),
         predicted_relative_funding=-0.0001,
         next_funding_at=None,
         funding_received_at=_MINUTE + timedelta(seconds=38),
@@ -180,7 +182,7 @@ async def test_funding_only_and_quote_only_frames_update_separately(
 
     Given a funding forecast was received without book data,
     When fresh book data and mixed-age observations subsequently arrive,
-    Then the book and the funding fields follow their own receipt clocks.
+    Then the book and the funding fields follow their own clocks.
     """
     forecast = replace(
         _PERP,
@@ -211,7 +213,7 @@ async def test_funding_only_and_quote_only_frames_update_separately(
         received_at=_MINUTE + timedelta(seconds=1),
         bid=88_000.0,
         funding_received_at=_MINUTE + timedelta(seconds=44),
-        funding_venue_at=None,
+        funding_venue_at=_MINUTE + timedelta(seconds=43),
         predicted_relative_funding=0.0002,
     )
     await write_quote_funding_samples(repository, [older_book_and_newer_forecast])
@@ -219,8 +221,85 @@ async def test_funding_only_and_quote_only_frames_update_separately(
     assert final.perp_received_at == book.received_at
     assert final.perp_bid == book.bid
     assert final.funding_received_at == older_book_and_newer_forecast.funding_received_at
-    assert final.funding_venue_at is None
+    assert final.funding_venue_at == older_book_and_newer_forecast.funding_venue_at
     assert final.predicted_relative_funding == 0.0002
+
+
+def _sample_clock(seconds: int | None) -> datetime | None:
+    """Build a test clock in the current minute with an optional venue value.
+
+    Args:
+        seconds: Offset from the minute or None for a missing exchange clock.
+
+    Returns:
+        The timestamp or None.
+    """
+    return None if seconds is None else _MINUTE + timedelta(seconds=seconds)
+
+
+@pytest.mark.parametrize(
+    ("stored", "incoming", "replaces"),
+    [
+        pytest.param((18, 30), (17, 40), False, id="older-venue-later-receipt"),
+        pytest.param((18, 30), (None, 40), False, id="missing-clock-cannot-replace-known"),
+        pytest.param((None, 40), (18, 30), True, id="known-clock-wins-with-earlier-receipt"),
+        pytest.param((18, 40), (19, 30), True, id="newer-venue-wins-with-earlier-receipt"),
+        pytest.param((18, 30), (18, 40), True, id="receipt-breaks-known-venue-tie"),
+        pytest.param((18, 30), (18, 30), False, id="exact-clock-repeat"),
+        pytest.param((None, 30), (None, 40), True, id="receipt-breaks-unknown-venue-tie"),
+        pytest.param((None, 40), (None, 30), False, id="older-receipt-without-venue-loses"),
+    ],
+)
+async def test_native_clock_orders_durable_updates_independently_for_each_group(
+    repository: SQLAlchemyRepository,
+    stored: tuple[int | None, int],
+    incoming: tuple[int | None, int],
+    replaces: bool,
+) -> None:
+    """Apply the same native-clock priority to both books and the forecast.
+
+    Given stored Spot book, perpetual book and forecast observations,
+    When the same minute receives another observation with different clock evidence,
+    Then the accepted payload and clocks for each group follow the sampler's ordering.
+    """
+    stored_venue, incoming_venue = _sample_clock(stored[0]), _sample_clock(incoming[0])
+    stored_at = _MINUTE + timedelta(seconds=stored[1])
+    incoming_at = _MINUTE + timedelta(seconds=incoming[1])
+    spot = replace(_SPOT, venue_at=stored_venue, received_at=stored_at)
+    perp = replace(
+        _PERP,
+        venue_at=stored_venue,
+        received_at=stored_at,
+        funding_venue_at=stored_venue,
+        funding_received_at=stored_at,
+    )
+    await write_quote_funding_samples(repository, [spot, perp])
+    await write_quote_funding_samples(
+        repository,
+        [
+            replace(spot, bid=100.0, venue_at=incoming_venue, received_at=incoming_at),
+            replace(
+                perp,
+                bid=200.0,
+                venue_at=incoming_venue,
+                received_at=incoming_at,
+                funding_venue_at=incoming_venue,
+                funding_received_at=incoming_at,
+                predicted_relative_funding=-0.004,
+            ),
+        ],
+    )
+    row = await _only_sample(repository)
+    chosen_venue, chosen_receipt = (
+        (incoming_venue, incoming_at) if replaces else (stored_venue, stored_at)
+    )
+    assert row.spot_venue_at == row.perp_venue_at == row.funding_venue_at == chosen_venue
+    assert row.spot_received_at == row.perp_received_at == row.funding_received_at == chosen_receipt
+    assert row.spot_bid == (100.0 if replaces else spot.bid)
+    assert row.perp_bid == (200.0 if replaces else perp.bid)
+    assert row.predicted_relative_funding == (
+        -0.004 if replaces else perp.predicted_relative_funding
+    )
 
 
 async def test_retention_excludes_cutoff_and_empty_batches_skip_the_database(
@@ -239,7 +318,7 @@ async def test_retention_excludes_cutoff_and_empty_batches_skip_the_database(
     earlier = replace(
         _PERP,
         minute_at=_MINUTE - timedelta(minutes=1),
-        received_at=_PERP.received_at - timedelta(minutes=1),
+        received_at=_PERP_RECEIVED_AT - timedelta(minutes=1),
     )
     current = replace(_PERP, asset="ETH")
     await write_quote_funding_samples(repository, [current, earlier])
@@ -285,14 +364,16 @@ def test_postgresql_upsert_is_guarded_and_updates_only_the_perpetual_leg() -> No
     """
     sql = str(_sample_upsert("postgresql", _PERP).compile(dialect=postgresql.dialect()))
     assert "ON CONFLICT (minute_at, asset)" in sql
-    predicate = "market_quote_funding_samples.perp_received_at < excluded.perp_received_at"
-    assert predicate in sql
+    assert "perp_venue_at IS NOT NULL" in sql
+    assert "coalesce(excluded.perp_venue_at, excluded.perp_received_at)" in sql
+    assert "perp_received_at) < (excluded.perp_venue_at IS NOT NULL" in sql
     assert "spot_received_at" not in sql
     assert "spot_bid" not in sql
     assert "predicted_relative_funding" not in sql
     funding_stmt = _sample_upsert("postgresql", _PERP, funding=True)
     funding_sql = str(funding_stmt.compile(dialect=postgresql.dialect()))
     assert "predicted_relative_funding = excluded.predicted_relative_funding" in funding_sql
+    assert "coalesce(excluded.funding_venue_at, excluded.funding_received_at)" in funding_sql
     assert "perp_received_at" not in funding_sql
     assert "spot_received_at" not in funding_sql
     ddl = str(CreateTable(_TABLE).compile(dialect=postgresql.dialect()))

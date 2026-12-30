@@ -7,6 +7,7 @@ from typing import cast
 
 from sqlalchemy import Table
 from sqlalchemy import delete
+from sqlalchemy import func
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import tuple_
@@ -14,6 +15,8 @@ from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import Insert as SqliteInsert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.elements import Tuple
 
 from snapper.data.models import MarketQuoteFundingSample
 from snapper.data.repository import Repository
@@ -41,10 +44,25 @@ class QuoteFundingSample:
     funding_venue_at: datetime | None = None
 
 
+def _observation_order(
+    venue_at: ColumnElement[datetime | None], received_at: ColumnElement[datetime | None]
+) -> Tuple:
+    """Compare durable observations in the sampler's native-clock-first order.
+
+    Args:
+        venue_at: Nullable exchange clock of this observation.
+        received_at: Local receipt clock of this observation.
+
+    Returns:
+        A SQL row value whose order prefers known exchange time and breaks ties by receipt.
+    """
+    return tuple_(venue_at.is_not(None), func.coalesce(venue_at, received_at), received_at)
+
+
 def _sample_upsert(
     dialect: str, sample: QuoteFundingSample, *, funding: bool = False
 ) -> PostgresInsert | SqliteInsert:
-    """Update a single observation group only when its receipt is newer.
+    """Update only a strictly fresher observation in the supplied group.
 
     Args:
         dialect: Configured database dialect.
@@ -56,18 +74,19 @@ def _sample_upsert(
     """
     prefix = "perp" if sample.is_perpetual else "spot"
     receive_column = "funding_received_at" if funding else f"{prefix}_received_at"
+    venue_column = "funding_venue_at" if funding else f"{prefix}_venue_at"
     fields: dict[str, datetime | float | None]
     if funding:
         fields = {
             receive_column: sample.funding_received_at,
-            "funding_venue_at": sample.funding_venue_at,
+            venue_column: sample.funding_venue_at,
             "predicted_relative_funding": sample.predicted_relative_funding,
             "next_funding_at": sample.next_funding_at,
         }
     else:
         fields = {
             receive_column: sample.received_at,
-            f"{prefix}_venue_at": sample.venue_at,
+            venue_column: sample.venue_at,
             f"{prefix}_bid": sample.bid,
             f"{prefix}_bid_size": sample.bid_size,
             f"{prefix}_ask": sample.ask,
@@ -76,10 +95,14 @@ def _sample_upsert(
     insert = pg_insert(_TABLE) if dialect == "postgresql" else sqlite_insert(_TABLE)
     statement = insert.values(asset=sample.asset, minute_at=sample.minute_at, **fields)
     stored_receipt = _TABLE.c[receive_column]
+    existing = _observation_order(_TABLE.c[venue_column], stored_receipt)
+    incoming = _observation_order(
+        statement.excluded[venue_column], statement.excluded[receive_column]
+    )
     return statement.on_conflict_do_update(
         index_elements=[_TABLE.c.minute_at, _TABLE.c.asset],
         set_={key: statement.excluded[key] for key in fields},
-        where=or_(stored_receipt.is_(None), stored_receipt < statement.excluded[receive_column]),
+        where=or_(stored_receipt.is_(None), existing < incoming),
     )
 
 

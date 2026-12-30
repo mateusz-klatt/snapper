@@ -2,10 +2,13 @@
 
 import asyncio
 import math
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import time
 from datetime import timedelta
+from time import monotonic
 from typing import Final
 
 from loguru import logger
@@ -17,9 +20,11 @@ from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 
 _MINUTE: Final = timedelta(minutes=1)
-_PRUNE_INTERVAL: Final = timedelta(days=1)
+_CAPTURE_GRACE: Final = timedelta(seconds=2)
 _RETENTION: Final = timedelta(days=90)
+_RETENTION_AT: Final = time(3, 17, tzinfo=UTC)
 _WRITE_TIMEOUT_SECONDS: Final = 0.25
+_DIAGNOSTIC_LOG_INTERVAL_SECONDS: Final = 60.0
 _SPOT_SYMBOLS: Final = {"BTC-USD": "BTC", "ETH-USD": "ETH"}
 _PERPETUAL_SYMBOLS: Final = {"BTC-USD-PERP": "BTC", "ETH-USD-PERP": "ETH"}
 
@@ -47,15 +52,26 @@ def _minute_start(at: datetime) -> datetime:
 
 
 def _positive_number(value: float) -> float | None:
-    """Represent invalid or unavailable prices and quantities as absent."""
+    """Represent invalid or unavailable prices as absent."""
     return value if math.isfinite(value) and value > 0 else None
 
 
+def _quantity(value: float | None) -> float | None:
+    """Preserve zero reported quantity and keep unavailable quantity absent."""
+    return value if value is not None and math.isfinite(value) and value >= 0 else None
+
+
+def _freshness_key(observation: _Observation) -> tuple[bool, datetime, datetime]:
+    """Prefer a known native clock, falling back to receipt among undated updates."""
+    venue = observation.venue_at
+    return (venue is not None, venue or observation.received_at, observation.received_at)
+
+
 def _newer(retained: _Observation | None, incoming: _Observation) -> _Observation:
-    """Keep the freshest receiver clock, even when frames drain out of order."""
-    return (
-        incoming if retained is None or incoming.received_at >= retained.received_at else retained
-    )
+    """Choose one observation without letting reordered frames replace newer evidence."""
+    if retained is None or _freshness_key(incoming) >= _freshness_key(retained):
+        return incoming
+    return retained
 
 
 class KrakenQuoteFundingCapture:
@@ -75,6 +91,37 @@ class KrakenQuoteFundingCapture:
         self._buckets: dict[datetime, dict[str, _MinuteLeg]] = {}
         self._reset_at: datetime | None = None
         self._closed_through: datetime | None = None
+        self._last_prune_at: datetime | None = None
+        self._diagnostic_counts: Counter[str] = Counter()
+        self._pending_diagnostic: str | None = None
+        self._next_diagnostic_log = -math.inf
+
+    @property
+    def dropped_writes(self) -> int:
+        """Track failed snapshot writes.
+
+        Returns:
+            Number of failed write attempts since the sampler started.
+        """
+        return self._diagnostic_counts["dropped_writes"]
+
+    @property
+    def dropped_rows(self) -> int:
+        """Track asset observations lost by failed writes.
+
+        Returns:
+            Number of lost rows since the sampler started.
+        """
+        return self._diagnostic_counts["dropped_rows"]
+
+    @property
+    def write_timeouts(self) -> int:
+        """Track cancelled writes that reach the deadline.
+
+        Returns:
+            Number of timed-out writes since the sampler started.
+        """
+        return self._diagnostic_counts["write_timeouts"]
 
     def reset(self, at: datetime) -> None:
         """Discard pending data and reject older frames left in the live queue.
@@ -93,7 +140,7 @@ class KrakenQuoteFundingCapture:
             received_at: UTC receipt time recorded before the frame was queued.
         """
         asset = self._symbols.get(ticker.symbol)
-        if asset is None or ticker.is_delayed:
+        if asset is None or ticker.is_delayed or not self._has_valid_venue_clock(ticker):
             return
         if self._reset_at is not None and received_at < self._reset_at:
             return
@@ -117,32 +164,46 @@ class KrakenQuoteFundingCapture:
         if len(self._buckets) > 2:
             del self._buckets[min(self._buckets)]
 
+    def _has_valid_venue_clock(self, ticker: TickerUpdate) -> bool:
+        """Record malformed supplied timestamp evidence without logging on ingress."""
+        if ticker.quote_invalid_funding_time:
+            self._diagnostic_counts["invalid_funding_times"] += 1
+            self._pending_diagnostic = "invalid_funding_time"
+        if ticker.quote_invalid_venue_time:
+            self._diagnostic_counts["invalid_venue_times"] += 1
+            self._pending_diagnostic = "invalid_venue_time"
+        return not ticker.quote_invalid_venue_time
+
     @staticmethod
     def _forecast_covers_cutoff(ticker: TickerUpdate, cutoff: datetime) -> bool:
-        """Check that the finite forecast refers to a settlement after this minute."""
+        """Check that the finite forecast settles at or after this minute's cutoff."""
         rate = ticker.predicted_relative_funding
         next_funding_at = ticker.next_funding_at
         return (
-            rate is not None
+            not ticker.quote_invalid_funding_time
+            and rate is not None
             and math.isfinite(rate)
             and next_funding_at is not None
-            and next_funding_at > cutoff
+            and next_funding_at >= cutoff
         )
 
     async def run(self) -> None:
-        """Wait for UTC minute boundaries and write each completed bucket once."""
-        next_prune_at = datetime.now(UTC)
+        """Allow two seconds for old ingress frames before writing the original cutoff."""
+        cutoff = _minute_start(datetime.now(UTC)) + _MINUTE
         while True:
+            wake_at = cutoff + _CAPTURE_GRACE
+            delay = (wake_at - datetime.now(UTC)).total_seconds()
+            await asyncio.sleep(max(0.0, delay))
             now = datetime.now(UTC)
-            wake_at = _minute_start(now) + _MINUTE
-            await asyncio.sleep((wake_at - now).total_seconds())
-            now = datetime.now(UTC)
+            if now < cutoff - _MINUTE or now >= cutoff + _MINUTE:
+                cutoff = _minute_start(now) + _MINUTE
+                continue
             if now < wake_at:
                 continue
-            await self._write_previous_minute(now)
-            if now >= next_prune_at:
-                await self._prune(now)
-                next_prune_at = now + _PRUNE_INTERVAL
+            await self._write_previous_minute(cutoff)
+            await self._prune_if_due(cutoff)
+            self._report_diagnostics()
+            cutoff += _MINUTE
 
     async def _write_previous_minute(self, now: datetime) -> None:
         """Consume only the just-closed minute, dropping older buckets and failures."""
@@ -164,12 +225,20 @@ class KrakenQuoteFundingCapture:
             async with asyncio.timeout(_WRITE_TIMEOUT_SECONDS):
                 await write_quote_funding_samples(self._repository, samples)
         except Exception as exc:
-            logger.warning(
-                "Kraken {} quote snapshot dropped for {} ({})",
-                self._label,
-                minute_at,
-                type(exc).__name__,
-            )
+            self._diagnostic_counts["dropped_writes"] += 1
+            self._diagnostic_counts["dropped_rows"] += len(observations)
+            if isinstance(exc, TimeoutError):
+                self._diagnostic_counts["write_timeouts"] += 1
+            self._pending_diagnostic = f"write_{type(exc).__name__}"
+
+    async def _prune_if_due(self, cutoff: datetime) -> None:
+        """Schedule one bounded daily prune in the existing Spot publisher only."""
+        if self._is_perpetual or cutoff.timetz() != _RETENTION_AT:
+            return
+        if self._last_prune_at is not None and cutoff <= self._last_prune_at:
+            return
+        self._last_prune_at = cutoff
+        await self._prune(cutoff)
 
     async def _prune(self, now: datetime) -> None:
         """Expire old rows independently of the current minute's transaction."""
@@ -177,11 +246,24 @@ class KrakenQuoteFundingCapture:
             async with asyncio.timeout(_WRITE_TIMEOUT_SECONDS):
                 await prune_quote_funding_samples(self._repository, now - _RETENTION)
         except Exception as exc:
-            logger.warning(
-                "Kraken {} quote snapshot retention skipped ({})",
-                self._label,
-                type(exc).__name__,
-            )
+            self._diagnostic_counts["retention_failures"] += 1
+            self._pending_diagnostic = f"retention_{type(exc).__name__}"
+
+    def _report_diagnostics(self) -> None:
+        """Emit cumulative, throttled diagnostics outside the tick path."""
+        if self._pending_diagnostic is None:
+            return
+        now = monotonic()
+        if now < self._next_diagnostic_log:
+            return
+        logger.warning(
+            "Kraken {} quote snapshot diagnostics ({}): {}",
+            self._label,
+            self._pending_diagnostic,
+            dict(self._diagnostic_counts),
+        )
+        self._pending_diagnostic = None
+        self._next_diagnostic_log = now + _DIAGNOSTIC_LOG_INTERVAL_SECONDS
 
     def _build_sample(self, asset: str, minute_at: datetime, leg: _MinuteLeg) -> QuoteFundingSample:
         """Preserve distinct quote and forecast identities in one stored update."""
@@ -219,7 +301,7 @@ class KrakenQuoteFundingCapture:
             return None, None, None, None
         return (
             bid,
-            _positive_number(ticker.bid_qty) if bid is not None else None,
+            _quantity(ticker.quote_bid_size) if bid is not None else None,
             ask,
-            _positive_number(ticker.ask_qty) if ask is not None else None,
+            _quantity(ticker.quote_ask_size) if ask is not None else None,
         )

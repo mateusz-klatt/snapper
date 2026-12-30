@@ -1569,12 +1569,19 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         Args:
             message: Raw WebSocket message dictionary.
         """
+        received_at = (
+            datetime.now(UTC)
+            if self._quote_funding_capture_enabled
+            and message.get("feed") in ("ticker", "ticker_lite")
+            and self._product_id_from_message(message) in ("PF_XBTUSD", "PF_ETHUSD")
+            else None
+        )
         await asyncio.sleep(0)
         if await self._handle_ws_event(message):
             return
         feed = message.get("feed", "")
         if feed in ("ticker", "ticker_lite"):
-            self._handle_ticker_feed(message)
+            self._handle_ticker_feed(message, received_at)
         elif feed in ("trade", "trade_snapshot"):
             self._handle_trade_feed(feed, message)
 
@@ -1596,11 +1603,14 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             return True
         return event is not None
 
-    def _handle_ticker_feed(self, message: dict[str, Any]) -> None:
+    def _handle_ticker_feed(
+        self, message: dict[str, Any], received_at: datetime | None = None
+    ) -> None:
         """Parse and enqueue one ticker feed message.
 
         Args:
             message: Raw ticker or ticker_lite feed message.
+            received_at: Receipt time for an enabled quote sample.
 
         Returns:
             None.
@@ -1608,8 +1618,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         try:
             product_id = self._product_id_from_message(message)
             payload = self._ticker_parse_payload(message, product_id)
-            if self._quote_funding_capture_enabled and product_id in ("PF_XBTUSD", "PF_ETHUSD"):
-                received_at = datetime.now(UTC)
+            if received_at is not None:
                 tick = parse_kraken_futures_ticker(payload, capture_quote=True)
                 tick.quote_received_at = received_at
             else:

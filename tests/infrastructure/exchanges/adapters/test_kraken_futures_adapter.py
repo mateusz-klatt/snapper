@@ -186,6 +186,9 @@ class TestParseKrakenFuturesTicker:
         )
         assert result.venue_timestamp is None
         assert result.quote_book_present is True
+        assert (result.quote_bid_size, result.quote_ask_size) == (1.5, 2.5)
+        assert result.quote_invalid_funding_time is False
+        assert result.quote_invalid_venue_time is False
 
     @pytest.mark.parametrize("malformed", [True, "invalid", float("nan"), float("inf"), 10**400])
     def test_parse_websocket_ticker_keeps_prices_with_invalid_metadata(
@@ -207,6 +210,8 @@ class TestParseKrakenFuturesTicker:
         assert result.quote_venue_timestamp is None
         assert result.predicted_relative_funding is None
         assert result.next_funding_at is None
+        assert result.quote_invalid_funding_time is True
+        assert result.quote_invalid_venue_time is True
 
     @pytest.mark.parametrize("invalid_time", [0, -1, 1710053999123.5, 1e30])
     def test_parse_lite_ticker_does_not_invent_clock_or_forecast(self, invalid_time: float) -> None:
@@ -226,6 +231,74 @@ class TestParseKrakenFuturesTicker:
         assert result.quote_venue_timestamp is None
         assert result.predicted_relative_funding is None
         assert result.next_funding_at is None
+        assert result.quote_invalid_funding_time is False
+        assert result.quote_invalid_venue_time is True
+
+    def test_documented_funding_clock_is_absolute_milliseconds(self) -> None:
+        """Use the exchange's epoch-millisecond example without a duration conversion.
+
+        Given: Venue clock values from the ticker documentation,
+        When: The clocks are decoded for capture,
+        Then: The absolute UTC times agree with the reported epochs.
+        """
+        update = parse_kraken_futures_ticker(
+            {
+                "feed": "ticker",
+                "symbol": "PF_XBTUSD",
+                "time": 1676393235406,
+                "next_funding_rate_time": 1676394000000.0,
+            },
+            capture_quote=True,
+        )
+        assert update.quote_venue_timestamp == datetime.fromtimestamp(1676393235.406, UTC)
+        assert update.next_funding_at == datetime.fromtimestamp(1676394000, UTC)
+        assert update.quote_invalid_funding_time is False
+        assert update.quote_invalid_venue_time is False
+
+    @pytest.mark.parametrize(
+        "invalid", [None, -1, 0, 3_600_000, 1_676_394_000, 1_676_394_000_000.5, 4_102_444_800_000]
+    )
+    def test_supplied_invalid_funding_clock_remains_distinct_from_absence(
+        self, invalid: object
+    ) -> None:
+        """Reject an invalid next funding clock without treating it as missing.
+
+        Given: A duration, seconds, fractional epoch or out-of-range funding time,
+        When: The sample adapter validates the field,
+        Then: No settlement time is emitted and the invalid flag is set.
+        """
+        update = parse_kraken_futures_ticker(
+            {"feed": "ticker", "symbol": "PF_XBTUSD", "next_funding_rate_time": invalid},
+            capture_quote=True,
+        )
+        assert update.next_funding_at is None
+        assert update.quote_invalid_funding_time is True
+        assert update.quote_invalid_venue_time is False
+
+    @pytest.mark.parametrize(
+        ("sizes", "expected"),
+        [
+            ({"bid_size": 0}, (0.0, None)),
+            ({"ask_size": 2.5}, (None, 2.5)),
+            ({"bid_size": -1, "ask_size": float("inf")}, (None, None)),
+        ],
+    )
+    def test_quote_sizes_keep_zero_and_drop_invalid_values(
+        self, sizes: dict[str, float], expected: tuple[float | None, float | None]
+    ) -> None:
+        """Keep zero and distinguish unusable captured sizes.
+
+        Given: Real, missing or invalid sizes on either side of the book,
+        When: Capture decodes the sizes,
+        Then: Real zeros survive and ordinary size normalization stays unchanged.
+        """
+        data = {"feed": "ticker", "symbol": "PF_XBTUSD", **sizes}
+        update = parse_kraken_futures_ticker(data, capture_quote=True)
+        ordinary = parse_kraken_futures_ticker(data)
+
+        assert (update.quote_bid_size, update.quote_ask_size) == expected
+        assert (ordinary.quote_bid_size, ordinary.quote_ask_size) == (None, None)
+        assert (update.bid_qty, update.ask_qty) == (ordinary.bid_qty, ordinary.ask_qty)
 
     @pytest.mark.parametrize("book", [{}, {"bid": 0}, {"ask_size": None}])
     def test_book_field_presence_is_distinct_from_forecast_only(
@@ -244,6 +317,8 @@ class TestParseKrakenFuturesTicker:
         assert result.predicted_relative_funding == 0.0
         assert result.quote_book_present is bool(book)
         assert result.next_funding_at is None
+        assert result.quote_invalid_funding_time is False
+        assert result.quote_invalid_venue_time is False
 
     @pytest.mark.parametrize(
         ("enabled", "product_id", "sampled"),
@@ -295,6 +370,43 @@ class TestParseKrakenFuturesTicker:
             assert update.predicted_relative_funding is None
             assert update.next_funding_at is None
             assert update.quote_received_at is None
+
+    @pytest.mark.asyncio
+    async def test_native_receipt_is_captured_before_the_websocket_handler_yields(self) -> None:
+        """A ticker near a minute boundary keeps its original local receipt time.
+
+        Given: An opted-in ticker arriving before the callback first yields,
+        When: The callback dispatches the frame to the queue,
+        Then: The captured receipt comes from before that yield.
+        """
+        with patch("snapper.infrastructure.exchanges.implementations.kraken_futures.ccxt"):
+            client = KrakenFuturesExchangeClient(sandbox=True)
+        client.enable_quote_funding_capture()
+        native_time = datetime(2026, 12, 30, 2, 59, 59, 999000, tzinfo=UTC)
+        observed: list[str] = []
+
+        def now(tz: object) -> datetime:
+            assert tz is UTC
+            observed.append("receipt")
+            return native_time
+
+        async def yield_control(_delay: float) -> None:
+            observed.append("yield")
+
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.datetime"
+            ) as clock,
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.asyncio.sleep",
+                side_effect=yield_control,
+            ),
+        ):
+            clock.now.side_effect = now
+            await client._on_ws_message({"feed": "ticker", "product_id": "PF_XBTUSD"})
+
+        assert observed == ["receipt", "yield"]
+        assert client._tick_queue.get_nowait().quote_received_at == native_time
 
 
 class TestParseKrakenFuturesTickerList:

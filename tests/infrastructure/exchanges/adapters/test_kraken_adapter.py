@@ -116,11 +116,101 @@ async def test_spot_ticker_queue_receives_native_sampling_time(
     assert update.quote_venue_timestamp is None
     assert update.predicted_relative_funding is None
     assert update.next_funding_at is None
+    assert update.quote_invalid_venue_time is False
     if sampled:
         assert update.quote_received_at is not None
         assert receipt_floor <= update.quote_received_at <= datetime.now(UTC)
     else:
         assert update.quote_received_at is None
+
+
+@pytest.mark.asyncio
+async def test_spot_native_batch_is_stamped_once_before_parsing() -> None:
+    """All tracked ticks share one receipt and distinguish zero sizes from missing data.
+
+    Given: One BTC/ETH ticker batch containing zero, absent and invalid sizes,
+    When: The client stamps the batch and decodes each ticker,
+    Then: Receipt time is identical and only an explicit zero is captured as zero.
+    """
+    with patch("snapper.infrastructure.exchanges.implementations.kraken.ccxt"):
+        client = KrakenExchangeClient()
+    client.enable_quote_funding_capture()
+    native_time = datetime(2026, 12, 30, 2, 59, 59, 999000, tzinfo=UTC)
+    observed: list[str] = []
+
+    def now(tz: object) -> datetime:
+        assert tz is UTC
+        observed.append("receipt")
+        return native_time
+
+    def parse(frames: list[dict[str, object]]) -> list[TickerUpdate]:
+        observed.append("parse")
+        return parse_kraken_ticker_list(frames)
+
+    with (
+        patch("snapper.infrastructure.exchanges.implementations.kraken.datetime") as clock,
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_ticker_list",
+            side_effect=parse,
+        ),
+    ):
+        clock.now.side_effect = now
+        await client._on_message(
+            {
+                "channel": "ticker",
+                "type": "update",
+                "data": [
+                    {"symbol": "BTC/USD", "bid_qty": 0},
+                    {"symbol": "ETH/USD", "bid_qty": -1, "ask_qty": float("inf")},
+                ],
+            }
+        )
+
+    bitcoin = client._tick_queue.get_nowait()
+    ether = client._tick_queue.get_nowait()
+    assert observed == ["receipt", "parse", "parse"]
+    assert bitcoin.quote_received_at == ether.quote_received_at == native_time
+    assert (bitcoin.quote_bid_size, bitcoin.quote_ask_size) == (0.0, None)
+    assert (ether.quote_bid_size, ether.quote_ask_size) == (None, None)
+    assert (bitcoin.bid_qty, bitcoin.ask_qty) == (0.0, 0.0)
+    assert (ether.bid_qty, ether.ask_qty) == (-1.0, float("inf"))
+
+
+@pytest.mark.parametrize(
+    ("envelope", "quote", "invalid"),
+    [
+        ({}, {}, False),
+        ({"time": None}, {}, True),
+        ({"time": "invalid"}, {}, True),
+        ({"time": 1_767_000_000}, {"timestamp": None}, True),
+        ({"time": "invalid"}, {"timestamp": "2026-12-30T02:04:00Z"}, False),
+        ({"time": 1_767_000_000}, {}, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_spot_quote_captures_invalid_source_time_separately(
+    envelope: dict[str, object], quote: dict[str, object], invalid: bool
+) -> None:
+    """Mark invalid source time separately for an otherwise usable ticker.
+
+    Given: A ticker with a valid, invalid or missing item or envelope clock,
+    When: Optional capture receives the ticker,
+    Then: A supplied unusable source is flagged separately from absence.
+    """
+    with patch("snapper.infrastructure.exchanges.implementations.kraken.ccxt"):
+        client = KrakenExchangeClient()
+    client.enable_quote_funding_capture()
+    await client._on_message(
+        {
+            "channel": "ticker",
+            "type": "update",
+            "data": [{"symbol": "BTC/USD", **quote}],
+            **envelope,
+        }
+    )
+
+    update = client._tick_queue.get_nowait()
+    assert update.quote_invalid_venue_time is invalid
 
 
 def test_parse_kraken_ticker_list_valid() -> None:

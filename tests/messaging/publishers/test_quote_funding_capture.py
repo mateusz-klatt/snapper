@@ -45,6 +45,8 @@ def _ticker(symbol: str) -> TickerUpdate:
         high=110,
         change=1,
         change_pct=1,
+        quote_bid_size=0.25,
+        quote_ask_size=0.5,
     )
 
 
@@ -155,12 +157,55 @@ async def test_forecast_only_update_keeps_the_book_and_its_clock(writer: AsyncMo
     assert math.copysign(1, sample.predicted_relative_funding) == -1
 
 
+async def test_native_time_selects_book_and_forecast_independently(writer: AsyncMock) -> None:
+    """Prefer newer native evidence even when callbacks drain out of order.
+
+    Given: One book and one forecast with native times, plus older and undated later arrivals.
+    When: Both observation groups are written at the minute cutoff.
+    Then: Each group retains its latest native time and undated observations use receipt order.
+    """
+    capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=True)
+    ticker = _ticker("BTC-USD-PERP")
+    book_at = _MINUTE + timedelta(seconds=5)
+    funding_at = _MINUTE + timedelta(seconds=10)
+    book = replace(ticker, quote_venue_timestamp=book_at, quote_book_present=True)
+    forecast = replace(
+        ticker,
+        quote_venue_timestamp=funding_at,
+        quote_book_present=False,
+        predicted_relative_funding=0.001,
+        next_funding_at=_SETTLEMENT,
+    )
+    capture.observe(book, book_at)
+    capture.observe(forecast, funding_at)
+    capture.observe(
+        replace(forecast, quote_venue_timestamp=_MINUTE, predicted_relative_funding=0.003),
+        funding_at + timedelta(seconds=1),
+    )
+    capture.observe(replace(book, quote_venue_timestamp=_MINUTE, bid=98), funding_at)
+    capture.observe(replace(book, quote_venue_timestamp=None, bid=99), funding_at)
+    capture.observe(replace(book, bid=100.5), funding_at)
+    capture.observe(
+        replace(forecast, quote_venue_timestamp=None), funding_at + timedelta(seconds=2)
+    )
+    undated = _ticker("ETH-USD-PERP")
+    capture.observe(undated, book_at)
+    capture.observe(replace(undated, bid=100.25), funding_at)
+    await capture._write_previous_minute(_CUTOFF)
+    btc, eth = _samples(writer)
+    assert (btc.bid, btc.venue_at, btc.received_at) == (100.5, book_at, funding_at)
+    assert btc.funding_venue_at == btc.funding_received_at == funding_at
+    assert btc.predicted_relative_funding == 0.001
+    assert (eth.bid, eth.venue_at, eth.received_at) == (100.25, None, funding_at)
+
+
 @pytest.mark.parametrize(
     ("rate", "settlement", "venue_at", "retained"),
     [
         (0.001, _SETTLEMENT, None, True),
         (0.001, _SETTLEMENT, _MINUTE, True),
-        (0.001, _CUTOFF, None, False),
+        (0.001, _CUTOFF, None, True),
+        (0.001, _CUTOFF - timedelta(milliseconds=1), None, False),
         (0.001, None, None, False),
         (None, _SETTLEMENT, None, False),
         (math.inf, _SETTLEMENT, None, False),
@@ -169,7 +214,7 @@ async def test_forecast_only_update_keeps_the_book_and_its_clock(writer: AsyncMo
         (0.001, _SETTLEMENT, _MINUTE - timedelta(seconds=1), False),
     ],
 )
-async def test_forecast_only_capture_requires_a_future_settlement(
+async def test_forecast_only_capture_checks_the_original_cutoff(
     rate: float | None,
     settlement: datetime | None,
     venue_at: datetime | None,
@@ -210,7 +255,7 @@ async def test_forecast_only_capture_requires_a_future_settlement(
     ("book", "expected"),
     [
         ((102, 1, 101, 1), (None, None, None, None)),
-        ((math.nan, 0.25, 101, 0), (None, None, 101, None)),
+        ((math.nan, 0.25, 101, -1), (None, None, 101, None)),
         ((100, math.inf, -1, 0.25), (100, None, None, None)),
     ],
 )
@@ -226,13 +271,76 @@ async def test_capture_keeps_invalid_book_fields_absent(
     Then: Invalid quote fields are persisted as null.
     """
     capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=False)
-    ticker = replace(_ticker("BTC-USD"), bid=book[0], bid_qty=book[1], ask=book[2], ask_qty=book[3])
+    ticker = replace(
+        _ticker("BTC-USD"), bid=book[0], quote_bid_size=book[1], ask=book[2], quote_ask_size=book[3]
+    )
     capture.observe(ticker, _MINUTE)
     await capture._write_previous_minute(_CUTOFF)
     sample = _samples(writer)[0]
     assert (sample.bid, sample.bid_size, sample.ask, sample.ask_size) == expected
     assert sample.received_at == _MINUTE
     assert sample.funding_received_at is None
+
+
+@pytest.mark.parametrize(
+    ("is_perpetual", "symbol"),
+    [(False, "BTC-USD"), (True, "BTC-USD-PERP")],
+)
+async def test_capture_preserves_zero_size_in_both_venues(
+    is_perpetual: bool, symbol: str, writer: AsyncMock
+) -> None:
+    """Preserve native size zero and an absent size as distinct observations.
+
+    Given: A valid bid and ask, with a reported bid size of zero and an absent ask size.
+    When: Either supported venue writes the sample.
+    Then: The stored sizes preserve the explicit zero and null.
+    """
+    capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=is_perpetual)
+    capture.observe(replace(_ticker(symbol), quote_bid_size=0, quote_ask_size=None), _MINUTE)
+    await capture._write_previous_minute(_CUTOFF)
+    sample = _samples(writer)[0]
+    assert (sample.bid, sample.bid_size, sample.ask, sample.ask_size) == (100, 0, 101, None)
+
+
+async def test_invalid_supplied_clocks_have_rate_limited_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, writer: AsyncMock
+) -> None:
+    """Count malformed clocks and leave the ticker observation path silent.
+
+    Given: Explicit invalid native clocks and an invalid funding time on an otherwise valid book.
+    When: The sampler observes them and reports diagnostics at controlled intervals.
+    Then: No invalid times enter storage and warnings include cumulative separate counts.
+    """
+    capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=True)
+    log = Mock()
+    monotonic = Mock(side_effect=[0.0, 59.0, 60.0])
+    monkeypatch.setattr(quote_funding_capture, "logger", log)
+    monkeypatch.setattr(quote_funding_capture, "monotonic", monotonic)
+    ticker = _ticker("BTC-USD-PERP")
+    malformed_source = replace(ticker, quote_invalid_venue_time=True, bid=95)
+    capture.observe(malformed_source, _MINUTE)
+    capture.observe(
+        replace(
+            ticker,
+            quote_invalid_funding_time=True,
+            predicted_relative_funding=0.005,
+            next_funding_at=_SETTLEMENT,
+        ),
+        _MINUTE,
+    )
+    log.warning.assert_not_called()
+    await capture._write_previous_minute(_CUTOFF)
+    sample = _samples(writer)[0]
+    assert sample.bid == 100
+    assert sample.funding_received_at is None
+    capture._report_diagnostics()
+    assert log.warning.call_count == 1
+    capture.observe(malformed_source, _CUTOFF)
+    capture._report_diagnostics()
+    assert log.warning.call_count == 1
+    capture._report_diagnostics()
+    assert log.warning.call_count == 2
+    assert log.warning.call_args.args[-1] == {"invalid_venue_times": 2, "invalid_funding_times": 1}
 
 
 async def test_reconnect_discards_old_samples_and_queued_messages(writer: AsyncMock) -> None:
@@ -276,6 +384,8 @@ async def test_capture_drops_failed_or_slow_database_writes(
     await capture._write_previous_minute(_CUTOFF + timedelta(minutes=1))
     assert writer.await_count == 2
     assert [sample.asset for sample in _samples(writer)] == ["ETH"]
+    assert capture.dropped_writes == capture.dropped_rows == 1
+    assert capture.write_timeouts == int(slow)
 
 
 async def _wait_forever(_repository: Repository, _samples: list[QuoteFundingSample]) -> None:
@@ -299,44 +409,69 @@ async def test_capture_propagates_external_cancellation(writer: AsyncMock) -> No
     assert writer.await_count == 1
 
 
-async def test_sampler_aligns_to_utc_and_prunes_once_per_day(
+async def test_sampler_waits_two_seconds_and_keeps_each_original_cutoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The loop skips an early wake, writes on boundaries, and schedules retention independently.
+    """The grace window changes when the writer runs and leaves the cutoff unchanged.
 
-    Given: A clock that wakes early and then reaches two successive UTC boundaries.
+    Given: A clock that wakes during grace, then misses a later cutoff entirely.
     When: The sampler runs until it is cancelled.
-    Then: Both completed minutes flush and retention runs only once.
+    Then: Only the eligible cutoffs flush at their scheduled offset.
     """
     capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=False)
-    initial = _MINUTE + timedelta(seconds=45)
-    early_wake = initial + timedelta(seconds=5)
-    next_cutoff = _CUTOFF + timedelta(minutes=1)
-    clock = Mock()
-    clock.now.side_effect = [
-        initial,
-        initial,
-        early_wake,
-        early_wake,
-        _CUTOFF,
-        _CUTOFF,
-        next_cutoff,
-        next_cutoff,
-    ]
-    sleep = AsyncMock(side_effect=[None, None, None, asyncio.CancelledError()])
-    prune = AsyncMock()
+    current = _MINUTE + timedelta(seconds=45)
+    resumed = _CUTOFF + timedelta(minutes=3)
+    releases = iter(
+        [
+            _CUTOFF + timedelta(seconds=1),
+            _CUTOFF + timedelta(seconds=2),
+            resumed - timedelta(seconds=55),
+            resumed + timedelta(seconds=2),
+        ]
+    )
+    clock = Mock(now=lambda _tz: current)
+
+    async def advance(_delay: float) -> None:
+        """Move the mock wall clock through early wake, grace, and a long delay."""
+        nonlocal current
+        try:
+            current = next(releases)
+        except StopIteration:
+            raise asyncio.CancelledError from None
+
+    sleep = AsyncMock(side_effect=advance)
     write = AsyncMock()
     monkeypatch.setattr(quote_funding_capture, "datetime", clock)
     monkeypatch.setattr(quote_funding_capture.asyncio, "sleep", sleep)
-    monkeypatch.setattr(capture, "_prune", prune)
     monkeypatch.setattr(capture, "_write_previous_minute", write)
 
     with pytest.raises(asyncio.CancelledError):
         await capture.run()
 
-    assert [call.args[0] for call in sleep.await_args_list] == [15, 10, 60, 60]
-    assert [call.args[0] for call in write.await_args_list] == [_CUTOFF, next_cutoff]
-    prune.assert_awaited_once_with(_CUTOFF)
+    assert [call.args[0] for call in sleep.await_args_list] == [17, 1, 60, 57, 60]
+    assert [call.args[0] for call in write.await_args_list] == [_CUTOFF, resumed]
+
+
+@pytest.mark.parametrize("is_perpetual", [False, True])
+async def test_retention_slot_runs_once_daily_only_in_spot(
+    is_perpetual: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound retention to the Spot publisher's off-hour slot.
+
+    Given: Spot and perpetual samplers passing ordinary and retention cutoffs.
+    When: The same eligible cutoff is seen twice, followed by the next day's slot.
+    Then: Only Spot prunes, once per date at the scheduled UTC minute.
+    """
+    capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=is_perpetual)
+    prune = AsyncMock()
+    monkeypatch.setattr(capture, "_prune", prune)
+    slot = _MINUTE.replace(hour=3, minute=17)
+    tomorrow = slot + timedelta(days=1)
+    for cutoff in (slot - timedelta(minutes=1), slot, slot, slot + timedelta(minutes=1), tomorrow):
+        await capture._prune_if_due(cutoff)
+    assert [call.args[0] for call in prune.await_args_list] == (
+        [] if is_perpetual else [slot, tomorrow]
+    )
 
 
 async def test_retention_uses_90_day_cutoff_and_drops_failure(
