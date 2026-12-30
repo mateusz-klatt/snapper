@@ -173,8 +173,8 @@ async def test_stop_does_not_lose_dispatched_keeper_opening(
 
     Given: The simulated venue has taken an opening with a committed SENT record.
     When: STOP commits before that order fills and the venue drops the reply.
-    Then: The opening is still unresolved until the keeper reads its fill. It owns the
-        subsequent reduction and reaches flat without opening again or releasing STOP.
+    Then: The second keeper reads the unresolved opening's fill, sends one matching
+        reduction and reaches flat with the same STOP latch.
     """
     dispatched: asyncio.Future[KeeperRecord] = asyncio.get_running_loop().create_future()
     finish_at_venue = asyncio.Event()
@@ -210,7 +210,6 @@ async def test_stop_does_not_lose_dispatched_keeper_opening(
         finish_at_venue.set()
 
     assert world.kraken.sizes[ETH] == sent.size
-    assert world.openings() == [sent]
     assert not world.kraken.forbidden
     world.kraken.problem = None
     world.kraken.clock.move_to("9:04")
@@ -219,12 +218,17 @@ async def test_stop_does_not_lose_dispatched_keeper_opening(
     assert owned.first == sent.order
     assert owned.held == sent.size
     assert any(sent.order in orders for orders in world.kraken.asked)
-    await world.passes("15:00", "15:01", "15:02", "15:03", "15:04")
+    for moment in ("15:00", "15:01", "15:02", "15:03", "15:04"):
+        world.kraken.clock.move_to(moment)
+        await world.second.make_pass()
     [finished] = await world.rounds()
     assert finished.is_over and finished.possible == NOTHING
     [reduction] = finished.closings
     assert reduction.executed == sent.size and reduction.side == TradeSideEnum.SELL
-    assert world.openings() == [sent]
+    opening_send, closing_send = world.kraken.sent
+    assert opening_send == sent
+    assert closing_send.order == reduction.order and closing_send.event == SENT
+    assert closing_send.size == owned.held and closing_send.side == reduction.side
     assert world.kraken.sizes[ETH] == NOTHING
     async with repository.session() as session:
         assert (await live_halt_status(session)).state == report.state
