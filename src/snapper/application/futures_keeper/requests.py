@@ -737,10 +737,8 @@ class KeeperDesk:
             )
             if done_reply is not None:
                 return done_reply
-        state = await self.read()
         request = await self._store_close_request(
             request,
-            state,
             fixed_asked_at=fixed_asked_at,
             own_manual_close=own_manual_close,
         )
@@ -776,9 +774,20 @@ class KeeperDesk:
                 idempotency_key=idempotency_key,
                 now=self.clock(),
             )
-        except KeeperRequestStoreError as error:
-            raise KeeperRequestError(f"Nothing was asked for: {error}") from error
         except Exception as error:
+            if idempotency_key is None:
+                reason = (
+                    error.code
+                    if isinstance(error, KeeperRequestStoreError)
+                    else type(error).__name__
+                )
+                self.say(f"Durable close request unavailable ({reason}). Storing ordinary flat.")
+                return None, None, False
+            if isinstance(error, KeeperRequestStoreError):
+                raise KeeperRequestError(
+                    f"Nothing was asked for: {error}. "
+                    "Retry flat without --idempotency-key to use the ordinary reduce-only path."
+                ) from error
             raise _unknown(error) from error
         if manual is None:
             return None, None, False
@@ -794,24 +803,28 @@ class KeeperDesk:
     async def _store_close_request(
         self,
         request: KeeperRequest,
-        state: KeeperState,
         *,
         fixed_asked_at: datetime | None,
         own_manual_close: bool,
     ) -> KeeperRequest:
         """Store the flat request, using an atomic monotonic write guard for keyed retries."""
-        waiting = _waiting_request(
-            state,
-            request.mode,
-            self.clock(),
-            instrument=request.instrument,
-            skip_own_manual=own_manual_close,
-        )
+        try:
+            state = await self.read()
+            waiting = _waiting_request(
+                state,
+                request.mode,
+                self.clock(),
+                instrument=request.instrument,
+                skip_own_manual=own_manual_close,
+            )
+            stored_live = _last_request(state, "live")
+        except Exception as error:
+            self.say(f"The previous request couldn't be checked ({type(error).__name__}).")
+            waiting, stored_live = None, None
         if fixed_asked_at is None:
             if waiting is not None:
                 self.say(f"This replaces the {_name(waiting)}, which the loop has not finished.")
             return await self._ask(request)
-        stored_live = _last_request(state, "live")
         if waiting is not None and (stored_live is None or stored_live.asked_at < fixed_asked_at):
             self.say(f"This replaces the {_name(waiting)}, which the loop has not finished.")
         return await self._ask_if_newer(request, asked_at=fixed_asked_at)

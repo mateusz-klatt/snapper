@@ -5,6 +5,7 @@ closing a position in time.
 """
 
 import asyncio
+from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from typing import cast
 from uuid import UUID
 from uuid import uuid7
 
+from loguru import logger
 from sqlalchemy import ColumnElement
 from sqlalchemy import Select
 from sqlalchemy import and_
@@ -50,7 +52,6 @@ from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_keeper_loss import settled_keeper_result
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
-from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
@@ -320,6 +321,17 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+async def _read_input[T](read: Awaitable[T]) -> T:
+    """Give each independent keeper instruction read the same bounded wait."""
+    async with asyncio.timeout(DATABASE_PATIENCE):
+        return await read
+
+
+def _readable[T](result: T | BaseException, default: T) -> T:
+    """Keep the other instructions usable after one read fails."""
+    return default if isinstance(result, BaseException) else result
+
+
 def _active_live_query(
     wallet_public_id: str | None = None, instrument: str | None = None
 ) -> Select[FuturesKeeperRequest]:
@@ -583,23 +595,62 @@ class KeeperTables:
 
         Returns:
             What they say right now.
-        """
-        async with asyncio.timeout(DATABASE_PATIENCE):
-            fresh = self._settings.get_setting_fresh
-            return KeeperInstructions(
-                switch=read_switch(await fresh(FUTURES_KEEPER_SWITCH)),
-                targets=await fresh(FUTURES_KEEPER_TARGETS),
-                request=await fresh(FUTURES_KEEPER_REQUEST),
-                obstacle=await self._read_obstacle(),
-                rehearsal=await fresh(FUTURES_KEEPER_REHEARSAL),
-                manual_requests=await self._read_active_manual_requests(),
-            )
 
-    async def _read_active_manual_requests(self) -> tuple[ManualKeeperRequest, ...]:
-        """Load active durable live manual requests ordered oldest first."""
+        Raises:
+            Exception: All settings reads failed and no readable manual request is available.
+        """
+        fresh = self._settings.get_setting_fresh
+        switch, targets, request, rehearsal, obstacle, manual = await asyncio.gather(
+            _read_input(fresh(FUTURES_KEEPER_SWITCH)),
+            _read_input(fresh(FUTURES_KEEPER_TARGETS)),
+            _read_input(fresh(FUTURES_KEEPER_REQUEST)),
+            _read_input(fresh(FUTURES_KEEPER_REHEARSAL)),
+            _read_input(self._read_obstacle()),
+            _read_input(self._read_active_manual_requests()),
+            return_exceptions=True,
+        )
+        manual_requests, bad_rows = _readable(manual, ((), False))
+        failures = [
+            type(result).__name__
+            for result in (switch, targets, request, rehearsal, obstacle, manual)
+            if isinstance(result, BaseException)
+        ]
+        if (
+            isinstance(switch, BaseException)
+            and not manual_requests
+            and all(isinstance(result, BaseException) for result in (targets, request, rehearsal))
+        ):
+            raise switch
+        if failures:
+            logger.warning("Futures keeper: instruction reads failed: {}", ", ".join(failures))
+        return KeeperInstructions(
+            switch=read_switch(_readable(switch, None)),
+            targets=_readable(targets, None),
+            request=_readable(request, None),
+            obstacle=_readable(obstacle, None),
+            rehearsal=_readable(rehearsal, None),
+            manual_requests=manual_requests,
+            input_unreadable=bad_rows or bool(failures),
+        )
+
+    async def _read_active_manual_requests(self) -> tuple[tuple[ManualKeeperRequest, ...], bool]:
+        """Retain usable manual rows and flag damaged rows as an opening obstacle."""
         async with self._repository.session() as session:
             rows = (await session.scalars(_active_live_query())).all()
-        return tuple(_manual_view(row) for row in rows)
+        requests = []
+        bad_rows = False
+        for row in rows:
+            try:
+                manual = _manual_view(row)
+                manual.to_keeper_request()
+            except (ValueError, ArithmeticError, TypeError) as error:
+                logger.warning(
+                    "Futures keeper: manual request could not be read: {}", type(error).__name__
+                )
+                bad_rows = True
+            else:
+                requests.append(manual)
+        return tuple(requests), bad_rows
 
     async def _read_obstacle(self) -> str | None:
         """Return why the platform allows no live opening order."""
@@ -1617,12 +1668,7 @@ class KeeperTables:
             idempotency_key=str(uuid7()) if idempotency_key is None else idempotency_key,
             allow_operator_override=True,
         )
-        try:
-            row = await enqueue_close_request(session, close_spec, now=now)
-        except KeeperRequestConflictError as error:
-            if idempotency_key is None and error.code == REQUEST_CLOSE_ALREADY_ACTIVE:
-                return None
-            raise
+        row = await enqueue_close_request(session, close_spec, now=now)
         await session.commit()
         return _manual_view(row)
 
@@ -1640,13 +1686,13 @@ class KeeperTables:
             )
 
     async def save_request_if_newer(self, request: KeeperRequest) -> bool:
-        """Atomically store a live request only when no equal-or-newer request is stored.
+        """Atomically store a live request only when its cutoff is newer or the slot is empty.
 
         Args:
             request: The live request to store if its ``asked_at`` advances the setting.
 
         Returns:
-            ``True`` when stored, ``False`` when an equal or newer request was preserved.
+            ``True`` when stored, ``False`` when ordering did not allow a replacement.
         """
         async with asyncio.timeout(DATABASE_PATIENCE):
             return await self._settings.save_futures_keeper_request_if_newer(

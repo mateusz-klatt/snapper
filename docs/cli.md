@@ -2291,8 +2291,9 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
     manual test so retries return the same close (and never close a newer test
     once closed); keyed `flat` is refused when the manual test is still waiting
     (`queued`), already `closing`, unanswered (`claimed`/`venue_unknown`), or
-    absent — retry `flat` without `--idempotency-key` to cancel a waiting test
-    or force an immediate reduce-only close.
+    absent, or when the account proof cannot validate the durable close.
+    Without a key, `flat` reports a durable request failure and stores the
+    ordinary reduce-only request so the keeper can still close what it holds.
 - **`test-target`** opens one small position that ends by itself after an hour. It
     is only played, unless you add `--confirm-real-money`. Then the loop stores a
     durable request in `futures_keeper_requests` (bound to the verified Kraken
@@ -2309,7 +2310,9 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
     an unknown outcome.
 
 The live `flat` setting and an active durable close for the same contract are
-ordered by request time. The later one takes precedence. A later `flat` for
+ordered by request time. The later one takes precedence. A keyed retry keeps
+an existing setting whose timestamp it cannot read. The durable close can
+still run. A later `flat` for
 another contract can replace the singleton setting and remove its previous
 strategy cutoff. `flat` reports when it replaces an unfinished request.
 

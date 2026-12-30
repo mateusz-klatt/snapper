@@ -22,6 +22,7 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.services.settings import SettingsService
+from snapper.application.services.settings import _request_asked_at
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
@@ -141,17 +142,14 @@ class FakeSettings(SettingsService):
 
     @override
     async def save_futures_keeper_request_if_newer(self, value: JsonValue, updated_by: str) -> bool:
-        """Store the live request only when no stored request has an equal or newer ``asked_at``."""
-        stored = self.values.get(FUTURES_KEEPER_REQUEST)
-        if (
-            isinstance(stored, dict)
-            and isinstance(value, dict)
-            and isinstance(stored.get("asked_at"), str)
-            and isinstance(value.get("asked_at"), str)
-            and datetime.fromisoformat(stored["asked_at"]).astimezone(UTC)
-            >= datetime.fromisoformat(value["asked_at"]).astimezone(UTC)
-        ):
+        """Store the live request only when its ordering can be established."""
+        incoming_at = _request_asked_at(value)
+        if incoming_at is None:
             return False
+        if FUTURES_KEEPER_REQUEST in self.values:
+            stored_at = _request_asked_at(self.values[FUTURES_KEEPER_REQUEST])
+            if stored_at is None or stored_at >= incoming_at:
+                return False
         self.values[FUTURES_KEEPER_REQUEST] = value
         self.writers[FUTURES_KEEPER_REQUEST] = updated_by
         return True
@@ -469,8 +467,6 @@ class FakeTables(KeeperTables):
             row.action == "close" and row.parent_open_public_id == open_row.public_id
             for row in self._active_manual_rows()
         ):
-            if idempotency_key is None:
-                return None
             raise KeeperRequestConflictError(REQUEST_CLOSE_ALREADY_ACTIVE)
         key = str(uuid7()) if idempotency_key is None else idempotency_key
         row = ManualKeeperRequest(
@@ -648,15 +644,13 @@ class FakeTables(KeeperTables):
 
     @override
     async def save_request_if_newer(self, request: KeeperRequest) -> bool:
-        """Store a live request only when no equal-or-newer live request is stored."""
+        """Store a live request only when its cutoff can safely replace the current one."""
         self.answer("save_request")
         stored = self.instructions.request
-        if (
-            isinstance(stored, dict)
-            and isinstance(stored.get("asked_at"), str)
-            and datetime.fromisoformat(stored["asked_at"]).astimezone(UTC) >= request.asked_at
-        ):
-            return False
+        if stored is not None:
+            stored_at = _request_asked_at(stored)
+            if stored_at is None or stored_at >= request.asked_at:
+                return False
         self.instructions = replace(self.instructions, request=request.document)
         return True
 

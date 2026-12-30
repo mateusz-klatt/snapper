@@ -179,6 +179,7 @@ class _Brief:
     target: KeeperTarget | None
     request: KeeperRequest | None
     is_wrong: bool
+    earlier_flat: KeeperRequest | None = None
 
     @property
     def plan(self) -> KeeperPlan | None:
@@ -373,7 +374,7 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     No error may leave this function, whatever is written in the settings. Otherwise an open
     position would not be closed at its end.
     """
-    target, request, is_wrong = None, None, False
+    target, is_wrong = None, instructions.input_unreadable
     try:
         target = read_target(instructions.targets, scope)
     except Exception as error:
@@ -392,16 +393,14 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
             setting_req = parsed
     except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
-        if scope.mode == "dry_run" or manual_req is None:
-            is_wrong = True
+        is_wrong = True
     if scope.mode == "dry_run" or (
         setting_req is not None
         and (manual_req is None or setting_req.asked_at >= manual_req.asked_at)
     ):
-        request = setting_req
-    else:
-        request = manual_req
-    return _Brief(target, request, is_wrong)
+        return _Brief(target, setting_req, is_wrong)
+    earlier_flat = setting_req if manual_req is not None and manual_req.side is not None else None
+    return _Brief(target, manual_req, is_wrong, earlier_flat)
 
 
 def _durable_close(instructions: KeeperInstructions, book: _Book) -> ManualKeeperRequest | None:
@@ -1294,9 +1293,15 @@ class FuturesTargetKeeper:
         now = self._clock()
         position = book.see(shown, now)
         rounds = book.rounds
+        request = brief.request
+        flat = brief.earlier_flat
+        if flat is not None and any(
+            not item.is_over and item.openings[0].sent_at <= flat.asked_at for item in rounds
+        ):
+            request = flat
         look = KeeperLook(
             now=now,
-            wish=choose_wish(rounds, brief.request, signal, now),
+            wish=choose_wish(rounds, request, signal, now),
             obstacle=(
                 "a setting is wrong" if brief.is_wrong else instructions.obstacle_for(desk.mode)
             ),
