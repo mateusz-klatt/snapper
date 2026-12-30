@@ -1909,8 +1909,9 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `opening_unanswered` | Nobody knows whether the opening order was executed. The loop looks for its fills. |
 | `opening_failed` | No opening order of this round was executed. |
 | `result_unknown` | The round is over, but the records don't say what it traded. |
-| `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two complete consecutive breaches also latch the guard and request reduce-only closure of confirmed keeper inventory. |
-| `loss_result_unreadable` | A held keeper position has been exposed to unknown aggregate risk for five minutes. It triggers an owner alert and blocks new openings. Scheduled and explicit closes still run. |
+| `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two breaching reads within two minutes latch the guard. |
+| `loss_result_unreadable` | The combined risk has been unknown for five minutes. The owner gets an alert, and unknown risk blocks new openings from the first unreadable observation. |
+| `loss_account_mismatch` | The selected Kraken account or environment differs from the one bound to the loss guard. The owner gets an alert and openings stay blocked. |
 | `loss_fx_fallback` | A held position uses the USD fallback for the loss ceiling because a fresh EUR/USD rate is unavailable. |
 | `clocks_differ` | Our clock and Kraken's clock are too far apart. |
 | `kraken_unreadable` | Kraken's position couldn't be read several times in a row. |
@@ -1922,23 +1923,33 @@ from memory. All other reasons name the contract, the mode and one of these code
 `snapper futures-keeper status` shows the settings, open positions and results, see
 [the commands](cli.md#futures-target-keeper).
 
-The loss guard values remaining keeper inventory from Kraken mark prices,
-includes confirmed partial and finished executions, and estimates the closing
-taker fee. It uses recorded execution fees when available and existing fee
-estimates otherwise. Funding is excluded. It uses the lower of the configured
-USD limit and EUR 10 at the conservative fresh rate in Snapper. Without fresh
-FX the owner ceiling is USD 10. Large price moves, slippage and downtime can
-make the eventual loss exceed the intervention threshold.
+The guard applies one limit across all keeper contracts in each wallet and mode.
+It adds finished P&L, realized partial P&L, open P&L at Kraken marks, and paid
+and estimated exit fees. Funding is excluded. It uses the strictest configured
+USD limit and an owner ceiling of EUR 10 at Snapper's conservative fresh rate.
+Without fresh FX the owner ceiling is USD 8. Large price moves, slippage and
+downtime can make the eventual loss exceed the threshold.
 
-A durable trip survives restart and operates with the live switch off.
-Each loss-driven reduction requires a durable order claim and a current wallet
-position attributable to the keeper. The keeper waits for reconciliation of an
-unresolved reduction before it sends another loss-driven close. An opening
-already admitted at the time of the trip can still be in flight, so reconcile
-its outcome before resetting. Rehearsal has its own latch. After all owned
-rounds are resolved, an authorized
-operator can record a reset for the disabled mode and wallet. The reset stores
-the operator, reason and settled baseline. The reset mode stays disabled.
+A first breach blocks openings. Two breaching reads within two minutes persist
+the latch, including when a failed read falls between them. The keeper switches
+live mode from `on` to `off` only if that trip and switch still match. The owner
+is paged on the first notifier scan and again every five minutes while a
+position may still be open. The timed close, explicit close and flat requests,
+and strategy change of side follow their ordinary rules.
+
+The latch survives restart and credential rotation on the same verified Kraken
+account and environment. A different account or environment blocks openings
+and pages the owner. For a finished round with missing P&L, the guard pages once
+and counts its fees and last proven open loss. With no proven loss, openings
+stay blocked until the operator explicitly accepts that round or its result
+is reconciled. A reset targets the exact active trip and audits the operator,
+reason and settled baseline. The selected mode must be disabled and stays
+disabled after the reset.
+
+Before rolling back to the image that predates migration 0098, set
+`futures_keeper_switch` to `off` and compare the keeper's recorded positions
+with the positions on Kraken. The previous image can run on schema 0098 while
+the loss evidence remains intact.
 
 The reasons name no amount, because a heartbeat isn't private. The fills of the
 loop's own orders send no "filled an unknown order" alert.
