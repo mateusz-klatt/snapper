@@ -284,6 +284,7 @@ class _Desk:
     position_read_at: datetime | None = None
     mark_read_at: datetime | None = None
     valued_records: frozenset[KeeperRecord] = frozenset()
+    valued_sizes: dict[str, Decimal] = field(default_factory=dict)
     loss_unreadable_since: datetime | None = None
     stored_loss_unreadable_since: datetime | None = None
     foreign_position_since: datetime | None = None
@@ -900,6 +901,11 @@ class FuturesTargetKeeper:
         )
         desk.position_read_at, desk.mark_read_at = _position_clocks(legs)
         desk.valued_records = frozenset(record for item in books for record in item.records)
+        desk.valued_sizes = {
+            item.book.scope.instrument: item.look.position.size
+            for item in books
+            if item.look.position is not None
+        }
         self._record_loss_evidence(desk, now, result)
 
     def _record_loss_evidence(
@@ -1053,10 +1059,10 @@ class FuturesTargetKeeper:
     async def _read_opening_look(
         self, desk: _Desk, observed: _ObservedBook, account: KeeperAccount
     ) -> KeeperLook:
-        """Refresh an aging flat-wallet position once before making an opening decision."""
+        """Refresh aging wallet positions once before making an opening decision."""
         position = observed.look.position
         if self._position_age_expired(desk, self._clock()):
-            updated = await self._refresh_flat_position(desk, observed.book)
+            updated = await self._refresh_opening_position(desk, observed.book)
             if updated is not None:
                 position = updated
         result = desk.result_usd if desk.marked_result is None else desk.marked_result
@@ -1064,29 +1070,26 @@ class FuturesTargetKeeper:
             observed.look, now=self._clock(), account=account, result_usd=result, position=position
         )
 
-    async def _refresh_flat_position(self, desk: _Desk, book: _Book) -> KeeperPosition | None:
-        """Renew only an unchanged flat snapshot, whose marked result needs no new price."""
+    async def _refresh_opening_position(self, desk: _Desk, book: _Book) -> KeeperPosition | None:
+        """Renew unchanged sizes for admission while retaining the clocks of the valued marks."""
         reader = desk.venue
-        if not isinstance(reader, KeeperWalletPositionReader) or not all(
-            item.is_done for item in desk.books.values()
-        ):
+        if not isinstance(reader, KeeperWalletPositionReader):
             return None
         positions = await _ask("refreshing wallet positions for opening", reader.read_positions())
         now = self._clock()
         if (
             positions is None
-            or positions.keys() != desk.books.keys()
+            or positions.keys() != desk.valued_sizes.keys()
             or any(
-                position.size
+                position.size != desk.valued_sizes[instrument]
                 or position.other_contract_present
                 or position.other_contract_unreadable
                 or not current_keeper_position(position, now)
-                for position in positions.values()
+                for instrument, position in positions.items()
             )
         ):
             return None
         desk.position_read_at = min(position.read_at for position in positions.values())
-        desk.mark_read_at = None
         return positions[book.scope.instrument]
 
     def _status(

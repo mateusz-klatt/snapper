@@ -1946,7 +1946,10 @@ and strategy change of side follow their ordinary rules.
 
 An opening that already passed its final check can still leave for up to
 20 seconds after a STOP, switch-off or loss breach. The keeper checks the
-wallet position age when it decides to open. Before each POST, it checks
+wallet position age when it decides to open. If the positions have aged during
+the account read, the keeper can refresh them once. The refresh must confirm
+the same wallet inventory and preserves the age of the marks used for the loss
+calculation. Before each POST, the keeper checks
 both the time since the opening claim and the 20-second deadline measured
 from the earliest read used in that decision. Kraken's processing deadline
 also respects that cutoff. An opening that never left because its evidence

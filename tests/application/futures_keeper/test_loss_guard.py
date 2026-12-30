@@ -46,7 +46,9 @@ from snapper.core.futures_target_keeper import KeeperWait
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
+from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
@@ -731,6 +733,84 @@ async def test_eth_opening_matches_master_at_each_venue_latency(
     await harness.step("09:10")
     expected = [(_BUY, LOT)] if delay <= 2.5 else []
     assert [(record.side, record.size) for record in kraken.sent] == expected
+
+
+@pytest.mark.parametrize("delay", [0, 0.5, 1, 1.5, 1.8, 2, 2.2, 2.5, 3])
+async def test_two_contract_openings_match_master_at_each_venue_latency(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, delay: float
+) -> None:
+    """Keep both contracts eligible at the measured master 75d61ceaf latency boundary.
+
+    Given: Buy signals on flat BTC and ETH contracts and healthy wallet evidence.
+    When: Each venue request takes the specified time and the keeper runs four passes.
+    Then: The same orders as master leave once each with an intervening fresh observation.
+    """
+    kraken = harness.kraken
+    kraken.marks[BTC] = Decimal(80_000)
+    harness.tables.signal = KeeperWish(_BUY, at("09:09"), "open both")
+    read_position = kraken.read_position
+    read_account = kraken.read_account
+    send = kraken.send
+    read_loss = harness.tables.read_loss_state
+
+    async def position(instrument: str) -> KeeperPosition:
+        """Charge one venue call for a single-contract read."""
+        snapshot = await read_position(instrument)
+        harness.clock.now += timedelta(seconds=delay)
+        return snapshot
+
+    async def positions() -> dict[str, KeeperPosition]:
+        """Charge one venue call for the shared wallet read."""
+        observed = {name: await read_position(name) for name in (BTC, ETH)}
+        harness.clock.now += timedelta(seconds=delay)
+        return observed
+
+    async def account(instrument: str) -> KeeperAccount:
+        """Charge the open orders, account balance and ticker requests separately."""
+        values = await read_account(instrument)
+        harness.clock.now += timedelta(seconds=3 * delay)
+        return replace(
+            values,
+            last_price=Decimal(80_000) if instrument == BTC else PRICE,
+            ticker_read_at=values.read_at + timedelta(seconds=2 * delay),
+        )
+
+    async def delayed_send(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
+        """Advance the clock for the POST and return a fill priced at the current mark."""
+        assert evidence is not None and harness.clock() <= evidence.valid_until
+        if record.order.scope.instrument == ETH and delay >= 2:
+            assert evidence.mark_at is not None and evidence.position_at is not None
+            assert evidence.mark_at < evidence.position_at
+            assert evidence.valid_until == evidence.mark_at + SEND_WINDOW
+        harness.clock.now += timedelta(seconds=delay)
+        answer = await send(record, evidence=evidence)
+        assert answer.record is not None
+        price = kraken.marks[record.order.scope.instrument]
+        return replace(answer, record=replace(answer.record, price=price))
+
+    async def database_read(wallet: str, mode: KeeperMode) -> KeeperLossState:
+        """Add small database latency around the guard and final check."""
+        harness.clock.now += timedelta(seconds=0.02)
+        return await read_loss(wallet, mode)
+
+    monkeypatch.setattr(kraken, "read_position", position)
+    monkeypatch.setattr(kraken, "read_positions", positions, raising=False)
+    monkeypatch.setattr(kraken, "read_account", account)
+    monkeypatch.setattr(kraken, "send", delayed_send)
+    monkeypatch.setattr(harness.tables, "read_loss_state", database_read)
+    harness.clock.move_to("09:10")
+    counts = []
+    for _ in range(4):
+        await harness.keeper.make_pass()
+        counts.append(len(kraken.sent))
+        harness.clock.now += timedelta(seconds=15)
+    assert counts == ([1, 2, 2, 2] if delay <= 2.5 else [0, 0, 0, 0])
+    expected = [(BTC, _BUY, Decimal("0.0003")), (ETH, _BUY, LOT)] if delay <= 2.5 else []
+    assert [
+        (order.order.scope.instrument, order.side, order.size) for order in kraken.sent
+    ] == expected
 
 
 @pytest.mark.parametrize("missing", [False, True])
