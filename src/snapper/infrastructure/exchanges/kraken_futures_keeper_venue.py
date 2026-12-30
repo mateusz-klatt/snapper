@@ -61,10 +61,12 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper_venue import ID_IN_USE
+from snapper.core.futures_target_keeper_venue import MANUAL_DISPATCH_REFUSED
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
 from snapper.core.futures_target_keeper_venue import UNCLEAR_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperDispatchCheck
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
@@ -738,6 +740,36 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
                 contract is unknown, or it opens more than the contract allows. Or there is
                 no private egress identity.
         """
+        return await self._send(record, evidence, None)
+
+    async def send_guarded(
+        self,
+        record: KeeperRecord,
+        authorize: KeeperDispatchCheck,
+        *,
+        evidence: OpeningEvidence | None,
+    ) -> KeeperAnswer:
+        """Revalidate the guarded request on the event loop for every egress attempt."""
+        loop = asyncio.get_running_loop()
+
+        def validate() -> bool:
+            """Check async executable authority on the owning event loop from the route thread."""
+            future = asyncio.run_coroutine_threadsafe(authorize(), loop)
+            try:
+                return future.result(timeout=5.0)
+            except Exception:
+                future.cancel()
+                return False
+
+        return await self._send(record, evidence, validate)
+
+    async def _send(
+        self,
+        record: KeeperRecord,
+        evidence: OpeningEvidence | None,
+        validate: Callable[[], bool] | None,
+    ) -> KeeperAnswer:
+        """Keep the routed request and its per-attempt decision in the same worker."""
         symbol = _check_sendable(record)
         _check_identity()
         tries: list[datetime] = []
@@ -745,6 +777,16 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         def post(client: FuturesClient) -> Response | KeeperAnswer | None:
             """Count the try and send the order."""
             tries.append(self._clock())
+            if validate is not None and not validate():
+                refused = KeeperRecord(
+                    record.order,
+                    EXPIRED,
+                    record.side,
+                    _NOTHING,
+                    self._clock(),
+                    reason=MANUAL_DISPATCH_REFUSED,
+                )
+                return KeeperAnswer(refused, MANUAL_DISPATCH_REFUSED)
             return self._post_order(client, record, symbol, evidence)
 
         response = await self._call("sendorder", "private_mutation", post)

@@ -134,6 +134,7 @@ class FuturesKeeperRequestView(StrictBody):
         trading_day: Bound trading day, or None before opening binding.
         round_number: Bound positive manual round number, or None before binding.
         status: Current durable lifecycle state.
+        close_blocked: Whether a close is waiting for the original account's credential.
         refusal_code: Stable machine-readable refusal reason when ``status == 'refused'``.
         created_at: Aware creation timestamp.
         expires_at: Hard opening expiry timestamp for ``open`` rows, else None.
@@ -161,6 +162,7 @@ class FuturesKeeperRequestView(StrictBody):
     round_number: int | None = None
     status: KeeperRequestStatusName
     refusal_code: str | None = None
+    close_blocked: bool = False
     created_at: datetime
     expires_at: datetime | None = None
     claimed_at: datetime | None = None
@@ -180,9 +182,8 @@ class FuturesKeeperOwnerStateResponse(StrictBody):
         wallet_result_usd: Cumulative realized live keeper result in USD for the
             verified wallet, or None when binding is unavailable.
         contracts: Per-contract sizing, timing, and strategy-priority previews.
-        active_requests: Active durable live requests for the verified wallet.
-        latest_request: Most recent durable live manual request for the verified
-            wallet and environment, or None.
+        active_requests: The owner's active durable live requests, including when binding is unavailable.
+        latest_request: The owner's most recent live manual request in the selected scope, or None.
         server_time: Aware UTC server timestamp for preview freshness.
     """
 
@@ -198,7 +199,7 @@ class FuturesKeeperOwnerStateResponse(StrictBody):
     server_time: datetime
 
 
-class FuturesKeeperLiveOpenBody(StrictBody):
+class FuturesKeeperLiveOpenTerms(StrictBody):
     """Owner-confirmed durable live manual open request bound to a previewed credential.
 
     Attributes:
@@ -211,9 +212,7 @@ class FuturesKeeperLiveOpenBody(StrictBody):
         size: Positive contract quantity as exact decimal text.
         reference_price: Positive USD reference price as exact decimal text.
         reference_price_at: Aware ISO-8601 timestamp of ``reference_price``.
-        idempotency_key: Caller idempotency key for safe retries.
         valid_for_seconds: Short opening validity window in seconds (15..300).
-        confirmed_real_money: Explicit owner confirmation literal ``True``.
     """
 
     wallet_public_id: UuidText
@@ -225,31 +224,38 @@ class FuturesKeeperLiveOpenBody(StrictBody):
     size: str = Field(min_length=1, max_length=80)
     reference_price: str = Field(min_length=1, max_length=80)
     reference_price_at: str = Field(min_length=1, max_length=64)
-    idempotency_key: str = Field(min_length=1, max_length=128)
     valid_for_seconds: int = Field(default=300, ge=15, le=300)
+
+
+class FuturesKeeperLiveCloseTerms(StrictBody):
+    """Terms of a reduce-only close of the owner's exact opening."""
+
+    wallet_public_id: UuidText
+    parent_open_public_id: UuidText
+
+
+class FuturesKeeperLiveOpenBody(FuturesKeeperLiveOpenTerms):
+    """An explicitly confirmed open with its server-issued intent."""
+
+    idempotency_key: UuidText
+    confirmation_proof: str = Field(min_length=1, max_length=2048)
     confirmed_real_money: ExplicitConfirmation
 
 
-class FuturesKeeperLiveCloseBody(StrictBody):
-    """Owner-confirmed scoped live manual close bound to an originating manual open handle.
+class FuturesKeeperLiveCloseBody(FuturesKeeperLiveCloseTerms):
+    """An explicitly confirmed close with its server-issued intent."""
 
-    Attributes:
-        wallet_public_id: Local wallet UUID from the previewed binding.
-        credential_public_id: Active credential UUID from the previewed binding.
-        credential_timestamp: Aware ISO-8601 credential revision timestamp from preview.
-        identity_proof_public_id: Verified native identity proof UUID from preview.
-        parent_open_public_id: Originating manual open request UUID to close via ``reduceOnly``.
-        idempotency_key: Caller idempotency key for safe retries.
-        confirmed_close: Explicit owner confirmation literal ``True``.
-    """
-
-    wallet_public_id: UuidText
-    credential_public_id: UuidText
-    credential_timestamp: str = Field(min_length=1, max_length=64)
-    identity_proof_public_id: UuidText
-    parent_open_public_id: UuidText
-    idempotency_key: str = Field(min_length=1, max_length=128)
+    idempotency_key: UuidText
+    confirmation_proof: str = Field(min_length=1, max_length=2048)
     confirmed_close: ExplicitConfirmation
+
+
+class FuturesKeeperConfirmation(StrictBody):
+    """Expiring signed confirmation issued by the server for immutable terms."""
+
+    idempotency_key: UuidText
+    confirmation_proof: str
+    expires_at: datetime
 
 
 class FuturesKeeperRequestReceiptResponse(StrictBody):

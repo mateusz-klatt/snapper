@@ -569,6 +569,7 @@ class NewKeeperOpenRequest:
         reference_price: Positive USD reference price verifying the 25 USD cap.
         reference_price_at: Aware timestamp of ``reference_price``.
         idempotency_key: Caller idempotency key unique per actor.
+        browser_open: Whether an owner browser confirmation authorized the opening.
         valid_for: Opening patience window (``0 < valid_for <= TEST_PATIENCE``).
     """
 
@@ -582,6 +583,7 @@ class NewKeeperOpenRequest:
     reference_price_at: datetime
     idempotency_key: str
     valid_for: timedelta = DEFAULT_OPEN_EXPIRY
+    browser_open: bool = False
 
     def __post_init__(self) -> None:
         """Validate actor, mode, sizing, pricing, idempotency key, and expiry window."""

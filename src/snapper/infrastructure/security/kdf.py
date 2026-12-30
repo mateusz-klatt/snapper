@@ -45,6 +45,10 @@ CSRF_TOKEN_SIGNING_PURPOSE = b"snapper-csrf-token-signing-v1"
 """Purpose tag for the CSRF token signing key (``AppSettings.csrf_secret_key``)."""
 
 
+FUTURES_KEEPER_CONFIRMATION_PURPOSE = b"snapper-futures-keeper-confirmation-v1"
+"""Purpose tag for browser confirmation of exact manual keeper request terms."""
+
+
 @functools.lru_cache(maxsize=32)
 def derive_key(master_password: str, purpose: bytes, *, length: int = 32) -> bytes:
     """Derive a purpose-scoped key from the single master secret.

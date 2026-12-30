@@ -7,7 +7,9 @@ closing a position in time.
 import asyncio
 from collections.abc import Callable
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC
+from datetime import date
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
@@ -15,6 +17,7 @@ from typing import cast
 from uuid import UUID
 from uuid import uuid7
 
+from sqlalchemy import ColumnElement
 from sqlalchemy import Select
 from sqlalchemy import and_
 from sqlalchemy import or_
@@ -23,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
@@ -32,12 +36,16 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.futures_keeper.settings import ManualRequestAction
+from snapper.application.futures_keeper.settings import is_owner_web_enabled
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import stored_usd_fx_rate
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
+from snapper.auth.domain.permissions import Permission
+from snapper.auth.domain.permissions import get_effective_permissions
+from snapper.auth.domain.roles import UserRole
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_keeper_loss import settled_keeper_result
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
@@ -53,8 +61,10 @@ from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperAccountSlot
+from snapper.core.futures_keeper_requests import KeeperRequestAction
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperRequestStatus
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
 from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
@@ -72,6 +82,7 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -103,18 +114,23 @@ from snapper.data.futures_keeper_request_store import mark_request_expired
 from snapper.data.futures_keeper_request_store import mark_request_open
 from snapper.data.futures_keeper_request_store import mark_request_refused
 from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
+from snapper.data.futures_keeper_request_store import record_close_binding_status
 from snapper.data.futures_keeper_request_store import settle_sent_request_no_execution
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_keeper_scope_rounds
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.futures_target_keeper_store import lock_keeper_journal
 from snapper.data.futures_target_keeper_store import store_records
+from snapper.data.models import AiDelegate
 from snapper.data.models import Candle
 from snapper.data.models import FuturesKeeperRequest
 from snapper.data.models import Instrument
 from snapper.data.models import NativeAccountIdentityProof
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
+from snapper.data.models import User
+from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 from snapper.data.native_account_identity_store import NativeAccountIdentityBindingError
 from snapper.data.native_account_identity_store import get_bound_native_account_identity
@@ -134,6 +150,169 @@ __all__ = [
 
 DATABASE_PATIENCE: Final[float] = 5.0
 """Longest wait in seconds for one of the calls below."""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveManualRequest:
+    """Detached immutable view of one durable ``futures_keeper_requests`` row.
+
+    Attributes:
+        public_id: Durable UUID handle of the request.
+        parent_open_public_id: Originating open UUID for ``close`` rows, else None.
+        wallet_public_id: Local wallet UUID owning the keeper account.
+        native_account_id: Verified Kraken Futures native account UID.
+        environment: Explicit venue environment (``production`` or ``demo``).
+        credential_public_id: Pinned credential UUID.
+        credential_timestamp: Exact revision timestamp of the pinned credential.
+        identity_proof_public_id: Retained native identity proof UUID.
+        identity_proof_digest: SHA-256 digest of the retained identity proof.
+        requested_by_user_public_id: Requesting owner or operator UUID.
+        mode: ``live`` or ``dry_run``.
+        instrument: Canonical keeper perpetual contract.
+        action: ``open`` or ``close``.
+        idempotency_key: Caller idempotency key.
+        side: Opening trade side for ``open`` rows, else None.
+        size: Requested contract size for ``open`` rows, else None.
+        reference_price: Reference price for ``open`` rows, else None.
+        reference_price_at: Aware timestamp of ``reference_price``, else None.
+        trading_day: Bound round trading day, or None before binding.
+        round_number: Bound positive manual round number, or None before binding.
+        first_sent_client_order_id: Bound opening ``SENT`` client order ID, or None.
+        status: Current durable lifecycle state.
+        close_blocked: Whether the keeper could not verify the account for a close.
+        refusal_code: Machine-readable refusal code when ``status == 'refused'``.
+        created_at: Aware creation timestamp.
+        expires_at: Hard opening expiry timestamp for ``open`` rows, else None.
+        claimed_at: Aware claim timestamp, or None while ``queued``.
+        opened_at: Immutable timestamp when an ``open`` became filled, else None.
+        resolved_at: Aware terminal resolution timestamp, or None while active.
+    """
+
+    public_id: str
+    parent_open_public_id: str | None
+    wallet_public_id: str
+    native_account_id: str
+    environment: KeeperRequestEnvironment
+    credential_public_id: str
+    credential_timestamp: datetime
+    identity_proof_public_id: str
+    identity_proof_digest: str
+    requested_by_user_public_id: str
+    mode: KeeperMode
+    instrument: str
+    action: KeeperRequestAction
+    idempotency_key: str
+    side: TradeSideEnum | None
+    size: Decimal | None
+    reference_price: Decimal | None
+    reference_price_at: datetime | None
+    trading_day: date | None
+    round_number: int | None
+    first_sent_client_order_id: str | None
+    status: KeeperRequestStatus
+    refusal_code: str | None
+    close_blocked: bool
+    created_at: datetime
+    expires_at: datetime | None
+    claimed_at: datetime | None
+    opened_at: datetime | None
+    resolved_at: datetime | None
+
+
+def _snapshot(row: FuturesKeeperRequest) -> LiveManualRequest:
+    """Copy ORM columns into a detached :class:`LiveManualRequest`."""
+    return LiveManualRequest(
+        public_id=row.public_id,
+        parent_open_public_id=row.parent_open_public_id,
+        wallet_public_id=row.wallet_public_id,
+        native_account_id=row.native_account_id,
+        environment=cast(KeeperRequestEnvironment, row.environment),
+        credential_public_id=row.credential_public_id,
+        credential_timestamp=row.credential_timestamp.astimezone(UTC),
+        identity_proof_public_id=row.identity_proof_public_id,
+        identity_proof_digest=row.identity_proof_digest,
+        requested_by_user_public_id=row.requested_by_user_public_id,
+        mode=cast(KeeperMode, row.mode),
+        instrument=row.instrument,
+        action=cast(KeeperRequestAction, row.action),
+        idempotency_key=row.idempotency_key,
+        side=None if row.side is None else TradeSideEnum(row.side),
+        size=None if row.size is None else Decimal(row.size),
+        reference_price=None if row.reference_price is None else Decimal(row.reference_price),
+        reference_price_at=(
+            None if row.reference_price_at is None else row.reference_price_at.astimezone(UTC)
+        ),
+        trading_day=row.trading_day,
+        round_number=row.round_number,
+        first_sent_client_order_id=row.first_sent_client_order_id,
+        status=cast(KeeperRequestStatus, row.status),
+        refusal_code=row.refusal_code,
+        close_blocked=row.close_blocked,
+        created_at=row.created_at.astimezone(UTC),
+        expires_at=None if row.expires_at is None else row.expires_at.astimezone(UTC),
+        claimed_at=None if row.claimed_at is None else row.claimed_at.astimezone(UTC),
+        opened_at=None if row.opened_at is None else row.opened_at.astimezone(UTC),
+        resolved_at=None if row.resolved_at is None else row.resolved_at.astimezone(UTC),
+    )
+
+
+def current_user_can_operate_keeper(user: User | None) -> bool:
+    """Check that the current active user still has the owner keeper capability."""
+    if user is None or not user.is_active:
+        return False
+    try:
+        role = UserRole(user.role)
+    except ValueError:
+        return False
+    return Permission.OPERATE_FUTURES_KEEPER_LIVE in get_effective_permissions(role)
+
+
+async def _owner_still_active(session: AsyncSession, actor: str) -> bool:
+    """Check the current human owner authority on fresh database rows."""
+    user = await session.scalar(
+        select(User).where(User.public_id == actor, where_current_revision(User.known_to))
+    )
+    return current_user_can_operate_keeper(user) and not await session.scalar(
+        select(AiDelegate.public_id).where(AiDelegate.user_public_id == actor)
+    )
+
+
+async def _require_current_live_credential(
+    session: AsyncSession, binding: KeeperAccountBinding, *, pin: bool = False
+) -> None:
+    """Check the current credential revision and optionally hold it until commit."""
+    credential = WalletCredential
+    statement = (
+        select(credential.id)
+        .join(Wallet, Wallet.public_id == credential.wallet_public_id)
+        .where(
+            credential.wallet_public_id == binding.wallet_public_id,
+            credential.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
+            credential.public_id == binding.credential_public_id,
+            credential.timestamp == binding.credential_timestamp,
+            where_current_revision(credential.known_to),
+            where_current_revision(Wallet.known_to),
+            Wallet.is_paper.is_(False),
+        )
+    )
+    if pin:
+        statement = statement.with_for_update(read=True, of=credential)
+    if await session.scalar(statement) is None:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_IDENTITY,
+            "The live Kraken Futures credential changed since the verified identity proof",
+        )
+
+
+def _owner_request_scope(
+    wallet_public_id: str | None, actor_user_public_id: str
+) -> tuple[ColumnElement[bool], ...]:
+    """Scope browser reads to their owner and an explicitly selected wallet."""
+    row = FuturesKeeperRequest
+    owner = row.requested_by_user_public_id == actor_user_public_id
+    return (
+        (owner,) if wallet_public_id is None else (owner, row.wallet_public_id == wallet_public_id)
+    )
 
 
 def _utc_now() -> datetime:
@@ -177,6 +356,12 @@ def _manual_view(row: FuturesKeeperRequest) -> ManualKeeperRequest:
         round_number=row.round_number,
         first_sent_client_order_id=row.first_sent_client_order_id,
         refusal_code=row.refusal_code,
+        close_blocked=row.close_blocked,
+        reference_price_at=row.reference_price_at,
+        trading_day=row.trading_day,
+        native_account_id=row.native_account_id,
+        environment=cast(KeeperRequestEnvironment, row.environment),
+        browser_open=row.browser_open,
     )
 
 
@@ -854,6 +1039,94 @@ class KeeperTables:
             return False
         return True
 
+    async def _binding_for_loaded_keeper(
+        self, session: AsyncSession, request: ManualKeeperRequest
+    ) -> KeeperAccountBinding | None:
+        """Verify the current proof belongs to both the loaded client and the original account."""
+        selection = self._selection
+        if selection is None:
+            return None
+        try:
+            binding = await self._resolve_live_binding(session, request.wallet_public_id)
+            await _require_current_live_credential(session, binding)
+        except KeeperRequestStoreError:
+            return None
+        if (
+            selection.wallet_public_id,
+            selection.exchange,
+            selection.mode,
+            selection.environment,
+            selection.credential_public_id,
+            selection.credential_timestamp,
+        ) != (
+            request.wallet_public_id,
+            ExchangeEnum.KRAKEN_FUTURES.value,
+            "live",
+            binding.environment,
+            binding.credential_public_id,
+            binding.credential_timestamp,
+        ):
+            return None
+        if (binding.native_account_id, binding.environment) != (
+            request.native_account_id,
+            request.environment,
+        ):
+            return None
+        return binding
+
+    async def manual_close_is_current(self, request: ManualKeeperRequest) -> bool:
+        """Only observe or reduce a durable round with the loaded original native account."""
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            async with self._repository.session() as session:
+                current = await self._binding_for_loaded_keeper(session, request) is not None
+            if current == request.close_blocked:
+                async with self._repository.session() as session:
+                    await record_close_binding_status(
+                        session, request.public_id, blocked=not current
+                    )
+                    await session.commit()
+        return current
+
+    async def browser_open_is_current(
+        self, request: ManualKeeperRequest, record: KeeperRecord
+    ) -> bool:
+        """Admit the exact claimed open only while the owner and current proof still agree."""
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await get_request_by_id(session, request.public_id)
+            if row is None or (
+                row.status,
+                row.first_sent_client_order_id,
+                row.browser_open,
+            ) != ("claimed", record.order.client_order_id, True):
+                return False
+            binding = await self._binding_for_loaded_keeper(session, request)
+            return (
+                binding is not None
+                and (
+                    binding.credential_public_id,
+                    binding.credential_timestamp,
+                    binding.identity_proof_public_id,
+                    binding.identity_proof_digest,
+                )
+                == (
+                    row.credential_public_id,
+                    row.credential_timestamp,
+                    row.identity_proof_public_id,
+                    row.identity_proof_digest,
+                )
+                and await _owner_still_active(session, row.requested_by_user_public_id)
+                and await self._browser_trading_enabled()
+            )
+
+    async def _browser_trading_enabled(self) -> bool:
+        """Reread the opening-only switches and STOP immediately before dispatch."""
+        fresh = self._settings.get_setting_fresh
+        return (
+            is_owner_web_enabled(await fresh(FUTURES_KEEPER_OWNER_WEB_ENABLED))
+            and await fresh(FUTURES_KEEPER_SWITCH) == "on"
+            and await self._read_obstacle() is None
+        )
+
     async def sync_manual_requests(
         self, scope: KeeperScope, rounds: Sequence[KeeperRound], now: datetime
     ) -> None:
@@ -928,6 +1201,189 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await get_request_by_id(session, public_id)
         return None if row is None else _manual_view(row)
+
+    async def resolve_live_binding(
+        self, *, wallet_public_id: str | None = None
+    ) -> KeeperAccountBinding:
+        """Resolve the live browser account and verify its current credential revision.
+
+        Args:
+            wallet_public_id: Explicit wallet UUID when more than one live wallet is configured.
+
+        Returns:
+            The binding verified against the current credential.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            binding = await self._resolve_live_binding(session, wallet_public_id)
+            await _require_current_live_credential(session, binding)
+        return binding
+
+    async def _require_confirmed_binding(
+        self, session: AsyncSession, binding: KeeperAccountBinding, *, pin: bool
+    ) -> None:
+        """Revalidate the exact verified account binding and optionally pin its credential."""
+        await _require_current_live_credential(session, binding, pin=pin)
+        if await self._resolve_live_binding(session, binding.wallet_public_id) != binding:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY,
+                "The live Kraken Futures identity proof changed since the preview",
+            )
+
+    async def enqueue_live_open(
+        self, request: NewKeeperOpenRequest, *, expires_at: datetime, clock: Callable[[], datetime]
+    ) -> LiveManualRequest:
+        """Commit a pinned browser opening while the credential and halt state are held.
+
+        Args:
+            request: Validated live browser request and its exact verified account binding.
+            expires_at: Deadline of the signed owner confirmation.
+            clock: UTC clock reread inside the account and wallet locks.
+
+        Returns:
+            A detached snapshot of the committed or idempotently replayed request.
+        """
+        if request.mode != "live":
+            raise KeeperRequestValidationError(REQUEST_INVALID_PAYLOAD, "A live open is required")
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            if (await read_fenced_live_halt(session)).latched:
+                raise KeeperRequestConflictError(
+                    LIVE_HALT_LATCHED, "Live trading halt is currently latched"
+                )
+
+            async def verify() -> None:
+                """Check the unused confirmation after acquiring the account and wallet locks."""
+                await self._verify_new_owner_request(session, request, expires_at, clock)
+
+            row = await enqueue_open_request(session, request, now=clock(), verify_new=verify)
+            snapshot = _snapshot(row)
+            await session.commit()
+        return snapshot
+
+    async def enqueue_live_close(
+        self, request: NewKeeperCloseRequest, *, expires_at: datetime, clock: Callable[[], datetime]
+    ) -> LiveManualRequest:
+        """Commit a browser reduce-only request for its exact owned opening.
+
+        Args:
+            request: Validated close request bound to the owner and its exact opening.
+            expires_at: Deadline of the signed owner confirmation.
+            clock: UTC clock reread inside the account and wallet locks.
+
+        Returns:
+            A detached snapshot of the committed or idempotently replayed request.
+        """
+        if request.mode != "live" or request.allow_operator_override:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, "An owned live close is required"
+            )
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+
+            async def verify() -> None:
+                """Check the unused confirmation after acquiring the account and wallet locks."""
+                await self._verify_new_owner_request(session, request, expires_at, clock)
+
+            row = await enqueue_close_request(session, request, now=clock(), verify_new=verify)
+            snapshot = _snapshot(row)
+            await session.commit()
+        return snapshot
+
+    async def _verify_new_owner_request(
+        self,
+        session: AsyncSession,
+        request: NewKeeperOpenRequest | NewKeeperCloseRequest,
+        expires_at: datetime,
+        clock: Callable[[], datetime],
+    ) -> None:
+        """Check exact binding, active owner and expiry for a new browser request."""
+        await self._require_confirmed_binding(session, request.binding, pin=True)
+        if not await _owner_still_active(session, request.requested_by_user_public_id):
+            raise KeeperRequestConflictError("owner_inactive", "The owner is no longer active")
+        if clock() >= expires_at:
+            raise KeeperRequestConflictError(
+                "confirmation_expired", "The owner confirmation expired. Request a new one."
+            )
+
+    async def find_live_request_by_idempotency_key(
+        self, actor_user_public_id: str, idempotency_key: str
+    ) -> LiveManualRequest | None:
+        """Read an existing live request by the requesting owner and idempotency key.
+
+        Args:
+            actor_user_public_id: Authenticated requesting owner UUID.
+            idempotency_key: Exact idempotency key associated with the request.
+
+        Returns:
+            The detached live request, or None if absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await find_request_by_idempotency_key(
+                session, actor_user_public_id, idempotency_key
+            )
+            return _snapshot(row) if row is not None and row.mode == "live" else None
+
+    async def get_live_request(
+        self, public_id: str, *, actor_user_public_id: str
+    ) -> LiveManualRequest | None:
+        """Read one live request for the requesting owner.
+
+        Args:
+            public_id: Durable request UUID.
+            actor_user_public_id: Authenticated requesting owner UUID.
+
+        Returns:
+            The owner's detached live request, or None if absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await get_request_by_id(
+                session, public_id, actor_user_public_id=actor_user_public_id
+            )
+            return _snapshot(row) if row is not None and row.mode == "live" else None
+
+    async def list_active_live_requests(
+        self, wallet_public_id: str | None, *, actor_user_public_id: str
+    ) -> tuple[LiveManualRequest, ...]:
+        """Return the owner's active requests on the resolved live wallet and account.
+
+        Args:
+            wallet_public_id: Wallet to show, or None for all of the owner's wallets.
+            actor_user_public_id: Authenticated requesting owner UUID.
+
+        Returns:
+            Detached active live requests for this owner and account, oldest first.
+        """
+        query = _active_live_query().where(
+            *_owner_request_scope(wallet_public_id, actor_user_public_id)
+        )
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            rows = await session.scalars(query)
+            return tuple(_snapshot(row) for row in rows)
+
+    async def latest_live_request_for_wallet(
+        self, wallet_public_id: str | None, *, actor_user_public_id: str
+    ) -> LiveManualRequest | None:
+        """Return the owner's latest live request on the resolved wallet and account.
+
+        Args:
+            wallet_public_id: Wallet to show, or None for all of the owner's wallets.
+            actor_user_public_id: Authenticated requesting owner UUID.
+
+        Returns:
+            The newest detached live request for this owner and account, or None.
+        """
+        model = FuturesKeeperRequest
+        query = (
+            select(model)
+            .where(
+                model.mode == "live", *_owner_request_scope(wallet_public_id, actor_user_public_id)
+            )
+            .order_by(model.created_at.desc(), model.public_id.desc())
+            .limit(1)
+        )
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await session.scalar(query)
+            return None if row is None else _snapshot(row)
 
     async def _resolve_live_binding(
         self, session: AsyncSession, wallet_public_id: str | None = None

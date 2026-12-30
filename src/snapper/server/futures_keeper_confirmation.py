@@ -1,0 +1,98 @@
+"""Issue and verify short-lived owner consent for exact futures keeper request terms."""
+
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from hashlib import sha256
+from typing import Final
+from typing import Literal
+from uuid import uuid7
+
+import jwt
+from pydantic import ValidationError
+
+from snapper.api.schemas.base import StrictBody
+from snapper.api.schemas.futures_keeper import FuturesKeeperConfirmation
+from snapper.api.schemas.futures_keeper import FuturesKeeperLiveCloseTerms
+from snapper.api.schemas.futures_keeper import FuturesKeeperLiveOpenTerms
+from snapper.api.schemas.futures_keeper import UuidText
+from snapper.infrastructure.security.kdf import FUTURES_KEEPER_CONFIRMATION_PURPOSE
+from snapper.infrastructure.security.kdf import derive_key
+
+_AUDIENCE: Final[Literal["snapper-owner-futures-keeper"]] = "snapper-owner-futures-keeper"
+_VALID_FOR: Final[timedelta] = timedelta(minutes=2)
+_ALGORITHM: Final[str] = "HS256"
+
+
+class _Claims(StrictBody):
+    """Signed actor, action, immutable terms fingerprint and receipt lookup key."""
+
+    aud: Literal["snapper-owner-futures-keeper"]
+    jti: UuidText
+    sub: UuidText
+    exp: int
+    terms: str
+
+
+def _fingerprint(terms: FuturesKeeperLiveOpenTerms | FuturesKeeperLiveCloseTerms) -> str:
+    """Bind the concrete action and every field of the terms to a stable fingerprint."""
+    action = "open" if isinstance(terms, FuturesKeeperLiveOpenTerms) else "close"
+    return sha256(f"{action}:{terms.model_dump_json()}".encode()).hexdigest()
+
+
+def issue_confirmation(
+    secret: str,
+    actor: str,
+    terms: FuturesKeeperLiveOpenTerms | FuturesKeeperLiveCloseTerms,
+    now: datetime,
+) -> FuturesKeeperConfirmation:
+    """Mint a signed two-minute confirmation and its durable receipt key."""
+    claims = _Claims(
+        aud=_AUDIENCE,
+        jti=str(uuid7()),
+        sub=actor,
+        exp=int((now + _VALID_FOR).timestamp()),
+        terms=_fingerprint(terms),
+    )
+    proof = jwt.encode(
+        claims.model_dump(),
+        derive_key(secret, FUTURES_KEEPER_CONFIRMATION_PURPOSE),
+        algorithm=_ALGORITHM,
+    )
+    return FuturesKeeperConfirmation(
+        idempotency_key=claims.jti,
+        confirmation_proof=proof,
+        expires_at=datetime.fromtimestamp(claims.exp, UTC),
+    )
+
+
+def confirmation_expiry(
+    secret: str,
+    actor: str,
+    terms: FuturesKeeperLiveOpenTerms | FuturesKeeperLiveCloseTerms,
+    idempotency_key: str,
+    proof: str,
+) -> datetime | None:
+    """Verify the signature, actor, action, key and terms before checking durable state.
+
+    The caller checks the returned expiry under the write lock for new requests;
+    committed receipts may be recovered after expiry.
+    """
+    try:
+        payload = jwt.decode(
+            proof,
+            derive_key(secret, FUTURES_KEEPER_CONFIRMATION_PURPOSE),
+            algorithms=[_ALGORITHM],
+            audience=_AUDIENCE,
+            options={"verify_exp": False},
+        )
+        claims = _Claims.model_validate(payload)
+    except (jwt.PyJWTError, ValidationError):
+        return None
+    if (claims.sub, claims.jti, claims.terms) != (
+        actor,
+        idempotency_key,
+        _fingerprint(terms),
+    ):
+        return None
+    return datetime.fromtimestamp(claims.exp, UTC)

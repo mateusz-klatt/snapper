@@ -28,24 +28,31 @@ from uuid import UUID
 
 from fastapi import APIRouter
 from fastapi import Depends
+from fastapi import Header
 from fastapi import HTTPException
 from fastapi import Query
 from fastapi import Request
+from fastapi import Response
 from fastapi import status
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from snapper.api.schemas.futures_keeper import FuturesKeeperBindingView
+from snapper.api.schemas.futures_keeper import FuturesKeeperConfirmation
 from snapper.api.schemas.futures_keeper import FuturesKeeperContractPreview
 from snapper.api.schemas.futures_keeper import FuturesKeeperLiveCloseBody
+from snapper.api.schemas.futures_keeper import FuturesKeeperLiveCloseTerms
 from snapper.api.schemas.futures_keeper import FuturesKeeperLiveOpenBody
+from snapper.api.schemas.futures_keeper import FuturesKeeperLiveOpenTerms
 from snapper.api.schemas.futures_keeper import FuturesKeeperOwnerStateResponse
 from snapper.api.schemas.futures_keeper import FuturesKeeperRequestReceiptResponse
 from snapper.api.schemas.futures_keeper import FuturesKeeperRequestView
 from snapper.api.schemas.futures_keeper import KeeperContractName
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.database import LiveManualRequest
+from snapper.application.futures_keeper.database import current_user_can_operate_keeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
+from snapper.application.futures_keeper.settings import OWNER_REFERENCE_MAX_AGE
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import is_owner_web_enabled
 from snapper.application.futures_keeper.settings import is_strategy_window_active
@@ -55,11 +62,14 @@ from snapper.application.services.settings import SettingsService
 from snapper.auth.dependencies import enforce_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
-from snapper.auth.domain.permissions import get_effective_permissions
-from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import get_token_manager
+from snapper.config.settings import get_settings
+from snapper.config.settings import get_settings_with_service
+from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
+from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
@@ -77,17 +87,20 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper import total_result
+from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import User
 from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
+from snapper.interface.websocket.helpers import build_allowed_origins
 from snapper.server.dependencies import get_repository_dependency
+from snapper.server.futures_keeper_confirmation import confirmation_expiry
+from snapper.server.futures_keeper_confirmation import issue_confirmation
 
 router = APIRouter(prefix="/futures-keeper/live", tags=["futures-keeper"])
 
 _Repository = Annotated[Repository, Depends(get_repository_dependency)]
-_MAX_PRICE_AGE: Final[timedelta] = timedelta(minutes=5)
 _MAX_FUTURE_SKEW: Final[timedelta] = timedelta(seconds=30)
 _PREVIEW_WALLET: Final[str] = str(UUID(int=0))
 
@@ -128,17 +141,6 @@ def _settings_service(request: Request) -> SettingsService:
             },
         )
     return cast(SettingsService, service)
-
-
-def _current_user_can_operate_keeper(user: User | None) -> bool:
-    """Check whether the current active user still has the owner keeper capability."""
-    if user is None or not user.is_active:
-        return False
-    try:
-        role = UserRole(user.role)
-    except ValueError:
-        return False
-    return Permission.OPERATE_FUTURES_KEEPER_LIVE in get_effective_permissions(role)
 
 
 async def _require_owner_browser_session(
@@ -205,7 +207,7 @@ async def _require_owner_browser_session(
             )
             .limit(1)
         )
-    if not _current_user_can_operate_keeper(user_row):
+    if not current_user_can_operate_keeper(user_row):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Active human owner user required",
@@ -299,6 +301,8 @@ def _request_view(row: LiveManualRequest) -> FuturesKeeperRequestView:
         round_number=row.round_number,
         status=row.status,
         refusal_code=row.refusal_code,
+        close_blocked=row.close_blocked
+        and row.status in ("queued", "claimed", "venue_unknown", "open", "closing"),
         created_at=row.created_at,
         expires_at=row.expires_at,
         claimed_at=row.claimed_at,
@@ -377,7 +381,7 @@ async def _require_web_enabled(settings_service: SettingsService) -> None:
             detail={
                 "error_code": "owner_web_disabled",
                 "message": (
-                    "Owner browser futures keeper mutations are disabled until the "
+                    "Owner browser futures keeper openings are disabled until the "
                     "operator drill passes"
                 ),
             },
@@ -461,6 +465,13 @@ def _match_open_replay(
         and prior.side is not None
         and prior.side.value == body.side
         and prior.size == size
+        and prior.reference_price == _parse_decimal(body.reference_price, "reference_price")
+        and prior.reference_price_at
+        == _parse_iso_utc(body.reference_price_at, "reference_price_at")
+        and prior.credential_public_id == body.credential_public_id
+        and prior.credential_timestamp
+        == _parse_iso_utc(body.credential_timestamp, "credential_timestamp")
+        and prior.identity_proof_public_id == body.identity_proof_public_id
         and prior.expires_at is not None
         and (prior.expires_at - prior.created_at) == expected_valid_for
     ):
@@ -494,7 +505,7 @@ async def get_futures_keeper_owner_state(
     request: Request,
     repo: _Repository,
     owner: _OwnerPrincipal,
-    wallet_public_id: Annotated[str | None, Query()] = None,
+    wallet_public_id: Annotated[UUID | None, Query()] = None,
 ) -> FuturesKeeperOwnerStateResponse:
     """Return owner readiness, verified account binding, contract previews, and active requests.
 
@@ -510,6 +521,7 @@ async def get_futures_keeper_owner_state(
     settings_service = _settings_service(request)
     tables = KeeperTables(repo, settings_service)
     now = _clock()
+    wallet_id = None if wallet_public_id is None else str(wallet_public_id)
     try:
         web_enabled = is_owner_web_enabled(
             await settings_service.get_setting_fresh(FUTURES_KEEPER_OWNER_WEB_ENABLED)
@@ -522,25 +534,22 @@ async def get_futures_keeper_owner_state(
     binding: KeeperAccountBinding | None = None
     binding_error: str | None = None
     try:
-        binding = await tables.resolve_live_binding(wallet_public_id=wallet_public_id)
+        binding = await tables.resolve_live_binding(wallet_public_id=wallet_id)
     except KeeperRequestStoreError as exc:
         binding_error = str(exc)
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
 
-    active_rows: tuple[LiveManualRequest, ...] = ()
-    latest_row: LiveManualRequest | None = None
-    if binding is not None:
-        assert owner.user_public_id is not None
-        try:
-            active_rows = await tables.list_active_live_requests(
-                binding, actor_user_public_id=owner.user_public_id
-            )
-            latest_row = await tables.latest_live_request_for_wallet(
-                binding, actor_user_public_id=owner.user_public_id
-            )
-        except (TimeoutError, SQLAlchemyError) as exc:
-            raise _unavailable(exc) from exc
+    assert owner.user_public_id is not None
+    try:
+        active_rows = await tables.list_active_live_requests(
+            wallet_id, actor_user_public_id=owner.user_public_id
+        )
+        latest_row = await tables.latest_live_request_for_wallet(
+            wallet_id, actor_user_public_id=owner.user_public_id
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        raise _unavailable(exc) from exc
 
     wallet_result = (
         None if binding is None else _wallet_live_result(records_by_scope, binding.wallet_public_id)
@@ -570,144 +579,289 @@ async def get_futures_keeper_owner_state(
     )
 
 
-@router.post(
-    "/open",
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(_require_owner_browser_session), Depends(validate_csrf_token)],
-)
-async def submit_futures_keeper_live_open(
-    body: FuturesKeeperLiveOpenBody,
-    request: Request,
-    repo: _Repository,
-    owner: _OwnerPrincipal,
-) -> FuturesKeeperRequestReceiptResponse:
-    """Durably enqueue one owner-confirmed live manual futures open request.
+def _no_store(response: Response) -> None:
+    """Keep confirmation proofs and owner receipts out of HTTP caches."""
+    response.headers["Cache-Control"] = "private, no-store"
 
-    Args:
-        body: Preview-pinned opening request body.
-        request: Active FastAPI request carrying ``settings_service`` on ``app.state``.
-        repo: Configured database repository.
-        owner: Verified active human owner browser principal.
 
-    Returns:
-        HTTP 202 receipt containing the committed durable request handle.
-    """
-    settings_service = _settings_service(request)
-    await _require_web_enabled(settings_service)
-    now = _clock()
-    cred_ts = _parse_iso_utc(body.credential_timestamp, "credential_timestamp")
-    price_at = _parse_iso_utc(body.reference_price_at, "reference_price_at")
-    size = _parse_decimal(body.size, "size")
-    ref_price = _parse_decimal(body.reference_price, "reference_price")
-    tables = KeeperTables(repo, settings_service)
-    assert owner.user_public_id is not None
-    try:
-        prior = await tables.find_live_request_by_idempotency_key(
-            owner.user_public_id, body.idempotency_key
-        )
-    except (TimeoutError, SQLAlchemyError) as exc:
-        raise _unavailable(exc) from exc
-    if prior is not None:
-        return FuturesKeeperRequestReceiptResponse(
-            request=_request_view(_match_open_replay(prior, body, size))
-        )
-    binding = await _verify_pinned_binding(
-        tables,
-        body.wallet_public_id,
-        body.credential_public_id,
-        cred_ts,
-        body.identity_proof_public_id,
+def _request_not_found() -> HTTPException:
+    """Treat missing and out-of-scope durable requests identically."""
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Live futures keeper request not found",
+        headers={"Cache-Control": "private, no-store"},
     )
-    if price_at < now - _MAX_PRICE_AGE or price_at > now + _MAX_FUTURE_SKEW:
+
+
+def _require_write_origin(request: Request) -> None:
+    """Accept an allowed browser Origin, or an allowed Referer when Origin is absent."""
+    settings = get_settings_with_service(_settings_service(request))
+    allowed = build_allowed_origins(settings, settings.server_port)
+    origin = request.headers.get("origin")
+    referer = request.headers.get("referer", "")
+    valid = (
+        origin in allowed
+        if origin is not None
+        else any(referer == base or referer.startswith(base + "/") for base in allowed)
+    )
+    if not valid:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid browser origin")
+
+
+_WRITES = [
+    Depends(_require_owner_browser_session),
+    Depends(_require_write_origin),
+    Depends(validate_csrf_token),
+    Depends(_no_store),
+]
+
+
+def _confirmation_secret() -> str:
+    """Read the deployment's root key for purpose-separated intent signing."""
+    return get_settings().master_password
+
+
+def _verify_confirmation(
+    owner: str,
+    terms: FuturesKeeperLiveOpenTerms | FuturesKeeperLiveCloseTerms,
+    key: str,
+    proof: str,
+) -> datetime:
+    """Verify signed consent and return the deadline for a new durable insert."""
+    expires_at = confirmation_expiry(_confirmation_secret(), owner, terms, key, proof)
+    if expires_at is None:
+        raise _conflict(
+            "confirmation_invalid", "The confirmation does not match the owner and terms"
+        )
+    return expires_at
+
+
+async def _prepare_open(
+    tables: KeeperTables, terms: FuturesKeeperLiveOpenTerms, owner: str, key: str
+) -> NewKeeperOpenRequest:
+    """Validate opening consent terms against current readiness and exact wallet binding."""
+    now = _clock()
+    price_at = _parse_iso_utc(terms.reference_price_at, "reference_price_at")
+    if price_at < now - OWNER_REFERENCE_MAX_AGE or price_at > now + _MAX_FUTURE_SKEW:
         raise _conflict(
             "stale_reference_price",
             "The supplied reference price timestamp is outside the permitted time window",
         )
-    await _check_open_readiness(tables, binding, body.instrument, now)
+    binding = await _verify_pinned_binding(
+        tables,
+        terms.wallet_public_id,
+        terms.credential_public_id,
+        _parse_iso_utc(terms.credential_timestamp, "credential_timestamp"),
+        terms.identity_proof_public_id,
+    )
+    await _check_open_readiness(tables, binding, terms.instrument, now)
     try:
-        open_req = NewKeeperOpenRequest(
+        return NewKeeperOpenRequest(
             binding=binding,
-            requested_by_user_public_id=owner.user_public_id,
+            requested_by_user_public_id=owner,
             mode="live",
-            instrument=body.instrument,
-            side=TradeSideEnum(body.side),
-            size=size,
-            reference_price=ref_price,
+            instrument=terms.instrument,
+            side=TradeSideEnum(terms.side),
+            size=_parse_decimal(terms.size, "size"),
+            reference_price=_parse_decimal(terms.reference_price, "reference_price"),
             reference_price_at=price_at,
-            idempotency_key=body.idempotency_key,
-            valid_for=timedelta(seconds=body.valid_for_seconds),
+            idempotency_key=key,
+            valid_for=timedelta(seconds=terms.valid_for_seconds),
+            browser_open=True,
         )
-        stored = await tables.enqueue_live_open(open_req, now=now)
     except KeeperRequestStoreError as exc:
         raise _conflict(exc.code, str(exc)) from exc
+
+
+async def _prepare_close(
+    tables: KeeperTables, terms: FuturesKeeperLiveCloseTerms, owner: str
+) -> KeeperAccountBinding:
+    """Require the exact owned opening and a current binding to its original account."""
+    parent = await tables.get_live_request(terms.parent_open_public_id, actor_user_public_id=owner)
+    if (
+        parent is None
+        or parent.wallet_public_id != terms.wallet_public_id
+        or parent.action != "open"
+    ):
+        raise _request_not_found()
+    if parent.status != "open":
+        raise _conflict("request_close_target_not_open", "The originating request is not open")
+    try:
+        binding = await tables.resolve_live_binding(wallet_public_id=terms.wallet_public_id)
+    except KeeperRequestStoreError as exc:
+        raise _conflict(
+            exc.code, "Restore a verified credential for the opening's account and environment"
+        ) from exc
+    if (binding.native_account_id, binding.environment) != (
+        parent.native_account_id,
+        parent.environment,
+    ):
+        raise _conflict(
+            "request_close_target_mismatch",
+            "Restore a verified credential for the opening's account and environment",
+        )
+    return binding
+
+
+async def _active_conflict(
+    tables: KeeperTables,
+    request: NewKeeperOpenRequest | NewKeeperCloseRequest,
+    error: KeeperRequestStoreError,
+) -> HTTPException:
+    """Include the active receipt only if it matches the locked account scope and owner."""
+    if error.code not in (REQUEST_ACCOUNT_ACTIVE, REQUEST_CLOSE_ALREADY_ACTIVE):
+        return _conflict(error.code, str(error))
+    binding = request.binding
+    rows = await tables.list_active_live_requests(
+        binding.wallet_public_id, actor_user_public_id=request.requested_by_user_public_id
+    )
+    detail: JsonObject = {"error_code": error.code, "message": str(error)}
+    for row in rows:
+        if _same_active_receipt(row, request):
+            detail["request"] = cast(JsonObject, _request_view(row).model_dump(mode="json"))
+            break
+    return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+def _same_active_receipt(
+    row: LiveManualRequest, request: NewKeeperOpenRequest | NewKeeperCloseRequest
+) -> bool:
+    """Match the account and kind of active receipt that blocked this write."""
+    binding = request.binding
+    if (row.native_account_id, row.environment) != (binding.native_account_id, binding.environment):
+        return False
+    if isinstance(request, NewKeeperOpenRequest):
+        return row.action == "open"
+    return row.parent_open_public_id == request.parent_open_public_id
+
+
+@router.post("/open/confirmation", dependencies=_WRITES)
+async def prepare_futures_keeper_live_open(
+    terms: FuturesKeeperLiveOpenTerms, request: Request, repo: _Repository, owner: _OwnerPrincipal
+) -> FuturesKeeperConfirmation:
+    """Issue a short-lived real-money confirmation for the specified opening terms."""
+    assert owner.user_public_id is not None
+    settings = _settings_service(request)
+    await _require_web_enabled(settings)
+    issued = issue_confirmation(_confirmation_secret(), owner.user_public_id, terms, _clock())
+    await _prepare_open(
+        KeeperTables(repo, settings), terms, owner.user_public_id, issued.idempotency_key
+    )
+    return issued
+
+
+@router.post("/close/confirmation", dependencies=_WRITES)
+async def prepare_futures_keeper_live_close(
+    terms: FuturesKeeperLiveCloseTerms, request: Request, repo: _Repository, owner: _OwnerPrincipal
+) -> FuturesKeeperConfirmation:
+    """Issue a confirmation for a single owned reduce-only close, including while openings are off."""
+    assert owner.user_public_id is not None
+    try:
+        await _prepare_close(
+            KeeperTables(repo, _settings_service(request)), terms, owner.user_public_id
+        )
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
-    return FuturesKeeperRequestReceiptResponse(request=_request_view(stored))
+    return issue_confirmation(_confirmation_secret(), owner.user_public_id, terms, _clock())
 
 
-@router.post(
-    "/close",
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(_require_owner_browser_session), Depends(validate_csrf_token)],
-)
-async def submit_futures_keeper_live_close(
-    body: FuturesKeeperLiveCloseBody,
-    request: Request,
-    repo: _Repository,
-    owner: _OwnerPrincipal,
+@router.post("/open", status_code=status.HTTP_202_ACCEPTED, dependencies=_WRITES)
+async def submit_futures_keeper_live_open(
+    body: FuturesKeeperLiveOpenBody, request: Request, repo: _Repository, owner: _OwnerPrincipal
 ) -> FuturesKeeperRequestReceiptResponse:
-    """Durably enqueue one scoped reduce-only live close against an originating manual open.
-
-    Args:
-        body: Preview-pinned scoped close body naming ``parent_open_public_id``.
-        request: Active FastAPI request carrying ``settings_service`` on ``app.state``.
-        repo: Configured database repository.
-        owner: Verified active human owner browser principal.
-
-    Returns:
-        HTTP 202 receipt containing the committed durable close request handle.
-    """
-    settings_service = _settings_service(request)
-    await _require_web_enabled(settings_service)
-    now = _clock()
-    cred_ts = _parse_iso_utc(body.credential_timestamp, "credential_timestamp")
-    tables = KeeperTables(repo, settings_service)
+    """Commit one opening with verified owner consent, or return its existing durable receipt."""
     assert owner.user_public_id is not None
+    settings = _settings_service(request)
+    terms = FuturesKeeperLiveOpenTerms.model_validate(
+        body.model_dump(exclude={"idempotency_key", "confirmation_proof", "confirmed_real_money"})
+    )
+    expires = _verify_confirmation(
+        owner.user_public_id, terms, body.idempotency_key, body.confirmation_proof
+    )
+    tables = KeeperTables(repo, settings)
     try:
         prior = await tables.find_live_request_by_idempotency_key(
             owner.user_public_id, body.idempotency_key
         )
-    except (TimeoutError, SQLAlchemyError) as exc:
-        raise _unavailable(exc) from exc
-    if prior is not None:
-        return FuturesKeeperRequestReceiptResponse(
-            request=_request_view(_match_close_replay(prior, body))
-        )
-    binding = await _verify_pinned_binding(
-        tables,
-        body.wallet_public_id,
-        body.credential_public_id,
-        cred_ts,
-        body.identity_proof_public_id,
-    )
-    try:
-        close_req = NewKeeperCloseRequest(
-            binding=binding,
-            requested_by_user_public_id=owner.user_public_id,
-            mode="live",
-            parent_open_public_id=body.parent_open_public_id,
-            idempotency_key=body.idempotency_key,
-            allow_operator_override=False,
-        )
-        stored = await tables.enqueue_live_close(close_req, now=now)
-    except KeeperRequestStoreError as exc:
-        raise _conflict(exc.code, str(exc)) from exc
+        if prior is not None:
+            return FuturesKeeperRequestReceiptResponse(
+                request=_request_view(
+                    _match_open_replay(prior, body, _parse_decimal(body.size, "size"))
+                )
+            )
+        await _require_web_enabled(settings)
+        opening = await _prepare_open(tables, terms, owner.user_public_id, body.idempotency_key)
+        try:
+            stored = await tables.enqueue_live_open(opening, expires_at=expires, clock=_clock)
+        except KeeperRequestStoreError as exc:
+            raise await _active_conflict(tables, opening, exc) from exc
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
     return FuturesKeeperRequestReceiptResponse(request=_request_view(stored))
 
 
-@router.get("/requests/{request_public_id}")
+@router.post("/close", status_code=status.HTTP_202_ACCEPTED, dependencies=_WRITES)
+async def submit_futures_keeper_live_close(
+    body: FuturesKeeperLiveCloseBody, request: Request, repo: _Repository, owner: _OwnerPrincipal
+) -> FuturesKeeperRequestReceiptResponse:
+    """Commit one scoped reduce-only close with verified owner consent."""
+    assert owner.user_public_id is not None
+    terms = FuturesKeeperLiveCloseTerms(
+        wallet_public_id=body.wallet_public_id, parent_open_public_id=body.parent_open_public_id
+    )
+    expires = _verify_confirmation(
+        owner.user_public_id, terms, body.idempotency_key, body.confirmation_proof
+    )
+    tables = KeeperTables(repo, _settings_service(request))
+    try:
+        prior = await tables.find_live_request_by_idempotency_key(
+            owner.user_public_id, body.idempotency_key
+        )
+        if prior is not None:
+            return FuturesKeeperRequestReceiptResponse(
+                request=_request_view(_match_close_replay(prior, body))
+            )
+        binding = await _prepare_close(tables, terms, owner.user_public_id)
+        closing = NewKeeperCloseRequest(
+            binding, owner.user_public_id, "live", body.parent_open_public_id, body.idempotency_key
+        )
+        try:
+            stored = await tables.enqueue_live_close(closing, expires_at=expires, clock=_clock)
+        except KeeperRequestStoreError as exc:
+            raise await _active_conflict(tables, closing, exc) from exc
+    except (TimeoutError, SQLAlchemyError) as exc:
+        raise _unavailable(exc) from exc
+    return FuturesKeeperRequestReceiptResponse(request=_request_view(stored))
+
+
+@router.get("/requests/by-idempotency-key", dependencies=[Depends(_no_store)])
+async def recover_futures_keeper_live_receipt(
+    request: Request,
+    repo: _Repository,
+    owner: _OwnerPrincipal,
+    wallet_public_id: Annotated[UUID, Query()],
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=1, max_length=MAX_REQUEST_KEY_LENGTH)
+    ],
+) -> FuturesKeeperRequestReceiptResponse:
+    """Read the exact existing live receipt without running admission or changing state."""
+    assert owner.user_public_id is not None
+    tables = KeeperTables(repo, _settings_service(request))
+    try:
+        row = await tables.find_live_request_by_idempotency_key(
+            owner.user_public_id, idempotency_key
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        raise _unavailable(exc) from exc
+    if row is None or (row.wallet_public_id, row.idempotency_key) != (
+        str(wallet_public_id),
+        idempotency_key,
+    ):
+        raise _request_not_found()
+    return FuturesKeeperRequestReceiptResponse(request=_request_view(row))
+
+
+@router.get("/requests/{request_public_id}", dependencies=[Depends(_no_store)])
 async def get_futures_keeper_live_request_status(
     request_public_id: str,
     request: Request,
@@ -741,8 +895,5 @@ async def get_futures_keeper_live_request_status(
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
     if row is None or row.mode != "live":
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Live futures keeper request not found",
-        )
+        raise _request_not_found()
     return FuturesKeeperRequestReceiptResponse(request=_request_view(row))

@@ -17,6 +17,7 @@ and in-flight requests retain their slot across restarts until explicitly
 resolved; only overdue ``queued`` open requests auto-expire.
 """
 
+from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
 from datetime import UTC
@@ -179,6 +180,7 @@ def _matches_open_payload(row: FuturesKeeperRequest, request: NewKeeperOpenReque
     """Return True when ``row`` matches the actor-chosen open terms (ignoring refreshed quote/proof)."""
     if (
         row.action != "open"
+        or row.browser_open != request.browser_open
         or not _same_stable_scope(row, request)
         or row.instrument != request.instrument
         or row.side != request.side.value
@@ -251,6 +253,7 @@ async def enqueue_open_request(
     request: NewKeeperOpenRequest,
     *,
     now: datetime | None = None,
+    verify_new: Callable[[], Awaitable[None]] | None = None,
 ) -> FuturesKeeperRequest:
     """Atomically store one manual open request or return its idempotent replay.
 
@@ -258,6 +261,7 @@ async def enqueue_open_request(
         session: Caller-owned transaction session.
         request: Validated manual open request.
         now: Optional explicit aware UTC timestamp for deterministic testing.
+        verify_new: Validate an unused confirmation under the account and wallet locks.
 
     Returns:
         Newly stored ``queued`` row, or the original row on exact idempotent replay.
@@ -277,6 +281,8 @@ async def enqueue_open_request(
     )
     if existing is not None:
         return _resolve_open_replay(existing, request)
+    if verify_new is not None:
+        await verify_new()
 
     active_open = await session.scalar(
         select(FuturesKeeperRequest.public_id)
@@ -299,6 +305,7 @@ async def enqueue_open_request(
     row = FuturesKeeperRequest(
         public_id=str(uuid7()),
         parent_open_public_id=None,
+        browser_open=request.browser_open,
         wallet_public_id=binding.wallet_public_id,
         native_account_id=binding.native_account_id,
         environment=binding.environment,
@@ -382,6 +389,7 @@ async def enqueue_close_request(
     request: NewKeeperCloseRequest,
     *,
     now: datetime | None = None,
+    verify_new: Callable[[], Awaitable[None]] | None = None,
 ) -> FuturesKeeperRequest:
     """Atomically store one child close request bound to its originating open round.
 
@@ -389,6 +397,7 @@ async def enqueue_close_request(
         session: Caller-owned transaction session.
         request: Validated close request carrying the opaque originating open UUID.
         now: Optional explicit aware UTC timestamp for deterministic testing.
+        verify_new: Validate an unused confirmation under the account and wallet locks.
 
     Returns:
         Newly stored ``queued`` close child row, or the original row on exact replay.
@@ -408,6 +417,8 @@ async def enqueue_close_request(
     )
     if existing is not None:
         return _resolve_close_replay(existing, request)
+    if verify_new is not None:
+        await verify_new()
 
     parent_row = await session.scalar(
         select(FuturesKeeperRequest)
@@ -822,6 +833,17 @@ async def mark_request_closed(
         )
     await session.flush()
     return row
+
+
+async def record_close_binding_status(
+    session: AsyncSession, request_id: str, *, blocked: bool
+) -> None:
+    """Expose a recoverable account refusal without changing the open round or close request."""
+    row = await _load_locked_request(session, request_id)
+    active = ACTIVE_OPEN_STATUSES if row.action == "open" else ACTIVE_CLOSE_STATUSES
+    if row.status in active:
+        row.close_blocked = blocked
+        await session.flush()
 
 
 async def mark_request_refused(

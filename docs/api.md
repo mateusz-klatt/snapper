@@ -1826,32 +1826,42 @@ after the planned end of its position on, the keeper's share no longer counts.
 
 ## Owner Futures keeper
 
-The web controls require an active owner browser session and the
-`operate:futures_keeper_live` permission. Writes require CSRF validation.
-The deployment operator enables the web controls after the live drill by
-setting `futures_keeper_owner_web_enabled` to JSON `true`.
+An active human owner with the `operate:futures_keeper_live` capability
+uses a browser session cookie. Both confirmation and submission require CSRF
+and an allowed browser origin. Requests with an authorization header are
+refused. The `futures_keeper_owner_web_enabled` setting defaults to off and
+gates new browser openings. After the operator drill, it can be set to JSON
+`true`. Owners can still close existing rounds while it is off.
 
-- `GET /api/futures-keeper/live/state` returns the verified wallet binding,
-  limits, availability and the owner's active requests.
-- `POST /api/futures-keeper/live/open` requires `confirmed_real_money: true`
-  and the binding from the preview. The keeper checks the live status, stop,
-  current credential and strategy priority before dispatch. The opening
-  deadline is the earlier of the request expiry and the strategy reservation.
-  The USD notional limit uses the current quote. The final execution price
-  is determined by Kraken.
-- `POST /api/futures-keeper/live/close` requires `confirmed_close: true` and
-  the handle of the owner's opening. The keeper sizes a reduce-only close
-  from that opening's recorded round and the current position.
+- `GET /api/futures-keeper/live/state` returns the wallet binding, limits,
+    readiness and the owner's active requests. The owner's requests remain
+    visible if verification of the account binding fails.
+- `POST /api/futures-keeper/live/open/confirmation` issues a signed,
+    two-minute confirmation of the exact opening terms and a UUID to use as
+    the idempotency key. Submit those terms, the UUID, the proof and
+    `confirmed_real_money: true` to `POST /api/futures-keeper/live/open`.
+    The keeper rechecks the owner, switches, STOP, strategy reservation,
+    loss guard, journal, current account and price evidence. The venue
+    processes the opening before the earliest applicable deadline.
+- `POST /api/futures-keeper/live/close/confirmation` signs the selected
+    wallet and the handle of its exact opening. Submit both, the issued UUID
+    and proof, and `confirmed_close: true` to
+    `POST /api/futures-keeper/live/close`. Every attempt uses reduce-only
+    and requires the opening's original native account and environment.
+    A verified replacement credential for that same account can resume a
+    blocked close once the executor loads it.
 - `GET /api/futures-keeper/live/requests/{request_public_id}` returns the
-  owner's durable request status.
+    owner's durable request status.
+- `GET /api/futures-keeper/live/requests/by-idempotency-key` reads the exact
+    receipt using the original `Idempotency-Key` header and
+    `wallet_public_id` query parameter. A missing or out-of-scope receipt
+    returns `404`. Receipts are private and uncached.
 
-An HTTP `202` is a committed request receipt. Use the status endpoint to
-track execution. After an uncertain opening response, retain the original
-payload and idempotency key. A replay after the original reference timestamp
-is more than five minutes behind server time can recover an existing receipt.
-If the server has no receipt for the key at that point, the original quote
-timestamp prevents a new opening. A reduce-only retry uses the same opening
-handle and idempotency key.
+HTTP `202` confirms the request committed. After an uncertain response,
+keep the original wallet and idempotency key and use the read-only lookup.
+An absent receipt can coexist with a submission that is still committing.
+Receipt recovery is available after confirmation expiry and while browser
+openings are disabled.
 
 ## Portfolio P&L
 

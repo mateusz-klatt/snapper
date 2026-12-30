@@ -13,7 +13,9 @@ Two rules hold for every implementation:
   unknown word nobody knows what happened, so the answer has no record.
 """
 
+from collections.abc import Callable
 from collections.abc import Collection
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -41,6 +43,10 @@ ID_IN_USE: Final[str] = "id_in_use"
 
 REDUCE_ONLY_IGNORED: Final[str] = "reduce_only_ignored"
 """A closing order was executed, but Kraken doesn't confirm that it could only reduce."""
+
+
+MANUAL_DISPATCH_REFUSED: Final[str] = "manual_dispatch_refused"
+"""The keeper withheld a manual attempt because its authority changed or was unavailable."""
 
 
 class KeeperVenueError(Exception):
@@ -74,6 +80,7 @@ class OpeningEvidence:
     account_at: datetime | None
     ticker_at: datetime | None
     price_at: datetime | None = None
+    request_expires_at: datetime | None = None
 
     @property
     def valid_until(self) -> datetime:
@@ -89,7 +96,8 @@ class OpeningEvidence:
         price_limits = (
             at + MAX_PRICE_AGE for at in (self.price_at, self.mark_at) if at is not None
         )
-        return min((observation_limit, *price_limits))
+        expiry = self.request_expires_at or observation_limit
+        return min((observation_limit, expiry, *price_limits))
 
     def log(self, now: datetime, action: str) -> None:
         """Log ages in seconds without quoting venue values or account information.
@@ -181,3 +189,20 @@ class KeeperVenue(Protocol):
         Returns:
             What Kraken did with the order, as far as that is certain.
         """
+
+
+type KeeperDispatchCheck = Callable[[], Coroutine[None, None, bool]]
+
+
+@runtime_checkable
+class KeeperGuardedVenue(Protocol):
+    """A venue able to revalidate durable authority immediately before each attempt."""
+
+    async def send_guarded(
+        self,
+        record: KeeperRecord,
+        authorize: KeeperDispatchCheck,
+        *,
+        evidence: OpeningEvidence | None,
+    ) -> KeeperAnswer:
+        """Send a manual order only after authorizing each native transport attempt."""

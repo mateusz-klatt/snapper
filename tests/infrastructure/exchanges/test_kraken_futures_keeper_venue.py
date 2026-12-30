@@ -2234,3 +2234,33 @@ async def test_public_mark_rejects_ticker_for_another_contract(scene: _Scene) ->
     ):
         await scene.venue.read_mark(_ETH)
     assert scene.kraken.paths == [_TICKER]
+
+
+@pytest.mark.parametrize("order", [_OPEN, _CLOSE])
+async def test_guarded_transport_rereads_before_native_fallback(
+    scene: _Scene,
+    vpn: _VpnRoute,
+    order: KeeperOrder,
+) -> None:
+    """Apply the guard after route selection, including the direct fallback.
+
+    Given: The first route fails before dispatch and authority changes while routing.
+    When: The keeper attempts a guarded opening or reduce-only close.
+    Then: The guard runs twice and the second route never reaches the transport.
+    """
+    scene.reply("sendorder", ConnectTimeout())
+    attempts = 0
+
+    async def authorize() -> bool:
+        """Permit the first route and reject the subsequent fallback."""
+        nonlocal attempts
+        attempts += 1
+        return attempts == 1
+
+    with _as_vpn_executor():
+        outcome = await scene.venue.send_guarded(_sent(order), authorize, evidence=None)
+
+    assert attempts == 2
+    assert scene.kraken.paths == ["sendorder"]
+    assert outcome == KeeperAnswer(None, NO_REPLY)
+    assert "released" in vpn.events

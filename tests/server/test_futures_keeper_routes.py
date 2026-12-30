@@ -1,12 +1,17 @@
 """Verify #1150 Part 3 owner browser REST routes for the live futures keeper."""
 
 from collections.abc import AsyncIterator
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock
 from uuid import uuid7
 
@@ -14,26 +19,33 @@ import anyio
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
+import snapper.data.futures_keeper_request_store as request_store
 import snapper.server.futures_keeper_routes as routes
+from snapper.api.schemas.futures_keeper import FuturesKeeperConfirmation
+from snapper.api.schemas.futures_keeper import FuturesKeeperLiveCloseTerms
+from snapper.api.schemas.futures_keeper import FuturesKeeperLiveOpenTerms
 from snapper.application.futures_keeper.database import KeeperTables
-from snapper.application.futures_keeper.database import LoadedKeeperCredential
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import is_owner_web_enabled
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.auth.dependencies import get_csrf_manager
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
-from snapper.config.credentials import CredentialVersion
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperAccountSlot
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -46,7 +58,8 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
-from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
+from snapper.core.futures_target_keeper_venue import KeeperDispatchCheck
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
@@ -66,6 +79,7 @@ from snapper.data.native_account_read_store import begin_native_account_read
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.server.app import create_app
 from snapper.server.dependencies import get_repository_dependency
+from snapper.server.futures_keeper_confirmation import issue_confirmation
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
@@ -100,13 +114,43 @@ class _Harness:
     now: datetime
     verify_mock: AsyncMock
     csrf_token: str
+    intents: dict[str, FuturesKeeperConfirmation] = field(default_factory=dict)
+
+    def signed_body(
+        self,
+        terms: FuturesKeeperLiveOpenTerms | FuturesKeeperLiveCloseTerms,
+        fields: JsonObject,
+        key: JsonValue,
+    ) -> JsonObject:
+        """Sign fixture terms so each test can isolate the route behavior it exercises."""
+        name = str(key)
+        intent = self.intents.get(name)
+        if intent is None:
+            intent = issue_confirmation(
+                routes._confirmation_secret(), self.owner_id, terms, self.now
+            )
+            self.intents[name] = intent
+        return fields | {
+            "idempotency_key": intent.idempotency_key,
+            "confirmation_proof": intent.confirmation_proof,
+        }
+
+    def recover(self, key: JsonValue, wallet: str | None = None) -> Response:
+        """Read an existing receipt using the original wallet and exact key."""
+        return self.client.get(
+            "/api/futures-keeper/live/requests/by-idempotency-key",
+            params={"wallet_public_id": wallet or self.binding.wallet_public_id},
+            headers={"Idempotency-Key": str(key)},
+        )
 
     def cookie_headers(self) -> dict[str, str]:
         """Return valid owner browser cookie and CSRF headers for POST calls."""
-        return {"X-CSRF-Token": self.csrf_token}
+        return {"X-CSRF-Token": self.csrf_token, "Origin": "http://localhost:3000"}
 
     def open_body(self, **overrides: JsonValue) -> JsonObject:
         """Build a valid preview-pinned live open request body."""
+        key = overrides.pop("idempotency_key", str(uuid7()))
+        confirmed = overrides.pop("confirmed_real_money", True)
         base: JsonObject = {
             "wallet_public_id": self.binding.wallet_public_id,
             "credential_public_id": self.binding.credential_public_id,
@@ -117,24 +161,24 @@ class _Harness:
             "size": "0.005",
             "reference_price": "3000",
             "reference_price_at": self.now.isoformat(),
-            "idempotency_key": f"open-{uuid7()}",
             "valid_for_seconds": 120,
-            "confirmed_real_money": True,
-        }
-        return base | overrides
+        } | overrides
+        return self.signed_body(
+            FuturesKeeperLiveOpenTerms.model_validate(base),
+            base | {"confirmed_real_money": confirmed},
+            key,
+        )
 
     def close_body(self, parent_id: str, **overrides: JsonValue) -> JsonObject:
-        """Build a valid preview-pinned live close request body."""
+        """Build a signed reduce-only close request for an exact parent."""
+        key = overrides.pop("idempotency_key", str(uuid7()))
         base: JsonObject = {
             "wallet_public_id": self.binding.wallet_public_id,
-            "credential_public_id": self.binding.credential_public_id,
-            "credential_timestamp": self.binding.credential_timestamp.isoformat(),
-            "identity_proof_public_id": self.binding.identity_proof_public_id,
             "parent_open_public_id": parent_id,
-            "idempotency_key": f"close-{uuid7()}",
-            "confirmed_close": True,
-        }
-        return base | overrides
+        } | overrides
+        return self.signed_body(
+            FuturesKeeperLiveCloseTerms.model_validate(base), base | {"confirmed_close": True}, key
+        )
 
 
 def _claims(
@@ -273,7 +317,9 @@ async def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     state.client.cookies.set("access_token", "valid-owner-cookie")
     state.client.cookies.set("csrf_token", state.csrf_token)
     try:
-        yield state
+        with pytest.MonkeyPatch.context() as signer:
+            signer.setattr(routes, "_confirmation_secret", lambda: "fixture-keeper-signing-key")
+            yield state
     finally:
         state.client.close()
         await repo.engine.dispose()
@@ -395,13 +441,13 @@ def test_disabled_by_default_gate_and_state_preview(
         assert body["web_enabled"] is False
         assert body["binding"]["wallet_public_id"] == harness.binding.wallet_public_id
         assert len(body["contracts"]) == 2
-        for path, payload in (
-            ("/api/futures-keeper/live/open", harness.open_body()),
-            ("/api/futures-keeper/live/close", harness.close_body(str(uuid7()))),
-        ):
-            blocked = harness.client.post(path, json=payload, headers=harness.cookie_headers())
-            assert blocked.status_code == 403
-            assert blocked.json()["detail"]["error_code"] == "owner_web_disabled"
+        blocked = harness.client.post(
+            "/api/futures-keeper/live/open",
+            json=harness.open_body(),
+            headers=harness.cookie_headers(),
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["detail"]["error_code"] == "owner_web_disabled"
 
     harness.settings.values[FUTURES_KEEPER_TARGETS] = {ETH: {**TARGET, "value_usd": "bad"}}
     bad_target_state = harness.client.get(
@@ -442,12 +488,7 @@ def test_open_replay_and_active_slot_conflicts(harness: _Harness) -> None:
     harness.now += timedelta(seconds=30)
     replayed = harness.client.post(
         "/api/futures-keeper/live/open",
-        json=payload
-        | {
-            "identity_proof_public_id": str(uuid7()),
-            "reference_price": "3010",
-            "reference_price_at": harness.now.isoformat(),
-        },
+        json=payload,
         headers=harness.cookie_headers(),
     )
     assert replayed.status_code == 202
@@ -475,6 +516,7 @@ def test_open_replay_and_active_slot_conflicts(harness: _Harness) -> None:
         headers=harness.cookie_headers(),
     )
     assert competing.status_code == 409
+    assert competing.json()["detail"]["request"]["public_id"] == req_id
 
     state_active = harness.client.get("/api/futures-keeper/live/state")
     assert state_active.status_code == 200
@@ -489,28 +531,57 @@ class _LedgerVenue(FakeKraken):
         """Use a real durable ledger for the fake venue's sending assertion."""
         super().__init__(FakeTables(), clock)
         self.ledger = tables
+        self.before_dispatch: Callable[[], Awaitable[None]] | None = None
 
     async def send(
         self,
         record: KeeperRecord,
         *,
-        expires_at: datetime | None = None,
-        may_dispatch: ManualDispatchCheck | None = None,
+        evidence: OpeningEvidence | None = None,
     ) -> KeeperAnswer:
         """Read the actual ledger and then execute the order at the synthetic venue."""
         rows = await self.ledger.load("live")
         self.tables.records = rows.get(record.order.scope, [])
-        return await super().send(record, expires_at=expires_at, may_dispatch=may_dispatch)
+        return await super().send(record, evidence=evidence)
+
+    async def send_guarded(
+        self,
+        record: KeeperRecord,
+        authorize: KeeperDispatchCheck,
+        *,
+        evidence: OpeningEvidence | None,
+    ) -> KeeperAnswer:
+        """Authorize each simulated handoff before allowing the venue to execute it."""
+        if self.before_dispatch is not None:
+            await self.before_dispatch()
+        if not await authorize():
+            return KeeperAnswer(None, "manual_dispatch_refused")
+        return await self.send(record, evidence=evidence)
+
+
+def _selection(binding: KeeperAccountBinding) -> ExecutionClientSelection:
+    """Describe the exact loaded executor credential for the synthetic venue."""
+    return ExecutionClientSelection(
+        wallet_public_id=binding.wallet_public_id,
+        exchange="kraken_futures",
+        mode="live",
+        environment=binding.environment,
+        credential_public_id=binding.credential_public_id,
+        credential_timestamp=binding.credential_timestamp,
+        public_api_origin=(
+            "https://futures.kraken.com"
+            if binding.environment == "production"
+            else "https://demo-futures.kraken.com"
+        ),
+    )
 
 
 def _assert_unknown_browser_replay(
     harness: _Harness, request_id: str, original_body: JsonObject
 ) -> None:
     """Verify retrying the original intent returns the same committed unknown receipt."""
-    replay = harness.client.post(
-        "/api/futures-keeper/live/open", json=original_body, headers=harness.cookie_headers()
-    )
-    assert replay.status_code == 202
+    replay = harness.recover(original_body["idempotency_key"])
+    assert replay.status_code == 200
     assert replay.json()["request"]["public_id"] == request_id
     assert replay.json()["request"]["status"] == "venue_unknown"
 
@@ -525,25 +596,13 @@ def test_browser_receipt_through_keeper_fill_and_reduce_only_close(
     When: The browser opens, polls the fill or recovers a lost reply, then closes after STOP.
     Then: The venue sees one prior-bound opening and one exact-size reduce-only close.
     """
-    tables = KeeperTables(harness.repo, harness.settings)
     binding = harness.binding
-    loaded = LoadedKeeperCredential(
-        CredentialVersion(
-            public_id=binding.credential_public_id,
-            wallet_public_id=binding.wallet_public_id,
-            exchange="kraken_futures",
-            credential_type="api_key_secret",
-            timestamp=binding.credential_timestamp,
-        ),
-        binding.environment,
-    )
+    tables = KeeperTables(harness.repo, harness.settings, selection=_selection(binding))
     clock = FakeClock(harness.now)
 
     venue = _LedgerVenue(tables, clock)
     venue.problem = NO_REPLY if lost_answer else None
-    keeper = FuturesTargetKeeper(
-        tables, venue, binding.wallet_public_id, clock, loaded_credential=loaded
-    )
+    keeper = FuturesTargetKeeper(tables, venue, binding.wallet_public_id, clock)
 
     async def pass_and_advance(elapsed: timedelta) -> None:
         """Advance the shared deterministic clock and let the keeper process its orders."""
@@ -580,6 +639,7 @@ def test_browser_receipt_through_keeper_fill_and_reduce_only_close(
     assert venue.sizes[ETH] == Decimal("0.005")
 
     anyio.run(stop)
+    harness.settings.values[FUTURES_KEEPER_OWNER_WEB_ENABLED] = False
     closing = harness.client.post(
         "/api/futures-keeper/live/close",
         json=harness.close_body(open_id, idempotency_key="browser-round-close"),
@@ -650,9 +710,7 @@ def test_close_under_halt_idempotent_replay_and_status_poll(harness: _Harness) -
 
     replayed_close = harness.client.post(
         "/api/futures-keeper/live/close",
-        json=harness.close_body(
-            req_id, idempotency_key="idemp-close-1", identity_proof_public_id=str(uuid7())
-        ),
+        json=harness.close_body(req_id, idempotency_key="idemp-close-1"),
         headers=harness.cookie_headers(),
     )
     assert replayed_close.status_code == 202
@@ -712,10 +770,9 @@ def test_state_and_status_hide_another_owners_request(harness: _Harness) -> None
     Then: The shared binding remains visible, the request is absent from state, and polling
         returns the same 404 as an unknown UUID.
     """
+    payload = harness.open_body()
     created = harness.client.post(
-        "/api/futures-keeper/live/open",
-        json=harness.open_body(),
-        headers=harness.cookie_headers(),
+        "/api/futures-keeper/live/open", json=payload, headers=harness.cookie_headers()
     )
     assert created.status_code == 202
     request_path = f"/api/futures-keeper/live/requests/{created.json()['request']['public_id']}"
@@ -753,6 +810,33 @@ def test_state_and_status_hide_another_owners_request(harness: _Harness) -> None
     unknown = harness.client.get(f"/api/futures-keeper/live/requests/{uuid7()}")
     assert hidden.status_code == unknown.status_code == 404
     assert hidden.json() == unknown.json()
+    assert harness.recover(payload["idempotency_key"]).json() == unknown.json()
+    stale_owner = harness.client.post(
+        "/api/futures-keeper/live/open", json=payload, headers=harness.cookie_headers()
+    )
+    assert stale_owner.status_code == 409
+    assert stale_owner.json()["detail"]["error_code"] == "confirmation_invalid"
+    terms = FuturesKeeperLiveOpenTerms.model_validate(
+        {
+            key: value
+            for key, value in payload.items()
+            if key in FuturesKeeperLiveOpenTerms.model_fields
+        }
+    )
+    issued = harness.client.post(
+        "/api/futures-keeper/live/open/confirmation",
+        json=terms.model_dump(),
+        headers=harness.cookie_headers(),
+    )
+    assert issued.status_code == 200
+    conflict = harness.client.post(
+        "/api/futures-keeper/live/open",
+        json=terms.model_dump() | _confirm_fields(issued, "confirmed_real_money"),
+        headers=harness.cookie_headers(),
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["error_code"] == "request_account_active"
+    assert "request" not in conflict.json()["detail"]
 
 
 def test_open_readiness_conflicts_stale_binding_and_validation_errors(harness: _Harness) -> None:
@@ -805,7 +889,7 @@ def test_open_readiness_conflicts_stale_binding_and_validation_errors(harness: _
         json=harness.close_body(str(uuid7()), wallet_public_id=str(uuid7())),
         headers=harness.cookie_headers(),
     )
-    assert unknown_wallet.status_code == 409
+    assert unknown_wallet.status_code == 404
 
     harness.settings.values[FUTURES_KEEPER_SWITCH] = "off"
     assert (
@@ -1029,9 +1113,7 @@ def test_uncertain_database_and_missing_settings_service_return_503(
     )
     monkeypatch.setattr(routes, "_clock", lambda: harness.now)
 
-    monkeypatch.setattr(
-        KeeperTables, "enqueue_live_close", AsyncMock(side_effect=TimeoutError("db"))
-    )
+    monkeypatch.setattr(KeeperTables, "get_live_request", AsyncMock(side_effect=TimeoutError("db")))
     assert (
         harness.client.post(
             "/api/futures-keeper/live/close",
@@ -1067,3 +1149,286 @@ def test_app_mounts_futures_keeper_routes_and_clock_is_utc() -> None:
     assert "/api/futures-keeper/live/requests/{request_public_id}" in paths
     now = routes._clock()
     assert now.tzinfo is UTC
+
+
+def _confirm_fields(issued: Response, field_name: str) -> JsonObject:
+    """Copy the proof and UUID returned by the real confirmation route."""
+    intent = FuturesKeeperConfirmation.model_validate_json(issued.content)
+    return {
+        "idempotency_key": intent.idempotency_key,
+        "confirmation_proof": intent.confirmation_proof,
+        field_name: True,
+    }
+
+
+def test_confirmation_expiry_is_rechecked_after_account_lock(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject expired unused consent even if it was valid before lock acquisition.
+
+    Given: The owner received real signed terms before the two-minute expiry.
+    When: The confirmation waits for the account and wallet locks past expiry.
+    Then: The write refuses and the exact recovery read shows no accepted receipt.
+    """
+    payload = harness.open_body()
+    terms = {
+        key: value
+        for key, value in payload.items()
+        if key in FuturesKeeperLiveOpenTerms.model_fields
+    }
+    path = "/api/futures-keeper/live/open"
+    issued = harness.client.post(
+        f"{path}/confirmation", json=terms, headers=harness.cookie_headers()
+    )
+    assert issued.status_code == 200 and issued.headers["Cache-Control"] == "private, no-store"
+    submitted = terms | _confirm_fields(issued, "confirmed_real_money")
+    invalid = harness.client.post(
+        path, json=submitted | {"size": "0.007"}, headers=harness.cookie_headers()
+    )
+    assert invalid.status_code == 409
+    assert invalid.json()["detail"]["error_code"] == "confirmation_invalid"
+    origin = harness.client.post(
+        path,
+        json=submitted,
+        headers=harness.cookie_headers() | {"Origin": "https://other.invalid"},
+    )
+    assert origin.status_code == 403
+    original = request_store._lock_account_and_wallet
+
+    async def acquire(session: AsyncSession, slot: KeeperAccountSlot, wallet: str) -> None:
+        """Advance the clock only after the actual durable enqueue locks are acquired."""
+        await original(session, slot, wallet)
+        harness.now += timedelta(minutes=2)
+
+    monkeypatch.setattr(request_store, "_lock_account_and_wallet", acquire)
+    response = harness.client.post(path, json=submitted, headers=harness.cookie_headers())
+    assert response.status_code == 409
+    assert response.json()["detail"]["error_code"] == "confirmation_expired"
+    assert harness.recover(submitted["idempotency_key"]).status_code == 404
+
+
+def test_recover_exact_receipt_after_confirmation_expires_and_web_switch_is_off(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover a committed opening without rerunning readiness, proof or enqueue.
+
+    Given: An accepted opening whose response may have been lost.
+    When: The owner checks the original exact key after the feature and proof expire.
+    Then: Recovery returns the same private receipt and wrong scopes share an uncached 404.
+    """
+    payload = harness.open_body()
+    path = "/api/futures-keeper/live/open"
+    created = harness.client.post(path, json=payload, headers=harness.cookie_headers())
+    assert created.status_code == 202
+    harness.now += timedelta(minutes=3)
+    harness.settings.values[FUTURES_KEEPER_OWNER_WEB_ENABLED] = False
+    key = payload["idempotency_key"]
+    for method in (
+        "read_instructions",
+        "resolve_live_binding",
+        "enqueue_live_open",
+        "enqueue_live_close",
+    ):
+        monkeypatch.setattr(KeeperTables, method, AsyncMock(side_effect=AssertionError(method)))
+    recovered = harness.recover(key)
+    assert recovered.status_code == 200
+    assert recovered.headers["Cache-Control"] == "private, no-store"
+    assert recovered.json() == created.json()
+    for wrong_wallet, wrong_key in (
+        (str(uuid7()), key),
+        (None, f" {key}"),
+        (None, str(uuid7())),
+    ):
+        missing = harness.recover(wrong_key, wrong_wallet)
+        assert missing.status_code == 404
+        assert missing.headers["Cache-Control"] == "private, no-store"
+
+
+async def _rotate_credential(
+    harness: _Harness,
+    account_id: str,
+    environment: Literal["production", "demo"],
+    *,
+    prove: bool = True,
+) -> ExecutionClientSelection:
+    """Rotate a fixture credential and optionally bind the evidence for the loaded client."""
+    wallet = harness.binding.wallet_public_id
+    credential, session_id = str(uuid7()), str(uuid7())
+    now = datetime.now(UTC)
+    async with harness.repo.session() as session:
+        await session.execute(
+            update(WalletCredential)
+            .where(
+                WalletCredential.wallet_public_id == wallet,
+                WalletCredential.known_to == KNOWN_TO_MAX,
+            )
+            .values(known_to=now)
+        )
+        session.add(
+            WalletCredential(
+                public_id=credential,
+                session_id=session_id,
+                sequence_id=1,
+                timestamp=now,
+                wallet_public_id=wallet,
+                exchange="kraken_futures",
+                credential_type="api_key_secret",
+                encrypted_payload="fixture-only",
+            )
+        )
+        await session.commit()
+    selection = _selection(
+        replace(
+            harness.binding,
+            native_account_id=account_id,
+            environment=environment,
+            credential_public_id=credential,
+            credential_timestamp=now,
+        )
+    )
+    if prove:
+        attempt_id = str(uuid7())
+        attempt = await begin_native_account_read(
+            harness.repo,
+            selection,
+            ExecutionEvidenceIdentity(public_id=attempt_id, session_id=session_id, sequence_id=2),
+        )
+        await retain_native_account_identity(
+            harness.repo,
+            attempt_id,
+            NativeAccountPublicIdentity(
+                client_selection=selection,
+                account_uid=account_id,
+                general_access="FULL_ACCESS",
+                transfer_access="NO_ACCESS",
+                request_started_at=attempt.payload.started_at,
+                observed_at=attempt.payload.started_at,
+            ),
+            ExecutionEvidenceIdentity(public_id=str(uuid7()), session_id=session_id, sequence_id=3),
+        )
+    return selection
+
+
+@pytest.mark.parametrize("rotation", ["same", "other_account", "other_environment", "unproved"])
+def test_scoped_close_survives_restart_only_on_original_account(
+    harness: _Harness, rotation: str
+) -> None:
+    """Retain the parent open and its recovery state while binding is missing or different.
+
+    Given: A committed opening and close, followed by replacement of the loaded key.
+    When: The reused and restarted keepers observe a position with the new key.
+    Then: Only proven same-account rotation can send the exact reduce-only close.
+    """
+    binding = harness.binding
+    clock = FakeClock(harness.now)
+    original_tables = KeeperTables(harness.repo, harness.settings, selection=_selection(binding))
+    venue = _LedgerVenue(original_tables, clock)
+    keeper = FuturesTargetKeeper(original_tables, venue, binding.wallet_public_id, clock)
+    opening = harness.client.post(
+        "/api/futures-keeper/live/open", json=harness.open_body(), headers=harness.cookie_headers()
+    )
+    assert opening.status_code == 202
+    open_id = opening.json()["request"]["public_id"]
+    anyio.run(keeper.make_pass)
+    assert venue.sizes[ETH] > 0
+    close_terms = {"wallet_public_id": binding.wallet_public_id, "parent_open_public_id": open_id}
+
+    harness.settings.values[FUTURES_KEEPER_OWNER_WEB_ENABLED] = False
+    issued = harness.client.post(
+        "/api/futures-keeper/live/close/confirmation",
+        json=close_terms,
+        headers=harness.cookie_headers(),
+    )
+    assert issued.status_code == 200
+    close = harness.client.post(
+        "/api/futures-keeper/live/close",
+        json=close_terms | _confirm_fields(issued, "confirmed_close"),
+        headers=harness.cookie_headers(),
+    )
+    assert close.status_code == 202
+
+    async def rotate() -> ExecutionClientSelection:
+        """Install the requested synthetic credential and evidence."""
+        return await _rotate_credential(
+            harness,
+            str(uuid7()) if rotation == "other_account" else binding.native_account_id,
+            "demo" if rotation == "other_environment" else "production",
+            prove=rotation != "unproved",
+        )
+
+    selected = anyio.run(rotate)
+    clock.now += ORDER_PAUSE * 2
+    anyio.run(keeper.make_pass)
+    assert [record.order.purpose for record in venue.sent] == ["open"]
+    state = harness.client.get("/api/futures-keeper/live/state").json()
+    assert {row["public_id"] for row in state["active_requests"]} == {
+        open_id,
+        close.json()["request"]["public_id"],
+    }
+    assert any(row["close_blocked"] for row in state["active_requests"])
+    if rotation == "unproved":
+        assert state["binding"] is None
+
+    reloaded = KeeperTables(harness.repo, harness.settings, selection=selected)
+    venue.ledger = reloaded
+    restarted = FuturesTargetKeeper(reloaded, venue, binding.wallet_public_id, clock)
+    anyio.run(restarted.make_pass)
+    if rotation == "same":
+        assert [record.order.purpose for record in venue.sent] == ["open", "close"]
+        assert venue.sizes[ETH] == 0
+    else:
+        assert [record.order.purpose for record in venue.sent] == ["open"]
+        assert venue.sizes[ETH] > 0
+
+
+@pytest.mark.parametrize("change", ["keeper", "trading", "owner", "web", "flat"])
+def test_browser_open_revalidates_current_authority_after_claim(
+    harness: _Harness,
+    change: str,
+) -> None:
+    """Stop a claimed opening when an operator or owner setting changes before delivery.
+
+    Given: A valid browser opening has committed its claim to the journal.
+    When: A fresh setting, newer operator flat, or deactivation arrives before the send.
+    Then: The guarded venue receives no opening.
+    """
+    clock = FakeClock(harness.now)
+    tables = KeeperTables(harness.repo, harness.settings, selection=_selection(harness.binding))
+    venue = _LedgerVenue(tables, clock)
+
+    async def invalidate() -> None:
+        """Apply the change after the journaled claim and before guarded dispatch."""
+        if change == "owner":
+            async with harness.repo.session() as session:
+                await session.execute(
+                    update(User).where(User.public_id == harness.owner_id).values(is_active=False)
+                )
+                await session.commit()
+        elif change == "flat":
+            clock.now += timedelta(seconds=1)
+            harness.settings.values[FUTURES_KEEPER_REQUEST] = KeeperRequest(
+                instrument=ETH,
+                mode="live",
+                side=None,
+                size=None,
+                asked_by=harness.owner_id,
+                asked_at=clock.now,
+            ).document()
+        else:
+            setting, value = {
+                "keeper": (FUTURES_KEEPER_SWITCH, "off"),
+                "trading": (LIVE_TRADING_MODE, "halted"),
+                "web": (FUTURES_KEEPER_OWNER_WEB_ENABLED, False),
+            }[change]
+            harness.settings.values[setting] = value
+
+    venue.before_dispatch = invalidate
+    opening = harness.client.post(
+        "/api/futures-keeper/live/open", json=harness.open_body(), headers=harness.cookie_headers()
+    )
+    assert opening.status_code == 202
+    keeper = FuturesTargetKeeper(tables, venue, harness.binding.wallet_public_id, clock)
+    anyio.run(keeper.make_pass)
+    assert venue.sent == []
+    journal = anyio.run(tables.load, "live")
+    assert any(row.event == SENT for records in journal.values() for row in records)

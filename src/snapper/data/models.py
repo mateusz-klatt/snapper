@@ -4799,6 +4799,12 @@ class FuturesKeeperRequest(Base):
     )
 
     public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    browser_open: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
+    close_blocked: Mapped[bool] = mapped_column(
+        Boolean, server_default=text("false"), nullable=False
+    )
     parent_open_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     native_account_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
