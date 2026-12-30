@@ -77,12 +77,30 @@ def _review(
     return report
 
 
-def test_unreviewed_scan_keeps_the_gate_closed_and_evidence_private() -> None:
+def test_only_the_reviewed_production_receipt_is_configured() -> None:
+    """Restrict deployment to the independently reviewed receipt.
+
+    Given: The deployed proof allowlist.
+    When: The reviewed opening is enabled.
+    Then: The allowlist contains exactly the reviewed digest.
+    """
+    assert (
+        frozenset({"6ffa620f1aa5e948c91ed537ace32efbc371a70dee55f74c712f3b269916f3e2"})
+        == proof.REVIEWED_WALUTOMAT_OPENING_DIGESTS
+    )
+
+
+def test_unreviewed_scan_keeps_the_gate_closed_and_evidence_private(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A complete scan cannot grant itself approval.
 
     Given: Two clean reads of a synthetic wallet.
-    When: No operator review exists for that digest.
+    When: The configured receipt differs or the allowlist is empty.
     Then: The seal refuses and neither log serialization nor repr exposes the binding.
+
+    Args:
+        monkeypatch: Disable the review allowlist for the second check.
     """
     scan = _clean_four_order_scan_input()
     report = verify_two_walutomat_venue_scans(
@@ -90,6 +108,8 @@ def test_unreviewed_scan_keeps_the_gate_closed_and_evidence_private() -> None:
     )
     assert report.verified_clean
     assert report.first._opening_binding is not None
+    assert proof.reviewed_walutomat_opening(report, _observation(scan), _REVISION) is None
+    monkeypatch.setattr(proof, "REVIEWED_WALUTOMAT_OPENING_DIGESTS", frozenset())
     assert proof.reviewed_walutomat_opening(report, _observation(scan), _REVISION) is None
     rendered = f"{report!r} {report.to_public_log_summary()} {report.first._opening_binding!r}"
     for private in ("_opening_binding", "wallet-test-1", "cred-test-1", "139.80", "sub-refused"):

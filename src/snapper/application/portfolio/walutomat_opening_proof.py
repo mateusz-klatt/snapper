@@ -17,7 +17,9 @@ from snapper.application.portfolio.walutomat_venue_scan import _WalutomatOpening
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.repository_types import SpotOwnedOrderPopulation
 
-REVIEWED_WALUTOMAT_OPENING_DIGESTS: Final[frozenset[str]] = frozenset()
+REVIEWED_WALUTOMAT_OPENING_DIGESTS: Final[frozenset[str]] = frozenset(
+    {"6ffa620f1aa5e948c91ed537ace32efbc371a70dee55f74c712f3b269916f3e2"}
+)
 """Exact full scan digests independently reviewed for this opening, including command history."""
 
 
