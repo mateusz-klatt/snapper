@@ -7,11 +7,11 @@ account's instruments, and every order placed through the API carries its order
 id in the account history. Completeness of ``S`` comes from those premises
 combined with local proofs — the frozen sentinel-tip Order population read after
 the capture, and the strict unresolved-submit gate, which keeps an own order
-whose best-effort persistence has not happened yet unresolved. A third premise,
-that a create the venue answers with HTTP 4xx or ``success=false`` leaves no
-order, is what lets a reviewed never-submitted exclusion settle a command the
-venue refused. The venue can attest only to its own premises, never to the
-local database contents.
+whose best-effort persistence has not happened yet unresolved. A third premise
+would establish that an HTTP 200 create response with a documented definitive
+refusal and no contradictory order evidence leaves no order. That premise lets
+a reviewed never-submitted exclusion settle a command the venue refused. The
+venue can attest to its own premises.
 
 This module records the reviewed source of each venue premise as a frozen
 artifact with a content-addressed version, in the manner of the documentary
@@ -39,7 +39,8 @@ WALUTOMAT_ORDER_ID_IN_HISTORY_PREMISE: Final = (
 """The second venue premise: no API order can appear in history without its id."""
 
 WALUTOMAT_CREATE_REFUSAL_LEAVES_NO_ORDER_PREMISE: Final = (
-    "A create that Walutomat answers with HTTP 4xx or with success=false leaves no order."
+    "A Walutomat create answered with HTTP 200, a valid success=false envelope, a documented "
+    "definitive error and no contradictory order evidence leaves no order."
 )
 """The third venue premise: a refused create can never surface later as an order."""
 

@@ -2418,7 +2418,9 @@ class TestProcessOrder:
             """Intentionally empty async stub for testing."""
             pass
 
-        async def track_publish_order_status(order: Any, status: str) -> None:
+        async def track_publish_order_status(
+            order: Any, status: str, *, reason: str | None = None
+        ) -> None:
             published_statuses.append((order, status))
 
         service_any._publish_execution = track_publish_execution
@@ -4237,7 +4239,7 @@ class TestExecutorCoverage:
         order = self._create_order(wallet_public_id=_INTENT_WALLET, mode="paper", exchange="paper")
         await service_any._process_order(order)
         service_any._publish_order_status.assert_any_await(order, "submitted")
-        service_any._publish_order_status.assert_any_await(order, "rejected")
+        service_any._publish_order_status.assert_any_await(order, "rejected", reason=None)
         cast(
             MagicMock, service_any.repository
         ).require_consistent_trade_command_material.assert_awaited()
@@ -5497,7 +5499,7 @@ class TestExecutorWebSocketExecutions:
         ):
             await service._process_order(order)
             mock_publish_execution.assert_not_called()
-            assert mock_publish_status.call_args_list[1] == call(order, "rejected")
+            assert mock_publish_status.call_args_list[1] == call(order, "rejected", reason=None)
         cast(
             MagicMock, service.repository
         ).require_consistent_trade_command_material.assert_awaited()
@@ -15948,7 +15950,7 @@ class TestCoreToWireOrderRequest:
         service_any.exchange_client = mock_exchange_client
         statuses: list[str] = []
 
-        async def track_status(order: Any, status: str) -> bool:
+        async def track_status(order: Any, status: str, *, reason: str | None = None) -> bool:
             statuses.append(status)
             return True
 

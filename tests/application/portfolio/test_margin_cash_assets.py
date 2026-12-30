@@ -5,25 +5,27 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
 from snapper.application.portfolio.margin_cash_assets import CashAssetEvidence
 from snapper.application.portfolio.margin_cash_assets import CashAssetRequest
+from snapper.application.portfolio.margin_cash_assets import CashAssetResult
 from snapper.application.portfolio.margin_cash_assets import prepare_cash_assets
 from snapper.application.portfolio.margin_cash_assets import read_cash_balances
+from snapper.application.portfolio.margin_cash_certificate import CashCertificateRequest
+from snapper.application.portfolio.margin_cash_certificate import CashCutCertificate
+from snapper.application.portfolio.margin_cash_certificate import CashCutInput
+from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
+from snapper.application.portfolio.margin_cash_certificate import certify_cash_cut
 from snapper.application.portfolio.margin_cash_replay import CashAsset
 from snapper.application.portfolio.margin_cash_replay import CashBalance
-from snapper.application.portfolio.margin_cash_replay import CashCut
-from snapper.application.portfolio.margin_cash_replay import CashFill
 from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
-from snapper.application.portfolio.margin_cash_replay import CashPosting
-from snapper.application.portfolio.margin_cash_replay import CashRange
-from snapper.application.portfolio.margin_cash_replay import CashReplay
-from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from tests.application.portfolio.test_margin_round_trips import _recorded_trips
 from tests.helpers.margin_ledger_contract import margin_ledger_contract
 
 _EUR = CashAsset("spot", "currency", "ZEUR")
@@ -31,9 +33,9 @@ _XRP = CashAsset("spot", "currency", "XXRP")
 _BTC = CashAsset("spot", "currency", "XXBT")
 
 
-def _listed(decimals: JsonValue, aclass: str = "currency") -> JsonObject:
+def _listed(decimals: JsonValue, short_name: str = "", aclass: str = "currency") -> JsonObject:
     """One row of Kraken's asset list."""
-    return {"aclass": aclass, "altname": "name", "decimals": decimals, "status": "enabled"}
+    return {"aclass": aclass, "altname": short_name, "decimals": decimals, "status": "enabled"}
 
 
 def _pair(base: str, quote: str, aclass: str = "currency") -> JsonObject:
@@ -42,10 +44,15 @@ def _pair(base: str, quote: str, aclass: str = "currency") -> JsonObject:
 
 
 _ASSETS: JsonObject = {
-    "ZEUR": _listed(4),
-    "XXRP": _listed("8"),
-    "XXBT": _listed(10),
-    "TSLAx": _listed(10, "tokenized_asset"),
+    "ZEUR": _listed(4, "EUR"),
+    "ZUSD": _listed(4, "USD"),
+    "XXRP": _listed("8", "XRP"),
+    "XXBT": _listed(10, "XBT"),
+    "XXDG": _listed(8, "XDG"),
+    "EURO": _listed(4, "EUR"),
+    "EURC": _listed(6, "EURC"),
+    "XETH": _listed(10, "ETH"),
+    "TSLAx": _listed(10, "TSLAx", "tokenized_asset"),
     "BAD": _listed(None),
     "FINE": _listed(63),
     "TEXT": "row",
@@ -54,7 +61,8 @@ _PAIRS: JsonObject = {
     "XRP-EUR": _pair("XXRP", "ZEUR"),
     "BTC-EUR": _pair("XXBT", "ZEUR"),
     "XRP-BTC": _pair("XXRP", "XXBT"),
-    "EUR-XRP": _pair("ZEUR", "XXRP"),
+    "XRP-USD": _pair("XXRP", "ZUSD"),
+    "DOGE-EUR": _pair("XXDG", "ZEUR"),
 }
 
 
@@ -68,6 +76,8 @@ class _Execution:
     counter_amount_decimal: str | None = "4.88145000"
     fee_decimal: str | None = "0.01952580"
     fee_asset: str = "EUR"
+    refid: str | None = "trade"
+    leverage: int | None = None
 
 
 def _posting(asset: str, amount: str, fee: str, balance: str) -> VenueLedgerEntryRecord:
@@ -119,21 +129,100 @@ def _assert_refused(request: CashAssetRequest, reason: str) -> None:
     assert (result.reason, result.evidence) == (reason, None)
 
 
-def test_recorded_trades_pass_the_cash_comparison() -> None:
-    """Join the recorded lists, trades and postings with the comparison itself.
+def _certify(
+    request: CashAssetRequest,
+    executions: tuple[LocalCashExecutionRow, ...],
+    window: tuple[str, str] = ("100", "120"),
+    *,
+    leverage_proven: bool = False,
+) -> CashCutCertificate:
+    """Hand the evidence of an interval to the certificate, like the dispatch will."""
+    evidence = _evidence(replace(request, executions=executions))
+    opening = CashCutInput(
+        wallet_public_id="wallet",
+        account_scope="account",
+        certificate_id="opening",
+        time_text=window[0],
+        source_watermark=0,
+        balances=evidence.opening_balances,
+        attempt_id="1",
+        flat_confirmed=True,
+        open_orders_absent=True,
+        liabilities_absent=True,
+        certified=True,
+    )
+    closing = replace(
+        opening,
+        certificate_id="closing",
+        time_text=window[1],
+        source_watermark=len(executions),
+        balances=evidence.closing_balances,
+        attempt_id="2",
+    )
+    return certify_cash_cut(
+        CashCertificateRequest(
+            anchor=opening,
+            current=closing,
+            anchor_time_text=window[0],
+            current_time_text=window[1],
+            ledger_rows=tuple(request.postings),
+            execution_rows=executions,
+            instrument_assets=evidence.instrument_assets,
+            fee_assets=evidence.fee_assets,
+            posting_streams=evidence.posting_streams,
+            window_history_proven=True,
+            anchor_bucket_complete=True,
+            anchor_flat_proven=True,
+            current_flat_proven=True,
+            interval_margin_free_proven=not leverage_proven,
+            execution_leverage_proven=leverage_proven,
+            open_orders_absent=True,
+            liabilities_absent=True,
+            account_scope_proven=True,
+            posting_rules=evidence.posting_rules,
+        )
+    )
 
-    Given: Six recorded trades with their native costs, one of them exactly on a half.
-    When: The names, totals and rules from this module feed the cash comparison.
+
+_LOCAL = LocalCashExecutionRow(
+    wallet_public_id="wallet",
+    exchange="kraken",
+    mode="live",
+    scope_sequence=1,
+    instrument="XRP-EUR",
+    refid="trade",
+    side="buy",
+    size_decimal="5.00000000",
+    counter_amount_decimal="4.88145000",
+    fee_decimal="0.01952580",
+    fee_asset="EUR",
+    numeric_provenance="venue_raw",
+)
+
+
+def test_recorded_trades_pass_the_certificate() -> None:
+    """Join the recorded lists, trades and postings with the certificate itself.
+
+    Given: Six recorded trades with their native costs, three of them exactly on a half.
+    When: The names, totals and rules from this module feed the certificate.
     Then: Every posting is explained and the balances match to the last digit.
     """
     samples = margin_ledger_contract()
     amounts = ("4.07000000",) * 2 + ("5.00000000",) * 3 + ("4.99999999",)
     costs = ("4.10129830", "3.98383810", "4.88295000", "4.87995000", "4.88145000", "4.88479999")
     executions = tuple(
-        _Execution("XRP-EUR", trade.side, amounts[i], costs[i], trade.fee_value)
+        replace(
+            _LOCAL,
+            scope_sequence=i + 1,
+            refid=trade.alias,
+            side=trade.side,
+            size_decimal=amounts[i],
+            counter_amount_decimal=costs[i],
+            fee_decimal=trade.fee_value,
+        )
         for i, trade in enumerate(samples.trades[:6])
     )
-    rows = tuple(
+    postings = tuple(
         replace(
             _posting(row.asset, row.amount, row.fee, row.balance),
             venue_ledger_id=row.alias,
@@ -142,61 +231,211 @@ def test_recorded_trades_pass_the_cash_comparison() -> None:
         )
         for i, row in enumerate(samples.ledgers[:12])
     )
-    evidence = _evidence(
-        replace(
-            _REQUEST,
-            opening_balances=(CashBalance(_EUR, "90.3136"),),
-            closing_balances=(CashBalance(_EUR, "90.0146"), CashBalance(_XRP, "0.00000001")),
-            executions=executions,
-            postings=rows,
-        )
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_EUR, "90.3136"),),
+        closing_balances=(CashBalance(_EUR, "90.0146"), CashBalance(_XRP, "0.00000001")),
+        postings=postings,
     )
-    base, quote = evidence.instrument_assets["XRP-EUR"]
-    fills = tuple(
-        CashFill(
-            wallet_public_id="wallet",
-            scope_sequence=i + 1,
-            refid=trade.alias,
-            base=base,
-            quote=quote,
-            side=trade.side,
-            size_text=amounts[i],
-            counter_amount_text=costs[i],
-            fee_text=trade.fee_value,
-            fee_asset=evidence.fee_assets["EUR"],
-        )
-        for i, trade in enumerate(samples.trades[:6])
-    )
-    opening = CashCut(
-        wallet_public_id="wallet",
-        account_scope="account",
-        certificate_id="opening",
-        time_text="100",
-        source_watermark=0,
-        balances=evidence.opening_balances,
-        certified=True,
-        flat_confirmed=True,
-    )
-    closing = replace(
-        opening,
-        certificate_id="closing",
-        time_text="120",
-        source_watermark=6,
-        balances=evidence.closing_balances,
-    )
-    interval = CashRange(
-        anchor_certificate_id="opening",
-        current_certificate_id="closing",
-        venue_ledger_ids=tuple(row.venue_ledger_id for row in rows),
-        certified=True,
-        margin_free=True,
-        posting_rules=evidence.posting_rules,
-    )
-    postings = tuple(
-        CashPosting(evidence.posting_streams[row.aclass, row.asset], row) for row in rows
-    )
-    result = evaluate_cash_replay(CashReplay(opening, closing, interval, postings, fills))
+    result = _certify(request, executions)
     assert (result.status, result.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize(
+    ("aliases", "instrument", "leverage", "euros"),
+    [
+        (("T7", "T8", "T9", "T10", "T11", "T12"), "XRP-EUR", 3, ("90.0146", "89.8129")),
+        (("T13", "T14"), "BTC-EUR", 2, ("315.9778", "315.9318")),
+    ],
+)
+def test_published_leveraged_intervals_pass_from_newest_first(
+    aliases: tuple[str, ...], instrument: str, leverage: int, euros: tuple[str, str]
+) -> None:
+    """Prepare assets and certify the two separate intervals of the public excerpt.
+
+    Given the published rows for T7 through T14 with synthetic sizes and cut inventories,
+    When the ledger is supplied newest first and every local fee is in euros,
+    Then both flat intervals match their native chains and independent closing balances.
+    """
+    trip = _recorded_trips(aliases)
+    executions = tuple(
+        replace(
+            _LOCAL,
+            scope_sequence=index,
+            instrument=instrument,
+            refid=trade.refid,
+            side=trade.side,
+            size_decimal=str(trade.size),
+            counter_amount_decimal=str(trade.cost),
+            fee_decimal=str(trade.fee),
+            leverage=leverage,
+        )
+        for index, trade in enumerate(trip.trades, 1)
+    )
+    opening = (CashBalance(_EUR, euros[0]),)
+    if instrument == "XRP-EUR":
+        opening = (*opening, CashBalance(_XRP, "0.00000001"))
+    request = replace(
+        _REQUEST,
+        opening_balances=opening,
+        closing_balances=(CashBalance(_EUR, euros[1]),),
+        postings=tuple(reversed(trip.postings)),
+    )
+    window = (
+        str(Decimal(trip.postings[0].ledger_time_text) - 1),
+        trip.postings[-1].ledger_time_text,
+    )
+    result = _certify(request, executions, window, leverage_proven=True)
+    assert (result.status, result.reason) == ("matched", None)
+    assert set(result.venue_ledger_ids) == {row.venue_ledger_id for row in trip.postings}
+    balances = {"ZEUR": Decimal(euros[1])}
+    if instrument == "XRP-EUR":
+        balances.update({"XXRP": Decimal(0), "EURC": Decimal(0)})
+    assert {row.asset.asset: row.actual for row in result.comparisons} == balances
+
+
+def test_every_posted_asset_gets_a_posting_rule() -> None:
+    """Assets can move without being a part of any traded pair.
+
+    Given an XRP fill with leverage, a charge in EURC for the open position, and ETH that
+        Kraken took to pay for it,
+    When the assets are prepared,
+    Then EURC and ETH have rules, and the names of the pair stay the only ones for a fee.
+    """
+    rollover = replace(
+        _posting("EURC", "0.000000", "0.020000", "0.000000"), ledger_type="rollover", subtype=""
+    )
+    debit = replace(
+        _posting("XETH", "-0.0100000000", "0.0000000000", "0.0000000000"),
+        ledger_type="collateralconversion",
+        subtype="",
+    )
+    credit = replace(
+        rollover,
+        amount_text="0.020000",
+        fee_text="0.000000",
+        balance_text="0.020000",
+        venue_ledger_id="credit",
+        ledger_type="collateralconversion",
+    )
+    request = replace(
+        _REQUEST,
+        opening_balances=(
+            *_REQUEST.opening_balances,
+            CashBalance(CashAsset("spot", "currency", "XETH"), "0.01"),
+        ),
+        executions=(_Execution(leverage=2),),
+        postings=(rollover, debit, credit),
+    )
+    evidence = _evidence(request)
+    assert {rule.asset.asset: rule.amount_decimals for rule in evidence.posting_rules} == {
+        "ZEUR": 4,
+        "XXRP": 8,
+        "EURC": 6,
+        "XETH": 10,
+    }
+    assert evidence.fee_assets == {"EUR": _EUR, "XRP": _XRP}
+
+
+def test_collateral_cannot_replace_a_cash_trade_leg_in_rounding_evidence() -> None:
+    """Use only the native trade posting to check cash rounding.
+
+    Given an uncertain cash posting and a later collateral debit with the same trade ID,
+    When the collateral happens to have the expected half-up cash amount,
+    Then it cannot settle the cash trade's rounding.
+    """
+    cash = _euros("-4.8814")
+    collateral = replace(
+        _euros("-4.8815"), ledger_type="collateralconversion", ledger_time_text="111"
+    )
+    _assert_refused(replace(_REQUEST, postings=(cash, collateral)), "rounding_unproven")
+
+
+def test_a_posting_one_unit_off_is_reported_as_a_difference() -> None:
+    """Keep a difference visible that no rounding explains.
+
+    Given: A purchase for 4.88145 EUR that was posted as 4.8816, with fitting balances.
+    When: The evidence feeds the certificate.
+    Then: The interval is a mismatch and not a refusal.
+    """
+    request = replace(
+        _REQUEST,
+        closing_balances=(CashBalance(_EUR, "95.0989"), CashBalance(_XRP, "5.00000000")),
+        postings=(_POSTINGS[0], _posting("ZEUR", "-4.8816", "0.0195", "95.0989")),
+    )
+    result = _certify(request, (_LOCAL,))
+    assert (result.status, result.reason) == ("mismatched", "execution_ledger_mismatch")
+
+
+@pytest.mark.parametrize(
+    ("quantity", "fee", "cost"),
+    [
+        ("5.00000000", "0.00000000", "4.8814"),
+        ("5.00000000", "0.00000000", "4.8815"),
+        ("4.00000000", "0.00000000", "-4.8814"),
+        ("5.00000000", "0.00100000", "-4.8814"),
+        ("5.00000000", "0.00000001", "-4.8814"),
+    ],
+    ids=[
+        "wrong direction near a half",
+        "wrong direction",
+        "wrong quantity beside a half",
+        "extra fee beside a half",
+        "smallest extra fee beside a half",
+    ],
+)
+def test_a_real_difference_wins_over_open_rounding(quantity: str, fee: str, cost: str) -> None:
+    """Never hide a proven difference behind the rounding of an amount.
+
+    Given: A purchase of 5 XRP for 4.88145 EUR, with balances that fit its postings.
+    When: A posting has the wrong direction or quantity, or takes a fee that the trade
+        doesn't name, and the cost may be on a half.
+    Then: The certificate reports the difference.
+    """
+    euros = f"{Decimal('100.0000') + Decimal(cost) - Decimal('0.0195')}"
+    ripples = f"{Decimal(quantity) - Decimal(fee)}"
+    request = replace(
+        _REQUEST,
+        closing_balances=(CashBalance(_EUR, euros), CashBalance(_XRP, ripples)),
+        postings=(
+            _posting("XXRP", quantity, fee, ripples),
+            _posting("ZEUR", cost, "0.0195", euros),
+        ),
+    )
+    result = _certify(request, (_LOCAL,))
+    assert (result.status, result.reason) == ("mismatched", "execution_ledger_mismatch")
+
+
+def test_a_posting_that_equals_the_report_to_the_last_digit_matches() -> None:
+    """Compare with the amount that really moved, not with one that nobody reported.
+
+    Given: A cost in bitcoin, reported with eight decimals and posted with ten.
+    When: The posting has the reported amount, and the balances moved by exactly that.
+    Then: The interval matches. Other digits in the last two places leave it open.
+    """
+    bitcoin = replace(
+        _LOCAL,
+        instrument="XRP-BTC",
+        counter_amount_decimal="0.00006302",
+        fee_decimal="0.00000016",
+        fee_asset="BTC",
+    )
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_BTC, "1.0000000000"),),
+        closing_balances=(CashBalance(_BTC, "0.9999368200"), CashBalance(_XRP, "5.00000000")),
+        postings=(
+            _POSTINGS[0],
+            _posting("XXBT", "-0.0000630200", "0.0000001600", "0.9999368200"),
+        ),
+    )
+    result = _certify(request, (bitcoin,))
+    assert (result.status, result.reason) == ("matched", None)
+    hidden = _posting("XXBT", "-0.0000630185", "0.0000001600", "0.9999368215")
+    _assert_refused(
+        replace(request, executions=(bitcoin,), postings=(_POSTINGS[0], hidden)),
+        "rounding_unproven",
+    )
 
 
 def test_evidence_covers_exactly_the_traded_pairs() -> None:
@@ -227,6 +466,54 @@ def test_evidence_covers_exactly_the_traded_pairs() -> None:
     }
     assert [x.asset for x in evidence.opening_balances] == [_BTC, _XRP, _EUR]
     assert evidence.closing_balances[0] == untouched
+
+
+def test_postings_from_newest_to_oldest_lead_to_the_same_evidence() -> None:
+    """Only the first posting of an asset shows that the asset was empty before.
+
+    Given: Two purchases of one moment, and an opening reply that doesn't name the coin.
+    When: The assets are prepared from the postings as Kraken sends them, newest first,
+        and from oldest to newest.
+    Then: Both show that the account had none of the coin at the start.
+    """
+    second = replace(_posting("XXRP", "5.00000000", "0.00000000", "10.00000000"), refid="second")
+    paid = replace(_posting("ZEUR", "-4.8815", "0.0195", "90.1980"), refid="second")
+    oldest_first = (*_POSTINGS, second, paid)
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_EUR, "100.0000"),),
+        closing_balances=(CashBalance(_EUR, "90.1980"), CashBalance(_XRP, "10.00000000")),
+        executions=(_Execution(), _Execution(refid="second")),
+        postings=oldest_first[::-1],
+    )
+    result = prepare_cash_assets(request)
+    assert result.reason is None
+    assert result.evidence is not None
+    assert result.evidence.opening_balances[0] == CashBalance(_XRP, "0")
+    assert result == prepare_cash_assets(replace(request, postings=oldest_first))
+
+
+def test_a_coin_that_came_back_is_not_taken_for_an_empty_one() -> None:
+    """A sale and a purchase of one moment pass through zero, but don't end there.
+
+    Given: An account with 5 coins that sold and bought back all of them in one moment, and
+        a closing reply that doesn't name the coin.
+    When: The assets are prepared.
+    Then: They are refused, because the ledger shows 5 coins at the end.
+    """
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_EUR, "100.0000"), CashBalance(_XRP, "5.00000000")),
+        closing_balances=(CashBalance(_EUR, "99.9610"),),
+        executions=(_Execution(side="sell"), _Execution(refid="second")),
+        postings=(
+            _posting("XXRP", "-5.00000000", "0.00000000", "0.00000000"),
+            _posting("ZEUR", "4.8815", "0.0195", "104.8620"),
+            replace(_POSTINGS[0], refid="second"),
+            replace(_POSTINGS[1], refid="second", balance_text="99.9610"),
+        ),
+    )
+    assert prepare_cash_assets(request) == CashAssetResult(None, "inventory_coverage")
 
 
 def test_balance_reply_keeps_every_digit() -> None:
@@ -272,6 +559,8 @@ def test_balance_reply_keeps_every_digit() -> None:
         ({"ZEUR": {"balance": "1.0000", "credit": "5.0000"}}, "credit_line_unsupported"),
         ({"ZEUR": {"balance": "1.0000", "credit_used": "0.0001"}}, "credit_line_unsupported"),
         ({"ZEUR": {"balance": "1.0000", "credit": 0}}, "invalid_balance"),
+        ({"ZEUR": {"balance": "1.0000", "credit": None}}, "invalid_balance"),
+        ({"ZEUR": {"balance": "1.0000", "credit_used": None}}, "invalid_balance"),
     ],
 )
 def test_unclear_balances_are_refused(reply: JsonObject, reason: str) -> None:
@@ -285,99 +574,315 @@ def test_unclear_balances_are_refused(reply: JsonObject, reason: str) -> None:
     assert (result.reason, result.balances) == (reason, ())
 
 
+def test_delisted_zero_balance_counts_as_absent_when_listed_assets_remain() -> None:
+    """Omit an unlisted BalanceEx row only when balance, hold, and credit fields are zero.
+
+    Given: Extended balances pairing listed EUR with synthetic delisted zero rows.
+    When: read_cash_balances parses the reply, and also a reply holding only the delisted zero.
+    Then: Listed totals survive unchanged, and a delisted-only reply refuses as missing_inventory.
+    """
+    result = read_cash_balances(
+        {
+            "XOLD": {"balance": "0.0000000000", "hold_trade": "0.0000000000"},
+            "XOLD2": {
+                "balance": "0",
+                "hold_trade": "0.0000",
+                "credit": "0.0000",
+                "credit_used": "0",
+            },
+            "ZEUR": {"balance": "100.0000", "hold_trade": "0.0000"},
+        },
+        _ASSETS,
+    )
+    assert result.reason is None
+    assert result.balances == (CashBalance(_EUR, "100.0000"),)
+    only_delisted = read_cash_balances(
+        {"XOLD": {"balance": "0.0000000000", "hold_trade": "0.0000000000"}},
+        _ASSETS,
+    )
+    assert (only_delisted.reason, only_delisted.balances) == ("missing_inventory", ())
+
+
 @pytest.mark.parametrize(
-    "execution",
+    "delisted_reply",
     [
-        _Execution(side="buy", counter_amount_decimal="4.88145"),
-        _Execution(side="buy", counter_amount_decimal="4.88155"),
-        _Execution(side="sell", counter_amount_decimal="4.87995"),
-        _Execution(side="sell", counter_amount_decimal="4.8814500000001"),
-        _Execution(side="sell", counter_amount_decimal="4.8814"),
-        _Execution(fee_decimal="0.0195499999"),
-        _Execution(fee_decimal="0"),
-        _Execution(fee_asset="XRP", fee_decimal="0.00000001"),
-        _Execution("XRP-BTC", "buy", "5", "0.0000123456", "0.0000000001", "BTC"),
-        _Execution("EUR-XRP", "sell", "5.0001", "4.88145", "0.0195", "EUR"),
-        _Execution(size_decimal="123456789012", counter_amount_decimal="123456789012.34565"),
+        {"XOLD": {"balance": "0.0000000001", "hold_trade": "0"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0.0001"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0", "credit": "1.0000"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0", "credit_used": "0.0001"}},
+        {"XOLD": {"balance": "0"}},
+        {"XOLD": {"hold_trade": "0"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0", "extra": "0"}},
+        {"XOLD": "0"},
+        {"XOLD": {"balance": 0, "hold_trade": "0"}},
+        {"XOLD": {"balance": "-0.0000", "hold_trade": "0"}},
+        {"XOLD": {"balance": "0e0", "hold_trade": "0"}},
+        {"XOLD": {"balance": "0" * 65, "hold_trade": "0"}},
+        {"XOLD": {"balance": "0." + "0" * 63, "hold_trade": "0"}},
+        {"": {"balance": "0", "hold_trade": "0"}},
+        {" XOLD": {"balance": "0", "hold_trade": "0"}},
+    ],
+)
+def test_delisted_nonzero_incomplete_or_malformed_row_stays_unknown_asset(
+    delisted_reply: JsonObject,
+) -> None:
+    """Keep every nonzero, incomplete, extra-key, or malformed unlisted BalanceEx row refused.
+
+    Given: A valid listed EUR balance beside one defective or nonzero unlisted row.
+    When: read_cash_balances validates the reply, and prepare_cash_assets checks unlisted activity.
+    Then: Every case fails closed with unknown_asset.
+
+    Args:
+        delisted_reply: Unlisted BalanceEx entry with a nonzero, missing, or malformed field.
+    """
+    reply: JsonObject = {"ZEUR": {"balance": "100.0000", "hold_trade": "0.0000"}, **delisted_reply}
+    result = read_cash_balances(reply, _ASSETS)
+    assert (result.reason, result.balances) == ("unknown_asset", ())
+    _assert_refused(
+        replace(
+            _REQUEST,
+            postings=(
+                _POSTINGS[0],
+                _POSTINGS[1],
+                _posting("XOLD", "0.00000000", "0.00000000", "0.00000000"),
+            ),
+        ),
+        "unknown_asset",
+    )
+    _assert_refused(
+        replace(
+            _REQUEST,
+            native_pairs={**_PAIRS, "XOLD-EUR": _pair("XOLD", "ZEUR")},
+            executions=(_Execution(instrument="XOLD-EUR"),),
+        ),
+        "unknown_asset",
+    )
+
+
+def test_prepare_and_certify_ignore_futures_results_around_spot_usd_trades() -> None:
+    """Exclude futures-wallet results in ZUSD while reconciling Spot XRP-USD trades.
+
+    Given: A Spot XRP-USD purchase surrounded and timestamp-tied by futures ZUSD postings.
+    When: prepare_cash_assets and certify_cash_cut evaluate the interval.
+    Then: Spot ZUSD and XXRP match to the last digit and only Spot postings enter the manifest.
+    """
+    usd = CashAsset("spot", "currency", "ZUSD")
+    spot_xrp = replace(_posting("XXRP", "5.00000000", "0.00000000", "5.00000000"), refid="usd-buy")
+    spot_usd = replace(_posting("ZUSD", "-4.8800", "0.0200", "45.1000"), refid="usd-buy")
+    fut_before = replace(
+        spot_usd,
+        venue_ledger_id="fut-conv",
+        refid="fut-1",
+        ledger_time_text="105",
+        ledger_type="derivativesflexconversion",
+        subtype="",
+        amount_text="0.5000",
+        fee_text="0.0000",
+        balance_text="120.5000",
+    )
+    fut_tied = replace(
+        fut_before,
+        venue_ledger_id="fut-trade",
+        refid="fut-2",
+        ledger_time_text="110",
+        ledger_type="derivativesfuturestrade",
+        amount_text="-0.2500",
+        fee_text="0.0100",
+        balance_text="120.2400",
+    )
+    fut_after = replace(
+        fut_before,
+        venue_ledger_id="fut-funding",
+        refid="fut-3",
+        ledger_time_text="115",
+        ledger_type="derivativesfundingratechange",
+        amount_text="-0.0100",
+        fee_text="0.0000",
+        balance_text="120.2300",
+    )
+    execution = replace(
+        _LOCAL,
+        instrument="XRP-USD",
+        refid="usd-buy",
+        size_decimal="5.00000000",
+        counter_amount_decimal="4.88000000",
+        fee_decimal="0.02000000",
+        fee_asset="USD",
+    )
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(usd, "50.0000"), CashBalance(_XRP, "0.00000000")),
+        closing_balances=(CashBalance(usd, "45.1000"), CashBalance(_XRP, "5.00000000")),
+        postings=(fut_before, spot_xrp, fut_tied, spot_usd, fut_after),
+    )
+    result = _certify(request, (execution,))
+    assert (result.status, result.reason) == ("matched", None)
+    assert set(result.venue_ledger_ids) == {spot_xrp.venue_ledger_id, spot_usd.venue_ledger_id}
+
+
+def _euros(amount: str, fee: str = "0.0195") -> VenueLedgerEntryRecord:
+    """The euro posting of the one execution."""
+    return _posting("ZEUR", amount, fee, "1.0000")
+
+
+def _bitcoin(amount: str, fee: str) -> VenueLedgerEntryRecord:
+    """The bitcoin posting of the one execution."""
+    return _posting("XXBT", amount, fee, "1.0000000000")
+
+
+def _dollars(amount: str) -> VenueLedgerEntryRecord:
+    """The dollar posting of the one execution. No recorded trade shows how these round."""
+    return _posting("ZUSD", amount, "0.0195", "1.0000")
+
+
+_FOR_BITCOIN = _Execution("XRP-BTC", "buy", "5", "0.00006302", "0.00000016", "BTC")
+_FOR_DOLLARS = _Execution("XRP-USD", "buy", "5", "4.88141", "0.0195", "USD")
+
+
+@pytest.mark.parametrize(
+    ("execution", "posting"),
+    [
+        (_Execution(), _euros("-4.8815")),
+        (_Execution(side="sell", counter_amount_decimal="4.87995"), _euros("4.8800")),
+        (_Execution(counter_amount_decimal="4.88144999"), _euros("-4.8814")),
+        (_Execution(fee_decimal="0.02315"), _euros("-4.8815", "0.0232")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630200", "0.0000001600")),
+        (
+            _Execution(size_decimal="123456789012", counter_amount_decimal="123456789012.34565"),
+            _euros("-123456789012.3457"),
+        ),
+        (_Execution(counter_amount_decimal="4.8814"), _euros("-4.8815")),
+        (_Execution(), _euros("-4.8816")),
+        (_Execution(fee_decimal="0.0195"), _euros("-4.8815", "0.0196")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630301", "0.0000001600")),
+        (
+            _Execution("BTC-EUR", size_decimal="0.00010000"),
+            _bitcoin("0.0001000050", "0.0000000000"),
+        ),
+        (_Execution(counter_amount_decimal="4.83589999"), _euros("-4.8358")),
+        (_Execution(counter_amount_decimal="4.88141"), _euros("-4.8815")),
+        (_Execution(), _euros("4.8814")),
+        (_Execution(side="sell"), _euros("-4.8815")),
+        (_Execution(), replace(_euros("-4.8814"), refid="other")),
     ],
     ids=[
         "purchase on a half",
-        "purchase on a half after an odd digit",
-        "sale on a half after an odd digit",
-        "sale just above a half",
-        "sale without extra digits",
-        "fee just below a half",
-        "no fee",
-        "fee in the traded asset",
-        "nothing to round in bitcoin",
-        "nothing to round in traded euros",
-        "purchase with more digits than a float holds",
+        "sale on a half",
+        "just below a half",
+        "fee on a half",
+        "bitcoin without hidden digits",
+        "more digits than a float holds",
+        "one unit away",
+        "two units above a half",
+        "fee one unit away",
+        "bitcoin more than one reported unit away",
+        "bitcoin quantity off by half a reported unit",
+        "rounded down far above a half",
+        "rounded up far below a half",
+        "purchase that added euros",
+        "sale that took euros",
+        "posting of another trade",
     ],
 )
-def test_settled_amounts_are_accepted(execution: _Execution) -> None:
-    """Accept a value if every possible rounding rule gives the same posting.
+def test_half_up_or_a_real_difference_is_accepted(
+    execution: _Execution, posting: VenueLedgerEntryRecord
+) -> None:
+    """Hand out the rules if half up explains the posting or no rounding can.
 
-    Given: One execution whose values the recorded trades settle.
-    When: The evidence is prepared.
-    Then: Its two currencies have a rule.
+    Given: One execution and the posting that Kraken made of it.
+    When: The posting has the half up value, is out of reach or belongs to another trade.
+    Then: Its two currencies have a rule, and the comparison decides about the rest.
     """
-    evidence = _evidence(replace(_REQUEST, executions=(execution,)))
+    bitcoin = CashBalance(_BTC, "2")
+    evidence = _evidence(
+        replace(
+            _REQUEST,
+            opening_balances=(*_REQUEST.opening_balances, bitcoin),
+            closing_balances=(*_REQUEST.closing_balances, bitcoin),
+            executions=(execution,),
+            postings=(posting,),
+        )
+    )
     assert len(evidence.posting_rules) == 2
 
 
 @pytest.mark.parametrize(
-    "execution",
+    ("execution", "posting"),
     [
-        _Execution(side="sell", counter_amount_decimal="4.88145"),
-        _Execution(fee_decimal="0.01955"),
-        _Execution(fee_decimal="0.01945"),
-        _Execution(size_decimal="5.000000001"),
-        _Execution(side="sell", size_decimal="5.000000001"),
-        _Execution(fee_asset="XRP", fee_decimal="0.000000001"),
-        _Execution("XRP-BTC", "buy", "5", "0.00001234561", "0", "BTC"),
-        _Execution("XRP-BTC", "sell", "5", "0.00001234561", "0", "BTC"),
-        _Execution("XRP-BTC", "buy", "5", "0.0000123456", "0.00000000001", "BTC"),
-        _Execution("EUR-XRP", "sell", "5.00001", "4.88145", "0.0195", "EUR"),
-        _Execution("EUR-XRP", "sell", "5.0001", "4.88145", "0.01951", "EUR"),
+        (_Execution(counter_amount_decimal="4.83585000"), _euros("-4.8358")),
+        (_Execution(side="sell"), _euros("4.8814")),
+        (_Execution(fee_decimal="0.02315"), _euros("-4.8815", "0.0231")),
+        (_FOR_DOLLARS, _dollars("-4.8815")),
+        (replace(_FOR_DOLLARS, counter_amount_decimal="4.88149"), _dollars("-4.8814")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630185", "0.0000001600")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630100", "0.0000001600")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630300", "0.0000001600")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630200", "0.0000001575")),
+        (
+            _Execution(size_decimal="5.000000005"),
+            _posting("XXRP", "5.00000000", "0.00000000", "5.00000000"),
+        ),
+        (
+            _Execution(fee_asset="XRP", fee_decimal="0.000000015"),
+            _posting("XXRP", "5.00000000", "0.00000001", "5.00000000"),
+        ),
     ],
     ids=[
-        "sale on a half after an even digit",
-        "fee on a half after an odd digit",
-        "fee on a half after an even digit",
-        "bought quantity with extra digits",
-        "sold quantity with extra digits",
+        "half that only the report shows",
+        "sale rounded down on a half",
+        "fee rounded down on a half",
+        "dollars rounded up below a half",
+        "dollars rounded down above a half",
+        "bitcoin with hidden digits",
+        "bitcoin one reported unit below",
+        "bitcoin one reported unit above",
+        "bitcoin fee with hidden digits",
+        "quantity with extra digits",
         "fee with extra digits in the traded asset",
-        "bitcoin paid with extra digits",
-        "bitcoin received with extra digits",
-        "bitcoin fee with extra digits",
-        "traded euros with extra digits",
-        "fee with extra digits in traded euros",
     ],
 )
-def test_open_rounding_is_refused(execution: _Execution) -> None:
-    """Refuse a value if two possible rounding rules give different postings.
+def test_open_rounding_is_refused(execution: _Execution, posting: VenueLedgerEntryRecord) -> None:
+    """Refuse an interval in which another rounding rule explains a posting.
 
-    Given: One execution with a value that no recorded trade settles.
+    Given: One execution whose posting is not the half up value, but within its range.
     When: The evidence is prepared.
     Then: The rounding is refused instead of a difference being reported later.
     """
-    _assert_refused(replace(_REQUEST, executions=(execution,)), "rounding_unproven")
+    _assert_refused(
+        replace(_REQUEST, executions=(execution,), postings=(posting,)), "rounding_unproven"
+    )
 
 
-def test_recorded_rounding_needs_the_recorded_decimals() -> None:
-    """Forget the recorded trades when Kraken keeps another number of decimals.
+def test_a_fee_is_compared_with_the_posting_that_charged_it() -> None:
+    """Leave the fee of the other posting alone.
 
-    Given: An asset list that now keeps five decimals for euros.
-    When: A purchase has a cost with six.
-    Then: The trades recorded with four decimals don't settle it.
+    Given: A fee in the traded asset that would be open if it were posted in euros.
+    When: Both postings are there and only the one of the traded asset has a fee.
+    Then: The rounding is settled.
     """
     request = replace(
         _REQUEST,
-        native_assets={**_ASSETS, "ZEUR": _listed(5)},
-        executions=(_Execution(counter_amount_decimal="4.881451", fee_decimal="0"),),
-        postings=(),
+        executions=(_Execution(fee_asset="XRP", fee_decimal="0.00006"),),
+        postings=(
+            _posting("XXRP", "5.00000000", "0.00006000", "4.99994000"),
+            _euros("-4.8815", "0.0000"),
+        ),
     )
-    _assert_refused(request, "rounding_unproven")
+    assert _evidence(request).fee_assets == {"XRP": _XRP, "EUR": _EUR}
+
+
+@pytest.mark.parametrize("instrument", ["BTC-EUR", "DOGE-EUR"])
+def test_names_that_differ_from_the_short_name_are_known(instrument: str) -> None:
+    """Accept the two assets that Snapper names differently from Kraken.
+
+    Given: A pair whose first asset has another short name in Kraken's list.
+    When: This pair was traded.
+    Then: Both of Snapper's names lead to a raw code.
+    """
+    evidence = _evidence(
+        replace(_REQUEST, executions=(_Execution(instrument),), postings=(_euros("-4.8815"),))
+    )
+    assert list(evidence.fee_assets) == instrument.split("-")
 
 
 @pytest.mark.parametrize(
@@ -385,6 +890,8 @@ def test_recorded_rounding_needs_the_recorded_decimals() -> None:
     [
         (_Execution(instrument="ETH-EUR"), "unknown_pair"),
         (_Execution(side="short"), "invalid_side"),
+        (_Execution(refid=None), "missing_trade_refid"),
+        (_Execution(fee_asset="USD"), "unsupported_fee_asset"),
         (_Execution(fee_asset="BTC"), "unsupported_fee_asset"),
         (_Execution(size_decimal=None), "missing_execution_text"),
         (_Execution(counter_amount_decimal="-4.88"), "missing_execution_text"),
@@ -418,7 +925,7 @@ def test_fee_asset_of_another_pair_is_refused() -> None:
 @pytest.mark.parametrize(
     ("instrument", "row", "reason"),
     [
-        ("XRP-EUR", _pair("XXRP", "ZUSD"), "unknown_asset"),
+        ("XRP-EUR", _pair("XXRP", "ZGBP"), "unknown_asset"),
         ("XRP-EUR", {"aclass_base": "currency", "aclass_quote": "currency"}, "unknown_asset"),
         ("XRP-EUR", _pair("TSLAx", "ZEUR", "tokenized_asset"), "unsupported_asset_class"),
         ("XRP-EUR", _pair("TSLAx", "ZEUR"), "unsupported_asset_class"),
@@ -426,6 +933,9 @@ def test_fee_asset_of_another_pair_is_refused() -> None:
         ("XRP-EUR", "XXRPZEUR", "unknown_pair"),
         ("XRPEUR", _pair("XXRP", "ZEUR"), "invalid_instrument"),
         ("XRP-", _pair("XXRP", "ZEUR"), "invalid_instrument"),
+        ("XRP-EUR", _pair("ZEUR", "XXRP"), "pair_name_mismatch"),
+        ("XRP-EUR", _pair("XXBT", "ZEUR"), "pair_name_mismatch"),
+        ("XRP-EUR", _pair("XXRP", "XXBT"), "pair_name_mismatch"),
     ],
 )
 def test_unclear_pairs_are_refused(instrument: str, row: JsonValue, reason: str) -> None:
@@ -452,7 +962,7 @@ def test_one_name_cannot_stand_for_two_raw_codes() -> None:
     """
     request = replace(
         _REQUEST,
-        native_pairs={**_PAIRS, "BTC-EUR": _pair("XXBT", "XXRP")},
+        native_pairs={**_PAIRS, "BTC-EUR": _pair("XXBT", "EURO")},
         executions=(_Execution(), _Execution("BTC-EUR")),
     )
     _assert_refused(request, "ambiguous_asset_name")

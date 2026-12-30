@@ -19,7 +19,7 @@ Echo-ack handshake
     ``BacktestReadinessTimeoutError``.
 Streaming + drain
     Iterates ``iter_sorted_candle_chunks`` and publishes each candle on
-    ``market.{exchange}.{instrument}.candles.{timeframe}``. Each publish
+    the feed's replay topic in the paper namespace. Each publish
     bumps ``DrainCoordinator.on_publish``. After the last candle the
     publisher calls ``mark_done_publishing()`` and awaits ``drained.wait()``
     bounded by ``DRAIN_TIMEOUT_S``. Drain failure raises
@@ -47,15 +47,39 @@ from snapper.application.backtest.direct_engine import iter_sorted_candle_chunks
 from snapper.application.backtest.drain import BacktestDrainTimeoutError
 from snapper.application.backtest.drain import BacktestReadinessTimeoutError
 from snapper.application.backtest.drain import DrainCoordinator
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataExchange
+from snapper.core.types import MarketDataTypeEnum
 from snapper.data.repository import Repository
 from snapper.messaging.schemas.data import CandleData
+from snapper.messaging.topics.builders import market_topic
 from snapper.messaging.topics.builders import parse_market_topic
 
 WARMUP_PUBLIC_ID: Final[str] = "00000000-0000-7000-8000-000000000000"
 WARMUP_READY_TIMEOUT_S: Final[float] = 1.0
 WARMUP_MAX_RETRIES: Final[int] = 5
 DRAIN_TIMEOUT_S: Final[float] = 10.0
+
+
+def replay_candle_topic(exchange: str, instrument: str, timeframe: str) -> str:
+    """Choose one wire topic for the subscriber, handshake and candle stream.
+
+    Args:
+        exchange: Historical source of the candles.
+        instrument: Native instrument symbol.
+        timeframe: Candle interval.
+
+    Returns:
+        A paper topic carrying the historical source. All feeds on the
+        private broker must be replay inputs, including mixed-source runs.
+    """
+    return market_topic(
+        ExchangeEnum.PAPER,
+        instrument,
+        MarketDataTypeEnum.CANDLES,
+        timeframe,
+        cast(MarketDataExchange, exchange),
+    )
 
 
 class ReplayPublisher:
@@ -103,7 +127,7 @@ class ReplayPublisher:
         strategy is waiting on, and only those topics.
         """
         return [
-            f"market.{exchange}.{instrument}.candles.{self._config.timeframe}"
+            replay_candle_topic(exchange, instrument, self._config.timeframe)
             for exchange, instruments in self._config.instruments.items()
             for instrument in instruments
         ]
@@ -113,8 +137,7 @@ class ReplayPublisher:
 
         Uses the well-known ``WARMUP_PUBLIC_ID`` sentinel so the strategy
         mixin's ``_listen_loop`` can detect and ACK it without buffering
-        or counting it as a real candle. Topic structure
-        (``market.{exchange}.{instrument}.candles.{timeframe}``) is parsed
+        or counting it as a real candle. Live and paper topics are parsed
         via the shared :func:`parse_market_topic` helper, which is
         right-anchored so instruments containing dots (``BRK.B``)
         recover correctly.
@@ -131,7 +154,7 @@ class ReplayPublisher:
             session_id=str(uuid7()),
             sequence_id=0,
             instrument=parsed.instrument,
-            exchange=cast(MarketDataExchange, parsed.exchange),
+            exchange=cast(MarketDataExchange, parsed.source_exchange or parsed.exchange),
             timeframe=parsed.timeframe,
             open_at=anchor,
             open=0.0,
@@ -196,9 +219,8 @@ class ReplayPublisher:
         ):
             for event in chunk:
                 data = candle_row_to_data(event, self._config.timeframe)
-                topic = (
-                    f"market.{event.exchange}.{event.instrument}"
-                    f".candles.{self._config.timeframe}"
+                topic = replay_candle_topic(
+                    event.exchange, event.instrument, self._config.timeframe
                 )
                 await socket.send_multipart([topic.encode(), data.publish_to(topic)])
                 self._drain.on_publish()

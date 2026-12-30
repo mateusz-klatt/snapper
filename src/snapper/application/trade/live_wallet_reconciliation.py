@@ -1,7 +1,11 @@
 """Observe a Kraken account, settle wallet reservations and place claimed orders."""
 
 import asyncio
+import json
 from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -10,6 +14,8 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from operator import itemgetter
+from time import monotonic_ns
+from typing import Literal
 from uuid import UUID
 
 import ccxt
@@ -45,6 +51,7 @@ from snapper.data.order_resolution_dispatch import DispatchRejectedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import KrakenOrderNotSentError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
@@ -115,6 +122,88 @@ class WalletSafetyIssue:
     unsent: bool = False
 
 
+type _SubmitPhase = Literal[
+    "wallet_fence_started",
+    "wallet_fence_acquired",
+    "account_read_started",
+    "account_read_finished",
+    "account_fence_acquired",
+    "observation_finished",
+    "claim_started",
+    "claim_staged",
+    "commit_started",
+    "claim_committed",
+    "client_order_call_started",
+    "client_order_call_finished",
+    "response_recording_started",
+    "response_recording_finished",
+]
+
+
+@dataclass(slots=True)
+class _SubmitTiming:
+    """Monotonic checkpoints for one Spot wallet submission.
+
+    The wallet fence interval includes opening its session and transaction.
+    The account read includes recording venue order IDs, and the client call
+    includes the client's local work around its Kraken request.
+    """
+
+    started_ns: int
+    offsets_ms: dict[_SubmitPhase, int] = field(default_factory=dict)
+    outcome: Literal["returned", "refused", "unclear", "cancelled", "raised"] = "raised"
+
+    def mark(self, phase: _SubmitPhase) -> None:
+        """Record the elapsed milliseconds at one submission checkpoint.
+
+        Args:
+            phase: Checkpoint reached by this attempt.
+        """
+        self.offsets_ms[phase] = (monotonic_ns() - self.started_ns) // 1_000_000
+
+    @contextmanager
+    def report(self, *, margin: bool, probe: bool) -> Iterator[None]:
+        """Report the timing once the submission returns or propagates an error.
+
+        Args:
+            margin: Whether the request specified leverage.
+            probe: Whether the caller submitted an operator probe.
+
+        Yields:
+            Control to the submission attempt.
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            self.outcome = "cancelled"
+            raise
+        except (LiveSubmitRefusalError, DispatchRejectedError, OrderNotionalWireBoundError):
+            self.outcome = "refused"
+            raise
+        except LiveWalletSubmitAlreadyStartedError:
+            self.outcome = "unclear"
+            raise
+        finally:
+            with suppress(Exception):
+                self._log(margin=margin, probe=probe)
+
+    def _log(self, *, margin: bool, probe: bool) -> None:
+        """Log one attempt with only checkpoint offsets and outcome labels."""
+        logger.info(
+            "Kraken Spot submit timing {}",
+            json.dumps(
+                {
+                    "outcome": self.outcome,
+                    "margin": margin,
+                    "probe": probe,
+                    "total_ms": (monotonic_ns() - self.started_ns) // 1_000_000,
+                    "offsets_ms": self.offsets_ms,
+                },
+                separators=(",", ":"),
+            ),
+        )
+
+
 @dataclass(frozen=True)
 class KrakenWalletAdmission:
     """Guard one live wallet through the Kraken client that trades for it."""
@@ -152,43 +241,57 @@ class KrakenWalletAdmission:
         Returns:
             The authenticated venue answer for the claimed order.
         """
-        quantity = self.client.wallet_wire_quantity(request)
-        try:
-            if str(UUID(request.wallet_public_id)) != self._wallet_id:
-                raise ValueError("Live order wallet differs from the selected account")
-            terms = WalletOrderTerms(
-                request.symbol,
-                request.side.value,
-                request.type.value,
-                quantity,
-                wallet_limit_price(request.type.value, request.price),
-                request.leverage,
-                request.reduce_only,
-            )
-        except ValueError as exc:
-            raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
-        send = WalletSendRequest(request.client_order_id, terms)
-        deadline = await self._claim(send, request.signaled_at, probe=probe)
-        try:
-            placed = await self.client.create_order(
-                replace(request, amount=float(quantity), venue_deadline=deadline)
-            )
-        except (
-            ccxt.BadRequest,
-            ccxt.InvalidOrder,
-            ccxt.InsufficientFunds,
-            ccxt.PermissionDenied,
-            ccxt.RateLimitExceeded,
-            CircuitBreakerOpenError,
-            KrakenOrderNotSentError,
-            OrderLimitPriceUnconfirmedError,
-            OrderNotionalWireBoundError,
-        ):
-            await self._close_rejected(request.client_order_id)
-            raise
-        if placed.id:
-            await self._remember_order(request.client_order_id, placed.id)
-        return placed
+        timing = _SubmitTiming(monotonic_ns())
+        with timing.report(margin=request.leverage is not None, probe=probe):
+            quantity = self.client.wallet_wire_quantity(request)
+            try:
+                if str(UUID(request.wallet_public_id)) != self._wallet_id:
+                    raise ValueError("Live order wallet differs from the selected account")
+                terms = WalletOrderTerms(
+                    request.symbol,
+                    request.side.value,
+                    request.type.value,
+                    quantity,
+                    wallet_limit_price(request.type.value, request.price),
+                    request.leverage,
+                    request.reduce_only,
+                )
+            except ValueError as exc:
+                raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
+            send = WalletSendRequest(request.client_order_id, terms)
+            deadline = await self._claim(send, request.signaled_at, probe=probe, timing=timing)
+            try:
+                timing.outcome = "unclear"
+                timing.mark("client_order_call_started")
+                try:
+                    placed = await self.client.create_order(
+                        replace(request, amount=float(quantity), venue_deadline=deadline)
+                    )
+                finally:
+                    timing.mark("client_order_call_finished")
+            except (
+                ccxt.BadRequest,
+                ccxt.InvalidOrder,
+                ccxt.InsufficientFunds,
+                ccxt.PermissionDenied,
+                ccxt.RateLimitExceeded,
+                CircuitBreakerOpenError,
+                KrakenOrderNotSentError,
+                OrderLimitPriceUnconfirmedError,
+                OrderNotionalWireBoundError,
+            ):
+                timing.outcome = "refused"
+                await self._close_rejected(request.client_order_id)
+                raise
+            if placed.id:
+                timing.mark("response_recording_started")
+                try:
+                    await self._remember_order(request.client_order_id, placed.id)
+                finally:
+                    timing.mark("response_recording_finished")
+            if is_usable_venue_order_id(placed.id):
+                timing.outcome = "returned"
+            return placed
 
     async def refresh(self) -> None:
         """Snapshot the account, then ask Kraken about every order still in doubt.
@@ -390,25 +493,36 @@ class KrakenWalletAdmission:
                 logger.exception("Could not schedule live wallet safety alert")
 
     async def _claim(
-        self, send: WalletSendRequest, signaled_at: datetime | None, *, probe: bool
+        self,
+        send: WalletSendRequest,
+        signaled_at: datetime | None,
+        *,
+        probe: bool,
+        timing: _SubmitTiming,
     ) -> datetime:
         """Commit a fresh snapshot and, when the order fits, its once-only send claim."""
         try:
+            timing.mark("wallet_fence_started")
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
+                timing.mark("wallet_fence_acquired")
                 store = await self._open_current(session)
                 if await store.has_send_claim(send.client_id):
                     raise LiveWalletSubmitAlreadyStartedError(send.client_id)
                 await self._require_open_for_claim(store, send, probe=probe)
-                snapshot = await self._observe(store)
+                snapshot = await self._observe(store, timing=timing)
                 try:
+                    timing.mark("claim_started")
                     self._require_in_time(send.client_id, signaled_at)
                     async with session.begin_nested():
                         if probe:
                             await reserve_wallet_order(self.repository, store, send, snapshot)
                             await session.flush()
                         deadline = await self._claim_observed(store, send, snapshot)
+                    timing.mark("claim_staged")
                 finally:
+                    timing.mark("commit_started")
                     await session.commit()
+                timing.mark("claim_committed")
                 return deadline
         except (
             DispatchGuardUnavailableError,
@@ -471,7 +585,9 @@ class KrakenWalletAdmission:
             raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
         return deadline
 
-    async def _observe(self, store: LiveWalletStore) -> WalletSnapshot:
+    async def _observe(
+        self, store: LiveWalletStore, *, timing: _SubmitTiming | None = None
+    ) -> WalletSnapshot:
         """Record one attempt to read the account and move reservations it confirms.
 
         A failed or partial read is recorded as a failed attempt, which also
@@ -481,9 +597,17 @@ class KrakenWalletAdmission:
         """
         requested_at = datetime.now(UTC)
         try:
-            async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
-                snapshot = await self._read_account(store, requested_at)
+            if timing is not None:
+                timing.mark("account_read_started")
+            try:
+                async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
+                    snapshot = await self._read_account(store, requested_at)
+            finally:
+                if timing is not None:
+                    timing.mark("account_read_finished")
             await self.repository._acquire_execution_fence_lock(store.session, snapshot.account_id)
+            if timing is not None:
+                timing.mark("account_fence_acquired")
             await store.require_sole_account(snapshot.account_id)
             await store.require_resolved_account(snapshot.account_id)
         except Exception:
@@ -496,6 +620,8 @@ class KrakenWalletAdmission:
         snapshot = replace(snapshot, spent=await self._settle(store, snapshot, previous))
         store.record_snapshot(requested_at, snapshot)
         await store.session.flush()
+        if timing is not None:
+            timing.mark("observation_finished")
         return snapshot
 
     async def _read_account(self, store: LiveWalletStore, requested_at: datetime) -> WalletSnapshot:

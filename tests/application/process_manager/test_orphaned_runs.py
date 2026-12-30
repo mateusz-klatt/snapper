@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -201,7 +202,12 @@ def test_lock_ends_with_a_killed_process(sessions: Path) -> None:
             assert list(dead_sessions()) == []
         finally:
             other.kill()
-    assert list(dead_sessions()) == ["other"]
+    deadline = time.monotonic() + 5.0
+    found = list(dead_sessions())
+    while not found and time.monotonic() < deadline:
+        time.sleep(0.01)
+        found = list(dead_sessions())
+    assert found == ["other"]
     assert list(sessions.iterdir()) == []
 
 

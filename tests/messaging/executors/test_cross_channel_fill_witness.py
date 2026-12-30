@@ -1,7 +1,9 @@
 """Regression tests for cross-channel durable fill witness replay (#1114)."""
 
+import json
 from datetime import UTC
 from datetime import datetime
+from functools import partial
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
@@ -150,6 +152,45 @@ def _make_update(
         last_price_decimal="80000.0",
         cum_qty_decimal=f"{cum_qty:.5f}",
     )
+
+
+def _margin_fee_private_read(nominal_fee: str) -> AsyncMock:
+    """Build Kraken replies for one margin fill whose conversion funds the fee and loss."""
+    time = f"{_REST_TS.timestamp():.6f}"
+    order = {
+        "descr": {"leverage": "none", "pair": "XBTEUR"},
+        "vol_exec": "0.00006",
+        "trades": [_EXEC_ID],
+    }
+    trade = {
+        "ordertxid": _OID,
+        "pair": "XXBTZEUR",
+        "vol": "0.00006",
+        "price": "80000.0",
+        "cost": "4.8000",
+        "fee": nominal_fee,
+        "time": time,
+        "trade_id": _TRADE_ID,
+        "ledgers": ["L1", "L2", "L3"],
+    }
+    posting = {"refid": _EXEC_ID, "time": time, "subtype": "", "aclass": "currency", "balance": "0"}
+    conversion = {**posting, "type": "collateralconversion", "fee": "0"}
+    replies = {
+        "QueryOrders": {_OID: order},
+        "QueryTrades": {_EXEC_ID: trade},
+        "QueryLedgers": {
+            "L1": {
+                **posting,
+                "type": "margin",
+                "asset": "EURC",
+                "amount": "-0.000300",
+                "fee": "0.039025",
+            },
+            "L2": {**conversion, "asset": "XETH", "amount": "-0.0000184466"},
+            "L3": {**conversion, "asset": "EURC", "amount": "0.039325"},
+        },
+    }
+    return AsyncMock(side_effect=lambda method, _params: replies[method])
 
 
 def _venue_row(
@@ -348,6 +389,93 @@ async def test_native_reconcile_replays_ws_durable_witness_when_ws_publish_faile
     durable_row = _venue_row(1, cid, _WS_TS)
     live_shadow = _venue_row(0, cid, published[0].executed_at, ids=(None, _EXEC_ID))
     assert resolve_live_fill_event(live_shadow, [durable_row]) == durable_row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ws_first", [pytest.param(True, id="ws-first"), pytest.param(False, id="rest-first")]
+)
+async def test_margin_fee_booking_is_stable_across_ws_and_rest_repeats(ws_first: bool) -> None:
+    """Book one margin fill with the venue's exact nominal quote fee in either order.
+
+    Given: The WS fee is nominal EUR and private REST shows its rounded EURC debit
+        with a conversion funding both the debit and the settlement loss.
+    When: WS and REST deliver the same execution in both arrival orders and repeat it.
+    Then: The first arrival yields one durable fill and one publication in nominal EUR.
+
+    Args:
+        ws_first: Whether the WS frame precedes the first REST lookup.
+    """
+    cid = str(uuid7())
+    executor, recorded, attempted, published = _make_executor([True])
+    request, pending = _make_pending(cid)
+    request.strategy_id = "margin_close"
+    request.leverage = 3
+    request.reduce_only = True
+    pending.oneshot = False
+    executor.pending_orders[cid] = pending
+    executor.client_by_exchange[_OID] = cid
+
+    nominal_fee = "0.0390245"
+    fee = float(nominal_fee)
+    ws = _make_update(cid, _WS_TS)
+    ws.margin = True
+    ws.reduce_only = True
+    ws.fees = [ExecutionFeeBreakdown(asset="EUR", quantity=fee, quantity_decimal=nominal_fee)]
+    private_read = _margin_fee_private_read(nominal_fee)
+    aliases = {"XBTEUR": "BTC-EUR", "XXBTZEUR": "BTC-EUR"}
+    client = executor.exchange_client
+    assert client is not None
+    client._read_oneshot_private_result = private_read
+    client._oneshot_currency_code = MagicMock(
+        side_effect=lambda asset: "ETH" if asset == "XETH" else asset
+    )
+    client._resolve_oneshot_open_order_pair = MagicMock(side_effect=aliases.get)
+    client.get_native_order_fills = AsyncMock(
+        side_effect=partial(KrakenExchangeClient.get_native_order_fills, client)
+    )
+    snapshot = ExchangeOrderSnapshot(
+        id=_OID,
+        client_order_id=cid,
+        symbol=request.instrument,
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        status=ExchangeOrderStatusEnum.CLOSED,
+        amount=request.quantity,
+        filled=request.quantity,
+        remaining=0.0,
+        price=request.price,
+        timestamp=_REST_TS.timestamp(),
+        average_price=80000.0,
+    )
+
+    if ws_first:
+        await executor._process_execution(ws)
+        assert len(published) == 1
+        private_read.assert_not_awaited()
+    result = await executor._reconcile_native_order_fills(
+        ExchangeEnum.KRAKEN, _OID, pending, snapshot
+    )
+    assert result == "emitted"
+    await executor._process_execution(ws)
+    await executor._process_execution(ws)
+    result = await executor._reconcile_native_order_fills(
+        ExchangeEnum.KRAKEN, _OID, pending, snapshot
+    )
+    assert result == "emitted"
+
+    assert private_read.await_count == 6
+    (row,) = recorded
+    (fill,) = published
+    assert attempted == published
+    assert row["event_type"] == "fill_observed"
+    assert row["exec_id"] == fill.trade_id == _EXEC_ID
+    assert row["venue_timestamp"] == fill.executed_at == (_WS_TS if ws_first else _REST_TS)
+    assert row["fee"] == fill.fee == fee
+    assert row["fee_asset"] == fill.fee_asset == "EUR"
+    payload = row["payload_json"]
+    assert isinstance(payload, str)
+    assert json.loads(payload) == [{"asset": "EUR", "quantity": nominal_fee}]
 
 
 @pytest.mark.asyncio

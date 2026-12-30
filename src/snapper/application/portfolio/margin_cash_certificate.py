@@ -19,6 +19,8 @@ from snapper.application.portfolio.margin_cash_replay import CashRange
 from snapper.application.portfolio.margin_cash_replay import CashReplay
 from snapper.application.portfolio.margin_cash_replay import CashResult
 from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
+from snapper.application.portfolio.margin_ledger_order import order_postings
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
@@ -67,13 +69,19 @@ class CashCutInput:
 
 @dataclass(frozen=True, kw_only=True)
 class CashCertificateRequest:
-    """Sealed cuts, ordered evidence and explicit venue mappings for one interval.
+    """Sealed cuts, complete evidence and explicit venue mappings for one interval.
 
     The cutoff times belong to the window proof and must agree with the cuts.
     Window history requires a native cursor chain or equivalent sealed proof.
-    A legacy offset count alone cannot provide this proof. Ledger rows retain
-    their proven order. Execution rows can include adjacent sequences from
-    the same scope and must retain the order of the certified prefix.
+    A legacy offset count alone cannot provide this proof. Ledger rows can come
+    in any order, because their times and running balances prove it. Execution
+    rows can include adjacent sequences from the same scope and must retain the
+    order of the certified prefix.
+
+    ``execution_leverage_proven`` says that the leverage of every execution comes
+    from its stored order. The interval can then contain trades with leverage, and
+    it needs no separate proof that it is free of them: each one leaves rows in the
+    complete ledger, and rows without their execution are refused.
     """
 
     anchor: CashCutInput | None
@@ -94,6 +102,7 @@ class CashCertificateRequest:
     liabilities_absent: bool
     account_scope_proven: bool
     posting_rules: tuple[CashHalfUpPolicy, ...] = ()
+    execution_leverage_proven: bool = False
 
 
 @dataclass(frozen=True)
@@ -162,7 +171,13 @@ def _check_proofs(request: CashCertificateRequest, anchor: CashCutInput) -> None
         ),
         ((request.anchor_flat_proven, anchor.flat_confirmed), "anchor_not_flat"),
         ((request.current_flat_proven, current.flat_confirmed), "current_not_flat"),
-        ((request.interval_margin_free_proven,), "interval_margin_not_excluded"),
+        (
+            (
+                request.interval_margin_free_proven is True
+                or request.execution_leverage_proven is True,
+            ),
+            "interval_margin_not_excluded",
+        ),
     ):
         _require(all(flag is True for flag in flags), reason)
     _required_text(anchor.attempt_id, "missing_anchor_attempt_id")
@@ -205,22 +220,31 @@ def _unique_ledger_rows(
 
 
 def _postings(
-    request: CashCertificateRequest, start: Decimal, end: Decimal
+    request: CashCertificateRequest, anchor: CashCutInput, start: Decimal, end: Decimal
 ) -> tuple[CashPosting, ...]:
-    """Select the half-open ledger window, preserving the proven posting order."""
+    """Select the half-open ledger window and put its postings in the order they happened."""
+    selected = [
+        row
+        for row in _unique_ledger_rows(request.ledger_rows)
+        if start < _time(row.ledger_time_text) <= end
+        and not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    ]
+    streams = request.posting_streams
+    totals = {
+        balance.asset.asset: balance.total_text
+        for balance in anchor.balances
+        if streams.get((balance.asset.aclass, balance.asset.asset)) == balance.asset.stream
+    }
     postings: list[CashPosting] = []
-    for row in _unique_ledger_rows(request.ledger_rows):
-        stamp = _time(row.ledger_time_text)
-        if start < stamp <= end:
-            _require(row.ledger_type not in _FLEXLINE_TYPES, "flexline_posting_unsupported")
-            stream = request.posting_streams.get((row.aclass, row.asset))
-            postings.append(CashPosting(_required_text(stream, "unmapped_posting_stream"), row))
+    for row in order_postings(selected, totals):
+        _require(row.ledger_type not in _FLEXLINE_TYPES, "flexline_posting_unsupported")
+        stream = streams.get((row.aclass, row.asset))
+        postings.append(CashPosting(_required_text(stream, "unmapped_posting_stream"), row))
     return tuple(postings)
 
 
 def _fill(row: LocalCashExecutionRow, request: CashCertificateRequest) -> CashFill:
-    """Map a cash execution using explicit asset identities and exact venue amounts."""
-    _require(row.leverage is None, "margin_execution")
+    """Map an execution using explicit asset identities and exact venue amounts."""
     side = row.side
     if side != "buy" and side != "sell":
         raise _IncompleteError("invalid_side")
@@ -247,6 +271,7 @@ def _fill(row: LocalCashExecutionRow, request: CashCertificateRequest) -> CashFi
         counter_amount_text=cost,
         fee_text=fee,
         fee_asset=fee_asset,
+        leverage=row.leverage,
     )
 
 
@@ -277,7 +302,7 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
         "cut_time_mismatch",
     )
     opening, closing = _cut(anchor), _cut(request.current)
-    postings = _postings(request, start, end)
+    postings = _postings(request, anchor, start, end)
     interval = CashRange(
         anchor_certificate_id=opening.certificate_id,
         current_certificate_id=closing.certificate_id,
@@ -285,6 +310,7 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
         certified=request.window_history_proven,
         margin_free=request.interval_margin_free_proven,
         posting_rules=request.posting_rules,
+        leverage_proven=request.execution_leverage_proven,
     )
     return CashReplay(opening, closing, interval, postings, _fills(request, opening, closing))
 
@@ -293,7 +319,7 @@ def certify_cash_cut(request: CashCertificateRequest) -> CashCutCertificate:
     """Compare the cash interval and return the evidence identities for dispatch.
 
     Args:
-        request: Sealed cuts, ordered ledger and execution evidence, explicit
+        request: Sealed cuts, ledger rows and ordered execution evidence, explicit
             asset/stream mappings, and affirmative proof flags for the interval.
 
     Returns:

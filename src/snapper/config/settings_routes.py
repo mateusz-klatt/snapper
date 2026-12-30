@@ -62,6 +62,10 @@ from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.push_beta import parse_push_beta_config
 from snapper.application.notify.push_beta import serialize_push_beta_config
 from snapper.application.oneshot_roundtrip.cash_attestation import CASH_ATTESTATION_KEY_PREFIX
+from snapper.application.process_manager.strategy_visibility import STRATEGIES_SHOW_BUILTIN_KEY
+from snapper.application.process_manager.strategy_visibility import (
+    validate_strategies_show_builtin_setting,
+)
 from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.application.services.settings import get_settings_service
 from snapper.auth.dependencies import require_any_permission
@@ -272,6 +276,12 @@ async def set_setting(
     _require_general_setting(key)
     if key in AI_PRINCIPAL_LIMIT_KEYS and parse_ai_principal_limit(body.payload.value) is None:
         raise HTTPException(status_code=422, detail=f"{key} must be an integer from 1 to 50")
+    value_to_store = body.payload.value
+    if key == STRATEGIES_SHOW_BUILTIN_KEY:
+        try:
+            value_to_store = validate_strategies_show_builtin_setting(body.payload.value)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     settings = get_settings()
     settings_service = await get_settings_service(
         settings.db_url,
@@ -285,7 +295,7 @@ async def set_setting(
         else:
             await settings_service.update_setting(
                 key=key,
-                value=body.payload.value,
+                value=value_to_store,
                 category=body.payload.category,
                 description=body.payload.description,
                 updated_by=user.username,

@@ -149,6 +149,7 @@ from snapper.application.process_manager.executor_topology import ExecutorTopolo
 from snapper.application.process_manager.executor_topology import resolve_executor_topology
 from snapper.application.services.settings import SettingsService
 from snapper.core.json_types import JsonValue
+from snapper.data.pnl_correction_state import DERIVE_PRIOR_PEAK
 from snapper.data.pnl_correction_state import MAX_CORRECTION_CHUNK_MINUTES
 from snapper.data.pnl_correction_state import PnlCorrectionEvidence
 from snapper.data.pnl_correction_state import PnlCorrectionFrontier
@@ -913,7 +914,6 @@ class PortfolioPnlSnapshotter:
         )
         if start is None:
             return None, None
-        first_minute = await repo.get_portfolio_pnl_correction_evidence(ctx.scope, start, start)
         started = await repo.invalidate_portfolio_pnl_correction(
             ctx.scope,
             PnlCorrectionRequest(
@@ -922,7 +922,7 @@ class PortfolioPnlSnapshotter:
                 as_of=ctx.as_of,
                 baseline_watermarks=frontier.baseline_watermarks if frontier is not None else {},
                 pending_watermarks=_detection_watermarks(pending),
-                prior_peak=first_minute.prior_peak,
+                prior_peak=DERIVE_PRIOR_PEAK,
                 raw_execution_watermarks=pending.raw_execution_watermarks,
                 execution_manifest_digest=pending.execution_manifest_digest,
                 has_fill_gap=pending.has_fill_gap,

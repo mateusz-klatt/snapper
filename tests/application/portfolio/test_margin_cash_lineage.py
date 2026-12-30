@@ -5,6 +5,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
+from uuid import uuid7
 
 import pytest
 
@@ -15,6 +16,10 @@ from snapper.application.portfolio.margin_cash_lineage import MarginCashCutLinea
 from snapper.application.portfolio.margin_cash_lineage import MarginCashTerminalReceipt
 from snapper.application.portfolio.margin_cash_lineage import margin_cash_certificate_lineage
 from snapper.application.portfolio.margin_cash_lineage import validate_margin_cash_lineage
+from snapper.data.margin_cash_lineage_types import MarginCashOpeningPromotion
+from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import MarginCashOpeningTransition
+from snapper.data.margin_cash_opening_store import margin_cash_read_retains_opening
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
@@ -173,6 +178,88 @@ def test_stored_certificate_recovers_exact_cut_lineage() -> None:
 
 
 _STORED_CLOSING = _stored_cut(_CLOSING, is_opening=False)
+
+
+def test_promoted_closing_preserves_origin_and_certifies_new_generation() -> None:
+    """Use an unchanged matched closing as the new certificate's opening.
+
+    Given: The previous closing cut, its exact promotion, and a distinct later cut.
+    When: The later certificate binds to the promoted cut's public ID.
+    Then: The later verdict resolves while the reused cut retains its source generation.
+    """
+    promoted = replace(_CLOSING, opening_generation_public_id=_OPENING.public_id)
+    next_receipt = replace(_CLOSING_RECEIPT, observation_id="next-receipt", window_end=135)
+    closing = replace(
+        promoted,
+        public_id="next-cut",
+        opening_generation_public_id=promoted.public_id,
+        venue_account_observation_id=12,
+        terminal_receipt_id=next_receipt.observation_id,
+        cutoff=Decimal("130"),
+    )
+    certificate: MarginCashCertificateRow = {
+        **_STORED_CERTIFICATE,
+        "public_id": "next-comparison",
+        "opening_cut_public_id": promoted.public_id,
+        "closing_cut_public_id": closing.public_id,
+    }
+    promotion = MarginCashOpeningPromotion(promoted.public_id, _OPENING.public_id, _PROOF.public_id)
+    proof = margin_cash_certificate_lineage(
+        certificate,
+        _stored_cut(promoted, is_opening=False),
+        _stored_cut(closing, is_opening=False),
+        opening_receipt=_CLOSING_RECEIPT,
+        closing_receipt=next_receipt,
+        opening_promotion=promotion,
+    )
+    evaluation: PortfolioReconciliationEvaluationRow = {
+        **_FULL,
+        "anchor_public_id": promoted.public_id,
+        "margin_certificate_public_id": certificate["public_id"],
+        "venue_account_observation_id": 12,
+        "bus_time": datetime.fromtimestamp(132, UTC),
+    }
+    assert proof.opening_promotion == promotion
+    assert proof.opening.opening_generation_public_id == _OPENING.public_id
+    _validate(evaluation, proof)
+    with pytest.raises(RuntimeError, match="promotion does not match certified lineage"):
+        _validate(
+            evaluation,
+            replace(
+                proof,
+                opening_promotion=replace(
+                    promotion, source_certificate_public_id=certificate["public_id"]
+                ),
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "relation", ["matched", "mismatched", "different_head", "different_method", "other_certificate"]
+)
+def test_read_grace_is_specific_to_the_promoted_matched_certificate(relation: str) -> None:
+    """Identify the only transition eligible to preserve the original matched view.
+
+    Given: A stored cash certificate and the current opening transition.
+    When: The reader evaluates the exact predecessor, closing cut and method relation.
+    Then: Only promotion of this matched closing qualifies for the original authority.
+    """
+    config = str(uuid7())
+    lineage = replace(_PROOF, method_config_public_id=config)
+    scope = MarginCashOpeningScope(_WALLET, config, _CLOSING.method_config_revision_id)
+    head = MarginCashOpeningTransition(scope, _CLOSING.public_id, _OPENING.public_id)
+    promotion = MarginCashOpeningPromotion(
+        _CLOSING.public_id, _OPENING.public_id, lineage.public_id
+    )
+    if relation == "mismatched":
+        lineage = replace(lineage, evaluation_status="mismatched")
+    elif relation == "different_head":
+        head = replace(head, opening_cut_public_id="different-closing")
+    elif relation == "different_method":
+        head = replace(head, scope=replace(scope, method_config_public_id=str(uuid7())))
+    elif relation == "other_certificate":
+        promotion = replace(promotion, source_certificate_public_id="foreign-certificate")
+    assert margin_cash_read_retains_opening(head, lineage, promotion) is (relation == "matched")
 
 
 @pytest.mark.parametrize(

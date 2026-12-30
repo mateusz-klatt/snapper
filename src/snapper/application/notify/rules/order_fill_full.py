@@ -11,14 +11,32 @@ from snapper.application.notify.rules.dedup import FULL_FILL_COMMAND_PREFIX
 from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.json_types import JsonValue
 from snapper.core.numeric import covers_fill_quantity
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.data.repository import FillAlertScope
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import InstrumentSymbolRefRow
+from snapper.data.repository_types import TradeCommandRow
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.schemas.messages import parse_message
+
+
+def _normalized_non_empty(value: str | None) -> str | None:
+    """Trim whitespace and normalize blank strings to ``None``.
+
+    Args:
+        value: Optional identifier string.
+
+    Returns:
+        Trimmed non-empty string, or ``None`` when absent or blank.
+    """
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
 
 
 def _execution_quote(data: ExecutionData, refs: list[InstrumentSymbolRefRow]) -> str | None:
@@ -71,38 +89,37 @@ async def _quoted_price(data: ExecutionData, repo: Repository, now: datetime) ->
     return f"{price} {quote}" if quote else price
 
 
-async def _filled_command_id(
-    data: ExecutionData, repo: Repository, user_public_id: str
-) -> str | None:
-    """Verify completion against the original request, independently of terminal status.
+def _command_matches_fill(
+    data: ExecutionData,
+    command: TradeCommandRow,
+    expected_user: str | None,
+) -> tuple[str, str] | None:
+    """Verify command provenance, venue order ID, and full quantity coverage.
 
-    A venue can close a partly filled order. The execution may also arrive before
-    settlement is persisted, so compare against the create or submit command
-    rather than the mutable filled balance. Ambiguous lookups fail at the rule
-    boundary and transient database errors keep the sidecar retry policy.
+    When ``expected_user`` is present, matches ``master`` semantics directly.
+    When ``expected_user`` is ``None`` (post-restart recovered fill), requires
+    an explicit author, a non-empty matching ``exchange_order_id``, and a known
+    execution mode.
 
     Args:
-        data: Terminal execution carrying the original author.
-        repo: Repository of durable commands.
-        user_public_id: Verified nonempty author of this execution.
+        data: Terminal execution event.
+        command: Candidate active CREATE/SUBMIT trade command row.
+        expected_user: Event author when present, or ``None`` to adopt the
+            proven command author for post-restart recovered orders.
 
     Returns:
-        The matching command ID when the cumulative fill covers its quantity.
+        ``(command_public_id, user_public_id)`` when every scope field and the
+        requested quantity match, otherwise ``None``.
     """
-    command = await repo.get_active_create_command_by_client_order_id(
-        data.client_order_id,
-        data.exchange,
-        fill_alert_scope=FillAlertScope(
-            wallet_public_id=data.wallet_public_id,
-            operator_public_id=data.operator_public_id,
-            user_public_id=user_public_id,
-            instrument=data.instrument,
-            side=data.side,
-            exchange_order_id=data.exchange_order_id,
-        ),
-    )
-    if command is None:
-        return None
+    if expected_user is not None:
+        if command["user_public_id"] != expected_user:
+            return None
+        resolved_user = expected_user
+    else:
+        command_user = _normalized_non_empty(command["user_public_id"])
+        if command_user is None:
+            return None
+        resolved_user = command_user
     if (
         command["client_order_id"],
         command["exchange"],
@@ -110,7 +127,6 @@ async def _filled_command_id(
         command["side"],
         command["wallet_public_id"],
         command["operator_public_id"],
-        command["user_public_id"],
     ) != (
         data.client_order_id,
         data.exchange,
@@ -118,10 +134,9 @@ async def _filled_command_id(
         data.side,
         data.wallet_public_id,
         data.operator_public_id,
-        data.user_public_id,
     ):
         return None
-    if command["exchange_order_id"] not in (None, data.exchange_order_id):
+    if not _venue_order_and_mode_match(data, command, require_strict=expected_user is None):
         return None
     requested = abs(command["quantity"])
     if (
@@ -130,8 +145,90 @@ async def _filled_command_id(
         and math.isfinite(data.size)
         and covers_fill_quantity(data.size, requested)
     ):
-        return command["public_id"]
+        return command["public_id"], resolved_user
     return None
+
+
+def _venue_order_and_mode_match(
+    data: ExecutionData,
+    command: TradeCommandRow,
+    *,
+    require_strict: bool,
+) -> bool:
+    """Validate venue order ID and execution mode matching between fill and command.
+
+    Args:
+        data: Terminal execution event.
+        command: Candidate active CREATE/SUBMIT trade command row.
+        require_strict: ``True`` for user-less fills (requires matching non-empty
+            ``exchange_order_id`` and known mode); ``False`` for authored fills
+            (matches ``master`` semantics).
+
+    Returns:
+        ``True`` when venue order ID and mode checks pass.
+    """
+    if not require_strict:
+        return command["exchange_order_id"] in (None, data.exchange_order_id)
+    event_ex_id = _normalized_non_empty(data.exchange_order_id)
+    cmd_ex_id = _normalized_non_empty(command["exchange_order_id"])
+    if event_ex_id is None or cmd_ex_id != event_ex_id:
+        return False
+    mode = command.get("mode")
+    if mode not in (ExecutionModeEnum.LIVE.value, ExecutionModeEnum.PAPER.value):
+        return False
+    return data.exchange != ExchangeEnum.PAPER or mode == ExecutionModeEnum.PAPER.value
+
+
+async def _filled_command_and_user(
+    data: ExecutionData,
+    repo: Repository,
+) -> tuple[str, str] | None:
+    """Verify completion and resolve the alert recipient from the stored CREATE command.
+
+    A venue can close a partly filled order. When ``data.user_public_id`` is
+    present, executes the exact single-lookup ``master`` path. When absent
+    (after an executor restart), performs one non-blocking lookup requiring a
+    wallet scope, a non-empty matching ``exchange_order_id``, and a proven
+    matching execution mode.
+
+    Args:
+        data: Terminal execution event.
+        repo: Repository of durable commands.
+
+    Returns:
+        ``(command_public_id, user_public_id)`` when proven complete and
+        unambiguously attributable to a user, otherwise ``None``.
+    """
+    expected_user = (
+        data.user_public_id if _normalized_non_empty(data.user_public_id) is not None else None
+    )
+    if expected_user is None:
+        event_ex_id = _normalized_non_empty(data.exchange_order_id)
+        if _normalized_non_empty(data.wallet_public_id) is None or event_ex_id is None:
+            return None
+        scope = FillAlertScope(
+            wallet_public_id=data.wallet_public_id,
+            operator_public_id=data.operator_public_id,
+            user_public_id=None,
+            instrument=data.instrument,
+            side=data.side,
+            exchange_order_id=event_ex_id,
+        )
+    else:
+        scope = FillAlertScope(
+            wallet_public_id=data.wallet_public_id,
+            operator_public_id=data.operator_public_id,
+            user_public_id=expected_user,
+            instrument=data.instrument,
+            side=data.side,
+            exchange_order_id=data.exchange_order_id,
+        )
+    command = await repo.get_active_create_command_by_client_order_id(
+        data.client_order_id,
+        data.exchange,
+        fill_alert_scope=scope,
+    )
+    return None if command is None else _command_matches_fill(data, command, expected_user)
 
 
 class OrderFillFullRule(AlertRule):
@@ -139,7 +236,10 @@ class OrderFillFullRule(AlertRule):
 
     The sidecar claims one alert per recipient and durable command ID.
     Venue updates can repeat a terminal status and different commands may
-    share a client order ID.
+    share a client order ID. When an execution arrives without
+    ``user_public_id`` (for example after an executor restart), the rule
+    attributes the alert from the durable CREATE command rather than looking it
+    up inside the executor.
     """
 
     alert_type = "order_fill_full"
@@ -167,7 +267,7 @@ class OrderFillFullRule(AlertRule):
         Returns:
             Exactly one ``AlertEventInsertRow`` on a final-fill
             ``.executed`` event; empty list for partials, non-executed
-            topics, malformed payloads, missing user scope, or a hit
+            topics, malformed payloads, unattributable user scope, or a hit
             in the dedup window.
         """
         if not topic.endswith(".executed"):
@@ -180,17 +280,16 @@ class OrderFillFullRule(AlertRule):
             return []
         if data.status != FillStatusEnum.FILLED:
             return []
-        user_public_id = data.user_public_id
-        if not user_public_id:
-            logger.info(
-                "order_fill_full: dropping alert — ExecutionData has no user_public_id"
-                " (client_order_id={coid})",
-                coid=data.client_order_id,
-            )
+        resolved = await _filled_command_and_user(data, repo)
+        if resolved is None:
+            if not _normalized_non_empty(data.user_public_id):
+                logger.info(
+                    "order_fill_full: dropping alert — ExecutionData has no attributable"
+                    " user_public_id (client_order_id={coid})",
+                    coid=data.client_order_id,
+                )
             return []
-        command_id = await _filled_command_id(data, repo, user_public_id)
-        if not command_id:
-            return []
+        command_id, user_public_id = resolved
         dedup_key = f"{FULL_FILL_COMMAND_PREFIX}{command_id}"
         if await check_dedup_window(
             repo=repo,

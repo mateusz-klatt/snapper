@@ -14,6 +14,8 @@ _REAL_PORTFOLIO_RECONCILIATION_METHODS: Final[tuple[RealPortfolioReconciliationM
     "spot_execution_replay",
     "margin_ledger_replay",
 )
+_FULL_EVALUATION_STATUSES = ("matched", "mismatched")
+_WEAK_EVALUATION_STATUSES = ("incomplete", "unsupported", "error")
 
 
 def portfolio_reconciliation_evaluation_has_no_nonfull_evidence(
@@ -44,21 +46,12 @@ def portfolio_reconciliation_evaluation_has_no_nonfull_evidence(
     )
 
 
-def unclassified_state_has_no_retained_evidence(
+def _state_has_no_retained_evidence(
     state: PortfolioReconciliationStateRow,
 ) -> bool:
-    """Return whether an unclassified state can transition to its first config.
-
-    Args:
-        state: Reconciliation state to inspect.
-
-    Returns:
-        Whether the state is unclassified, non-full, and evidence-free.
-    """
+    """Return whether no full result or derived evidence is retained."""
     return (
-        state["method"] == "unclassified"
-        and state["current_evaluation_status"] in ("incomplete", "error")
-        and state["last_full_observation_id"] is None
+        state["last_full_observation_id"] is None
         and state["last_full_outcome"] is None
         and state["detail_source_observation_id"] is None
         and state["consecutive_full_mismatches"] == 0
@@ -77,21 +70,94 @@ def unclassified_state_has_no_retained_evidence(
     )
 
 
+def unclassified_state_has_no_retained_evidence(
+    state: PortfolioReconciliationStateRow,
+) -> bool:
+    """Return whether an unclassified state can transition to its first config.
+
+    Args:
+        state: Reconciliation state to inspect.
+
+    Returns:
+        Whether the state is unclassified, non-full, and evidence-free.
+    """
+    return (
+        state["method"] == "unclassified"
+        and state["current_evaluation_status"] in ("incomplete", "error")
+        and _state_has_no_retained_evidence(state)
+    )
+
+
+def _validate_margin_evaluation(evaluation: PortfolioReconciliationEvaluationRow) -> None:
+    """Require full certificate shape or an evidence-free weak margin evaluation."""
+    status = evaluation["evaluation_status"]
+    certificate = evaluation.get("margin_certificate_public_id")
+    chain_tip = evaluation.get("source_chain_tip")
+    if status in _FULL_EVALUATION_STATUSES:
+        if (
+            evaluation["exchange"] != "kraken"
+            or not certificate
+            or not evaluation["anchor_public_id"]
+            or evaluation["source_watermark_kind"] != "scope_sequence"
+            or not chain_tip
+            or any(
+                evaluation[field] is None
+                for field in (
+                    "venue_account_state_public_id",
+                    "venue_account_observation_id",
+                    "account_authoritative_until",
+                    "source_watermark",
+                    "expected_json",
+                    "actual_json",
+                    "difference_json",
+                    "tolerance_json",
+                )
+            )
+        ):
+            raise RuntimeError("full margin reconciliation requires its certificate and evidence")
+        return
+    if status not in _WEAK_EVALUATION_STATUSES:
+        raise RuntimeError("portfolio reconciliation status is incompatible with method")
+    if (
+        certificate is not None
+        or chain_tip is not None
+        or not portfolio_reconciliation_evaluation_has_no_nonfull_evidence(evaluation)
+    ):
+        raise RuntimeError("non-full margin reconciliation cannot carry full evidence")
+    if not (evaluation["error"] or "").strip():
+        raise RuntimeError("non-full margin reconciliation requires a non-empty reason")
+
+
+def _margin_state_has_valid_retention(state: PortfolioReconciliationStateRow) -> bool:
+    """Check that margin state either retains a certified boundary or no evidence."""
+    if state["last_full_outcome"] is None:
+        return (
+            state["current_evaluation_status"] in _WEAK_EVALUATION_STATUSES
+            and _state_has_no_retained_evidence(state)
+            and state.get("source_chain_tip") is None
+        )
+    return (
+        state["exchange"] == "kraken"
+        and bool(state["anchor_public_id"])
+        and state["source_watermark_kind"] == "scope_sequence"
+        and bool(state.get("source_chain_tip"))
+    )
+
+
 def _validate_evaluation_method_status(
     evaluation: PortfolioReconciliationEvaluationRow,
     method: str,
     status: str,
 ) -> None:
     """Validate method-specific status and evidence constraints."""
-    if method in ("futures_position", "spot_execution_replay"):
-        if status not in ("matched", "mismatched", "incomplete", "unsupported", "error"):
-            raise RuntimeError("portfolio reconciliation status is incompatible with method")
-        return
     if method == "margin_ledger_replay":
-        if status != "error":
-            raise RuntimeError("margin ledger reconciliation permits only error status")
-        if not portfolio_reconciliation_evaluation_has_no_nonfull_evidence(evaluation):
-            raise RuntimeError("margin ledger reconciliation cannot carry full evidence")
+        _validate_margin_evaluation(evaluation)
+        return
+    if evaluation.get("margin_certificate_public_id") is not None:
+        raise RuntimeError("non-margin reconciliation cannot carry a margin cash certificate")
+    if method in ("futures_position", "spot_execution_replay"):
+        if status not in _FULL_EVALUATION_STATUSES + _WEAK_EVALUATION_STATUSES:
+            raise RuntimeError("portfolio reconciliation status is incompatible with method")
         return
     if method == "unclassified":
         if status not in ("incomplete", "error"):
@@ -169,23 +235,8 @@ def validate_portfolio_reconciliation_method_transition(
             unclassified_state_has_no_retained_evidence(existing)
         ):
             raise RuntimeError("unclassified reconciliation state retains forbidden evidence")
-        if existing["method"] == "margin_ledger_replay" and (
-            existing["last_full_observation_id"] is not None
-            or existing["last_full_outcome"] is not None
-            or existing["detail_source_observation_id"] is not None
-            or existing["consecutive_full_mismatches"] != 0
-            or existing["open_drift_episode_public_id"] is not None
-            or existing["anchor_public_id"] is not None
-            or existing["venue_account_state_public_id"] is not None
-            or existing["venue_account_observation_id"] is not None
-            or existing["source_watermark_kind"] is not None
-            or existing["source_watermark"] is not None
-            or existing["expected_json"] is not None
-            or existing["actual_json"] is not None
-            or existing["difference_json"] is not None
-            or existing["tolerance_json"] is not None
-            or existing["reconciled_at"] is not None
-            or existing["authoritative_until"] is not None
+        if existing["method"] == "margin_ledger_replay" and not (
+            _margin_state_has_valid_retention(existing)
         ):
             raise RuntimeError("margin ledger reconciliation state retains forbidden evidence")
         return
@@ -198,6 +249,18 @@ def validate_portfolio_reconciliation_method_transition(
     ):
         return
     raise RuntimeError("portfolio reconciliation method transition is invalid")
+
+
+def _validate_margin_observation_certificates(
+    observations: list[PortfolioReconciliationLineageObservationRow],
+) -> None:
+    """Ensure every retained margin reference has the certificate shape of its result."""
+    for observation in observations:
+        full = observation["evaluation_status"] in _FULL_EVALUATION_STATUSES
+        certificate = observation.get("margin_certificate_public_id")
+        valid_certificate = bool(certificate) if full else certificate is None
+        if observation["method"] != "margin_ledger_replay" or not valid_certificate:
+            raise RuntimeError("margin reconciliation state references an invalid certificate")
 
 
 def validate_portfolio_reconciliation_observation_lineage(
@@ -229,6 +292,8 @@ def validate_portfolio_reconciliation_observation_lineage(
     observations_by_id = {observation["id"]: observation for observation in observations}
     if set(observations_by_id) != observation_ids:
         raise RuntimeError("reconciliation state references a missing observation")
+    if existing["method"] == "margin_ledger_replay":
+        _validate_margin_observation_certificates(observations)
     for observation in observations:
         if (
             observation["wallet_public_id"] != existing["wallet_public_id"]
@@ -271,6 +336,10 @@ def validate_portfolio_reconciliation_observation_lineage(
             or detail["tolerance_json"] != existing["tolerance_json"]
             or detail["timestamp"] != existing["reconciled_at"]
             or detail["account_authoritative_until"] != existing["authoritative_until"]
+            or (
+                existing["method"] == "margin_ledger_replay"
+                and detail.get("source_chain_tip") != existing.get("source_chain_tip")
+            )
         ):
             raise RuntimeError("reconciliation state detail observation is inconsistent")
 

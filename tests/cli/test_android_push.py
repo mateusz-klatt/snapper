@@ -1,6 +1,7 @@
 """CLI composition tests with synthetic transports and no network sockets."""
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Iterator
 from datetime import UTC
@@ -327,7 +328,9 @@ def test_fcm_only_notify_does_not_load_apns_and_closes_owned_sender(
     monkeypatch.setattr(app_module, "apply_hwm", MagicMock())
     context = MagicMock()
     monkeypatch.setattr(app_module.zmq.asyncio, "Context", lambda: context)
-    monkeypatch.setattr(app_module, "_shutdown_event", asyncio.Event)
+    monkeypatch.setattr(
+        app_module, "_shutdown_event", lambda: contextlib.nullcontext(asyncio.Event())
+    )
     result = CliRunner().invoke(app_module.app, ["notify"])
     assert result.exit_code == 0
     assert constructor.call_args.kwargs["apns"] is None

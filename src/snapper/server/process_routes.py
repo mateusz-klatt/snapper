@@ -108,6 +108,8 @@ from snapper.application.process_manager.strategy_scope import (
 )
 from snapper.application.process_manager.strategy_scope import resolve_role_for_class_path
 from snapper.application.process_manager.strategy_scope import strategy_registry_name
+from snapper.application.process_manager.strategy_visibility import is_builtin_registry_entry
+from snapper.application.process_manager.strategy_visibility import read_strategies_show_builtin
 from snapper.auth.dependencies import enforce_permission
 from snapper.auth.dependencies import enforce_permissions
 from snapper.auth.dependencies import require_any_permission
@@ -983,11 +985,17 @@ async def _enforce_strategy_scope(
 async def list_available_processes(
     request: Request,
     _user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_PROCESSES))],
+    include_hidden: Annotated[bool, Query()] = False,
 ) -> AvailableProcessesResponse:
     sid, seq, pid, ts = _mint_provenance(request)
     registry = get_registered_processes()
+    show_builtin = read_strategies_show_builtin(
+        getattr(request.app.state, "settings_service", None)
+    )
     processes: list[AvailableProcess] = []
     for name, entry in registry.items():
+        if not include_hidden and not show_builtin and is_builtin_registry_entry(entry):
+            continue
         processes.append(
             AvailableProcess(
                 session_id=sid,
@@ -1041,6 +1049,8 @@ async def list_configured_processes(
     render feed-container-owned publishers as running (via the
     cross-coordinator summary cache) and disable Start/Stop on them
     instead of spawning a duplicate publisher in the API container.
+    Never omits built-in strategies so operational callers always observe
+    the complete configured process set.
     """
     sid, seq, pid, ts = _mint_provenance(request)
     configs = await factory.get_process_configs()

@@ -90,6 +90,12 @@ from snapper.infrastructure.exchanges._subscription_request import SubscriptionR
 from snapper.infrastructure.exchanges._subscription_request import canonicalise_parameters
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
+from snapper.infrastructure.exchanges._ws_queue import WS_QUEUE_WAKE
+from snapper.infrastructure.exchanges._ws_queue import attach_connector_wake_hooks
+from snapper.infrastructure.exchanges._ws_queue import dequeue_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.adapters.kraken import kraken_venue_time
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_candle_list
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_execution
@@ -120,6 +126,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
+from snapper.infrastructure.exchanges.contracts import observed_quote_size
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
@@ -140,14 +147,18 @@ from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
 from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
+from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
+from snapper.infrastructure.exchanges.kraken_cut_transport import read_cut_payload
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
 from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentFrame
 from snapper.infrastructure.exchanges.kraken_instrument_feed import ScopedKrakenCatalogSnapshot
 from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_kraken_instrument_frame
 from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_scoped_rest_catalog
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
@@ -237,12 +248,148 @@ _ACCOUNT_READING: Final[ContextVar[bool]] = ContextVar(
     default=False,
 )
 """Mark the reads that an order waits for at the wallet fence. They follow without a pause."""
+
+
+@dataclass(slots=True)
+class _LossReading:
+    """Remaining points that one loss-guard bracket still needs below ``read_ceiling``."""
+
+    remaining: int
+
+
+_LOSS_READING: Final[ContextVar[_LossReading | None]] = ContextVar(
+    "kraken_loss_reading",
+    default=None,
+)
+"""Mark the reads of the live loss guard. They skip CCXT pauses and yield only to orders."""
 _CCXT_READ_COST: Final[int] = 3
 _CCXT_LEDGERS_COST: Final[int] = 6
+_OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
+    "kraken_observer_order_guard", default=None
+)
+_LEDGER_RETRY_CAN_SEND: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
+    "kraken_ledger_retry_can_send", default=None
+)
+_BACKGROUND_READ: Final[ContextVar[bool]] = ContextVar(
+    "kraken_background_read",
+    default=False,
+)
+"""Mark periodic background reads that keep three counter points free for the loss guard."""
+
+
+@contextlib.contextmanager
+def background_private_reads() -> Iterator[None]:
+    """Reserve three counter points below ``read_ceiling`` for the live loss guard.
+
+    Periodic background readers opt in so their calls never consume the counter
+    headroom between ``read_ceiling - ACCOUNT_READING`` and ``read_ceiling``.
+    Unmarked callers keep ``read_ceiling``.
+
+    Yields:
+        Nothing.
+    """
+    token = _BACKGROUND_READ.set(True)
+    try:
+        yield
+    finally:
+        _BACKGROUND_READ.reset(token)
+
+
+def _is_background_read() -> bool:
+    """Return whether the active private read reserves counter room for the loss guard."""
+    return (
+        _BACKGROUND_READ.get()
+        or _OBSERVER_GUARD.get() is not None
+        or (_BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get())
+    )
+
+
+@contextlib.contextmanager
+def loss_guard_reads(*, bracket: bool = False) -> Iterator[None]:
+    """Run loss-guard reads without CCXT pauses and with a three-point opening reserve.
+
+    A bracketed equity sample reserves :data:`ACCOUNT_READING` points below
+    ``read_ceiling`` on its opening read so ``Balance``, ``TradeBalance`` and
+    ``Balance`` follow each other in one go. Single reads such as the loss
+    guard's ledger page or initial key lookup use ``read_ceiling`` without a
+    pause as well.
+
+    Args:
+        bracket: Reserve three points for a bracketed equity sample.
+
+    Yields:
+        Nothing.
+    """
+    if _LOSS_READING.get() is not None and not bracket:
+        yield
+        return
+    token = _LOSS_READING.set(_LossReading(ACCOUNT_READING if bracket else 1))
+    try:
+        yield
+    finally:
+        _LOSS_READING.reset(token)
+
+
+@contextlib.contextmanager
+def background_ledger_reads(order_changed: Callable[[], bool]) -> Iterator[None]:
+    """Keep the observer's private calls interruptible and below trading priority.
+
+    Only the account observer opts in. The order and loss sampler tasks retain
+    their own read policies. The caller must bound the entire pass, including
+    waits for an idle key, separately from the transport deadline.
+
+    Args:
+        order_changed: Sticky guard for any order started during this cycle.
+
+    Yields:
+        Nothing.
+    """
+    token = _OBSERVER_GUARD.set(order_changed)
+    try:
+        yield
+    finally:
+        _OBSERVER_GUARD.reset(token)
+
+
+@contextlib.contextmanager
+def ledger_retry_dispatch(can_send: Callable[[], bool]) -> Iterator[None]:
+    """Apply the observation's synchronous dispatch guard to its single retry.
+
+    Args:
+        can_send: Check capture and pass time without performing I/O.
+
+    Yields:
+        Nothing.
+    """
+    token = _LEDGER_RETRY_CAN_SEND.set(can_send)
+    try:
+        yield
+    finally:
+        _LEDGER_RETRY_CAN_SEND.reset(token)
 
 
 class PrivateRestBusyError(RuntimeError):
     """A budgeted private read skipped rather than queue for the nonce lock."""
+
+
+def _check_observer_order() -> None:
+    """Notice even an order that finished while the observer waited for its turn."""
+    guard = _OBSERVER_GUARD.get()
+    if guard is not None and guard():
+        raise PrivateRestBusyError("Order interrupted Kraken ledger observation")
+
+
+def _check_ledger_retry_window(can_send: Callable[[], bool]) -> None:
+    """Skip a retry whose capture or pass can no longer admit a request."""
+    if not can_send():
+        raise PrivateRestBusyError("Kraken ledger retry dispatch cutoff reached")
+
+
+def _equity_balance(payload: object) -> KrakenTradeBalance:
+    """Keep unrelated optional liability evidence out of the EUR loss sampler."""
+    result = parse_kraken_private_result(payload).copy()
+    result.pop("cl", None)
+    return parse_trade_balance_payload({"error": [], "result": result})
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +409,8 @@ class _PrivateTurn:
     ceiling: float
     paced: CcxtExchange | None = None
     pause_ms: float = 0.0
+    is_order: bool = False
+    loss: _LossReading | None = None
 
     def pause_left(self) -> float:
         """Return how many seconds of the client's pause are left, at most the whole pause."""
@@ -324,6 +473,15 @@ _STOP_ORDER_TYPES = frozenset(
 )
 _retry_sleep = asyncio.sleep
 _turn_sleep = asyncio.sleep
+
+
+async def turn_sleep(seconds: float) -> None:
+    """Pause through the Kraken pacing clock so virtual-time tests control waits.
+
+    Args:
+        seconds: Duration to wait in seconds.
+    """
+    await _turn_sleep(seconds)
 
 
 def _wall_clock_ms() -> float:
@@ -1088,6 +1246,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
     _last_trade_retry_id = _TRADE_RETRY_ID_BASE
     _trade_candle_stream_owner: object | None = None
+    _quote_funding_capture_enabled: bool = False
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     """Observe unambiguous Kraken margin positions and fail closed otherwise."""
@@ -1102,8 +1261,17 @@ class KrakenExchangeClient(ExchangeClientBase):
     _trade_candle_fold_since: float | None = None
     """Monotonic start of the current trade builder, or None before the first."""
 
+    _private_rest_started: float = 0.0
+    """Event loop time when the current request took the nonce lock."""
+
     _private_rest_waiters: int = 0
-    """Private requests that wait for their turn. Background reads stand back meanwhile."""
+    """Private requests queued directly on the nonce lock."""
+
+    _order_turn_waiters: int = 0
+    """Orders and order account readings waiting for counter room."""
+
+    _room_rest_waiters: int = 0
+    """Non-order, non-reconciliation readers waiting for counter room or a CCXT pause."""
 
     def __init__(
         self,
@@ -1236,19 +1404,31 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._ledger_ccxt_client.session.close()
 
     def private_rest_busy(self) -> bool:
-        """Return whether a private REST invocation owns or waits for the nonce lock.
+        """Return whether a higher-priority private REST caller owns or needs the connection.
 
-        Background private readers use this as a preliminary skip signal. Their
-        actual invocation repeats the check atomically before lock acquisition.
+        For the live loss guard, only a held nonce lock, a caller queued on the
+        lock itself, or a waiting order or order account reading counts as busy.
+        Readers waiting for counter room or for their CCXT pause do not count
+        there, while for :data:`_OBSERVER_GUARD` reconciliation they do.
 
         Returns:
-            True while one private REST invocation is executing, finishing, or queued.
+            True while the caller must yield the private REST connection.
         """
-        return self._private_rest_contended()
+        if _OBSERVER_GUARD.get() is not None:
+            return self._observer_should_yield()
+        return self._order_rest_busy()
 
-    def _private_rest_contended(self) -> bool:
-        """Return whether the lock is held or any private caller is already queued."""
-        return self._private_rest_lock.locked() or self._private_rest_waiters > 0
+    def _order_rest_busy(self) -> bool:
+        """Return whether the lock is held, queued on, or awaited by an order."""
+        return (
+            self._private_rest_lock.locked()
+            or self._private_rest_waiters > 0
+            or self._order_turn_waiters > 0
+        )
+
+    def _observer_should_yield(self) -> bool:
+        """Return whether any order, lock waiter, or room/pause waiter is active."""
+        return self._order_rest_busy() or self._room_rest_waiters > 0
 
     @contextlib.contextmanager
     def account_reading(self) -> Iterator[None]:
@@ -1269,36 +1449,39 @@ class KrakenExchangeClient(ExchangeClientBase):
             _ACCOUNT_READING.reset(token)
 
     async def wait_for_account_reading(self) -> None:
-        """Wait until a background account reading leaves room for the one of an order.
+        """Wait until a background account reading leaves room for the loss guard and an order.
 
         Call it before taking the wallet fence. An order that arrives during
-        the reading waits for the fence, and then needs the same room itself.
-        Readers that yield to a busy connection stand back in the meantime.
+        the reading waits for the fence, and then needs its own room. The loss
+        guard does not stand back during this wait; background reconciliation
+        does.
         """
         while delay := self._seconds_until_background_reading():
-            await self._queue_as_private_caller(_turn_sleep(delay))
+            await self._wait_for_room(_turn_sleep(delay))
 
     def has_room_for_account_reading(self) -> bool:
         """Tell whether the room of :meth:`wait_for_account_reading` is still there.
 
         Ask this under the wallet fence. An order that was ahead in the queue
         for the fence, or another read, may have used some of the room. If the
-        background reading took the rest, the next order would have to wait.
+        background reading took the rest, the loss guard or the next order
+        would have to wait.
 
         Returns:
-            Whether a background account reading still leaves room for the one of an order.
+            Whether a background account reading still leaves room for the loss guard and an order.
         """
         return not self._seconds_until_background_reading()
 
     def _seconds_until_background_reading(self) -> float:
         """Return how long a background account reading has to wait for room.
 
-        It needs room for its own reads and for those of the next order. The
-        first one of a client also asks which account its key belongs to.
+        It needs room for its own reads below ``read_ceiling``, so that the
+        points above it stay free for the next order. The first one of a client
+        also asks which account its key belongs to.
         """
         own = ACCOUNT_READING if self._wallet_account_id else ACCOUNT_READING + 1
         counter = self._call_counter
-        return counter.seconds_until_room(own + ACCOUNT_READING, counter.limit.order_ceiling)
+        return counter.seconds_until_room(own, counter.limit.read_ceiling)
 
     def use_api_level(self, level: str | None) -> None:
         """Count private requests by the limits of the account's confirmed Kraken level.
@@ -1369,10 +1552,11 @@ class KrakenExchangeClient(ExchangeClientBase):
     ) -> _PrivateTurn:
         """Work out what one private request has to wait for.
 
-        Orders and cancels wait for nothing but the lock. Reads through CCXT
-        keep the pause that CCXT itself has always put between them, because
-        order lookups and retries count on that time. The reads of an
-        :meth:`account_reading` don't.
+        Orders and cancels wait for nothing but the lock. Reads for an order
+        under :meth:`account_reading` and reads for the live loss guard under
+        :func:`loss_guard_reads` skip CCXT pauses too. Reads explicitly marked
+        as background use ``read_ceiling - ACCOUNT_READING`` so three points
+        stay free for the loss guard; every unmarked read keeps ``read_ceiling``.
 
         Args:
             operation: Stable operation name.
@@ -1384,16 +1568,24 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         limit = self._call_counter.limit
         if kind == "private_mutation":
-            return _PrivateTurn(operation, 0, limit.order_ceiling)
+            return _PrivateTurn(operation, 0, limit.order_ceiling, is_order=True)
         points = limit.points(operation)
         if _ACCOUNT_READING.get():
-            return _PrivateTurn(operation, points, limit.order_ceiling)
+            return _PrivateTurn(operation, points, limit.order_ceiling, is_order=True)
+        loss = _LOSS_READING.get()
+        if loss is not None:
+            reserve = max(0, loss.remaining - 1)
+            return _PrivateTurn(operation, points, limit.read_ceiling - reserve, loss=loss)
+        if _is_background_read():
+            ceiling = limit.read_ceiling - ACCOUNT_READING - int(operation == "cut:GetApiKeyInfo")
+        else:
+            ceiling = limit.read_ceiling
         client = None if target is None else target.client
         if not isinstance(client, CcxtExchange) or not self._ccxt_kwargs["enableRateLimit"]:
-            return _PrivateTurn(operation, points, limit.read_ceiling)
+            return _PrivateTurn(operation, points, ceiling)
         cost = _CCXT_LEDGERS_COST if operation == "privatePostLedgers" else _CCXT_READ_COST
         pause_ms = client.rateLimit * cost
-        return _PrivateTurn(operation, points, limit.read_ceiling, client, pause_ms)
+        return _PrivateTurn(operation, points, ceiling, client, pause_ms)
 
     async def connect(self) -> None:
         """Establish REST connection to Kraken exchange.
@@ -1488,6 +1680,24 @@ class KrakenExchangeClient(ExchangeClientBase):
                 self._ws_connected = False
                 if was_connected:
                     logger.info("Kraken WebSocket disconnected")
+            self._wake_public_ws_queues()
+
+    def _wake_trade_built_candle_queue(self) -> None:
+        """Wake an active trade-built candle stream consumer after a feed break."""
+        if getattr(self, "_trade_candle_stream_owner", None) is not None:
+            wake_ws_queue(self._trade_built_candle_queue)
+
+    def _wake_public_ws_queues(self) -> None:
+        """Wake public market-data queue consumers on disconnect or socket close."""
+        for attr in ("_tick_queue", "_trade_queue"):
+            queue = getattr(self, attr, None)
+            if queue is not None:
+                wake_ws_queue(queue)
+        self._wake_trade_built_candle_queue()
+        candle_queues = getattr(self, "_candle_queues", None)
+        if candle_queues is not None:
+            for candle_queue in candle_queues.values():
+                wake_ws_queue(candle_queue)
 
     async def disconnect_websocket(self) -> None:
         """Close WebSocket connection without disconnecting REST client."""
@@ -1670,6 +1880,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             return
         pending = self._trade_candle_pending_break
         self._trade_candle_pending_break = brk if pending is None else pending.followed_by(brk)
+        self._wake_trade_built_candle_queue()
 
     def _take_pending_trade_candle_break(self) -> TradeCandleBreak | None:
         """Take the break of a client-detected reset that is not yet delivered.
@@ -1719,7 +1930,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         lost = self._trade_candle_overflow or LostBars()
         while not self._trade_built_candle_queue.empty():
-            lost.add_item(self._trade_built_candle_queue.get_nowait())
+            queued = self._trade_built_candle_queue.get_nowait()
+            if queued is not WS_QUEUE_WAKE:
+                lost.add_item(queued)
         self._trade_candle_overflow = None
         self._trade_candle_marked_through = None
         self._trade_candle_generation += 1
@@ -3000,13 +3213,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_NATIVE_BALANCE_CREDENTIALS_MSG)
-        balance_data = await self._with_retry(
-            self._ccxt_client.fetch_balance,
-            retry_network_errors=False,
-            egress_kind="private_idempotent_read",
-            egress_operation="fetch_balance",
-            egress_target=ccxt_proxy_target(self._ccxt_client),
-        )
+        with background_private_reads():
+            balance_data = await self._with_retry(
+                self._ccxt_client.fetch_balance,
+                retry_network_errors=False,
+                egress_kind="private_idempotent_read",
+                egress_operation="fetch_balance",
+                egress_target=ccxt_proxy_target(self._ccxt_client),
+            )
         entries: list[NativeBalanceEntry] = []
         for currency, data in balance_data.items():
             if currency in _NATIVE_BALANCE_AGGREGATE_KEYS:
@@ -3058,13 +3272,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_NATIVE_POSITION_CREDENTIALS_MSG)
-        positions_data = await self._with_retry(
-            self._ccxt_client.fetch_positions,
-            retry_network_errors=False,
-            egress_kind="private_idempotent_read",
-            egress_operation="fetch_positions",
-            egress_target=ccxt_proxy_target(self._ccxt_client),
-        )
+        with background_private_reads():
+            positions_data = await self._with_retry(
+                self._ccxt_client.fetch_positions,
+                retry_network_errors=False,
+                egress_kind="private_idempotent_read",
+                egress_operation="fetch_positions",
+                egress_target=ccxt_proxy_target(self._ccxt_client),
+            )
         if not isinstance(positions_data, list):
             raise ValueError(_NATIVE_POSITION_MALFORMED_ENVELOPE_MSG)
         observed_at = datetime.now(UTC)
@@ -3112,12 +3327,20 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             RuntimeError: When API credentials are missing.
             KrakenLedgerPermissionMissingError: When the key cannot query ledgers.
+            KrakenLedgerRequestTimeoutError: When a bounded observer page times out.
             ValueError: When the request token or response envelope is malformed.
         """
         params: dict[str, object] = {"start": start, "end": end, "with_cursor": "true"}
         token = parse_ledger_cursor_token(cursor)
         if token is not None:
             params["cursor"] = token
+        if _OBSERVER_GUARD.get() is not None:
+            try:
+                return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            except TimeoutError as exc:
+                if isinstance(exc.__cause__, ccxt.RequestTimeout):
+                    raise KrakenLedgerRequestTimeoutError(str(exc)) from exc
+                raise
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostLedgers,
             params,
@@ -3139,13 +3362,20 @@ class KrakenExchangeClient(ExchangeClientBase):
         Returns:
             The internal account identifier.
         """
+        if not queue and _OBSERVER_GUARD.get() is not None:
+            return await self.read_cut_account_id()
         if self._wallet_account_id is None:
             result = await self._read_oneshot_private_result("GetApiKeyInfo", {}, queue=queue)
-            account_id = result.get("iban")
-            if not isinstance(account_id, str) or not _WALLET_ACCOUNT_ID.fullmatch(account_id):
-                raise ValueError("Kraken did not identify the account of this API key")
-            self._wallet_account_id = account_id
+            self._wallet_account_id = self._validated_account_id(result)
         return self._wallet_account_id
+
+    @staticmethod
+    def _validated_account_id(result: dict[str, object]) -> str:
+        """Accept only a complete Kraken account identifier."""
+        account_id = result.get("iban")
+        if not isinstance(account_id, str) or not _WALLET_ACCOUNT_ID.fullmatch(account_id):
+            raise ValueError("Kraken did not identify the account of this API key")
+        return account_id
 
     async def read_wallet_open_orders(self) -> tuple[WalletVenueOrder, ...]:
         """Read the complete native Kraken working set, or fail if any order is unreadable.
@@ -3358,7 +3588,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             PrivateRestBusyError: When another private call holds the connection.
             ValueError: When two entries name one asset or an amount is no number.
         """
-        result = await self._read_oneshot_private_result("Balance", {}, queue=False)
+        with loss_guard_reads():
+            result = await self._read_oneshot_private_result("Balance", {}, queue=False)
         balances: dict[str, Decimal] = {}
         for raw_asset, raw_amount in result.items():
             asset = self._wallet_currency_code(raw_asset)
@@ -3368,6 +3599,93 @@ class KrakenExchangeClient(ExchangeClientBase):
                 raise ValueError("Nonfinite Kraken balance")
             balances[asset] = Decimal(str(raw_amount))
         return balances
+
+    async def _read_cut[ResultT](
+        self,
+        endpoint: CutEndpoint,
+        parse: Callable[[object], ResultT],
+        query: dict[str, object] | None = None,
+    ) -> ResultT:
+        """Keep the deadline inside the private invocation, even after caller cancellation.
+
+        A cut has its own operation names. The key lookup must leave an extra
+        counter point for an order that still needs the ID if this lookup fails.
+        """
+
+        async def send(params: dict[str, object]) -> object:
+            """Start the deadline at lock acquisition, including the first scheduling delay."""
+            _check_observer_order()
+            can_send = _LEDGER_RETRY_CAN_SEND.get()
+            if endpoint == "Ledgers" and can_send is not None:
+                _check_ledger_retry_window(can_send)
+
+                def admit_retry() -> None:
+                    """Check the latest cutoff before charging for the HTTP request."""
+                    _check_observer_order()
+                    _check_ledger_retry_window(can_send)
+                    self._call_counter.add(self._call_counter.limit.points("privatePostLedgers"))
+
+                return await read_cut_payload(
+                    self._get_ledger_ccxt_client(),
+                    endpoint,
+                    params,
+                    started_at=self._private_rest_started,
+                    before_send=admit_retry,
+                )
+            return await read_cut_payload(
+                self._get_ledger_ccxt_client(),
+                endpoint,
+                params,
+                started_at=self._private_rest_started,
+            )
+
+        return await self._read_private_ledger_payload(
+            send,
+            query or {},
+            "privatePostLedgers" if endpoint == "Ledgers" else f"cut:{endpoint}",
+            parse,
+            egress_kind="private_direct_read",
+        )
+
+    async def read_cut_account_id(self) -> str:
+        """Identify the account without queueing behind any pending private request.
+
+        Returns:
+            The same validated identifier used by the order path.
+        """
+        if self._wallet_account_id is None:
+            result = await self._read_cut("GetApiKeyInfo", parse_kraken_private_result)
+            self._wallet_account_id = self._validated_account_id(result)
+        return self._wallet_account_id
+
+    async def read_cut_trade_balance(self) -> KrakenTradeBalance:
+        """Read margin totals within a single background request deadline.
+
+        Returns:
+            The same trade balance fields as a regular ledger observation.
+        """
+        return await self._read_cut("TradeBalance", parse_trade_balance_payload)
+
+    async def read_account_reply(self, reply: KrakenAccountReply) -> dict[str, object]:
+        """Read one reply about the account in the background, as Kraken sent it.
+
+        The ledger comparison follows raw asset codes and exact texts, which the
+        converting readers don't keep. The read gives up instead of getting in line
+        behind another private call. An order that arrives while the read is under
+        way waits for its answer, because Kraken needs the requests of a key in order.
+
+        Args:
+            reply: Name of the private endpoint.
+
+        Returns:
+            The result object of the reply.
+
+        Raises:
+            PrivateRestBusyError: When another private call holds the connection.
+            KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
+            ValueError: When Kraken returned an error or the result is malformed.
+        """
+        return await self._read_cut(reply, parse_kraken_private_result)
 
     def ledger_asset(self, asset: str) -> str:
         """Decode the asset of a ledger entry like the asset of a balance.
@@ -3446,23 +3764,31 @@ class KrakenExchangeClient(ExchangeClientBase):
     supports_native_order_fills: bool = True
 
     async def get_native_order_fills(
-        self, order_id: str, symbol: str | None = None
+        self, order_id: str, symbol: str | None = None, *, confirmed_margin_close: bool = False
     ) -> list[VenueOrderFill] | None:
         """Read complete per-fill records and native ledger fees for ``order_id``.
 
         Args:
             order_id: Exact Kraken order identifier (``txid``).
-            symbol: Optional native instrument symbol (unused by ``QueryOrders``).
+            symbol: Optional native symbol for matching Kraken's trade pair.
+            confirmed_margin_close: The tracked request was leveraged and reduce-only.
 
         Returns:
             Chronologically ordered :class:`VenueOrderFill` records, or ``None``
             while Kraken's order, trade, or ledger books are incomplete.
         """
-        _ = symbol
+
+        def _resolve_fill_pair(pair: str) -> str | None:
+            """Match the trade's native pair to the instrument on the tracked order."""
+            native = self._resolve_oneshot_open_order_pair(pair)
+            return native if symbol is None or native == symbol else None
+
         return await read_kraken_order_fills(
             self._read_oneshot_private_result,
             order_id,
             self._oneshot_currency_code,
+            resolve_pair=_resolve_fill_pair,
+            confirmed_margin_close=confirmed_margin_close,
         )
 
     async def verify_oneshot_quote_fees(
@@ -3540,6 +3866,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
             ValueError: When the envelope is malformed.
         """
+        if _OBSERVER_GUARD.get() is not None:
+            return await self.read_cut_trade_balance()
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostTradeBalance,
             {},
@@ -3558,12 +3886,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
             ValueError: When the envelope is malformed.
         """
-        return await self._read_private_ledger_payload(
-            self._get_ledger_ccxt_client().privatePostTradeBalance,
-            {"asset": "ZEUR"},
-            "privatePostTradeBalance",
-            parse_trade_balance_payload,
-        )
+        with loss_guard_reads():
+            return await self._read_private_ledger_payload(
+                self._get_ledger_ccxt_client().privatePostTradeBalance,
+                {"asset": "ZEUR"},
+                "privatePostTradeBalance",
+                _equity_balance,
+            )
 
     async def _read_private_ledger_payload[PayloadT](
         self,
@@ -3683,15 +4012,13 @@ class KrakenExchangeClient(ExchangeClientBase):
                     seeded,
                     "confirmed; data pending" if is_wildcard else "data/ACK pending",
                 )
-                while not hasattr(ws, "exception_occur") or not ws.exception_occur:
-                    try:
-                        message = await asyncio.wait_for(self._tick_queue.get(), timeout=0.1)
+                try:
+                    async for message in iter_ws_queue(
+                        self._tick_queue, lambda: self._ws_exception_occurred(ws)
+                    ):
                         yield message
-                    except TimeoutError:
-                        await asyncio.sleep(0.01)
-                    except Exception as e:
-                        logger.error(f"Error receiving WebSocket message: {e}")
-                        break
+                except Exception as e:
+                    logger.error(f"Error receiving WebSocket message: {e}")
         except Exception as e:
             logger.error(f"WebSocket tick subscription error: {e}")
             raise
@@ -4090,7 +4417,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         generation, because the minutes in between lack trades.
         """
         owner = object()
+        previous_owner = getattr(self, "_trade_candle_stream_owner", None)
         self._trade_candle_stream_owner = owner
+        if previous_owner is not None:
+            self._trade_built_candle_queue = handoff_ws_queue(self._trade_built_candle_queue)
+        queue = self._trade_built_candle_queue
         if not self._trade_built_candles_enabled and (
             self._trade_built_candle_builder.update_count > 0
         ):
@@ -4107,20 +4438,19 @@ class KrakenExchangeClient(ExchangeClientBase):
                 self._trade_built_candle_aggregator()
             )
         try:
-            while True:
+            ready_burst = 0
+            while self._trade_candle_stream_owner is owner:
                 brk = self._next_trade_candle_break()
                 if brk is not None:
                     yield brk
                     continue
-                try:
-                    item = await asyncio.wait_for(self._trade_built_candle_queue.get(), timeout=0.1)
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+                item_or_wake, ready_burst = await dequeue_ws_queue(queue, ready_burst)
+                if item_or_wake is WS_QUEUE_WAKE:
                     continue
                 pending = self._take_pending_trade_candle_break()
                 if pending is not None:
                     yield pending
-                yield item
+                yield cast(TradeCandleItem, item_or_wake)
         finally:
             if self._trade_candle_stream_owner is owner:
                 self._trade_candle_stream_owner = None
@@ -4376,15 +4706,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         Yields:
             Candle updates from the interval queue.
         """
-        while not self._ws_exception_occurred(ws):
-            try:
-                message = await asyncio.wait_for(self._candle_queues[interval].get(), timeout=0.1)
+        try:
+            async for message in iter_ws_queue(
+                self._candle_queues[interval], lambda: self._ws_exception_occurred(ws)
+            ):
                 yield message
-            except TimeoutError:
-                await asyncio.sleep(0.01)
-            except Exception as e:
-                logger.error(f"Error receiving WebSocket message: {e}")
-                break
+        except Exception as e:
+            logger.error(f"Error receiving WebSocket message: {e}")
 
     @staticmethod
     def _ws_exception_occurred(ws: SpotWSClient) -> bool:
@@ -4510,15 +4838,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         Yields:
             Trade updates from the producer queue.
         """
-        while not self._ws_exception_occurred(ws):
-            try:
-                message = await asyncio.wait_for(self._trade_queue.get(), timeout=0.1)
+        try:
+            async for message in iter_ws_queue(
+                self._trade_queue, lambda: self._ws_exception_occurred(ws)
+            ):
                 yield message
-            except TimeoutError:
-                await asyncio.sleep(0.01)
-            except Exception as e:
-                logger.error(f"Error receiving WebSocket trade message: {e}")
-                break
+        except Exception as e:
+            logger.error(f"Error receiving WebSocket trade message: {e}")
 
     def subscribe_executions(
         self,
@@ -5057,7 +5383,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             "trade": self._handle_trade_data,
         }
         if channel == "ticker":
-            self._handle_ticker_data(data, message_dict.get("time"))
+            if self._quote_funding_capture_enabled and "time" in message_dict:
+                self._handle_ticker_data(data, message_dict["time"], venue_time_present=True)
+            else:
+                self._handle_ticker_data(data, message_dict.get("time"))
             return
         handler = data_handlers.get(channel)
         if handler:
@@ -5125,7 +5454,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         for fallback_queue in self._candle_queues.values():
             _enqueue_or_drop_oldest(fallback_queue, candle_data, "candle")
 
-    def _handle_ticker_data(self, data: Any, venue_time: object = None) -> None:
+    def _handle_ticker_data(
+        self, data: Any, venue_time: object = None, *, venue_time_present: bool = False
+    ) -> None:
         """Parse and enqueue ticker data.
 
         When ``_raw_ticker_capture`` is set (by
@@ -5155,7 +5486,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         Args:
             data: Raw ticker data from WebSocket.
             venue_time: Envelope time for the batch, when Kraken sent one.
+            venue_time_present: Whether the envelope sent the time field during capture.
         """
+        received_at = datetime.now(UTC) if self._quote_funding_capture_enabled else None
         if not isinstance(data, list):
             return
         capture = self._raw_ticker_capture
@@ -5163,6 +5496,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._capture_raw_ticker_frames(data, capture)
             return
         stamp = kraken_venue_time(venue_time)
+        invalid_envelope_time = stamp is None and (venue_time_present or venue_time is not None)
         for frame in data:
             if not isinstance(frame, dict):
                 continue
@@ -5173,9 +5507,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             if isinstance(wire_symbol, str) and wire_symbol:
                 self._health_tracker.mark_data_seen("ticker", wire_symbol)
             for ticker_data in ticker_list:
+                if received_at is not None:
+                    self._capture_ticker_quote(
+                        ticker_data, frame, received_at, invalid_envelope_time
+                    )
                 if ticker_data.venue_timestamp is None:
                     ticker_data.venue_timestamp = stamp
                 _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
+
+    @staticmethod
+    def _capture_ticker_quote(
+        ticker: TickerUpdate,
+        frame: Mapping[str, object],
+        received_at: datetime,
+        invalid_envelope_time: bool,
+    ) -> None:
+        """Keep the batch receipt time and distinguish a reported zero size from absence."""
+        if ticker.symbol not in ("BTC-USD", "ETH-USD"):
+            return
+        ticker.quote_received_at = received_at
+        ticker.quote_invalid_venue_time = ticker.venue_timestamp is None and (
+            "timestamp" in frame or invalid_envelope_time
+        )
+        ticker.quote_bid_size = observed_quote_size(
+            ticker.bid_qty if frame.get("bid_qty") is not None else None
+        )
+        ticker.quote_ask_size = observed_quote_size(
+            ticker.ask_qty if frame.get("ask_qty") is not None else None
+        )
+
+    def enable_quote_funding_capture(self) -> None:
+        """Record quote receipt for the selected spot pairs on the existing ticker stream."""
+        self._quote_funding_capture_enabled = True
 
     @staticmethod
     def _capture_raw_ticker_frames(data: list[Any], capture: dict[str, dict[str, Any]]) -> None:
@@ -5442,6 +5805,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             await start_kraken_ws(
                 client.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
             )
+            attach_connector_wake_hooks(client, self._wake_public_ws_queues)
             logger.info("Kraken WebSocket client started")
             if self._subscription_cache:
                 await self._replay_subscriptions()
@@ -5476,6 +5840,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         except Exception as exc:
             logger.warning(f"Disowned WebSocket close failed - forcing cleanup: {exc!r}")
             await force_close_ws_client(client)
+        self._wake_public_ws_queues()
 
     async def _replay_subscriptions(self) -> None:
         """Replay cached public market-data subscriptions after reconnect.
@@ -5668,13 +6033,47 @@ class KrakenExchangeClient(ExchangeClientBase):
         room = self._call_counter.seconds_until_room(turn.points, turn.ceiling)
         return max(room, turn.pause_left())
 
+    async def _wait_as_order(self, waiting: Awaitable[object]) -> None:
+        """Wait for counter room as an order so the loss guard and reconciliation stand back."""
+        self._order_turn_waiters += 1
+        try:
+            await waiting
+        finally:
+            self._order_turn_waiters -= 1
+
+    async def _wait_for_room(self, waiting: Awaitable[object]) -> None:
+        """Wait for counter room or a CCXT pause without blocking the loss guard."""
+        self._room_rest_waiters += 1
+        try:
+            await waiting
+        finally:
+            self._room_rest_waiters -= 1
+
     async def _queue_as_private_caller(self, waiting: Awaitable[object]) -> None:
-        """Wait for something while background readers see a busy connection."""
+        """Wait for the nonce lock while background readers see an occupied connection."""
         self._private_rest_waiters += 1
         try:
             await waiting
         finally:
             self._private_rest_waiters -= 1
+
+    async def _sleep_until_turn(self, turn: _PrivateTurn, delay: float, *, observer: bool) -> None:
+        """Sleep for counter room or a CCXT pause at the caller's priority."""
+        if observer:
+            await _turn_sleep(min(delay, 0.25))
+        elif turn.is_order:
+            await self._wait_as_order(_turn_sleep(delay))
+        else:
+            await self._wait_for_room(_turn_sleep(delay))
+
+    async def _acquire_turn_lock(self, *, observer: bool) -> float:
+        """Acquire the private REST lock, counting non-reconciliation lock waiters."""
+        queue_started = monotonic()
+        if observer:
+            await self._private_rest_lock.acquire()
+        else:
+            await self._queue_as_private_caller(self._private_rest_lock.acquire())
+        return monotonic() - queue_started
 
     async def _enter_private_rest(self, turn: _PrivateTurn) -> float:
         """Take the nonce lock at a moment when the request may go out.
@@ -5683,6 +6082,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         counter pass without the lock. So a request that has to wait never
         holds up an order, which waits for neither. Both are checked again
         under the lock, because another request may have gone out meanwhile.
+        Reconciliation under :data:`_OBSERVER_GUARD` yields to every waiting
+        reader and sleeps at most 0.25 seconds per step so orders interrupt it
+        promptly.
 
         Args:
             turn: What the request has to wait for.
@@ -5691,21 +6093,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             Seconds spent queueing for the lock itself.
 
         Raises:
-            PrivateRestBusyError: If a background read would have to queue.
+            PrivateRestBusyError: If a non-queueing read encounters a busy lock.
         """
         skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
+        observer = _OBSERVER_GUARD.get() is not None
+        retry_guard = (
+            _LEDGER_RETRY_CAN_SEND.get() if turn.operation == "privatePostLedgers" else None
+        )
         queued_seconds = 0.0
         while True:
-            if skips and self._private_rest_contended():
+            _check_observer_order()
+            if retry_guard is not None:
+                _check_ledger_retry_window(retry_guard)
+            if observer and self._observer_should_yield():
+                await _turn_sleep(0.25)
+                continue
+            if skips and not observer and self._order_rest_busy():
                 raise PrivateRestBusyError("Kraken private REST lock is busy")
             if delay := self._seconds_until_turn(turn):
-                await self._queue_as_private_caller(_turn_sleep(delay))
+                await self._sleep_until_turn(turn, delay, observer=observer)
                 continue
-            queue_started = monotonic()
-            await self._queue_as_private_caller(self._private_rest_lock.acquire())
-            queued_seconds += monotonic() - queue_started
+            queued_seconds += await self._acquire_turn_lock(observer=observer)
             if not self._seconds_until_turn(turn):
-                self._call_counter.add(turn.points)
+                if retry_guard is not None:
+                    try:
+                        _check_ledger_retry_window(retry_guard)
+                    except BaseException:
+                        self._private_rest_lock.release()
+                        raise
+                else:
+                    self._call_counter.add(turn.points)
+                    if turn.loss is not None:
+                        turn.loss.remaining = max(0, turn.loss.remaining - 1)
                 return queued_seconds
             self._private_rest_lock.release()
 
@@ -5751,6 +6170,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         holder = self._private_rest_holder
         wait_seconds = await self._enter_private_rest(turn)
         self._private_rest_holder = turn.operation
+        self._private_rest_started = asyncio.get_running_loop().time()
         try:
             if wait_seconds >= _PRIVATE_REST_LOCK_WAIT_WARN_S:
                 logger.warning(
