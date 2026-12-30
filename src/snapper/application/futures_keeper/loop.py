@@ -37,6 +37,7 @@ from snapper.application.futures_keeper.rehearsal import RehearsalVenue
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.futures_keeper.settings import choose_wish
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
@@ -68,6 +69,7 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWait
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import current_keeper_position
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper import find_troubles
@@ -170,6 +172,8 @@ class _Brief:
     target: KeeperTarget | None
     request: KeeperRequest | None
     is_wrong: bool
+    earlier_flat: KeeperRequest | None = None
+    flat_cutoff: datetime | None = None
 
     @property
     def plan(self) -> KeeperPlan | None:
@@ -364,7 +368,7 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     No error may leave this function, whatever is written in the settings. Otherwise an open
     position would not be closed at its end.
     """
-    target, request, is_wrong = None, None, False
+    target, is_wrong = None, instructions.input_unreadable
     try:
         target = read_target(instructions.targets, scope)
     except Exception as error:
@@ -374,12 +378,58 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
             error,
         )
         is_wrong = True
+    manual = instructions.active_manual_request(scope)
+    manual_req = None if manual is None else manual.to_keeper_request()
+    setting_req: KeeperRequest | None = None
     try:
-        request = read_request(instructions.request_for(scope.mode), scope)
+        parsed = read_request(instructions.request_for(scope.mode), scope)
+        if scope.mode == "dry_run" or (parsed is not None and parsed.side is None):
+            setting_req = parsed
     except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
-    return _Brief(target, request, is_wrong)
+    if scope.mode == "dry_run":
+        return _Brief(target, setting_req, is_wrong)
+    cutoff = _live_flat_cutoff(setting_req, instructions.flat_cutoffs.get(scope))
+    if setting_req is not None and (
+        manual_req is None or setting_req.asked_at >= manual_req.asked_at
+    ):
+        return _Brief(target, setting_req, is_wrong, flat_cutoff=cutoff)
+    earlier_flat = setting_req if manual_req is not None and manual_req.side is not None else None
+    return _Brief(target, manual_req, is_wrong, earlier_flat, cutoff)
+
+
+def _live_flat_cutoff(setting: KeeperRequest | None, durable: datetime | None) -> datetime | None:
+    """Keep the newest strategy cutoff independently of the selected manual request."""
+    if setting is None or setting.ends_round is not None:
+        return durable
+    return setting.asked_at if durable is None else max(setting.asked_at, durable)
+
+
+def _wish_for(
+    brief: _Brief, rounds: Sequence[KeeperRound], signal: KeeperWish | None, now: datetime
+) -> KeeperWish | None:
+    """Retain applicable flats and suppress openings on stale strategy decisions."""
+    request, flat = brief.request, brief.earlier_flat
+    if flat is not None and any(
+        not item.is_over and item.openings[0].sent_at <= flat.asked_at for item in rounds
+    ):
+        request = flat
+    wish = choose_wish(rounds, request, signal, now)
+    if (
+        wish is signal
+        and signal is not None
+        and brief.flat_cutoff is not None
+        and signal.decided_at <= brief.flat_cutoff
+        and all(item.is_over for item in rounds)
+    ):
+        return None
+    return wish
+
+
+def _manual_open_is_current(manual: ManualKeeperRequest | None, now: datetime) -> bool:
+    """Keep the original manual deadline even after the opening record has been claimed."""
+    return manual is None or manual.expires_at is None or now < manual.expires_at
 
 
 def _name_problems(statuses: Sequence[KeeperStatus], has_database: bool) -> tuple[str, ...]:
@@ -540,6 +590,7 @@ class FuturesTargetKeeper:
         statuses: list[KeeperStatus] = []
         for desk, observed in zip(self._desks.values(), visits, strict=True):
             statuses.extend(await self._finish_openings(desk, observed, instructions))
+        await self._sync_manual_requests(instructions)
         self.statuses = tuple(statuses)
         has_database = answer is not None and all(desk.is_known for desk in self._desks.values())
         self.problems = _name_problems(statuses, has_database)
@@ -548,6 +599,15 @@ class FuturesTargetKeeper:
             instructions.allows(desk.mode) or not all(book.is_done for book in desk.books.values())
             for desk in self._desks.values()
         )
+
+    async def _sync_manual_requests(self, instructions: KeeperInstructions) -> None:
+        """Reconcile durable statuses after both modes have processed their closes."""
+        for book in self._desks["live"].books.values():
+            if instructions.active_manual_request(book.scope) is not None:
+                await _ask(
+                    "syncing manual requests",
+                    self._tables.sync_manual_requests(book.scope, book.rounds, self._clock()),
+                )
 
     async def _visit(
         self, desk: _Desk, instructions: KeeperInstructions
@@ -1143,7 +1203,7 @@ class FuturesTargetKeeper:
         rounds = book.rounds
         look = KeeperLook(
             now=now,
-            wish=choose_wish(rounds, brief.request, signal, now),
+            wish=_wish_for(brief, rounds, signal, now),
             obstacle=(
                 "a setting is wrong" if brief.is_wrong else instructions.obstacle_for(desk.mode)
             ),
@@ -1239,13 +1299,15 @@ class FuturesTargetKeeper:
         The settings are read again as well. Somebody may have set the stop, turned the switch
         off or asked for something in this mode since the pass began.
         """
-        claim = (
-            self._tables.claim_live_opening
-            if desk.mode == "live"
-            else self._tables.claim_rehearsal_opening
+        manual = (
+            instructions.active_manual_request(book.scope)
+            if desk.mode == "live" and step.order.round_number > 0
+            else None
         )
         claimed = await _ask(
-            "claiming a keeper opening order", claim(step), database=self._database_answer
+            "claiming a keeper opening order",
+            self._opening_claim(step, manual),
+            database=self._database_answer,
         )
         if not claimed:
             desk.opening_paused = True
@@ -1253,7 +1315,7 @@ class FuturesTargetKeeper:
         book.stored.append(step)
         try:
             async with asyncio.timeout(OPENING_RECHECK_PATIENCE):
-                refusal = await self._opening_refusal(desk, step, instructions)
+                refusal = await self._opening_refusal(desk, step, instructions, manual)
                 if refusal is None:
                     if self._clock() <= evidence.valid_until:
                         return True
@@ -1267,11 +1329,22 @@ class FuturesTargetKeeper:
                 self._expire_opening(desk, book, step)
         return False
 
+    async def _opening_claim(self, step: KeeperRecord, manual: ManualKeeperRequest | None) -> bool:
+        """Use the scoped opening fences and bind the request when opening a live test."""
+        if step.order.scope.mode == "dry_run":
+            return await self._tables.claim_rehearsal_opening(step)
+        if manual is None:
+            return await self._tables.claim_live_opening(step)
+        return await self._tables.claim_live_opening(
+            step, manual_request_id=manual.public_id, claim_clock=self._clock
+        )
+
     async def _opening_refusal(
         self,
         desk: _Desk,
         step: KeeperRecord,
         instructions: KeeperInstructions,
+        manual: ManualKeeperRequest | None,
     ) -> str | None:
         """Recheck the journal, settings and loss guard within the post-claim deadline."""
         if not await self._load(desk):
@@ -1299,6 +1372,7 @@ class FuturesTargetKeeper:
             if desk.bound_account_digest in (None, desk.account_digest)
             and desk.loss_obstacle is None
             and not self._end.is_set()
+            and _manual_open_is_current(manual, self._clock())
             else _OPENING_NOT_SENT
         )
 

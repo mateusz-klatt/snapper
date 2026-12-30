@@ -5,8 +5,10 @@ Four settings steer the keeper:
 - ``futures_keeper_switch``: ``off``, ``dry_run`` or ``on``. Everything else counts as off.
 - ``futures_keeper_targets``: which strategy each contract follows, how much and when. It is
   one JSON object with a :class:`KeeperTargetSetting` per contract.
-- ``futures_keeper_request``: the last thing that an operator asked for with real money, a test
-  by hand or no position, as one :class:`KeeperRequest`.
+- ``futures_keeper_request``: the last live ``flat`` (no-position) request from an operator,
+  as one :class:`KeeperRequest`. Live manual opening tests (and durable keyed closes) are
+  stored in the ``futures_keeper_requests`` table instead; any legacy live test stored in
+  ``futures_keeper_request`` is ignored.
 - ``futures_keeper_rehearsal``: the same for the mode ``dry_run``. It is apart, so that a
   rehearsal never replaces or delays anything with real money.
 
@@ -18,6 +20,7 @@ import json
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from datetime import time
@@ -46,6 +49,7 @@ from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 
 type KeeperSwitch = Literal["off", "dry_run", "on"]
+type ManualRequestAction = Literal["open", "close"]
 
 FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
 FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
@@ -165,6 +169,78 @@ class KeeperRequest(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
+class ManualKeeperRequest:
+    """Durable manual live request row from ``futures_keeper_requests``."""
+
+    public_id: str
+    parent_open_public_id: str | None
+    wallet_public_id: str
+    instrument: str
+    action: ManualRequestAction
+    status: str
+    side: TradeSideEnum | None
+    size: Decimal | None
+    asked_at: datetime
+    asked_by: str
+    expires_at: datetime | None
+    round_number: int | None
+    first_sent_client_order_id: str | None
+    refusal_code: str | None = None
+
+    def to_keeper_request(self) -> KeeperRequest | None:
+        """Project an actionable durable row to a :class:`KeeperRequest` for ``choose_wish``.
+
+        Returns:
+            A :class:`KeeperRequest` for an active close or unbound open, or None once
+            an open has already bound a ``SENT`` order or entered ``open``/``closing``.
+        """
+        if self.action == "close":
+            if self.round_number is None:
+                return None
+            return KeeperRequest(
+                instrument=self.instrument,
+                mode="live",
+                side=None,
+                size=None,
+                asked_at=self.asked_at,
+                asked_by=self.asked_by,
+                ends_round=self.round_number,
+            )
+        if self.first_sent_client_order_id is not None or self.status not in ("queued", "claimed"):
+            return None
+        return KeeperRequest(
+            instrument=self.instrument,
+            mode="live",
+            side=self.side,
+            size=self.size,
+            asked_at=self.asked_at,
+            asked_by=self.asked_by,
+        )
+
+    def describe(self) -> JsonObject:
+        """Render the durable request as a JSON-serializable summary.
+
+        Returns:
+            Plain JSON object with immutable request terms and lifecycle state.
+        """
+        return {
+            "public_id": self.public_id,
+            "parent_open_public_id": self.parent_open_public_id,
+            "wallet_public_id": self.wallet_public_id,
+            "instrument": self.instrument,
+            "action": self.action,
+            "status": self.status,
+            "side": None if self.side is None else self.side.value,
+            "size": None if self.size is None else str(self.size),
+            "asked_at": self.asked_at.isoformat(),
+            "asked_by": self.asked_by,
+            "expires_at": None if self.expires_at is None else self.expires_at.isoformat(),
+            "round_number": self.round_number,
+            "refusal_code": self.refusal_code,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class KeeperInstructions:
     """What the settings and the platform say right now.
 
@@ -174,6 +250,9 @@ class KeeperInstructions:
         request: The setting with the last request, not checked yet.
         obstacle: Why the platform allows no live opening order, or None.
         rehearsal: The setting with the last request for ``dry_run``, not checked yet.
+        manual_requests: Active durable live manual requests from ``futures_keeper_requests``.
+        input_unreadable: At least one keeper setting or manual request could not be read.
+        flat_cutoffs: Newest durable flat or queued-test cancellation by live scope.
     """
 
     switch: KeeperSwitch
@@ -181,6 +260,9 @@ class KeeperInstructions:
     request: JsonValue
     obstacle: str | None
     rehearsal: JsonValue = None
+    manual_requests: tuple[ManualKeeperRequest, ...] = ()
+    input_unreadable: bool = False
+    flat_cutoffs: dict[KeeperScope, datetime] = field(default_factory=dict)
 
     def request_for(self, mode: KeeperMode) -> JsonValue:
         """Return the last request for a mode as it is stored.
@@ -199,6 +281,27 @@ class KeeperInstructions:
         is_old = isinstance(self.request, dict) and self.request.get("mode") == "dry_run"
         return self.request if is_old else None
 
+    def active_manual_request(self, scope: KeeperScope) -> ManualKeeperRequest | None:
+        """Return the highest-priority active durable manual request for ``scope``.
+
+        Args:
+            scope: Wallet, mode and contract.
+
+        Returns:
+            An active ``close`` child if present, else an active ``open`` row, else None.
+        """
+        if scope.mode != "live":
+            return None
+        matching = [
+            row
+            for row in self.manual_requests
+            if row.wallet_public_id == scope.wallet_public_id and row.instrument == scope.instrument
+        ]
+        closing = next((row for row in matching if row.action == "close"), None)
+        if closing is not None:
+            return closing
+        return next((row for row in matching if row.action == "open"), None)
+
     def seen_by(self, mode: KeeperMode) -> Self:
         """Leave out the request that a mode doesn't look at.
 
@@ -209,8 +312,18 @@ class KeeperInstructions:
             Instructions that are equal as long as nothing changes for the mode.
         """
         if mode == "live":
-            return replace(self, rehearsal=None)
-        return replace(self, request=None, rehearsal=self.request_for("dry_run"))
+            stable = tuple(
+                replace(row, status="active", round_number=None, first_sent_client_order_id=None)
+                for row in self.manual_requests
+            )
+            return replace(self, rehearsal=None, manual_requests=stable)
+        return replace(
+            self,
+            request=None,
+            rehearsal=self.request_for("dry_run"),
+            manual_requests=(),
+            flat_cutoffs={},
+        )
 
     def allows(self, mode: KeeperMode) -> bool:
         """Report whether the switch lets the keeper open positions in a mode.
@@ -236,6 +349,8 @@ class KeeperInstructions:
         """
         if not self.allows(mode):
             return "the switch is off"
+        if self.input_unreadable:
+            return "the keeper instructions could not be read in full"
         return self.obstacle if mode == "live" else None
 
 

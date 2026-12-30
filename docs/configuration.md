@@ -1038,7 +1038,7 @@ loop reads them in every pass, so a change needs no restart.
 | --- | ------- | ----------- |
 | `futures_keeper_switch` | not set | `off`, `dry_run` or `on`. Anything else counts as `off`, also a missing value. |
 | `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
-| `futures_keeper_request` | not set | The last request of an operator with real money as JSON: a test by hand, or no position. |
+| `futures_keeper_request` | not set | The last live `flat` (no-position) request of an operator as JSON. Live manual opening tests and durable keyed closes are stored in the `futures_keeper_requests` table (bound to the wallet and verified Kraken Futures account identity); any legacy live opening test left in `futures_keeper_request` is ignored. |
 | `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. As long as it is not set, a `dry_run` request that an older version stored in `futures_keeper_request` still counts. |
 
 - **`off`:** nothing is opened. A position that is already open is still closed
