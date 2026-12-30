@@ -572,9 +572,10 @@ def test_a_supported_rollover_matches_through_certified_cash_replay() -> None:
     """Verify a valid 4-hour rollover charge matches end-to-end with certified running balances.
 
     Given: A leveraged XRP/EUR round trip held past 4 hours with a valid 0.0200 ZEUR
-        rollover posting and certified opening/closing balance cuts reflecting the fee.
+        rollover posting and certified opening/closing balance cuts reflecting the fee,
+        with and without a futures result tied to the rollover's time and ref.
     When: Compared by ``compare_margin_cash``.
-    Then: The interval certifies ``matched`` with all three ledger IDs accounted for.
+    Then: The interval certifies ``matched`` with all three Spot ledger IDs accounted for.
     """
     request = _levered("95.4800")
     entry, leave = request.native_window.postings
@@ -607,6 +608,17 @@ def test_a_supported_rollover_matches_through_certified_cash_replay() -> None:
     certificate = compare_margin_cash(replayed)
     assert (certificate.status, certificate.reason) == ("matched", None)
     assert certificate.venue_ledger_ids == (entry.venue_ledger_id, "rollover-4h", "closing")
+
+    futures_result = replace(
+        rollover,
+        venue_ledger_id="futures-result",
+        ledger_type="derivativesfundingratechange",
+        amount_text="-0.0100",
+        fee_text="0.0000",
+        balance_text="50.9900",
+    )
+    mixed_window = replace(window, postings=(entry, rollover, futures_result, closing))
+    assert compare_margin_cash(replace(replayed, native_window=mixed_window)) == certificate
 
     neg_rollover = replace(rollover, fee_text="-0.0001", balance_text="99.0001")
     neg_closing = replace(closing, balance_text="95.5001")
