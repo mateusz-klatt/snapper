@@ -18,6 +18,7 @@
 					replace oauth_request REDACTED
 				}
 				request>headers>X-Mcp-Oauth-Request delete
+				request>headers>X-Snapper-Android-Preview-Key delete
 				resp_headers>Location delete
 			}
 		}
@@ -96,6 +97,7 @@
 					replace oauth_request REDACTED
 				}
 				request>headers>X-Mcp-Oauth-Request delete
+				request>headers>X-Snapper-Android-Preview-Key delete
 				resp_headers>Location delete
 			}
 		}

@@ -1737,6 +1737,9 @@ token or bridge entry directly.)
 
 ## Subscription telemetry
 
+Migration `0101` creates the usage reports table after the Android push preview
+key migration, `0100`.
+
 Agents can report model, effort, and rate-limit observations with their existing
 review or research bearer token. Submit a report to
 `POST /api/ai-reviews/agent-usage` after answering and every 15 minutes while

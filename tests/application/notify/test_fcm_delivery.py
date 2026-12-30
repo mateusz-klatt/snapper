@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from snapper.api.schemas.android_devices import AndroidPushConfiguration
 from snapper.api.schemas.android_devices import RegisterAndroidDeviceBody
+from snapper.application.notify.fcm_client import FcmAdmission
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
 from snapper.application.notify.fcm_client import FcmSendResult
@@ -25,11 +26,14 @@ from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.notify.sidecar import _build_apns_payload
+from snapper.core.json_types import JsonObject
 from snapper.data.android_devices import AndroidDeliveryResult
 from snapper.data.android_devices import RegistrationWrite
 from snapper.data.android_devices import registration_revision
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
+from snapper.data.models import NotificationDevice
 from snapper.data.models import User
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
@@ -39,6 +43,7 @@ from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import AlertEventRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
 from snapper.data.repository_types import UserAlertDefaultUpsertRow
+from snapper.infrastructure.security.android_push_preview import prepare_preview_registration
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _NOW = datetime(2026, 10, 16, tzinfo=UTC)
@@ -72,7 +77,9 @@ async def repo(tmp_path: Path) -> AsyncGenerator[SQLAlchemyRepository]:
         await repository.engine.dispose()
 
 
-async def _service(repo: SQLAlchemyRepository) -> tuple[FcmDeliveryService, MagicMock]:
+async def _service(
+    repo: SQLAlchemyRepository, *, preview_key: bytes | None = None
+) -> tuple[FcmDeliveryService, MagicMock]:
     """Activate a project and register a synthetic SDK FID before constructing the sender."""
     configuration = AndroidPushConfiguration(
         configuration_id=str(uuid4()),
@@ -96,6 +103,7 @@ async def _service(repo: SQLAlchemyRepository) -> tuple[FcmDeliveryService, Magi
             expected_user_public_id=_OWNER,
         ),
         write,
+        preview=prepare_preview_registration(preview_key),
     )
     sender = MagicMock(spec=FcmClient)
     sender.configuration = configuration
@@ -106,7 +114,7 @@ async def _service(repo: SQLAlchemyRepository) -> tuple[FcmDeliveryService, Magi
     return service, sender
 
 
-async def _event(repo: SQLAlchemyRepository) -> AlertEventRow:
+async def _event(repo: SQLAlchemyRepository, *, payload: JsonObject | None = None) -> AlertEventRow:
     """Create a high-priority event while keeping its private text out of provider calls."""
     public_id = await repo.insert_alert_event(
         AlertEventInsertRow(
@@ -118,6 +126,7 @@ async def _event(repo: SQLAlchemyRepository) -> AlertEventRow:
             priority="high",
             title="Private synthetic title",
             body="Private synthetic account details",
+            payload=payload,
         )
     )
     event = await repo.get_alert_event_by_public_id(public_id)
@@ -170,6 +179,90 @@ async def test_accepted_hint_retains_exact_bound_history_and_provider_receipt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "role"), [("pl", "viewer"), (None, "viewer"), ("pl", "ai_researcher")]
+)
+async def test_opted_in_binding_renders_the_same_localized_text_as_apns(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, language: str | None, role: str
+) -> None:
+    """Render the freshly admitted alert after OAuth.
+
+    Given: An opted-in registration and an alert queued before provider authorization.
+    When: The alert, recipient locale and permissions are resolved again at send time.
+    Then: An authorized preview matches APNs, with stored text as the locale fallback.
+    """
+    key = bytes(range(32))
+    service, sender = await _service(repo, preview_key=key)
+    event = await _event(repo)
+    latest = event.copy()
+    latest["title"] = "Corrected alert"
+    latest["payload"] = {
+        "title_loc_key": "alerts.title.order_fill_full",
+        "body_loc_key": "alerts.body.order_fill_full",
+        "body_loc_args": ["BUY", "100", "BTCUSD", "50000.00", "Kraken"],
+    }
+
+    async def delayed_send(
+        _fid: str, hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
+    ) -> FcmSendResult:
+        """Change the latest alert revision and the user's settings during OAuth."""
+        assert hint.alert_public_id == latest["public_id"]
+        async with repo.session() as session:
+            owner = await session.scalar(select(User).where(User.public_id == _OWNER))
+            assert owner is not None
+            owner.default_language = language
+            owner.role = role
+            await session.commit()
+        monkeypatch.setattr(repo, "get_alert_event_by_public_id", AsyncMock(return_value=latest))
+        admission = await admit()
+        assert admission is not None
+        preview = admission.preview
+        if role == "ai_researcher":
+            assert preview is None
+        else:
+            assert preview is not None and preview.key == key
+            apns = _build_apns_payload(latest, user_language=language)["aps"]
+            assert isinstance(apns, dict)
+            assert {"title": preview.title, "body": preview.body} == apns["alert"]
+            assert preview.title == ("Zlecenie zrealizowane" if language else latest["title"])
+            assert preview.title not in repr(admission)
+        return FcmSendResult("accepted", "accepted", receipt="receipt")
+
+    sender.send.side_effect = delayed_send
+    await service.fanout(event, _NOW, None)
+    assert (await _delivery(repo)).status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_unreadable_preview_key_falls_back_to_generic_delivery(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Keep generic delivery available when the encrypted key cannot be opened.
+
+    Given: An opted-in binding with unreadable ciphertext in storage.
+    When: The sidecar admits a send.
+    Then: The delivery proceeds without a private preview.
+    """
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    async with repo.session() as session:
+        device = await session.scalar(select(NotificationDevice))
+        assert device is not None
+        device.android_preview_key_encrypted = "unreadable"
+        await session.commit()
+
+    async def send_generic(
+        _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
+    ) -> FcmSendResult:
+        """Retain the delivery with no private text when the key is unusable."""
+        assert await admit() == FcmAdmission()
+        return FcmSendResult("accepted", "accepted", receipt="receipt")
+
+    sender.send.side_effect = send_generic
+    await service.fanout(await _event(repo), _NOW, None)
+    assert (await _delivery(repo)).status == "sent"
+
+
+@pytest.mark.asyncio
 async def test_rotation_during_oauth_prevents_fid_send_and_cancels_outbox(
     repo: SQLAlchemyRepository,
 ) -> None:
@@ -183,7 +276,7 @@ async def test_rotation_during_oauth_prevents_fid_send_and_cancels_outbox(
     event = await _event(repo)
 
     async def delayed_send(
-        fid: str, hint: FcmHint, admitted: Callable[[], Awaitable[bool]]
+        fid: str, hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Commit rotation in the gap reserved for acquiring provider authorization."""
         assert fid == "synthetic-fid" and hint.alert_public_id == event["public_id"]
@@ -195,7 +288,7 @@ async def test_rotation_during_oauth_prevents_fid_send_and_cancels_outbox(
             (await AndroidConfigurationStore(repo).revision()).revision,
             RegistrationWrite(_OWNER, str(uuid4()), 2, _NOW + timedelta(seconds=1)),
         )
-        assert not await admitted()
+        assert await admit() is None
         return FcmSendResult("cancelled", "binding_or_scope_changed")
 
     sender.send.side_effect = delayed_send
@@ -414,7 +507,7 @@ async def test_obsolete_oauth_admission_cannot_cancel_newer_charged_attempt(
     calls = 0
 
     async def send(
-        fid: str, hint: FcmHint, admitted: Callable[[], Awaitable[bool]]
+        fid: str, hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Hold both OAuth phases and resolve the obsolete one first."""
         nonlocal calls
@@ -423,7 +516,7 @@ async def test_obsolete_oauth_admission_cannot_cancel_newer_charged_attempt(
         if calls == 1:
             first_held.set()
             await release_first.wait()
-            assert not await admitted()
+            assert await admit() is None
             results = {
                 "cancelled": FcmSendResult("cancelled", "binding_or_scope_changed"),
                 "unregistered": FcmSendResult("unregistered", "unregistered"),
@@ -434,7 +527,7 @@ async def test_obsolete_oauth_admission_cannot_cancel_newer_charged_attempt(
             return results[old_outcome]
         second_held.set()
         await release_second.wait()
-        assert await admitted()
+        assert await admit() == FcmAdmission()
         return FcmSendResult("accepted", "accepted", receipt="second-attempt")
 
     sender.send.side_effect = send
@@ -703,7 +796,7 @@ async def test_fcm_rejected_retry_schedule_skips_reapply_on_lost_race(
     event = await _event(repo)
 
     async def complete_concurrently(
-        _fid: str, hint: FcmHint, _admitted: Callable[[], Awaitable[bool]]
+        _fid: str, hint: FcmHint, _admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Resolve the queued row before returning a stale retry outcome."""
         assert hint.alert_public_id == event["public_id"]

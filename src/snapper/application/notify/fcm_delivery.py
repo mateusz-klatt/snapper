@@ -6,14 +6,17 @@ from datetime import datetime
 from datetime import timedelta
 from uuid import uuid7
 
+from snapper.application.notify.fcm_client import FcmAdmission
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
+from snapper.application.notify.fcm_client import FcmPreview
 from snapper.application.notify.fcm_client import FcmSendResult
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.retry_schedule import RetryScheduleUpdate
 from snapper.application.notify.retry_schedule import persist_retry_schedule
 from snapper.application.notify.routing import allows_device_alert
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.auth.domain.permissions import Permission
 from snapper.data.android_devices import AndroidDeliveryResult
 from snapper.data.android_devices import RegistrationWrite
 from snapper.data.database_outage import database_outage_boundary
@@ -23,6 +26,8 @@ from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertDeliveryInsertRow
 from snapper.data.repository_types import AlertDeliveryRow
 from snapper.data.repository_types import AlertEventRow
+from snapper.i18n import catalog
+from snapper.infrastructure.security.android_push_preview import decrypt_preview_key
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 
@@ -171,24 +176,51 @@ class FcmDeliveryService:
             expiry,
         )
 
-        async def admitted() -> bool:
-            """Reject a late OAuth completion after retirement or a terminal transition."""
+        async def admit() -> FcmAdmission | None:
+            """Use the same fresh event for authority checks and preview rendering."""
             with database_outage_boundary():
                 current = await self.repo.get_delivery_by_public_id(row["public_id"])
                 fresh_event = await self.repo.get_alert_event_by_public_id(
                     row["alert_event_public_id"]
                 )
-                return (
-                    current is not None
-                    and current["status"] == "queued"
-                    and current["attempt_count"] == count
-                    and fresh_event is not None
-                    and await self._admitted(current, fresh_event)
+                if (
+                    current is None
+                    or current["status"] != "queued"
+                    or current["attempt_count"] != count
+                    or fresh_event is None
+                    or not await self._admitted(current, fresh_event)
+                ):
+                    return None
+                preview = await self._render_preview(
+                    target.android_preview_key_encrypted, fresh_event
                 )
+                return FcmAdmission(preview)
 
-        result = await self.sender.send(target.firebase_installation_id, hint, admitted)
+        result = await self.sender.send(target.firebase_installation_id, hint, admit)
         with database_outage_boundary():
             await self._apply(row, count, result, self.clock())
+
+    async def _render_preview(
+        self, encrypted_key: str | None, event: AlertEventRow
+    ) -> FcmPreview | None:
+        """Render the admitted event using the same strings and locale as APNs."""
+        key = decrypt_preview_key(encrypted_key)
+        if key is None:
+            return None
+        recipient = event["user_public_id"]
+        languages = await self.repo.get_default_languages_for_users([recipient])
+        users = await self.repo.list_users_with_permission(Permission.READ_NOTIFICATIONS.value)
+        if recipient not in users:
+            return None
+        title, body = catalog.resolve_alert_strings(
+            payload=event.get("payload"),
+            fallback_title=event["title"],
+            fallback_body=event["body"],
+            user_language=languages.get(recipient),
+            log_context=f"alert_event={event['public_id']}",
+        )
+
+        return FcmPreview(key, title, body)
 
     async def _admitted(self, row: AlertDeliveryRow, event: AlertEventRow) -> bool:
         """Use current server authority and exact persisted identities before each send."""
