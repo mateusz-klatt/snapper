@@ -256,6 +256,7 @@ class NativeLedgerCollectRequest:
     seen_cursors: frozenset[str] = frozenset()
     retry_timeout: Callable[[], Awaitable[bool]] | None = None
     retry_scope: Callable[[], AbstractContextManager[None]] = nullcontext
+    clock: Callable[[], datetime] | None = None
 
 
 @dataclass(frozen=True)
@@ -1212,15 +1213,16 @@ async def _walk_native_ledger_pages(
     max_calls = request.budget_points // request.call_cost
     retried = False
     attempt_scope: Callable[[], AbstractContextManager[None]] = nullcontext
+    clock = request.clock or _native_page_clock
     for _ in range(max_calls):
         query = NativeLedgerPageQuery(request.start, request.end, cursor)
         calls += 1
         try:
-            requested_at = datetime.now(UTC)
+            requested_at = clock()
             with attempt_scope():
                 page = await fetch_page(query)
             attempt_scope = nullcontext
-            pages.append(NativeLedgerPageRead(query, page, requested_at, datetime.now(UTC)))
+            pages.append(NativeLedgerPageRead(query, page, requested_at, clock()))
             cursor = _accept_native_page(query, page, entries, seen)
         except KrakenLedgerReadPausedError:
             calls -= 1
@@ -1255,6 +1257,11 @@ async def _walk_native_ledger_pages(
         cursor,
         tuple(pages),
     )
+
+
+def _native_page_clock() -> datetime:
+    """Sample UTC at the native page request and completion boundaries."""
+    return datetime.now(UTC)
 
 
 def _accept_native_page(
