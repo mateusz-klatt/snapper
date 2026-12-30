@@ -891,6 +891,7 @@ as live truth. Sourced from
 :data:`snapper.application.portfolio.account_status.ACCOUNT_FRESHNESS_CEILING_S`
 so the observer's stamp and every read-side reconstruction share one literal."""
 _ACCOUNT_FETCH_TIMEOUT_S = 15.0
+_NATIVE_INVENTORY_TICKER_TIMEOUT_S = 1.0
 """Per-call bound on a native balance/position read. A wedged venue call is
 recorded as an ``error`` observation (last-good retained, stale-visible) and
 never blocks the observer loop or the order-reconciliation cycle."""
@@ -9356,9 +9357,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         marks: dict[str, float] = {}
         for native_symbol in sorted(needed_symbols):
             try:
-                raw_price: object = await repository.get_latest_fresh_tick_price(
-                    native_symbol, exchange, observed_at, max_age
-                )
+                async with asyncio.timeout(_NATIVE_INVENTORY_TICKER_TIMEOUT_S):
+                    raw_price: object = await repository.get_latest_fresh_tick_price(
+                        native_symbol, exchange, observed_at, max_age
+                    )
             except Exception as exc:
                 logger.warning(
                     f"[{exchange}] Futures inventory ticker mark lookup failed for "

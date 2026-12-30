@@ -163,6 +163,8 @@ from snapper.application.services.settings import SettingsService
 from snapper.application.services.settings import get_settings_service
 from snapper.application.system_metrics.snapshotter import SystemMetricsSnapshotter
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.auth.client_compatibility import adapt_account_state_for_legacy_client
+from snapper.auth.client_compatibility import set_client_contract_response_headers
 from snapper.auth.dependencies import CSRFManager
 from snapper.auth.dependencies import get_csrf_manager
 from snapper.auth.dependencies import require_permission
@@ -3058,6 +3060,7 @@ def _create_orders_executions_router() -> APIRouter:
 
     @router.get(
         "/portfolio/accounts",
+        dependencies=[Depends(set_client_contract_response_headers)],
         responses={500: {"description": _INTERNAL_SERVER_ERROR_DESCRIPTION}},
     )
     async def get_portfolio_accounts(
@@ -3103,12 +3106,16 @@ def _create_orders_executions_router() -> APIRouter:
                 _auth, repo, operator_public_id, wallet_public_id
             )
             contexts = await repo.get_portfolio_reconciliation_read_contexts(target_wallets)
+            user_agent = request.headers.get("user-agent", "")
             items = [
-                build_portfolio_account_state(
-                    context["account_state"],
-                    now,
-                    build_portfolio_reconciliation_view(context, now),
-                    duplicate_active_rows=context["duplicate_active_rows"],
+                adapt_account_state_for_legacy_client(
+                    build_portfolio_account_state(
+                        context["account_state"],
+                        now,
+                        build_portfolio_reconciliation_view(context, now),
+                        duplicate_active_rows=context["duplicate_active_rows"],
+                    ),
+                    user_agent,
                 )
                 for context in contexts
             ]

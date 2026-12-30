@@ -707,6 +707,7 @@ async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
     (
         (None, b"0.0", 0.0),
         (RuntimeError("db unavailable"), b"0.0", 0.0),
+        (TimeoutError("tick read slow"), b"0.0", 0.0),
         (MagicMock(), b"null", None),
         (True, b"0.0", 0.0),
     ),

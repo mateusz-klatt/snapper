@@ -5147,3 +5147,168 @@ class TestPortfolioAccountsEndpoint:
         assert response.status_code == 500
         assert "Failed to fetch portfolio accounts" in response.json()["detail"]
         assert repo.reconciliation_context_calls == [None]
+
+    @pytest.mark.parametrize(
+        "user_agent",
+        (
+            "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0",
+            "Snapper/31 CFNetwork/3896.200.61 Darwin/27.2.0",
+            "SnapperAndroid/1008 (4.0.6)",
+        ),
+    )
+    def test_modern_clients_receive_nullable_position_operands(self, user_agent: str) -> None:
+        """Modern web and updated mobile apps receive explicit null position marks/funding.
+
+        Given: A coherent Futures account row holding a position with null
+            ``mark_price`` and null ``unrealized_funding``.
+        When: A modern browser, iOS build 31+, or updated ``SnapperAndroid`` client
+            calls GET /api/portfolio/accounts.
+        Then: The full open position entry is preserved with explicit ``None``
+            operands and ``Vary: User-Agent`` + ``Cache-Control: no-store`` headers.
+        """
+        now = datetime.now(UTC)
+        future_until = now + dt.timedelta(minutes=4)
+        futures = _account_state_row(
+            public_id="acct-futures",
+            exchange="kraken_futures",
+            position_status="observed",
+            position_observed_at=now - dt.timedelta(seconds=30),
+            position_payload_source_observation_id=1,
+            authoritative_until=future_until,
+            open_positions_json=json.dumps(
+                [
+                    {
+                        "symbol": "ETH-USD-PERP",
+                        "side": "sell",
+                        "size": 0.001,
+                        "entry_price": 1536.1,
+                        "mark_price": None,
+                        "mark_source": None,
+                        "unrealized_pnl": -0.0012,
+                        "unrealized_funding": None,
+                        "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+                    }
+                ]
+            ),
+        )
+        repo = MockRepository(account_state_rows=[futures])
+        client = _account_state_client(UserRole.ADMIN, repo)
+        response = client.get("/api/portfolio/accounts", headers={"user-agent": user_agent})
+        assert response.status_code == 200
+        assert response.headers.get("cache-control") == "no-store"
+        assert "User-Agent" in response.headers.get("vary", "")
+        item = response.json()["payload"][0]
+        assert item["effective_status"] == "observed"
+        assert item["open_positions"][0]["mark_price"] is None
+        assert item["open_positions"][0]["unrealized_funding"] is None
+
+    @pytest.mark.parametrize(
+        "user_agent",
+        (
+            "Snapper/30 CFNetwork/3896.200.61 Darwin/27.2.0",
+            "okhttp/4.12.0",
+        ),
+    )
+    def test_legacy_mobile_clients_survive_missing_marks_without_breaking_accounts(
+        self, user_agent: str
+    ) -> None:
+        """Installed legacy iOS/Android decoders never crash when a mark or funding is null.
+
+        Given: A Spot account, a Futures account whose position carries a fresh
+            numeric ``futures_ticker`` mark and numeric funding, a Futures account
+            with a null ``mark_price``, and a ``clock_error`` Futures account with
+            null funding.
+        When: Legacy iOS build 30 or legacy ``okhttp/`` Android calls GET /api/portfolio/accounts.
+        Then: Numeric Spot balances and ticker-marked positions remain intact, while
+            accounts with null position operands degrade honestly to error/clock_error
+            with ``open_positions=None`` instead of fabricating zero or crashing decode.
+        """
+        now = datetime.now(UTC)
+        future_until = now + dt.timedelta(minutes=4)
+        spot = _account_state_row(public_id="acct-spot", exchange="kraken")
+        futures_ticker = _account_state_row(
+            public_id="acct-ticker",
+            exchange="kraken_futures",
+            position_status="observed",
+            position_observed_at=now - dt.timedelta(seconds=30),
+            position_payload_source_observation_id=1,
+            authoritative_until=future_until,
+            open_positions_json=json.dumps(
+                [
+                    {
+                        "symbol": "ETH-USD-PERP",
+                        "side": "sell",
+                        "size": 0.001,
+                        "entry_price": 1536.1,
+                        "mark_price": 1540.25,
+                        "mark_source": "futures_ticker",
+                        "unrealized_pnl": -0.0012,
+                        "unrealized_funding": 0.0,
+                        "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+                    }
+                ]
+            ),
+        )
+        futures_null = _account_state_row(
+            public_id="acct-null",
+            exchange="kraken_futures",
+            position_status="observed",
+            position_observed_at=now - dt.timedelta(seconds=30),
+            position_payload_source_observation_id=1,
+            authoritative_until=future_until,
+            open_positions_json=json.dumps(
+                [
+                    {
+                        "symbol": "ETH-USD-PERP",
+                        "side": "sell",
+                        "size": 0.001,
+                        "entry_price": 1536.1,
+                        "mark_price": None,
+                        "mark_source": None,
+                        "unrealized_pnl": -0.0012,
+                        "unrealized_funding": 0.0,
+                        "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+                    }
+                ]
+            ),
+        )
+        futures_clock = _account_state_row(
+            public_id="acct-clock",
+            exchange="kraken_futures",
+            balance_observed_at=now + dt.timedelta(minutes=5),
+            position_status="observed",
+            position_observed_at=now - dt.timedelta(seconds=30),
+            position_payload_source_observation_id=1,
+            authoritative_until=future_until,
+            open_positions_json=json.dumps(
+                [
+                    {
+                        "symbol": "BTC-USD-PERP",
+                        "side": "buy",
+                        "size": 0.001,
+                        "entry_price": 60000.0,
+                        "mark_price": 60100.0,
+                        "mark_source": "venue",
+                        "unrealized_pnl": 0.1,
+                        "unrealized_funding": None,
+                        "timestamp": (now - dt.timedelta(seconds=30)).isoformat(),
+                    }
+                ]
+            ),
+        )
+        repo = MockRepository(
+            account_state_rows=[spot, futures_ticker, futures_null, futures_clock]
+        )
+        client = _account_state_client(UserRole.ADMIN, repo)
+        response = client.get("/api/portfolio/accounts", headers={"user-agent": user_agent})
+        assert response.status_code == 200
+        by_id = {item["public_id"]: item for item in response.json()["payload"]}
+        assert by_id["acct-spot"]["effective_status"] == "observed"
+        assert by_id["acct-ticker"]["effective_status"] == "observed"
+        assert by_id["acct-ticker"]["open_positions"][0]["mark_price"] == 1540.25
+        assert by_id["acct-null"]["effective_status"] == "error"
+        assert by_id["acct-null"]["position_status"] == "error"
+        assert by_id["acct-null"]["open_positions"] is None
+        assert by_id["acct-null"]["is_authoritative"] is False
+        assert by_id["acct-clock"]["effective_status"] == "clock_error"
+        assert by_id["acct-clock"]["open_positions"] is None

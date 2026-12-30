@@ -17999,7 +17999,7 @@ class SQLAlchemyRepository(Repository):
                     Tick.timestamp <= upper,
                     *where_active(Tick, upper),
                 )
-                .order_by(Tick.timestamp.desc(), Tick.id.desc())
+                .order_by(Tick.timestamp.desc())
                 .limit(1)
             )
             row = (await session.execute(stmt)).first()
