@@ -5,24 +5,29 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from random import Random
 from typing import Literal
 from typing import Protocol
+from typing import cast
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 from asyncpg.exceptions import QueryCanceledError
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.data_quality.trade_integrity import TradeIntegrityMonitorConfig
 from snapper.application.data_quality.trade_integrity import TradeIntegrityWatchdog
 from snapper.data import trade_integrity as integrity_module
-from snapper.data.models import Trade
 from snapper.data.models import TradeIntegrityMonitorCursor
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import TradeIntegrityRunResult
 from snapper.data.trade_integrity import TRADE_INTEGRITY_LAG_THRESHOLD
 from snapper.data.trade_integrity import TRADE_INTEGRITY_OVERLAP_REWIND
 from snapper.data.trade_integrity import TradeIntegrityPassRequest
+from snapper.data.trade_integrity import TradeSweepRow
 
 _NOW = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
 _ACTIVE = "9999-12-31 23:59:59.000000"
@@ -106,7 +111,19 @@ def _create_constraint_free_monitor_db(path: Path) -> None:
             scan_cursor_timestamp DATETIME NOT NULL,
             scan_cursor_id BIGINT NOT NULL,
             scan_end DATETIME NOT NULL,
-            updated_at DATETIME NOT NULL
+            updated_at DATETIME NOT NULL,
+            scanned_id BIGINT,
+            ceiling_id BIGINT,
+            ceiling_xid BIGINT,
+            recheck_id BIGINT,
+            recheck_xid BIGINT,
+            last_allocated_id BIGINT,
+            scanned_executed_at DATETIME,
+            ceiling_at DATETIME,
+            id_covered_through DATETIME,
+            id_start DATETIME,
+            scanned_timestamp DATETIME,
+            ceiling_writers JSON
         );
         """)
     connection.commit()
@@ -505,11 +522,12 @@ async def test_timeout_rolls_back_obligations_then_retry_commits_coverage(
 
     def fail_before_commit(
         state: TradeIntegrityMonitorCursor,
-        sweep: list[Trade],
+        sweep: list[TradeSweepRow],
         request: TradeIntegrityPassRequest,
+        allocated: int | None,
     ) -> bool:
         """Raise after every tentative cursor and worklog change is applied."""
-        advance_cursor(state, sweep, request)
+        advance_cursor(state, sweep, request, allocated)
         raise failure
 
     with monkeypatch.context() as cancellation:
@@ -580,6 +598,46 @@ async def test_overlap_detects_late_row_behind_completed_cursor(tmp_path: Path) 
     assert len(second_result.findings) == 1
     assert second_result.findings[0].trade_id == "late-overlap"
     await second_repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_reuses_last_id_without_hiding_a_late_conflict(tmp_path: Path) -> None:
+    """Keep the original time cursor on SQLite even when rowids repeat.
+
+    Given: Two clean trades followed by a purge of the highest physical id.
+    When: A late conflicting trade reuses that id in the overlap.
+    Then: The overlap probe sees the conflict despite the reused id.
+    """
+    path = tmp_path / "reuse.db"
+    _create_constraint_free_monitor_db(path)
+    for index in (1, 2):
+        _insert_trade(
+            path,
+            public_id=f"34400000-0000-0000-0000-{index:012d}",
+            trade_id=f"trade-{index}",
+            executed_at=_NOW - timedelta(hours=index),
+            timestamp=_NOW - timedelta(hours=index),
+        )
+    repo, first = await _run_monitor(path, "m1")
+    assert first.sweep_rows == 2 and first.pass_completed
+    async with repo.session() as session:
+        await session.execute(text("DELETE FROM trades WHERE id = 2"))
+        await session.execute(
+            text(
+                "INSERT INTO trades SELECT 2, '34400000-0000-0000-0000-000000000003', "
+                "session_id, sequence_id, timestamp, known_to, instrument_public_id, "
+                "price, size, side, trade_id, '2026-07-29 10:59:00.000000' FROM trades"
+            )
+        )
+        await session.commit()
+    await repo.run_trade_integrity_monitor(
+        monitor="m1", now=_NOW + timedelta(minutes=30), sweep_limit=10, worklog_limit=10
+    )
+    found = await repo.run_trade_integrity_monitor(
+        monitor="m1", now=_NOW + timedelta(minutes=31), sweep_limit=10, worklog_limit=10
+    )
+    assert {item.trade_id for item in found.findings} == {"trade-1"}
+    await repo.engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1619,3 +1677,281 @@ async def test_periodic_overlap_rewind_catches_late_row_near_six_hour_cutoff(
     assert len(repeat.findings) == 1
     assert repeat.findings[0].trade_id == "cutoff-edge-conflict"
     await repository.engine.dispose()
+
+
+def _allocation_rows(ids: list[int]) -> list[tuple[int, datetime]]:
+    """Pair ids in bus-time order with unique, shuffled partition keys."""
+    days = list(range(len(ids)))
+    Random(1342).shuffle(days)
+    return [(value, _NOW - timedelta(days=day)) for value, day in zip(ids, days, strict=True)]
+
+
+def _stage_allocations(path: Path, keys: list[tuple[int, datetime]]) -> None:
+    """Emulate partition-local primary keys on the small SQLite test database."""
+    _create_constraint_free_monitor_db(path)
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "ALTER TABLE trades RENAME TO keyed; CREATE TABLE trades AS SELECT * FROM keyed;"
+    )
+    for index, (row_id, executed_at) in enumerate(keys):
+        connection.execute(
+            "INSERT INTO trades (id, public_id, instrument_public_id, trade_id, timestamp, executed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                row_id,
+                f"3c000000-0000-0000-0000-{index + 1:012d}",
+                _INSTRUMENT,
+                str(index),
+                (_NOW - timedelta(hours=1) + timedelta(seconds=index))
+                .replace(tzinfo=None)
+                .isoformat(sep=" ", timespec="microseconds"),
+                executed_at.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds"),
+            ),
+        )
+    connection.commit()
+    connection.close()
+
+
+async def _allocation_tick(
+    repo: SQLAlchemyRepository, now: datetime, limit: int
+) -> TradeIntegrityRunResult:
+    """Use a fresh session to test persistence across allocation pages."""
+    async with repo.session() as session:
+        return await integrity_module.run_trade_integrity_monitor(
+            session, "postgresql", TradeIntegrityPassRequest("m1", now, limit, 10)
+        )
+
+
+@pytest.mark.parametrize(
+    ("ids", "limit"),
+    [
+        pytest.param([20, 30, 10], 2, id="smallest-id-outside-first-page"),
+        pytest.param([42, 42, 42], 2, id="three-partitions"),
+        *[
+            pytest.param(Random(97 + size).choices(range(1, 10), k=37), size, id=f"random-{size}")
+            for size in (1, 2, 3, 7)
+        ],
+    ],
+)
+@pytest.mark.asyncio
+async def test_allocation_pages_visit_every_partition_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ids: list[int], limit: int
+) -> None:
+    """Exercise the PostgreSQL cursor over a local table with unordered ids.
+
+    Given: Bus times, primary keys and execution days in different orders.
+    When: A fresh session processes each page until the fixed end is reached.
+    Then: Every pair is probed once and no page exceeds the configured bound.
+    """
+    path = tmp_path / "pages.db"
+    keys = _allocation_rows(ids)
+    _stage_allocations(path, keys)
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(integrity_module, "_allocated_id", AsyncMock(return_value=max(ids)))
+    monkeypatch.setattr(integrity_module, "_snapshot_bounds", AsyncMock(return_value=(12, 12, [])))
+    probes = AsyncMock(return_value=())
+    monkeypatch.setattr(integrity_module, "_find_violations", probes)
+    first = await _allocation_tick(repo, _NOW, limit)
+    assert first.sweep_rows == 0
+    assert first.lagged
+    for tick in range(1, len(keys) + 2):
+        result = await _allocation_tick(repo, _NOW + timedelta(minutes=tick), limit)
+        assert result.sweep_rows <= limit
+        if result.pass_completed:
+            break
+        assert result.lagged and result.covered_through == first.covered_through
+        assert result.cursor_timestamp == first.cursor_timestamp
+    assert result.pass_completed and result.covered_through == _NOW
+    actual = [(row.id, row.executed_at) for call in probes.await_args_list for row in call.args[3]]
+    assert actual == list(reversed(keys))
+    assert (await _allocation_tick(repo, _NOW + timedelta(hours=1), limit)).sweep_rows == 0
+    await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_frozen_mark_survives_overlapping_writers_and_legacy_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original transaction mark while scanning ahead.
+
+    Given: A long writer and later transactions with ids on either side of the ceiling.
+    When: Speculation runs and a rollback changes the legacy time fields.
+    Then: The replay certifies only the old ceiling and reads newer ids again.
+    """
+    path = tmp_path / "speculation.db"
+    _stage_allocations(path, _allocation_rows([1, 2, 3, 4]))
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(
+        integrity_module, "_allocated_id", AsyncMock(side_effect=[2, 2, 3, 4, 4, 4])
+    )
+    monkeypatch.setattr(
+        integrity_module,
+        "_snapshot_bounds",
+        AsyncMock(
+            side_effect=[(10, 12, []), (10, 22, []), (11, 32, []), (12, 42, []), (43, 43, [])]
+        ),
+    )
+    probes = AsyncMock(return_value=())
+    monkeypatch.setattr(integrity_module, "_find_violations", probes)
+    start = await _allocation_tick(repo, _NOW, 10)
+    waiting = await _allocation_tick(repo, _NOW + timedelta(minutes=1), 10)
+    assert waiting.lagged and waiting.sweep_rows == 0
+    for minute in (10, 11):
+        early = await _allocation_tick(repo, _NOW + timedelta(minutes=minute), 10)
+        assert early.lagged and not early.pass_completed
+        assert early.covered_through == start.covered_through
+    async with repo.session() as session:
+        state = await session.get(TradeIntegrityMonitorCursor, "m1")
+        assert state is not None
+        assert (state.ceiling_xid, state.recheck_xid, state.scanned_id) == (12, 12, 4)
+        state.scan_end = state.covered_through = state.scan_cursor_timestamp = _NOW + timedelta(
+            hours=2
+        )
+        await session.commit()
+    replay = await _allocation_tick(repo, _NOW + timedelta(hours=3), 10)
+    assert replay.pass_completed and replay.covered_through == _NOW
+    after = await _allocation_tick(repo, _NOW + timedelta(hours=3, minutes=1), 10)
+    assert after.pass_completed and after.covered_through == _NOW + timedelta(hours=3)
+    assert [[row.id for row in call.args[3]] for call in probes.await_args_list] == [
+        [],
+        [],
+        [4, 3, 2, 1],
+        [3, 4],
+        [4, 3, 2, 1],
+        [3, 4],
+    ]
+    await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sequence_regression_discards_partial_key_and_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Discard a partial key when the sequence has moved back.
+
+    Given: A first page ending in the middle of id 42.
+    When: A lower new sequence is seen after a restore.
+    Then: The monitor warns, clears the tie and admits the next lower allocation.
+    """
+    path = tmp_path / "reset.db"
+    _stage_allocations(path, _allocation_rows([42, 42]))
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setattr(integrity_module, "_allocated_id", AsyncMock(side_effect=[42, 42, 0, 1, 1]))
+    monkeypatch.setattr(integrity_module, "_snapshot_bounds", AsyncMock(return_value=(3, 3, [])))
+    monkeypatch.setattr(integrity_module, "_find_violations", AsyncMock(return_value=()))
+    await _allocation_tick(repo, _NOW, 1)
+    first = await _allocation_tick(repo, _NOW + timedelta(minutes=1), 1)
+    assert first.cursor_id == 42
+    reset = await _allocation_tick(repo, _NOW + timedelta(minutes=2), 1)
+    assert "sequence moved backwards" in caplog.text
+    assert reset.cursor_id == 0
+    async with repo.session() as session:
+        state = await session.get(TradeIntegrityMonitorCursor, "m1")
+        assert state is not None and state.scanned_executed_at is None
+        await session.execute(text("UPDATE trades SET id = 1 WHERE rowid = 1"))
+        await session.commit()
+    reset_page = await _allocation_tick(repo, _NOW + timedelta(minutes=3), 3)
+    assert reset_page.sweep_rows == 2 and reset_page.pass_completed
+    assert reset_page.cursor_id == 0
+    new = await _allocation_tick(repo, _NOW + timedelta(minutes=4), 1)
+    assert (new.sweep_rows, new.cursor_id) == (1, 1)
+    await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_postgresql_sequence_and_snapshot_use_independent_bounds() -> None:
+    """Read the real projection of both PostgreSQL queries.
+
+    Given: An allocation high watermark and a snapshot with an older writer.
+    When: The monitor reads the allocation and transaction limits.
+    Then: The transaction number range stays distinct from the physical ids.
+    """
+    allocation = MagicMock()
+    allocation.scalar_one.return_value = 17
+    snapshot = MagicMock()
+    snapshot.mappings.return_value.one.return_value = {
+        "oldest_open": 100,
+        "next_unassigned": 111,
+        "writers": ["1/3"],
+    }
+    session = cast(AsyncSession, AsyncMock(execute=AsyncMock(side_effect=[allocation, snapshot])))
+    assert await integrity_module._allocated_id(session) == 17
+    assert await integrity_module._snapshot_bounds(session) == (100, 111, ["1/3"])
+
+
+@pytest.mark.asyncio
+async def test_allocations_beyond_the_bootstrap_page_by_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Continue across an id shared by more partitions than fit on a page.
+
+    Given: A completed time sweep followed by allocations older than its horizon.
+    When: A steady id scan encounters three equal ids in two-row pages.
+    Then: Every key is read, the rollback fields keep a settled overlap and the ties clear.
+    """
+    path = tmp_path / "steady.db"
+    keys = _allocation_rows([42, 42, 42, 10, 4])
+    _stage_allocations(path, keys)
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
+    async with repo.session() as session:
+        await session.execute(text("UPDATE trades SET timestamp='2020-01-01 00:00:00.000000'"))
+        session.add(
+            TradeIntegrityMonitorCursor(
+                monitor="m1",
+                covered_through=_NOW - timedelta(minutes=40),
+                scan_cursor_timestamp=_NOW - timedelta(hours=9),
+                scan_cursor_id=8,
+                scan_end=_NOW,
+                updated_at=_NOW,
+            )
+        )
+        await session.commit()
+    monkeypatch.setattr(
+        integrity_module, "_allocated_id", AsyncMock(side_effect=[0, 42, 42, 42, 42])
+    )
+    monkeypatch.setattr(integrity_module, "_snapshot_bounds", AsyncMock(return_value=(12, 12, [])))
+    probes = AsyncMock(return_value=())
+    monkeypatch.setattr(integrity_module, "_find_violations", probes)
+    await _allocation_tick(repo, _NOW, 2)
+    bootstrap = await _allocation_tick(repo, _NOW + timedelta(minutes=1), 2)
+    assert bootstrap.pass_completed and bootstrap.sweep_rows == 0
+    async with repo.session() as session:
+        state = await session.get(TradeIntegrityMonitorCursor, "m1")
+        assert state is not None
+        assert state.covered_through == state.scan_end == _NOW - timedelta(minutes=4)
+        assert state.scan_cursor_timestamp == state.scan_end - TRADE_INTEGRITY_OVERLAP_REWIND
+        assert state.scan_cursor_id == 0
+    for tick in (2, 3, 4):
+        result = await _allocation_tick(repo, _NOW + timedelta(minutes=tick), 2)
+        assert result.pass_completed == (tick == 4)
+    assert [
+        (row.id, row.executed_at) for call in probes.await_args_list for row in call.args[3]
+    ] == sorted(keys)
+    await repo.engine.dispose()
+
+
+def test_detect_regression_above_a_frozen_ceiling() -> None:
+    """Compare every observed allocation independently of the frozen upper bound.
+
+    Given: A scan at 100 that saw 150 while paging, then a legacy coverage update.
+    When: The next allocation sample is 120, still above the scan ceiling.
+    Then: Reset to an all-history scan and retain the independent certified time.
+    """
+    state = TradeIntegrityMonitorCursor(
+        monitor="m1",
+        ceiling_id=100,
+        scanned_id=10,
+        id_start=_NOW,
+        last_allocated_id=150,
+        id_covered_through=_NOW,
+        covered_through=_NOW + timedelta(hours=1),
+    )
+    now = _NOW + timedelta(hours=2)
+    integrity_module._prepare_cursor(state, 120, now)
+    assert state.scanned_id is None and state.last_allocated_id == state.ceiling_id == 120
+    result = integrity_module._result(
+        state,
+        TradeIntegrityPassRequest("m1", now, 50, 5),
+        integrity_module._PassOutcome((), 0, 0, False),
+    )
+    assert result.lagged and result.covered_through == _NOW
