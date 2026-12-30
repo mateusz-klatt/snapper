@@ -20,6 +20,7 @@ import json
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import date
@@ -290,6 +291,7 @@ class KeeperInstructions:
         rehearsal: The setting with the last request for ``dry_run``, not checked yet.
         manual_requests: Active durable live manual requests from ``futures_keeper_requests``.
         input_unreadable: At least one keeper setting or manual request could not be read.
+        flat_cutoffs: Newest durable flat or queued-test cancellation by live scope.
     """
 
     switch: KeeperSwitch
@@ -299,6 +301,7 @@ class KeeperInstructions:
     rehearsal: JsonValue = None
     manual_requests: tuple[ManualKeeperRequest, ...] = ()
     input_unreadable: bool = False
+    flat_cutoffs: dict[KeeperScope, datetime] = field(default_factory=dict)
 
     def request_for(self, mode: KeeperMode) -> JsonValue:
         """Return the last request for a mode as it is stored.
@@ -360,7 +363,11 @@ class KeeperInstructions:
             )
             return replace(self, rehearsal=None, manual_requests=stable)
         return replace(
-            self, request=None, rehearsal=self.request_for("dry_run"), manual_requests=()
+            self,
+            request=None,
+            rehearsal=self.request_for("dry_run"),
+            manual_requests=(),
+            flat_cutoffs={},
         )
 
     def allows(self, mode: KeeperMode) -> bool:

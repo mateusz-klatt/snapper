@@ -1191,6 +1191,74 @@ async def _sqlite_world(
     return tables, clock, kraken, loop, KeeperDesk(tables, clock, wait, lines.append), lines
 
 
+@pytest.mark.parametrize("source", ["setting", "active_close", "closed_row", "cancelled_row"])
+@pytest.mark.parametrize("restart", [False, True])
+async def test_flat_cutoff_survives_manual_request_lifecycle(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    restart: bool,
+) -> None:
+    """Keep a flat's strategy cutoff after manual work expires, closes, or is cancelled.
+
+    Given: An earlier strategy signal and a flat in the setting or durable request table.
+    When: The manual request stops applying and the keeper continues or restarts.
+    Then: Only a newer strategy signal may open a round.
+    """
+    _, settings, _ = live_db
+    signals: dict[str, KeeperWish | None] = {}
+    tables, clock, kraken, loop, _, _ = await _sqlite_world(live_db, signals)
+    clock.now = at("09:16")
+    pending = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="cutoff-open", reference_price=PRICE, now=clock()
+    )
+    if source == "setting":
+        await tables.save_request(_live_request(None, asked_at=at("09:15")))
+        clock.now = at("09:21:05")
+    elif source == "cancelled_row":
+        clock.now = at("09:17")
+        cancelled = await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key=None, now=clock())
+        assert cancelled is not None and cancelled.refusal_code == "operator_cancelled"
+    else:
+        await loop.make_pass()
+        clock.now += timedelta(seconds=16)
+        close = await tables.enqueue_manual_close(
+            ETH, ACTOR, idempotency_key="cutoff-close", now=clock()
+        )
+        assert close is not None
+        if source == "active_close":
+            monkeypatch.setattr(tables, "sync_manual_requests", AsyncMock(side_effect=TimeoutError))
+            settings.values[FUTURES_KEEPER_REQUEST] = {"mode": "live"}
+        else:
+            await tables.save_request(_live_request(None, instrument=BTC, asked_at=clock()))
+        for _ in range(8):
+            clock.now += timedelta(seconds=16)
+            await loop.make_pass()
+        assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+        row = await tables.get_manual_request(close.public_id)
+        assert row is not None and row.status == (
+            "queued" if source == "active_close" else "closed"
+        )
+        await tables.save_request(_live_request(None, instrument=BTC, asked_at=clock()))
+
+    if restart:
+        loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    signals["wish"] = KeeperWish(BUY, at("09:10"), "earlier signal")
+    await loop.make_pass()
+    assert not any(record.order.round_number == 0 for record in kraken.sent)
+    if source == "setting":
+        assert await tables.get_manual_request(pending.public_id) != pending
+        assert not (await tables.read_instructions()).manual_requests
+        await loop.make_pass()
+        assert not kraken.sent
+
+    clock.now = at("09:40")
+    signals["wish"] = KeeperWish(SELL, at("09:39"), "newer signal")
+    await loop.make_pass()
+    [strategy] = [record for record in kraken.sent if record.order.round_number == 0]
+    assert strategy.side == SELL and strategy.order.purpose == "open"
+
+
 async def test_manual_open_waits_for_repair_of_unreadable_flat(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
 ) -> None:

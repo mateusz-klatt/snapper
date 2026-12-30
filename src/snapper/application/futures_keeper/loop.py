@@ -73,6 +73,7 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWait
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import current_keeper_position
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper import find_troubles
@@ -180,6 +181,7 @@ class _Brief:
     request: KeeperRequest | None
     is_wrong: bool
     earlier_flat: KeeperRequest | None = None
+    flat_cutoff: datetime | None = None
 
     @property
     def plan(self) -> KeeperPlan | None:
@@ -394,13 +396,43 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
-    if scope.mode == "dry_run" or (
-        setting_req is not None
-        and (manual_req is None or setting_req.asked_at >= manual_req.asked_at)
-    ):
+    if scope.mode == "dry_run":
         return _Brief(target, setting_req, is_wrong)
+    cutoff = _live_flat_cutoff(setting_req, instructions.flat_cutoffs.get(scope))
+    if setting_req is not None and (
+        manual_req is None or setting_req.asked_at >= manual_req.asked_at
+    ):
+        return _Brief(target, setting_req, is_wrong, flat_cutoff=cutoff)
     earlier_flat = setting_req if manual_req is not None and manual_req.side is not None else None
-    return _Brief(target, manual_req, is_wrong, earlier_flat)
+    return _Brief(target, manual_req, is_wrong, earlier_flat, cutoff)
+
+
+def _live_flat_cutoff(setting: KeeperRequest | None, durable: datetime | None) -> datetime | None:
+    """Keep the newest strategy cutoff independently of the selected manual request."""
+    if setting is None or setting.ends_round is not None:
+        return durable
+    return setting.asked_at if durable is None else max(setting.asked_at, durable)
+
+
+def _wish_for(
+    brief: _Brief, rounds: Sequence[KeeperRound], signal: KeeperWish | None, now: datetime
+) -> KeeperWish | None:
+    """Retain applicable flats and suppress openings on stale strategy decisions."""
+    request, flat = brief.request, brief.earlier_flat
+    if flat is not None and any(
+        not item.is_over and item.openings[0].sent_at <= flat.asked_at for item in rounds
+    ):
+        request = flat
+    wish = choose_wish(rounds, request, signal, now)
+    if (
+        wish is signal
+        and signal is not None
+        and brief.flat_cutoff is not None
+        and signal.decided_at <= brief.flat_cutoff
+        and all(item.is_over for item in rounds)
+    ):
+        return None
+    return wish
 
 
 def _durable_close(instructions: KeeperInstructions, book: _Book) -> ManualKeeperRequest | None:
@@ -1293,15 +1325,9 @@ class FuturesTargetKeeper:
         now = self._clock()
         position = book.see(shown, now)
         rounds = book.rounds
-        request = brief.request
-        flat = brief.earlier_flat
-        if flat is not None and any(
-            not item.is_over and item.openings[0].sent_at <= flat.asked_at for item in rounds
-        ):
-            request = flat
         look = KeeperLook(
             now=now,
-            wish=choose_wish(rounds, request, signal, now),
+            wish=_wish_for(brief, rounds, signal, now),
             obstacle=(
                 "a setting is wrong" if brief.is_wrong else instructions.obstacle_for(desk.mode)
             ),
