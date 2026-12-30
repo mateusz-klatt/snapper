@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from snapper.infrastructure.exchanges._trade_candle_builder import QueuedCandleStream
+from snapper.infrastructure.exchanges._ws_queue import WS_QUEUE_WAKE
 from snapper.infrastructure.exchanges._ws_queue import attach_connector_wake_hooks
+from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
@@ -81,14 +83,81 @@ async def test_attach_connector_wake_hooks_fires_when_connector_tasks_finish() -
     client = SimpleNamespace(
         _conn=SimpleNamespace(task=asyncio.create_task(noop())),
         _private_conn=SimpleNamespace(task=asyncio.create_task(noop())),
+        _pub_conn=SimpleNamespace(task=asyncio.create_task(noop())),
+        _priv_conn=SimpleNamespace(task=asyncio.create_task(noop())),
     )
     attach_connector_wake_hooks(client, on_wake)
-    await asyncio.gather(client._conn.task, client._private_conn.task)
-    assert wakes == 2
+    await asyncio.gather(
+        client._conn.task,
+        client._private_conn.task,
+        client._pub_conn.task,
+        client._priv_conn.task,
+    )
+    assert wakes == 4
 
     empty_client = SimpleNamespace(_conn=None)
     attach_connector_wake_hooks(empty_client, on_wake)
-    assert wakes == 2
+    assert wakes == 4
+
+
+@pytest.mark.asyncio
+async def test_handoff_ws_queue_preserves_real_items_and_drops_stale_wake() -> None:
+    """Queue handoff moves real items to the new queue while skipping wake sentinels.
+
+    Given: A bounded queue holding a stale wake sentinel and two real queued items,
+    When: ``handoff_ws_queue`` creates a replacement queue and wakes the old one,
+    Then: The new queue retains both real items in order while the old queue holds only
+        a wake sentinel.
+    """
+    old_queue: asyncio.Queue[int] = asyncio.Queue(maxsize=4)
+    old_queue.put_nowait(WS_QUEUE_WAKE)
+    old_queue.put_nowait(11)
+    old_queue.put_nowait(22)
+
+    new_queue = handoff_ws_queue(old_queue)
+    assert new_queue.maxsize == 4
+    assert [new_queue.get_nowait(), new_queue.get_nowait()] == [11, 22]
+    assert new_queue.empty()
+    assert old_queue.get_nowait() is WS_QUEUE_WAKE
+    assert old_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_queued_candle_stream_handoff_isolates_blocked_old_waiter_from_live_candles() -> None:
+    """Blocked stale candle waiters never steal wakes or real candles on handoff.
+
+    Given: A first candle iterator blocked in ``queue.get()`` on an empty queue,
+    When: A replacement iterator takes ownership and a live candle is queued immediately,
+    Then: The stale iterator terminates with ``StopAsyncIteration`` without touching the new
+        candle, and the replacement iterator yields the live candle.
+    """
+    stream = _DummyQueuedStream()
+    first = stream._subscribe_candles_impl(["BTC-USD"], "1m")
+    pending_first = asyncio.create_task(anext(first))
+    await asyncio.sleep(0)
+
+    second = stream._subscribe_candles_impl(["BTC-USD"], "1m")
+    candle = CandleUpdate(
+        symbol="BTC-USD",
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.5,
+        vwap=100.2,
+        trades=3,
+        volume=1.5,
+        interval_begin=datetime(2026, 10, 28, 21, 0, tzinfo=UTC),
+        interval=60,
+    )
+    stream._candle_queue.put_nowait(candle)
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(pending_first, timeout=1.0)
+    assert await asyncio.wait_for(anext(second), timeout=1.0) is candle
+
+    await first.aclose()
+    await second.aclose()
+    assert stream._candle_stream_owner is None
 
 
 class _DummyQueuedStream(QueuedCandleStream):

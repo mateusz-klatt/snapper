@@ -34,8 +34,8 @@ from time import monotonic
 
 from loguru import logger
 
+from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
-from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 
@@ -129,12 +129,13 @@ class QueuedCandleStream(ABC):
         previous_owner = self._candle_stream_owner
         self._candle_stream_owner = owner
         if previous_owner is not None:
-            wake_ws_queue(self._candle_queue)
+            self._candle_queue = handoff_ws_queue(self._candle_queue)
+        queue = self._candle_queue
         if self._candle_aggregator_task is None or self._candle_aggregator_task.done():
             self._candle_aggregator_task = asyncio.create_task(self._candle_aggregator())
         try:
             async for candle in iter_ws_queue(
-                self._candle_queue, lambda: self._candle_stream_owner is not owner
+                queue, lambda: self._candle_stream_owner is not owner
             ):
                 yield candle
         finally:

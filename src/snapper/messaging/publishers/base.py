@@ -3601,13 +3601,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         exchange: MarketDataExchange,
         timeframe: str,
         sweep_lock: asyncio.Lock,
+        stop_requested: Callable[[], bool],
     ) -> None:
         """Run completed-minute emitter and producer supervision checks at 1 Hz."""
         await asyncio.sleep(0)
         while self.running:
             async with sweep_lock:
                 await self._sweep_completed_minute(exchange, timeframe)
-            if not self.running:
+            if not self.running or stop_requested():
                 break
             await asyncio.sleep(_CANDLE_SWEEP_INTERVAL_S)
 
@@ -3620,19 +3621,32 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     ) -> None:
         """Run ``_drain_candle_stream`` concurrently with 1 Hz sweep serialization."""
         sweep_lock = asyncio.Lock()
+        stop_sweep = False
         consume_task = asyncio.create_task(
             self._drain_candle_stream(
                 iterator, exchange, exchange_label, timeframe, sweep_lock=sweep_lock
             )
         )
         sweep_task = asyncio.create_task(
-            self._periodic_candle_sweep(exchange, timeframe, sweep_lock)
+            self._periodic_candle_sweep(exchange, timeframe, sweep_lock, lambda: stop_sweep)
         )
         try:
             done, pending = await asyncio.wait(
                 {consume_task, sweep_task}, return_when=asyncio.FIRST_COMPLETED
             )
-            await self._stop_sibling_candle_tasks(pending)
+            stop_sweep = True
+            should_finish_active_sweep = (
+                consume_task in done
+                and sweep_task in pending
+                and self.running
+                and not consume_task.cancelled()
+                and consume_task.exception() is None
+                and sweep_lock.locked()
+            )
+            if should_finish_active_sweep:
+                await sweep_task
+            else:
+                await self._stop_sibling_candle_tasks(pending)
             for task in done:
                 task.result()
             if consume_task in done and self.running:

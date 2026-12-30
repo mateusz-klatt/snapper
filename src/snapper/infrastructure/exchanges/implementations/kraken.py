@@ -91,6 +91,7 @@ from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBu
 from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
 from snapper.infrastructure.exchanges._ws_queue import WS_QUEUE_WAKE
 from snapper.infrastructure.exchanges._ws_queue import attach_connector_wake_hooks
+from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.adapters.kraken import kraken_venue_time
@@ -4398,7 +4399,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         generation, because the minutes in between lack trades.
         """
         owner = object()
+        previous_owner = getattr(self, "_trade_candle_stream_owner", None)
         self._trade_candle_stream_owner = owner
+        if previous_owner is not None:
+            self._trade_built_candle_queue = handoff_ws_queue(self._trade_built_candle_queue)
+        queue = self._trade_built_candle_queue
         if not self._trade_built_candles_enabled and (
             self._trade_built_candle_builder.update_count > 0
         ):
@@ -4414,16 +4419,12 @@ class KrakenExchangeClient(ExchangeClientBase):
                 self._trade_built_candle_aggregator()
             )
         try:
-            while True:
+            while self._trade_candle_stream_owner is owner:
                 brk = self._next_trade_candle_break()
                 if brk is not None:
                     yield brk
                     continue
-                item_or_wake: Any = (
-                    self._trade_built_candle_queue.get_nowait()
-                    if not self._trade_built_candle_queue.empty()
-                    else await self._trade_built_candle_queue.get()
-                )
+                item_or_wake: Any = queue.get_nowait() if not queue.empty() else await queue.get()
                 if item_or_wake is WS_QUEUE_WAKE:
                     continue
                 pending = self._take_pending_trade_candle_break()
