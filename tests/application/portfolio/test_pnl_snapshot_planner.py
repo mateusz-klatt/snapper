@@ -937,7 +937,9 @@ class TestAssembleMinuteSample:
         )
         assert plan_ok.sample is not None
         assert plan_ok.sample.valuation_status == "complete"
-        assert plan_ok.sample.unrealized_pnl == 7.5
+        assert plan_ok.sample.unrealized_pnl == 5.0
+        assert plan_ok.sample.position_value_usd == 2.5
+        assert plan_ok.peak == 1002.5
 
         null_funding_pos = dict(base_position, unrealized_funding=None)
         attempt_demoted = _attempt(minute=_M1)

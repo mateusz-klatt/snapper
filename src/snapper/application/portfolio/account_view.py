@@ -181,6 +181,9 @@ def _parse_positions(raw: str) -> list[AccountPositionEntry]:
         mark_source = item.get("mark_source")
         if mark_source is not None and (not isinstance(mark_source, str) or not mark_source):
             raise ValueError("account position mark_source must be a non-empty string or null")
+        raw_mark_as_of = item.get("mark_as_of")
+        if raw_mark_as_of is not None and not isinstance(raw_mark_as_of, str):
+            raise ValueError("account position mark_as_of must be a string or null")
         entries.append(
             AccountPositionEntry(
                 symbol=symbol,
@@ -189,6 +192,9 @@ def _parse_positions(raw: str) -> list[AccountPositionEntry]:
                 entry_price=_finite_number(item.get("entry_price")),
                 mark_price=_optional_finite_number(item, "mark_price"),
                 mark_source=mark_source,
+                mark_as_of=(
+                    datetime.fromisoformat(raw_mark_as_of) if raw_mark_as_of is not None else None
+                ),
                 unrealized_pnl=_finite_number(item.get("unrealized_pnl")),
                 unrealized_funding=_optional_finite_number(item, "unrealized_funding"),
                 timestamp=datetime.fromisoformat(timestamp),

@@ -13,14 +13,11 @@ from fastapi import Response
 
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.user import UserProfile
+from snapper.messaging.schemas.data import AccountPositionEntry
 from snapper.messaging.schemas.data import PortfolioAccountState
 
 _LEGACY_IOS_USER_AGENT = re.compile(
     r"Snapper/30 CFNetwork/[0-9]+(?:\.[0-9]+)* Darwin/[0-9]+(?:\.[0-9]+)*",
-    flags=re.ASCII,
-)
-_LEGACY_ANDROID_USER_AGENT = re.compile(
-    r"okhttp/[0-9]+(?:\.[0-9]+)*(?:\s.*)?",
     flags=re.ASCII,
 )
 _LEGACY_POSITION_OPERAND_ERROR = "open_position_operand_unavailable_for_legacy_client"
@@ -38,52 +35,57 @@ def is_legacy_ios_client(user_agent: str) -> bool:
     return _LEGACY_IOS_USER_AGENT.fullmatch(user_agent) is not None
 
 
-def is_legacy_position_account_client(user_agent: str) -> bool:
-    """Match installed iOS build 30 or legacy OkHttp Android clients needing numeric marks.
-
-    Args:
-        user_agent: Complete HTTP ``User-Agent`` header sent by the client.
-
-    Returns:
-        Whether nullable ``mark_price`` or ``unrealized_funding`` would break decoding.
-    """
-    return (
-        is_legacy_ios_client(user_agent)
-        or _LEGACY_ANDROID_USER_AGENT.fullmatch(user_agent) is not None
-    )
+def _legacy_position_entry(position: AccountPositionEntry) -> AccountPositionEntry:
+    """Clone one position entry marked to omit new mark metadata on legacy wire responses."""
+    legacy = position.model_copy()
+    legacy._omit_mark_metadata = True
+    return legacy
 
 
-def adapt_account_state_for_legacy_client(
+def adapt_account_state_for_client_contract(
     state: PortfolioAccountState,
-    user_agent: str,
+    *,
+    include_optional_position_marks: bool,
 ) -> PortfolioAccountState:
-    """Keep legacy phone decoders alive on missing position marks without inventing numbers.
+    """Preserve the legacy accounts wire shape unless the caller explicitly opts in.
+
+    Without ``include_optional_position_marks=True``, older browsers, installed
+    iOS builds, and installed Android builds receive the released wire shape:
+    ``mark_source`` and ``mark_as_of`` are omitted from each position entry, and
+    any account needing nullable marks/funding or relying on the indicative
+    ``futures_ticker`` fallback degrades honestly to unavailable positions.
 
     Args:
         state: Canonical account state assembled for modern clients.
-        user_agent: Complete client hint identifying legacy mobile decoders.
+        include_optional_position_marks: Explicit client opt-in query flag.
 
     Returns:
-        Canonical state when compatible, otherwise a non-authoritative position error copy.
+        Canonical state when opted in, otherwise an exact legacy wire copy.
     """
-    if (
-        not state.open_positions
-        or not is_legacy_position_account_client(user_agent)
-        or all(
-            position.mark_price is not None and position.unrealized_funding is not None
-            for position in state.open_positions
-        )
-    ):
+    if include_optional_position_marks or not state.open_positions:
         return state
+    if any(
+        position.mark_price is None
+        or position.unrealized_funding is None
+        or position.mark_source == "futures_ticker"
+        for position in state.open_positions
+    ):
+        return state.model_copy(
+            update={
+                "open_positions": None,
+                "position_status": "error",
+                "effective_status": (
+                    state.effective_status if state.effective_status == "clock_error" else "error"
+                ),
+                "is_authoritative": False,
+                "error": state.error or _LEGACY_POSITION_OPERAND_ERROR,
+            }
+        )
     return state.model_copy(
         update={
-            "open_positions": None,
-            "position_status": "error",
-            "effective_status": (
-                state.effective_status if state.effective_status == "clock_error" else "error"
-            ),
-            "is_authoritative": False,
-            "error": state.error or _LEGACY_POSITION_OPERAND_ERROR,
+            "open_positions": [
+                _legacy_position_entry(position) for position in state.open_positions
+            ]
         }
     )
 

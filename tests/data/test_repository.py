@@ -1848,16 +1848,16 @@ class DummyRepository(Repository):
         del username, as_of
         return None
 
-    async def get_latest_fresh_tick_price(
+    async def get_latest_fresh_tick_marks(
         self,
-        instrument: str,
+        instruments: Sequence[str],
         exchange: AllExchange,
         as_of: datetime,
         max_age: timedelta,
-    ) -> float | None:
-        """Return no fresh tick mark for dummy repository tests."""
-        del instrument, exchange, as_of, max_age
-        return None
+    ) -> dict[str, tuple[float, datetime]]:
+        """Return no fresh tick marks for dummy repository tests."""
+        del instruments, exchange, as_of, max_age
+        return {}
 
     async def ensure_instrument(
         self,
@@ -3140,15 +3140,15 @@ class _MinimalRepository(Repository):
     ) -> dict[tuple[str, str], tuple[datetime, str]]:
         return {}
 
-    async def get_latest_fresh_tick_price(
+    async def get_latest_fresh_tick_marks(
         self,
-        instrument: str,
+        instruments: Sequence[str],
         exchange: AllExchange,
         as_of: datetime,
         max_age: timedelta,
-    ) -> float | None:
-        del instrument, exchange, as_of, max_age
-        return None
+    ) -> dict[str, tuple[float, datetime]]:
+        del instruments, exchange, as_of, max_age
+        return {}
 
     async def filter_missing_candles(self, rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
         """Return the original candidates for the nonpersistent repository stub."""
@@ -4902,15 +4902,15 @@ async def test_get_ticks_returns_rows_when_instrument_found(
 
 
 @pytest.mark.asyncio
-async def test_get_latest_fresh_tick_price_handles_missing_and_valid_marks(
+async def test_get_latest_fresh_tick_marks_handles_missing_and_valid_marks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify get_latest_fresh_tick_price resolves last, midpoint, and absent ticks safely."""
+    """Verify get_latest_fresh_tick_marks resolves batch marks, midpoints, and naive timestamps."""
     with patch("snapper.data.repository.create_async_engine"):
         repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
     ts = datetime(2026, 12, 30, 1, 17, tzinfo=UTC)
     max_age = timedelta(seconds=300)
-    mock_inst = SimpleNamespace(public_id="00000000-0000-4000-8000-0000000f0002")
+    assert await repo.get_latest_fresh_tick_marks([], "kraken_futures", ts, max_age) == {}
 
     class _Ctx:
         async def __aenter__(self) -> Any:
@@ -4921,33 +4921,69 @@ async def test_get_latest_fresh_tick_price_handles_missing_and_valid_marks(
 
     mock_session = AsyncMock()
     monkeypatch.setattr(repo, "session", lambda: _Ctx())
-
-    async def _no_inst(*_: object, **__: object) -> SimpleNamespace:
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: None))
-
-    mock_session.execute.side_effect = _no_inst
-    assert (
-        await repo.get_latest_fresh_tick_price("ETH-USD-PERP", "kraken_futures", ts, max_age)
-        is None
-    )
-
-    inst_ok = SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: mock_inst))
-    cases: list[tuple[SimpleNamespace | None, float | None]] = [
-        (None, None),
-        (SimpleNamespace(last=1540.25, bid=1540.0, ask=1540.5), 1540.25),
-        (SimpleNamespace(last=None, bid=1540.0, ask=1541.0), 1540.5),
-        (SimpleNamespace(last=None, bid=1e308, ask=1e308), None),
-        (SimpleNamespace(last=None, bid=None, ask=1541.0), None),
+    naive_ts = datetime(2026, 12, 30, 1, 16)
+    aware_ts = datetime(2026, 12, 30, 1, 16, 30, tzinfo=UTC)
+    rows = [
+        SimpleNamespace(
+            native_symbol="ETH-USD-PERP", last=1540.25, bid=1540.0, ask=1540.5, timestamp=naive_ts
+        ),
+        SimpleNamespace(
+            native_symbol="BTC-USD-PERP", last=None, bid=60000.0, ask=60002.0, timestamp=aware_ts
+        ),
+        SimpleNamespace(
+            native_symbol="OVERFLOW-USD-PERP", last=None, bid=1e308, ask=1e308, timestamp=aware_ts
+        ),
+        SimpleNamespace(
+            native_symbol="PARTIAL-USD-PERP", last=None, bid=None, ask=1541.0, timestamp=aware_ts
+        ),
     ]
-    for tick_row, expected in cases:
-        mock_session.execute.side_effect = [
-            inst_ok,
-            SimpleNamespace(first=lambda r=tick_row: r),
-        ]
-        observed = await repo.get_latest_fresh_tick_price(
-            "ETH-USD-PERP", "kraken_futures", ts, max_age
+    mock_session.execute.return_value = SimpleNamespace(all=lambda: rows)
+    observed = await repo.get_latest_fresh_tick_marks(
+        ["ETH-USD-PERP", "BTC-USD-PERP", "OVERFLOW-USD-PERP", "PARTIAL-USD-PERP"],
+        "kraken_futures",
+        ts,
+        max_age,
+    )
+    assert observed == {
+        "ETH-USD-PERP": (1540.25, naive_ts.replace(tzinfo=UTC)),
+        "BTC-USD-PERP": (60001.0, aware_ts),
+    }
+
+
+@pytest.mark.asyncio
+async def test_get_latest_fresh_tick_marks_queries_newest_ticks_in_sqlite(tmp_path: Path) -> None:
+    """Batch query selects the newest usable tick per symbol within the freshness window."""
+    r, _sym_pid, inst_pid = await _seed_full_repo(tmp_path)
+    base = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
+    async with r.session() as s:
+        s.add_all(
+            [
+                Tick(
+                    instrument_public_id=inst_pid,
+                    bid=100.0,
+                    ask=101.0,
+                    last=100.25,
+                    volume=1.0,
+                    timestamp=base - timedelta(seconds=20),
+                    session_id="s1",
+                    sequence_id=1,
+                ),
+                Tick(
+                    instrument_public_id=inst_pid,
+                    bid=101.0,
+                    ask=102.0,
+                    last=101.75,
+                    volume=2.0,
+                    timestamp=base - timedelta(seconds=5),
+                    session_id="s1",
+                    sequence_id=2,
+                ),
+            ]
         )
-        assert observed == expected
+        await s.commit()
+    marks = await r.get_latest_fresh_tick_marks(["BTC-USD"], "kraken", base, timedelta(seconds=300))
+    assert marks == {"BTC-USD": (101.75, base - timedelta(seconds=5))}
+    await r.engine.dispose()
 
 
 @pytest.mark.asyncio

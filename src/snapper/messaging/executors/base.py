@@ -19,6 +19,7 @@ from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -891,10 +892,11 @@ as live truth. Sourced from
 :data:`snapper.application.portfolio.account_status.ACCOUNT_FRESHNESS_CEILING_S`
 so the observer's stamp and every read-side reconstruction share one literal."""
 _ACCOUNT_FETCH_TIMEOUT_S = 15.0
-_NATIVE_INVENTORY_TICKER_TIMEOUT_S = 1.0
 """Per-call bound on a native balance/position read. A wedged venue call is
 recorded as an ``error`` observation (last-good retained, stale-visible) and
 never blocks the observer loop or the order-reconciliation cycle."""
+_NATIVE_INVENTORY_TICKER_TIMEOUT_S = 1.0
+"""Single total timeout across one observer cycle's display-only ticker mark query."""
 _MARGIN_LEDGER_OBSERVE_TIMEOUT_S = 30.0
 """Bound on one Kraken margin-ledger observation pass.
 
@@ -9329,13 +9331,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return "observed", self._serialize_open_positions(positions), now, None
         return "error", None, None, _ACCOUNT_UNEXPECTED_POSITION_CAPABILITY_MSG
 
+    @staticmethod
+    def _parse_ticker_mark_mapping(raw_marks: object) -> dict[str, tuple[float, datetime]]:
+        """Validate ticker mark tuples without mutating or inventing missing entries."""
+        if not isinstance(raw_marks, Mapping):
+            return {}
+        marks: dict[str, tuple[float, datetime]] = {}
+        for symbol, entry in raw_marks.items():
+            if not isinstance(symbol, str) or not isinstance(entry, tuple) or len(entry) != 2:
+                continue
+            raw_price, raw_ts = entry
+            if (
+                isinstance(raw_price, int | float)
+                and not isinstance(raw_price, bool)
+                and is_positive_finite(raw_price)
+                and isinstance(raw_ts, datetime)
+                and raw_ts.tzinfo is not None
+            ):
+                marks[symbol] = (float(raw_price), raw_ts)
+        return marks
+
     async def _resolve_native_inventory_ticker_marks(
         self,
         snapshot: FuturesOpenPositionsSnapshot,
         original_entity: bytes,
         observed_at: datetime,
-    ) -> dict[str, float]:
-        """Look up fresh local futures ticker marks for positions lacking venue markPrice."""
+    ) -> dict[str, tuple[float, datetime]]:
+        """Look up fresh local futures ticker marks once with a single cycle timeout."""
         repository = self.repository
         if repository is None or not snapshot.positions:
             return {}
@@ -9354,26 +9376,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return {}
         max_age = timedelta(seconds=STALENESS_THRESHOLD_SECONDS)
         exchange = self._get_exchange_name()
-        marks: dict[str, float] = {}
-        for native_symbol in sorted(needed_symbols):
-            try:
-                async with asyncio.timeout(_NATIVE_INVENTORY_TICKER_TIMEOUT_S):
-                    raw_price: object = await repository.get_latest_fresh_tick_price(
-                        native_symbol, exchange, observed_at, max_age
-                    )
-            except Exception as exc:
-                logger.warning(
-                    f"[{exchange}] Futures inventory ticker mark lookup failed for "
-                    f"{native_symbol}: {exc.__class__.__name__}"
+        try:
+            async with asyncio.timeout(_NATIVE_INVENTORY_TICKER_TIMEOUT_S):
+                raw_marks: object = await repository.get_latest_fresh_tick_marks(
+                    sorted(needed_symbols), exchange, observed_at, max_age
                 )
-                continue
-            if (
-                isinstance(raw_price, int | float)
-                and not isinstance(raw_price, bool)
-                and is_positive_finite(raw_price)
-            ):
-                marks[native_symbol] = float(raw_price)
-        return marks
+        except Exception as exc:
+            logger.warning(
+                f"[{exchange}] Futures inventory ticker mark lookup failed: "
+                f"{exc.__class__.__name__}"
+            )
+            return {}
+        return self._parse_ticker_mark_mapping(raw_marks)
 
     async def _read_native_inventory_positions(
         self, client: KrakenFuturesExchangeClient

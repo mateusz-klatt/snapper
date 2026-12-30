@@ -934,6 +934,7 @@ def test_positions_accept_nullable_mark_and_funding_with_source() -> None:
                 "entry_price": 1536.1,
                 "mark_price": None,
                 "mark_source": None,
+                "mark_as_of": None,
                 "unrealized_pnl": -0.0012,
                 "unrealized_funding": None,
                 "timestamp": _POS1_TS,
@@ -945,6 +946,7 @@ def test_positions_accept_nullable_mark_and_funding_with_source() -> None:
                 "entry_price": 60000.0,
                 "mark_price": 60500.0,
                 "mark_source": "futures_ticker",
+                "mark_as_of": _POS2_TS,
                 "unrealized_pnl": 250.0,
                 "unrealized_funding": 0.0,
                 "timestamp": _POS2_TS,
@@ -958,9 +960,31 @@ def test_positions_accept_nullable_mark_and_funding_with_source() -> None:
     assert len(result.open_positions) == 2
     assert result.open_positions[0].mark_price is None
     assert result.open_positions[0].mark_source is None
+    assert result.open_positions[0].mark_as_of is None
     assert result.open_positions[0].unrealized_funding is None
     assert result.open_positions[1].mark_price == 60500.0
     assert result.open_positions[1].mark_source == "futures_ticker"
+    assert result.open_positions[1].mark_as_of == datetime.fromisoformat(_POS2_TS)
+
+    bad_mark_as_of = json.dumps(
+        [
+            {
+                "symbol": "BTC-USD-PERP",
+                "side": "buy",
+                "size": 0.5,
+                "entry_price": 60000.0,
+                "mark_price": 60500.0,
+                "mark_source": "futures_ticker",
+                "mark_as_of": 12345,
+                "unrealized_pnl": 250.0,
+                "unrealized_funding": 0.0,
+                "timestamp": _POS2_TS,
+            }
+        ]
+    )
+    corrupt = build_portfolio_account_state(_make_row(open_positions_json=bad_mark_as_of), _NOW)
+    assert corrupt.effective_status == EFFECTIVE_CORRUPT
+    assert corrupt.is_authoritative is False
 
 
 def test_empty_payload_lists_map_to_empty_not_none() -> None:

@@ -251,6 +251,7 @@ def test_positions_project_actual_operands_at_the_display_boundary(
             "entry_price": 100.25,
             "mark_price": 110.5,
             "mark_source": "venue",
+            "mark_as_of": _NOW.isoformat(),
             "unrealized_pnl": 0.125,
             "unrealized_funding": 0.25,
             "timestamp": _NOW.isoformat(),
@@ -279,19 +280,24 @@ def test_missing_or_null_mark_is_preserved_without_fabrication(mark: bytes | Non
 
     with_ticker = json.loads(
         serialize_futures_inventory_positions(
-            snapshot, wire, _NOW, fallback_marks={"BTC-USD-PERP": 111.25}
+            snapshot,
+            wire,
+            _NOW,
+            fallback_marks={"BTC-USD-PERP": (111.25, _NOW - timedelta(seconds=10))},
         )
     )
     assert with_ticker[0]["mark_price"] == 111.25
     assert with_ticker[0]["mark_source"] == "futures_ticker"
+    assert with_ticker[0]["mark_as_of"] == (_NOW - timedelta(seconds=10)).isoformat()
 
     invalid_fallback = json.loads(
         serialize_futures_inventory_positions(
-            snapshot, wire, _NOW, fallback_marks={"BTC-USD-PERP": float("nan")}
+            snapshot, wire, _NOW, fallback_marks={"BTC-USD-PERP": (float("nan"), _NOW)}
         )
     )
     assert invalid_fallback[0]["mark_price"] is None
     assert invalid_fallback[0]["mark_source"] is None
+    assert invalid_fallback[0]["mark_as_of"] is None
 
 
 @pytest.mark.parametrize("mark", (b"true", b'"110.5"', b"1e999", b"1e-999"))
@@ -662,12 +668,14 @@ async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
     Given: An active Kraken Futures ``openpositions`` payload matching live wire
         shape (omitting ``markPrice``) and a fresh local ticker tick within 300s.
     When: The executor's account position observer reads native inventory.
-    Then: The component returns ``observed`` with the ticker price and
-        ``mark_source="futures_ticker"``.
+    Then: The component returns ``observed`` with the ticker price,
+        ``mark_source="futures_ticker"``, and the tick's ``mark_as_of`` timestamp.
     """
     executor, client, repository = _executor()
-    repository.get_latest_fresh_tick_price = AsyncMock(return_value=1540.25)
-    observed_at = datetime(2026, 12, 30, 1, 17, tzinfo=UTC)
+    tick_ts = _NOW - timedelta(seconds=12)
+    repository.get_latest_fresh_tick_marks = AsyncMock(
+        return_value={"ETH-USD-PERP": (1540.25, tick_ts)}
+    )
     snapshot = parse_futures_open_positions(_LIVE_NO_MARK_POSITION_WIRE)
     current = CurrentFuturesInventoryRead(
         snapshot, _positions_outcome(_LIVE_NO_MARK_POSITION_WIRE), "available"
@@ -676,11 +684,9 @@ async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
         base_module, "refresh_current_futures_inventory", AsyncMock(return_value=current)
     )
 
-    status, payload_json, observed_ts, reason = await executor._read_account_positions(
-        client, observed_at
-    )
+    status, payload_json, observed_ts, reason = await executor._read_account_positions(client, _NOW)
     assert status == "observed"
-    assert observed_ts == observed_at
+    assert observed_ts == _NOW
     assert reason is None
     assert payload_json is not None
     assert json.loads(payload_json) == [
@@ -691,13 +697,14 @@ async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
             "entry_price": 1536.1,
             "mark_price": 1540.25,
             "mark_source": "futures_ticker",
+            "mark_as_of": tick_ts.isoformat(),
             "unrealized_pnl": -0.0012,
             "unrealized_funding": 0.0,
-            "timestamp": observed_at.isoformat(),
+            "timestamp": _NOW.isoformat(),
         }
     ]
-    assert repository.get_latest_fresh_tick_price.await_args == call(
-        "ETH-USD-PERP", "kraken_futures", observed_at, timedelta(seconds=300)
+    assert repository.get_latest_fresh_tick_marks.await_args == call(
+        ["ETH-USD-PERP"], "kraken_futures", _NOW, timedelta(seconds=300)
     )
 
 
@@ -705,11 +712,14 @@ async def test_live_open_position_without_mark_price_uses_fresh_futures_ticker(
 @pytest.mark.parametrize(
     ("ticker_outcome", "funding_bytes", "expected_funding"),
     (
-        (None, b"0.0", 0.0),
+        ({}, b"0.0", 0.0),
         (RuntimeError("db unavailable"), b"0.0", 0.0),
         (TimeoutError("tick read slow"), b"0.0", 0.0),
         (MagicMock(), b"null", None),
-        (True, b"0.0", 0.0),
+        ({123: (1540.25, _NOW)}, b"0.0", 0.0),
+        ({"ETH-USD-PERP": 1540.25}, b"0.0", 0.0),
+        ({"ETH-USD-PERP": (True, _NOW)}, b"0.0", 0.0),
+        ({"ETH-USD-PERP": (1540.25, datetime(2026, 10, 26, 12, 0))}, b"0.0", 0.0),
     ),
 )
 async def test_live_open_position_without_mark_price_survives_unavailable_ticker(
@@ -718,19 +728,19 @@ async def test_live_open_position_without_mark_price_survives_unavailable_ticker
     funding_bytes: bytes,
     expected_funding: float | None,
 ) -> None:
-    """Unavailable, failing, mock, or bool ticker lookups never drop an open position.
+    """Unavailable, failing, mock, or malformed ticker lookups never drop an open position.
 
     Given: An observed live Futures position lacking ``markPrice`` and either
-        missing, raising, unconfigured-mock, or boolean ticker repository output.
+        empty, raising, unconfigured-mock, boolean, or naive-timestamp tick output.
     When: The executor's account position observer projects the position.
     Then: The row remains ``observed`` with ``mark_price=None``,
-        ``mark_source=None``, and explicit optional ``unrealized_funding``.
+        ``mark_source=None``, ``mark_as_of=None``, and explicit optional funding.
     """
     executor, client, repository = _executor()
     if isinstance(ticker_outcome, Exception):
-        repository.get_latest_fresh_tick_price = AsyncMock(side_effect=ticker_outcome)
+        repository.get_latest_fresh_tick_marks = AsyncMock(side_effect=ticker_outcome)
     else:
-        repository.get_latest_fresh_tick_price = AsyncMock(return_value=ticker_outcome)
+        repository.get_latest_fresh_tick_marks = AsyncMock(return_value=ticker_outcome)
     wire = _LIVE_NO_MARK_POSITION_WIRE.replace(
         b'"unrealizedFunding":0.0', b'"unrealizedFunding":' + funding_bytes
     )
@@ -750,7 +760,72 @@ async def test_live_open_position_without_mark_price_survives_unavailable_ticker
     assert rows[0]["symbol"] == "ETH-USD-PERP"
     assert rows[0]["mark_price"] is None
     assert rows[0]["mark_source"] is None
+    assert rows[0]["mark_as_of"] is None
     assert rows[0]["unrealized_funding"] == expected_funding
+
+
+@pytest.mark.asyncio
+async def test_multi_symbol_ticker_lookup_shares_single_cycle_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked ticker DB lookup cancels once across all missing-mark symbols together.
+
+    Given: Two open Futures positions lacking ``markPrice`` and a ticker lookup
+        that blocks indefinitely on an ``asyncio.Event``.
+    When: The observer reads positions with a short cycle timeout.
+    Then: Only one batch query runs, it times out once within the cycle budget,
+        and both open positions remain ``observed`` with ``mark_price=None``.
+    """
+    executor, client, repository = _executor()
+    blocked = asyncio.Event()
+    calls = 0
+
+    async def _blocked_marks(*_args: object) -> dict[str, tuple[float, datetime]]:
+        nonlocal calls
+        calls += 1
+        await blocked.wait()
+        return {}
+
+    repository.get_latest_fresh_tick_marks = _blocked_marks
+    monkeypatch.setattr(base_module, "_NATIVE_INVENTORY_TICKER_TIMEOUT_S", 0.05)
+    two_positions_wire = json.dumps(
+        {
+            "result": "success",
+            "openPositions": [
+                {
+                    "symbol": "PF_ETHUSD",
+                    "side": "short",
+                    "size": 0.001,
+                    "price": 1536.1,
+                    "unrealizedFunding": 0.0,
+                },
+                {
+                    "symbol": "PF_XBTUSD",
+                    "side": "long",
+                    "size": 0.002,
+                    "price": 60000.0,
+                    "unrealizedFunding": 0.0,
+                },
+            ],
+        }
+    ).encode("utf-8")
+    snapshot = parse_futures_open_positions(two_positions_wire)
+    current = CurrentFuturesInventoryRead(
+        snapshot, _positions_outcome(two_positions_wire), "available"
+    )
+    monkeypatch.setattr(
+        base_module, "refresh_current_futures_inventory", AsyncMock(return_value=current)
+    )
+
+    status, payload_json, observed_ts, reason = await executor._read_account_positions(client, _NOW)
+    assert status == "observed"
+    assert observed_ts == _NOW
+    assert reason is None
+    assert calls == 1
+    assert payload_json is not None
+    rows = json.loads(payload_json)
+    assert [row["symbol"] for row in rows] == ["ETH-USD-PERP", "BTC-USD-PERP"]
+    assert all(row["mark_price"] is None and row["mark_source"] is None for row in rows)
 
 
 @pytest.mark.asyncio

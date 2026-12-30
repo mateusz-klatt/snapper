@@ -48,8 +48,10 @@ from typing import cast
 from pydantic import Field
 from pydantic import GetJsonSchemaHandler
 from pydantic import PrivateAttr
+from pydantic import SerializerFunctionWrapHandler
 from pydantic import ValidationInfo
 from pydantic import field_validator
+from pydantic import model_serializer
 from pydantic import model_validator
 from pydantic.config import ExtraValues
 from pydantic.config import JsonDict
@@ -805,7 +807,9 @@ class AccountPositionEntry(StrictBody):
         side: Position side (``buy``/``sell``).
         size: Position size in native contracts/units.
         entry_price: Venue-reported average entry price.
-        mark_price: Venue-reported mark price.
+        mark_price: Venue-reported or display-only fallback mark price.
+        mark_source: Origin of ``mark_price`` (``venue`` or ``futures_ticker``).
+        mark_as_of: Timestamp of ``mark_price`` when known.
         unrealized_pnl: Venue-reported unrealized PnL (native).
         unrealized_funding: Venue-reported unrealized funding (native).
         timestamp: When the venue reported the position.
@@ -817,9 +821,20 @@ class AccountPositionEntry(StrictBody):
     entry_price: float
     mark_price: float | None = None
     mark_source: str | None = None
+    mark_as_of: datetime | None = None
     unrealized_pnl: float
     unrealized_funding: float | None = None
     timestamp: datetime
+    _omit_mark_metadata: bool = PrivateAttr(default=False)
+
+    @model_serializer(mode="wrap")
+    def _serialize_wire(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        """Leave ``mark_source`` and ``mark_as_of`` off legacy wire responses."""
+        document: dict[str, object] = handler(self)
+        if self._omit_mark_metadata:
+            document.pop("mark_source", None)
+            document.pop("mark_as_of", None)
+        return document
 
 
 class PortfolioAccountState(StrictDataSchema[Literal["portfolio_account_state"]]):

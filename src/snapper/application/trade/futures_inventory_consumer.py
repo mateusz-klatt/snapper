@@ -126,24 +126,25 @@ def _resolve_native_position_symbol(wire_symbol: str) -> str:
 def _resolve_mark_price(
     native_symbol: str,
     original: Mapping[str, object],
-    fallback_marks: Mapping[str, float] | None,
-) -> tuple[float | None, str | None]:
-    """Resolve mark price from original venue payload first, else a fresh ticker mark."""
+    observed_at: datetime,
+    fallback_marks: Mapping[str, tuple[float, datetime]] | None,
+) -> tuple[float | None, str | None, datetime | None]:
+    """Resolve mark price, source, and timestamp from venue payload first, else ticker."""
     venue_mark = _optional_display_number(original.get("markPrice"))
     if venue_mark is not None:
-        return venue_mark, "venue"
+        return venue_mark, "venue", observed_at
     if fallback_marks is not None:
-        ticker_mark = fallback_marks.get(native_symbol)
-        if is_positive_finite(ticker_mark):
-            return float(ticker_mark), "futures_ticker"
-    return None, None
+        ticker_entry = fallback_marks.get(native_symbol)
+        if ticker_entry is not None and is_positive_finite(ticker_entry[0]):
+            return float(ticker_entry[0]), "futures_ticker", ticker_entry[1]
+    return None, None, None
 
 
 def _position_presentation(
     position: FuturesOpenPosition,
     original: Mapping[str, object],
     observed_at: datetime,
-    fallback_marks: Mapping[str, float] | None = None,
+    fallback_marks: Mapping[str, tuple[float, datetime]] | None = None,
 ) -> JsonObject:
     """Project one open position with optional venue or fresh-ticker mark price."""
     if position.side not in ("long", "short"):
@@ -151,7 +152,9 @@ def _position_presentation(
             "side_validation", "futures_inventory_display_side_unavailable"
         )
     native_symbol = _resolve_native_position_symbol(position.wire_symbol)
-    mark_price, mark_source = _resolve_mark_price(native_symbol, original, fallback_marks)
+    mark_price, mark_source, mark_as_of = _resolve_mark_price(
+        native_symbol, original, observed_at, fallback_marks
+    )
     return {
         "symbol": native_symbol,
         "side": "buy" if position.side == "long" else "sell",
@@ -159,6 +162,7 @@ def _position_presentation(
         "entry_price": _display_number(position.average_entry_price),
         "mark_price": mark_price,
         "mark_source": mark_source,
+        "mark_as_of": mark_as_of.isoformat() if mark_as_of is not None else None,
         "unrealized_pnl": _display_number(position.unrealized_pnl),
         "unrealized_funding": _optional_display_number(position.unrealized_funding),
         "timestamp": observed_at.isoformat(),
@@ -170,7 +174,7 @@ def serialize_futures_inventory_positions(
     original_entity: bytes,
     observed_at: datetime,
     *,
-    fallback_marks: Mapping[str, float] | None = None,
+    fallback_marks: Mapping[str, tuple[float, datetime]] | None = None,
 ) -> str:
     """Project one qualified original position response into the narrower legacy display.
 
@@ -178,7 +182,7 @@ def serialize_futures_inventory_positions(
         inventory: Actual current reader's fully parsed original inventory observation.
         original_entity: The same qualified retained entity, never a fresh unretained SDK response.
         observed_at: Original source observation instant, without renewing the source age.
-        fallback_marks: Optional fresh native ticker mark prices keyed by canonical symbol.
+        fallback_marks: Optional fresh native ``(price, timestamp)`` pairs keyed by symbol.
 
     Returns:
         A complete legacy presentation, including an honestly observed empty array.
