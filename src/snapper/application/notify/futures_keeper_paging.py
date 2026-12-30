@@ -141,8 +141,8 @@ def _loss_notice_text(notice: KeeperLossNotice) -> tuple[str, str]:
             "Futures position opened outside the keeper",
             (
                 "A position opened outside the keeper makes the combined futures loss unknown. "
-                "New live keeper openings are blocked. Check the Kraken Futures wallet "
-                "for positions opened by hand."
+                "The keeper blocks new live openings while this exposure is unresolved. "
+                "Check the Kraken Futures wallet for positions opened by hand."
             ),
         )
     if notice.kind == "round":

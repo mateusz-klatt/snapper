@@ -846,8 +846,17 @@ async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(
         office.tables.failures.add("read_loss_state")
         reason = "the wallet's loss guard could not be read"
     elif obstacle == "outside":
-        await office.tables.set_foreign_position(WALLET, office.clock(), present=True)
+        observed_at = office.clock()
+        await office.tables.set_foreign_position(WALLET, observed_at, present=True)
         reason = "a futures position was opened outside the keeper"
+        assert {
+            "wallet_public_id": WALLET,
+            "mode": "live",
+            "active_trip_at": None,
+            "account_mismatch": False,
+            "foreign_position_since": observed_at.isoformat(),
+            "unknown_rounds": [],
+        } in await office.desk.loss_status(await office.desk.read())
     else:
         await office.tables.set_loss_unknown(WALLET, "live", office.clock())
         reason = "the wallet's loss result is unknown"

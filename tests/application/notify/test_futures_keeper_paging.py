@@ -698,6 +698,7 @@ async def test_outside_position_is_paged_once_per_episode_after_notifier_restart
         page.title == "Futures position opened outside the keeper"
         and "A position opened outside the keeper makes the combined futures loss unknown."
         in page.body
+        and "blocks new live openings while this exposure is unresolved" in page.body
         and "opened by hand" in page.body
         for page in pages
     )
