@@ -99,6 +99,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
 
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _SETTLEMENT_DELAY = Decimal(60)
+_MAX_VERDICT_WRITES = 3
 _POSTING_REFUSALS = frozenset({"unsupported_posting", "flexline_posting_unsupported"})
 _REOPEN_WITH_WINDOW = MARGIN_CASH_REOPEN_WITH_WINDOW
 _REOPEN_WITHOUT_WINDOW = MARGIN_CASH_REOPEN_WITHOUT_WINDOW
@@ -1163,16 +1164,16 @@ def _reason(reason: str, *, step: str, error_type: str) -> str:
 async def _write_cash_verdict(
     request: _Processing, prepared: _PreparedVerdict
 ) -> MarginCashProcessingResult:
-    """Resolve a failed transaction before retrying the same closing evidence once.
+    """Resolve each failed transaction before retrying the same closing evidence.
 
-    The first writer has already released its wallet fence. Look up the exact
-    durable receipt in a new transaction before attempting another write. A
-    retry retains the evaluation identity, rechecks all sources under the fence
-    and gets no extension of the original account's authority. The outer
-    deadline allows two write intervals and one shared interval for replay.
+    Look up the exact committed receipt outside the wallet fence. Only two
+    successive timeouts qualify for a third write. Any database conflict
+    limits the sequence to two attempts. Each writer rechecks the original
+    evidence under the fence without extending its authority.
     """
     repository = request.repository
-    retried = False
+    attempt = 1
+    limit = _MAX_VERDICT_WRITES
     while True:
         try:
             state_id = await repository.record_certified_margin_cash_verdict(
@@ -1188,12 +1189,16 @@ async def _write_cash_verdict(
             if replay is not None:
                 return replay
             _require_uninterrupted(request)
+            if not isinstance(exc, TimeoutError):
+                limit = 2
             remaining = prepared.evidence.certificate["authoritative_until"] - datetime.now(UTC)
-            if retried or remaining.total_seconds() <= budget:
+            if attempt >= limit or remaining.total_seconds() <= budget:
                 raise
-            retried = True
+            attempt += 1
             logger.warning(
-                "Kraken cash verdict unconfirmed ({}), retrying once", type(exc).__name__
+                "Kraken cash verdict unconfirmed ({}), starting attempt {}",
+                type(exc).__name__,
+                attempt,
             )
     return MarginCashProcessingResult(
         prepared.evidence.certificate["evaluation_status"],
@@ -1254,7 +1259,9 @@ async def process_margin_cash_receipt(
                 raise
             return MarginCashProcessingResult("opening_recorded")
         step = "write_verdict"
-        async with asyncio.timeout(3 * repository_module.MARGIN_CASH_WRITE_TIMEOUT_S):
+        async with asyncio.timeout(
+            2 * _MAX_VERDICT_WRITES * repository_module.MARGIN_CASH_WRITE_TIMEOUT_S
+        ):
             return await _write_cash_verdict(request, prepared)
     except TimeoutError as exc:
         logger.warning(
