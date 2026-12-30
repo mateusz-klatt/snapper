@@ -31,6 +31,7 @@ from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Request
 from fastapi import status
+from fastapi.responses import Response
 from loguru import logger
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -239,6 +240,16 @@ def _command(row: OrderProposal, tracker: SequenceTracker) -> CreateOrderCommand
             idempotency_key=row.public_id,
         ),
     )
+
+
+@router.api_route("", methods=["HEAD"], include_in_schema=False)
+async def refuse_order_proposals_head() -> Response:
+    """Reject HEAD without running the proposal settlement in GET.
+
+    Returns:
+        An empty method refusal that allows GET.
+    """
+    return Response(status_code=status.HTTP_405_METHOD_NOT_ALLOWED, headers={"Allow": "GET"})
 
 
 @router.get("")

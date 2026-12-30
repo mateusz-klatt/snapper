@@ -352,6 +352,18 @@ def _redirect(location: str) -> RedirectResponse:
     return RedirectResponse(location, status_code=status.HTTP_302_FOUND, headers=_NO_STORE)
 
 
+@router.api_route("/api/mcp/authorize", methods=["HEAD"], include_in_schema=False)
+async def refuse_authorize_head() -> Response:
+    """Reject HEAD without creating a pending consent request.
+
+    Returns:
+        An empty method refusal with the OAuth no-store headers.
+    """
+    return Response(
+        status_code=status.HTTP_405_METHOD_NOT_ALLOWED, headers={**_NO_STORE, "Allow": "GET"}
+    )
+
+
 @router.get("/api/mcp/authorize")
 async def authorize(
     request: Request,
