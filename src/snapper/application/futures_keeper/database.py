@@ -10,6 +10,7 @@ from collections.abc import Callable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 from typing import cast
@@ -20,6 +21,7 @@ from loguru import logger
 from sqlalchemy import Select
 from sqlalchemy import and_
 from sqlalchemy import case
+from sqlalchemy import false
 from sqlalchemy import func
 from sqlalchemy import or_
 from sqlalchemy import select
@@ -137,6 +139,8 @@ __all__ = [
 
 DATABASE_PATIENCE: Final[float] = 5.0
 """Longest wait in seconds for one of the calls below."""
+
+_MANUAL_REFERENCE_MAX_AGE: Final = timedelta(hours=48)
 
 
 def _utc_now() -> datetime:
@@ -1009,32 +1013,43 @@ class KeeperTables:
     async def _resolve_live_binding(
         self, session: AsyncSession, wallet_public_id: str | None = None
     ) -> KeeperAccountBinding:
-        """Load the already-retained live Kraken Futures identity proof without binding anew."""
+        """Resolve the latest retained proof without loading every stored observation.
+
+        For an unscoped request, check for another wallet in the same statement so
+        that the selected proof and ambiguity decision share one database snapshot.
+        """
         proof = NativeAccountIdentityProof
-        statement = select(proof).where(
+        eligible = (
             proof.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
             proof.mode == "live",
             where_current_revision(proof.known_to),
         )
+        statement = select(proof.public_id, proof.wallet_public_id).where(*eligible)
         if wallet_public_id is not None:
             statement = statement.where(proof.wallet_public_id == wallet_public_id)
-        rows = (
-            await session.scalars(statement.order_by(proof.observed_at.desc(), proof.id.desc()))
-        ).all()
-        wallets = {row.wallet_public_id for row in rows}
-        if not wallets:
+        latest = statement.order_by(proof.observed_at.desc(), proof.id.desc()).limit(1).subquery()
+        other_wallet = (
+            select(proof.id)
+            .where(*eligible, proof.wallet_public_id != latest.c.wallet_public_id)
+            .correlate(latest)
+            .exists()
+            if wallet_public_id is None
+            else false()
+        )
+        selected = (await session.execute(select(latest.c.public_id, other_wallet))).one_or_none()
+        if selected is None:
             raise KeeperRequestValidationError(
                 REQUEST_INVALID_IDENTITY,
                 "no verified Kraken Futures account identity proof is stored",
             )
-        if len(wallets) > 1:
+        proof_public_id, ambiguous_wallet = selected
+        if ambiguous_wallet:
             raise KeeperRequestValidationError(
                 REQUEST_INVALID_IDENTITY,
                 "more than one live Kraken Futures wallet has an identity proof",
             )
-        latest = rows[0]
         try:
-            bound = await get_bound_native_account_identity(session, latest.public_id)
+            bound = await get_bound_native_account_identity(session, proof_public_id)
         except NativeAccountIdentityBindingError as error:
             raise KeeperRequestValidationError(
                 REQUEST_INVALID_IDENTITY,
@@ -1044,21 +1059,27 @@ class KeeperTables:
 
     @staticmethod
     async def _read_reference_price(
-        session: AsyncSession, instrument: str
+        session: AsyncSession, instrument: str, now: datetime
     ) -> tuple[Decimal, datetime] | None:
-        """Read the newest stored close price for ``instrument`` without venue I/O."""
-        statement = (
-            select(Candle.close, Candle.open_at)
-            .join(Instrument, Instrument.public_id == Candle.instrument_public_id)
+        """Read the newest stored close within the manual opening price window."""
+        instrument_ids = (
+            select(Instrument.public_id)
             .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
             .where(
                 Symbol.native_symbol == instrument,
                 Instrument.exchange.in_(
                     (ExchangeEnum.KRAKEN_FUTURES.value, ExchangeEnum.PAPER.value)
                 ),
-                where_current_revision(Candle.known_to),
                 where_current_revision(Instrument.known_to),
                 where_current_revision(Symbol.known_to),
+            )
+        )
+        statement = (
+            select(Candle.close, Candle.open_at)
+            .where(
+                Candle.instrument_public_id.in_(instrument_ids),
+                where_current_revision(Candle.known_to),
+                Candle.open_at >= now - _MANUAL_REFERENCE_MAX_AGE,
             )
             .order_by(Candle.open_at.desc(), Candle.id.desc())
             .limit(1)
@@ -1104,11 +1125,11 @@ class KeeperTables:
                 price = Decimal(existing.reference_price)
                 price_at = (existing.reference_price_at or now).astimezone(UTC)
             else:
-                stored_price = await self._read_reference_price(session, request.instrument)
+                stored_price = await self._read_reference_price(session, request.instrument, now)
                 if stored_price is None:
                     raise KeeperRequestValidationError(
                         REQUEST_INVALID_PAYLOAD,
-                        "no stored market price found; pass --reference-price",
+                        "no usable stored market price in the 48-hour window. Pass --reference-price",
                     )
                 price, price_at = stored_price
             open_spec = NewKeeperOpenRequest(
