@@ -25,6 +25,7 @@ from snapper.utils.autoload import import_all_under
 
 __all__ = [
     "register_process",
+    "set_process_source_module",
     "get_registered_processes",
     "discover_processes",
 ]
@@ -132,10 +133,26 @@ def register_process[T: type[RegisterableProcess]](
             restart_policy=restart_policy_value,
             reference_identity_params=dict(reference_identity_params or {}),
             seeded_identity_params=tuple(seeded_identity_params),
+            source_module=module,
         )
         return cls
 
     return decorator
+
+
+def set_process_source_module(name: str, source_module: str) -> None:
+    """Record the originating Python module for an already-registered process.
+
+    Used by ``@create_strategy_process`` so wrapped strategy entries record
+    their strategy class module instead of ``snapper.strategies.process_wrapper``.
+
+    Args:
+        name: Registered process identifier.
+        source_module: Originating Python module name.
+    """
+    entry = _PROCESS_REGISTRY.get(name)
+    if entry is not None:
+        entry.source_module = source_module
 
 
 def get_registered_processes() -> dict[str, ProcessRegistryEntry]:

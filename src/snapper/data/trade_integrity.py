@@ -1,14 +1,20 @@
 """Bounded database primitives for the two trade-integrity monitors.
 
 M1 looks for one venue identity (instrument and trade id) stored with two
-execution times; M2 looks for more than one active row per public id. Sweep
-candidates are probed only within :data:`TRADE_INTEGRITY_PROBE_WINDOW` of
+execution times; M2 looks for more than one active row per public id. The
+PostgreSQL sweep walks the sequence in allocation order. Each scan waits
+for outstanding writers at a fixed ceiling. A speculative page can never
+raise coverage. Restores and in-place changes need worklog obligations.
+SQLite retains the overlap sweep because row ids can be reused.
+
+Sweep candidates are probed only within :data:`TRADE_INTEGRITY_PROBE_WINDOW` of
 their own ``executed_at``, so that each probe reads only the daily
 ``trades`` partitions around the candidate. Durable worklog obligations
 (restore, import and replay) and candidates without an execution time are
 still probed exactly, over every partition.
 """
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
@@ -38,6 +44,8 @@ from snapper.data.models import TradeIntegrityWorkItem
 from snapper.data.repository_types import TradeIntegrityFinding
 from snapper.data.repository_types import TradeIntegrityMonitor
 from snapper.data.repository_types import TradeIntegrityRunResult
+
+logger = logging.getLogger(__name__)
 
 TRADE_INTEGRITY_OVERLAP: Final = timedelta(hours=6)
 """Fixed replay interval, 4.2 times the measured mean full-queue residence.
@@ -73,14 +81,22 @@ reached by the next periodic rewind instead of falling behind the cutoff.
 
 _OVERLAP_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
-TRADE_INTEGRITY_SETTLEMENT_GRACE: Final = timedelta(minutes=5)
-"""Recent interval withheld from the scan horizon for ordinary commit lag."""
+TRADE_INTEGRITY_CEILING_WAIT_LIMIT: Final = timedelta(minutes=10)
+"""Longest wait for transactions that were open at the ceiling.
 
-TRADE_INTEGRITY_LAG_THRESHOLD: Final = TRADE_INTEGRITY_OVERLAP / 2
+Afterwards the sweep goes on, so that one hanging transaction can't keep newer
+rows unchecked. The monitor reports itself lagged and reads the affected ids
+again once those transactions have ended.
+"""
+
+TRADE_INTEGRITY_SETTLEMENT_GRACE: Final = timedelta(minutes=5)
+"""Recent interval that does not count as coverage lag."""
+
+TRADE_INTEGRITY_LAG_THRESHOLD: Final = timedelta(hours=3)
 """Completed-coverage lag that produces a monitor health warning."""
 
 TRADE_INTEGRITY_SWEEP_LIMIT: Final = 25_000
-"""Hard maximum recent-window rows returned by one monitor pass."""
+"""Hard maximum new trade rows returned by one monitor pass."""
 
 TRADE_INTEGRITY_WORKLOG_LIMIT: Final = 2_000
 """Hard maximum durable work obligations returned by one monitor pass."""
@@ -109,7 +125,7 @@ class TradeIntegrityPassRequest:
     Attributes:
         monitor: Monitor key.
         now: Reference time shared by cursor and lag calculations.
-        sweep_limit: Maximum recent trade rows read.
+        sweep_limit: Maximum new trade rows read.
         worklog_limit: Maximum outstanding restore obligations read.
     """
 
@@ -117,6 +133,27 @@ class TradeIntegrityPassRequest:
     now: datetime
     sweep_limit: int
     worklog_limit: int
+
+
+@dataclass(frozen=True, slots=True)
+class TradeSweepRow:
+    """Columns of one swept trade that the probes and the cursor need.
+
+    Attributes:
+        id: Row id in allocation order.
+        public_id: Logical row identity checked by M2.
+        instrument_public_id: Instrument part of the venue identity.
+        trade_id: Venue trade id, or ``None`` when absent.
+        executed_at: Execution time and partition key.
+        timestamp: Bus time when the trade was received.
+    """
+
+    id: int
+    public_id: str
+    instrument_public_id: str
+    trade_id: str | None
+    executed_at: datetime
+    timestamp: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +262,29 @@ class _PassOutcome:
     pass_completed: bool
 
 
+_ALLOCATED_POSTGRES_QUERY = text("""
+    SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END
+    FROM trades_id_seq
+    JOIN pg_catalog.pg_sequence ON seqrelid = 'trades_id_seq'::regclass
+    WHERE seqincrement = 1 AND seqcache = 1 AND NOT seqcycle
+      AND current_setting('transaction_isolation') = 'read committed'
+    """)
+
+_SNAPSHOT_POSTGRES_QUERY = text("""
+    SELECT
+        pg_snapshot_xmin(current)::text::bigint AS oldest_open,
+        pg_snapshot_xmax(current)::text::bigint AS next_unassigned,
+        ARRAY(
+            SELECT virtualtransaction FROM pg_catalog.pg_locks
+            WHERE locktype = 'relation'
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND relation = 'trades_id_seq'::regclass
+              AND mode = 'RowExclusiveLock' AND granted
+              AND pid IS DISTINCT FROM pg_backend_pid()
+        ) AS writers
+    FROM pg_current_snapshot() AS current
+    """)
+
 _M1_POSTGRES_QUERY = text("""
     SELECT
         candidate.instrument_public_id::text AS instrument_public_id,
@@ -327,6 +387,7 @@ def _settled_horizon(now: datetime) -> datetime:
 async def _load_cursor(
     session: AsyncSession,
     request: TradeIntegrityPassRequest,
+    dialect_name: str,
 ) -> TradeIntegrityMonitorCursor:
     """Lock or initialize one monitor's durable paginated cursor."""
     statement = (
@@ -338,9 +399,12 @@ async def _load_cursor(
     if state is not None:
         return state
     settled_horizon = _settled_horizon(request.now)
-    scan_start = settled_horizon - TRADE_INTEGRITY_OVERLAP
+    scan_start = settled_horizon - (
+        TRADE_INTEGRITY_OVERLAP if dialect_name == "sqlite" else TRADE_INTEGRITY_OVERLAP_REWIND
+    )
     state = TradeIntegrityMonitorCursor(
         monitor=request.monitor,
+        id_start=scan_start if dialect_name == "postgresql" else None,
         covered_through=scan_start,
         scan_cursor_timestamp=scan_start,
         scan_cursor_id=0,
@@ -350,6 +414,100 @@ async def _load_cursor(
     session.add(state)
     await session.flush()
     return state
+
+
+async def _allocated_id(session: AsyncSession) -> int:
+    """Read the high watermark of the uncached, unit-increment live sequence.
+
+    Explicit ids from a restore are covered by the exact worklog. A restored
+    maximum can be arbitrarily far ahead of upcoming live allocations.
+    """
+    return cast(int, (await session.execute(_ALLOCATED_POSTGRES_QUERY)).scalar_one())
+
+
+def _rollback_cursor(state: TradeIntegrityMonitorCursor, now: datetime) -> None:
+    """Leave a settled overlap for a rolling downgrade to the time-based reader."""
+    state.scan_end = _settled_horizon(now)
+    state.covered_through = min(cast(datetime, state.id_covered_through), state.scan_end)
+    state.scan_cursor_timestamp = min(
+        cast(datetime, state.id_start), state.covered_through - TRADE_INTEGRITY_OVERLAP_REWIND
+    )
+    state.scan_cursor_id = 0
+
+
+def _fix_ceiling(state: TradeIntegrityMonitorCursor, allocated: int, now: datetime) -> None:
+    """Freeze the allocation boundary until a complete certified scan."""
+    state.ceiling_id = allocated
+    state.ceiling_at = now
+    state.ceiling_xid = None
+    state.ceiling_writers = None
+
+
+def _prepare_cursor(state: TradeIntegrityMonitorCursor, allocated: int, now: datetime) -> None:
+    """Preserve the id scan across older code and restart after a visible reset."""
+    if state.last_allocated_id is not None and allocated < state.last_allocated_id:
+        logger.warning("Trade sequence moved backwards, restarting %s sweep", state.monitor)
+        state.ceiling_id = state.scanned_id = state.recheck_id = state.recheck_xid = None
+        state.scanned_executed_at = None
+        state.scanned_timestamp = None
+        state.id_start = datetime.min.replace(tzinfo=UTC)
+    state.last_allocated_id = allocated
+    if state.ceiling_id is None:
+        state.id_covered_through = state.id_covered_through or state.covered_through
+        if state.id_start is None:
+            state.id_start = min(
+                state.scan_cursor_timestamp, state.covered_through - TRADE_INTEGRITY_OVERLAP_REWIND
+            )
+        _fix_ceiling(state, allocated, now)
+    _rollback_cursor(state, now)
+
+
+async def _snapshot_bounds(session: AsyncSession) -> tuple[int, int, list[str]]:
+    """Include sequence holders that do not yet have a permanent transaction id.
+
+    PostgreSQL can hand out a sequence value before it assigns a writer an
+    xid. The writer holds a relation lock on the sequence until transaction
+    end, including when a later insert is still waiting for its partition.
+    """
+    snapshot = (await session.execute(_SNAPSHOT_POSTGRES_QUERY)).mappings().one()
+    return (
+        cast(int, snapshot["oldest_open"]),
+        cast(int, snapshot["next_unassigned"]),
+        cast(list[str], snapshot["writers"]),
+    )
+
+
+async def _ceiling_ready(
+    session: AsyncSession, state: TradeIntegrityMonitorCursor, now: datetime
+) -> bool:
+    """Wait for the first mark, allowing only speculative progress after ten minutes."""
+    observed = cast(datetime, state.ceiling_at)
+    if now <= observed:
+        return False
+    if (
+        state.scanned_id == state.ceiling_id
+        and state.scanned_executed_at is None
+        and state.recheck_xid is None
+    ):
+        return True
+    oldest, following, writers = await _snapshot_bounds(session)
+    if state.ceiling_xid is None:
+        state.ceiling_xid = following
+        state.ceiling_writers = writers
+    if oldest >= state.ceiling_xid and set(writers).isdisjoint(state.ceiling_writers or ()):
+        state.ceiling_writers = []
+        if state.recheck_xid is not None:
+            state.scanned_id = state.recheck_id
+            state.scanned_timestamp = None
+            state.scanned_executed_at = None
+            state.recheck_id = state.recheck_xid = None
+        return True
+    if now - observed < TRADE_INTEGRITY_CEILING_WAIT_LIMIT:
+        return False
+    if state.recheck_xid is None:
+        state.recheck_id = state.scanned_id
+        state.recheck_xid = state.ceiling_xid
+    return True
 
 
 async def _load_worklog(
@@ -379,31 +537,60 @@ async def _load_worklog(
 async def _load_sweep(
     session: AsyncSession,
     state: TradeIntegrityMonitorCursor,
-    limit: int,
-) -> list[Trade]:
-    """Read the next bounded page from the current fixed scan pass."""
-    after_cursor = or_(
-        Trade.timestamp > state.scan_cursor_timestamp,
-        and_(
-            Trade.timestamp == state.scan_cursor_timestamp,
-            Trade.id > state.scan_cursor_id,
-        ),
+    request: TradeIntegrityPassRequest,
+    allocated: int | None,
+) -> list[TradeSweepRow]:
+    """Read one bounded page, including during PostgreSQL initialization.
+
+    Walk backwards through the bootstrap time range so newer arrivals cannot
+    extend its upper end. A second page can contain a smaller id than any
+    on the first. The first completed scan resumes at the frozen sequence
+    value regardless of the ids seen, including explicitly restored rows.
+    """
+    statement = select(
+        Trade.id,
+        Trade.public_id,
+        Trade.instrument_public_id,
+        Trade.trade_id,
+        Trade.executed_at,
+        Trade.timestamp,
     )
-    statement = (
-        select(Trade)
-        .where(
+    if allocated is None:
+        after_cursor = or_(
+            Trade.timestamp > state.scan_cursor_timestamp,
+            and_(Trade.timestamp == state.scan_cursor_timestamp, Trade.id > state.scan_cursor_id),
+        )
+        statement = statement.where(
             Trade.timestamp >= state.scan_cursor_timestamp,
             after_cursor,
             Trade.timestamp <= state.scan_end,
+        ).order_by(Trade.timestamp, Trade.id)
+    elif state.scanned_id is None or state.scanned_timestamp is not None:
+        statement = statement.where(Trade.timestamp >= state.id_start)
+        if state.scanned_timestamp is not None:
+            statement = statement.where(
+                tuple_(Trade.timestamp, Trade.id, Trade.executed_at)
+                < tuple_(state.scanned_timestamp, state.scanned_id, state.scanned_executed_at)
+            )
+        statement = statement.order_by(
+            Trade.timestamp.desc(), Trade.id.desc(), Trade.executed_at.desc()
         )
-        .order_by(Trade.timestamp, Trade.id)
-        .limit(limit)
-    )
-    return list((await session.scalars(statement)).all())
+    else:
+        ceiling = allocated if state.recheck_xid is not None else cast(int, state.ceiling_id)
+        after_cursor = Trade.id > state.scanned_id
+        if state.scanned_executed_at is not None:
+            after_cursor = tuple_(Trade.id, Trade.executed_at) > tuple_(
+                state.scanned_id, state.scanned_executed_at
+            )
+        statement = statement.where(after_cursor, Trade.id <= ceiling).order_by(
+            Trade.id, Trade.executed_at
+        )
+    rows = await session.execute(statement.limit(request.sweep_limit))
+    return [TradeSweepRow(*row) for row in rows.all()]
 
 
 def _route_m1(
-    sweep: list[Trade],
+    sweep: list[TradeSweepRow],
     worklog: list[TradeIntegrityWorkItem],
 ) -> _M1Route:
     """Split venue identities between exact worklog and windowed sweep probes.
@@ -441,7 +628,7 @@ def _route_m1(
 
 
 def _route_m2(
-    sweep: list[Trade],
+    sweep: list[TradeSweepRow],
     worklog: list[TradeIntegrityWorkItem],
 ) -> _M2Route:
     """Split public identities between exact worklog and windowed sweep probes.
@@ -816,7 +1003,7 @@ async def _find_violations(
     session: AsyncSession,
     dialect_name: str,
     request: TradeIntegrityPassRequest,
-    sweep: list[Trade],
+    sweep: list[TradeSweepRow],
     worklog: list[TradeIntegrityWorkItem],
 ) -> tuple[TradeIntegrityFinding, ...]:
     """Route one monitor's page to its windowed and exact dialect probes."""
@@ -849,7 +1036,7 @@ async def _ack_worklog(
     )
 
 
-def _strict_page_bound(sweep: list[Trade]) -> datetime | None:
+def _strict_page_bound(sweep: list[TradeSweepRow]) -> datetime | None:
     """Return the greatest row timestamp strictly before the page's last row.
 
     Rows sharing ``sweep[-1].timestamp`` with a higher ``id`` may remain
@@ -870,9 +1057,9 @@ def _overlap_due(previous_end: datetime, next_end: datetime) -> bool:
     ) // TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL
 
 
-def _advance_cursor(
+def _advance_time_cursor(
     state: TradeIntegrityMonitorCursor,
-    sweep: list[Trade],
+    sweep: list[TradeSweepRow],
     request: TradeIntegrityPassRequest,
 ) -> bool:
     """Advance one page, advance incrementally, or start the next overlap pass.
@@ -916,23 +1103,56 @@ def _advance_cursor(
     return True
 
 
+def _advance_cursor(
+    state: TradeIntegrityMonitorCursor,
+    sweep: list[TradeSweepRow],
+    request: TradeIntegrityPassRequest,
+    allocated: int | None,
+) -> bool:
+    """Save a page key, raising PostgreSQL coverage only after a certified scan."""
+    if allocated is None:
+        return _advance_time_cursor(state, sweep, request)
+    state.updated_at = request.now
+    bootstrapping = state.scanned_id is None or state.scanned_timestamp is not None
+    if len(sweep) >= request.sweep_limit:
+        if bootstrapping:
+            state.scanned_timestamp = sweep[-1].timestamp
+        state.scanned_id = sweep[-1].id
+        state.scanned_executed_at = sweep[-1].executed_at
+        return False
+    state.scanned_executed_at = state.scanned_timestamp = None
+    if state.recheck_xid is not None:
+        state.scanned_id = state.ceiling_id if bootstrapping else allocated
+        return False
+    state.scanned_id = state.ceiling_id
+    state.id_covered_through = state.id_start = max(
+        cast(datetime, state.id_covered_through), cast(datetime, state.ceiling_at)
+    )
+    _fix_ceiling(state, allocated, request.now)
+    _rollback_cursor(state, request.now)
+    return True
+
+
 def _result(
     state: TradeIntegrityMonitorCursor,
     request: TradeIntegrityPassRequest,
     outcome: _PassOutcome,
 ) -> TradeIntegrityRunResult:
-    """Build the immutable result and completed-coverage lag signal."""
-    lag = max(timedelta(0), _settled_horizon(request.now) - state.covered_through)
+    """Keep long-standing coverage warnings active during a ceiling wait."""
+    certified = state.id_covered_through or state.covered_through
+    lag = max(timedelta(0), _settled_horizon(request.now) - certified)
     return TradeIntegrityRunResult(
         monitor=request.monitor,
         findings=outcome.findings,
         sweep_rows=outcome.sweep_rows,
         worklog_rows=outcome.worklog_rows,
-        cursor_timestamp=state.scan_cursor_timestamp,
-        cursor_id=state.scan_cursor_id,
-        covered_through=state.covered_through,
+        cursor_timestamp=state.id_covered_through or state.scan_cursor_timestamp,
+        cursor_id=state.scanned_id if state.scanned_id is not None else state.scan_cursor_id,
+        covered_through=certified,
         lag_seconds=int(lag.total_seconds()),
-        lagged=lag > TRADE_INTEGRITY_LAG_THRESHOLD,
+        lagged=state.recheck_xid is not None
+        or state.id_start == datetime.min.replace(tzinfo=UTC)
+        or lag > TRADE_INTEGRITY_LAG_THRESHOLD,
         pass_completed=outcome.pass_completed,
     )
 
@@ -944,17 +1164,13 @@ async def run_trade_integrity_monitor(
 ) -> TradeIntegrityRunResult:
     """Run and durably checkpoint one bounded M1 or M2 pass.
 
-    A finding commits only first-use cursor initialization. It never
-    advances the sweep page, ``covered_through``, or worklog
-    acknowledgements, so the same evidence remains level-triggered after
-    process restart.
+    A finding commits only first-use cursor initialization and the state of
+    the ceiling. It never moves the cursor past the page, raises
+    ``covered_through``, or acknowledges worklog rows, so the same evidence
+    remains level-triggered after process restart.
 
-    On a clean pass, ``covered_through`` advances monotonically per committed
-    full page up to the strict bound below the page's last row timestamp, and
-    to at least ``scan_end`` when the pass completes. Late-commit protection
-    comes from re-reading ``TRADE_INTEGRITY_OVERLAP_REWIND`` at each
-    ``TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL`` boundary while intermediate
-    ticks scan only newly settled rows.
+    During the initial wait only worklog probes run. A prolonged wait
+    allows speculative pages without moving the certified watermark.
 
     Args:
         session: Open async database session owning the pass transaction.
@@ -974,9 +1190,15 @@ async def run_trade_integrity_monitor(
         )
     if dialect_name not in {"postgresql", "sqlite"}:
         raise ValueError(f"unsupported trade integrity dialect: {dialect_name}")
-    state = await _load_cursor(session, request)
+    state = await _load_cursor(session, request, dialect_name)
     worklog = await _load_worklog(session, dialect_name, request)
-    sweep = await _load_sweep(session, state, request.sweep_limit)
+    allocated = None
+    ready = True
+    if dialect_name == "postgresql":
+        allocated = await _allocated_id(session)
+        _prepare_cursor(state, allocated, request.now)
+        ready = await _ceiling_ready(session, state, request.now)
+    sweep = await _load_sweep(session, state, request, allocated) if ready else []
     findings = await _find_violations(
         session,
         dialect_name,
@@ -997,7 +1219,7 @@ async def run_trade_integrity_monitor(
             ),
         )
     await _ack_worklog(session, request.monitor, worklog)
-    pass_completed = _advance_cursor(state, sweep, request)
+    pass_completed = ready and _advance_cursor(state, sweep, request, allocated)
     await session.commit()
     return _result(
         state,

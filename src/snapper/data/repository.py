@@ -247,6 +247,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.market_snapshot_freshness import MAX_REFRESH_TARGETS
+from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
@@ -308,14 +309,18 @@ from snapper.data.instrument_spec_observation_spans import (
 from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
 from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.live_halt_store import read_fenced_live_halt
+from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
+from snapper.data.margin_cash_loan_baseline import get_margin_cash_loan_baseline
 from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
 from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
+from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
+from snapper.data.margin_cash_opening_store import verified_margin_cash_checkpoint_sources
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
 from snapper.data.margin_cash_verdict_store import append_margin_cash_opening_evidence
@@ -367,6 +372,7 @@ from snapper.data.models import PairedExecutionGroup
 from snapper.data.models import PairedExecutionHalt
 from snapper.data.models import PairedExecutionLeg
 from snapper.data.models import PortfolioDriftEpisode
+from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioPnlCorrectionFrontier
 from snapper.data.models import PortfolioPnlOpeningCheckpoint
@@ -402,6 +408,7 @@ from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueEvent
 from snapper.data.models import VenueFeeSchedule
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import WalletOperatorScopeGrant
@@ -739,6 +746,35 @@ __all__ = [
 ]
 
 MARGIN_CASH_WRITE_TIMEOUT_S: float = 1.0
+MARGIN_CASH_REOPEN_WITH_WINDOW: Final[frozenset[str]] = frozenset(
+    {
+        "unsupported_posting",
+        "flexline_posting_unsupported",
+        "unattributed_trade_legs",
+        "margin_conversion_rate_unproven",
+        "margin_conversion_unproven",
+        "margin_fill_order_unproven",
+        "margin_partial_close_unproven",
+        "margin_rollover_unproven",
+        "margin_split_opening_unproven",
+        "margin_third_asset_conversion_unproven",
+    }
+)
+MARGIN_CASH_REOPEN_WITHOUT_WINDOW: Final[frozenset[str]] = frozenset(
+    {
+        "cash_opening_scope_changed",
+        "witness_outside_window",
+        "receipt_history_limit_exceeded",
+        "receipt_posting_limit_exceeded",
+        "stored_posting_limit_exceeded",
+        "cash_history_gap",
+        "window_chain_gap",
+        "cash_checkpoint_source_revoked",
+    }
+)
+MARGIN_CASH_LASTING_REFUSALS: Final[frozenset[str]] = (
+    MARGIN_CASH_REOPEN_WITH_WINDOW | MARGIN_CASH_REOPEN_WITHOUT_WINDOW
+)
 SYMBOL_UPDATER_LOCK_IDENTITY: Final[str] = "symbol_updater\x1fcatalog"
 _DB_POOL_SIZE_ENV: Final[str] = "DB_POOL_SIZE"
 _DB_MAX_OVERFLOW_ENV: Final[str] = "DB_MAX_OVERFLOW"
@@ -6825,6 +6861,29 @@ class Repository(ABC):
         """Stream market snapshots in time order without materialising.
 
         Research replay over long windows. Implementations yield in timestamp order.
+        """
+        ...
+
+    @abstractmethod
+    async def get_latest_fresh_tick_marks(
+        self,
+        instruments: Sequence[str],
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Return latest usable ``(price, tick_timestamp)`` per instrument in window.
+
+        Args:
+            instruments: Canonical native symbols (e.g. ``ETH-USD-PERP``).
+            exchange: Venue exchange identifier (e.g. ``kraken_futures``).
+            as_of: Upper timezone-aware timestamp bound for tick freshness.
+            max_age: Maximum age window relative to ``as_of``.
+
+        Returns:
+            Mapping from native symbol to ``(price, tick_timestamp)`` using
+            positive finite ``last`` or ``(bid + ask) / 2`` midpoint from the
+            newest active tick per instrument.
         """
         ...
 
@@ -17907,6 +17966,93 @@ class SQLAlchemyRepository(Repository):
             )
         )
         return q_inst.scalars().first()
+
+    @staticmethod
+    def _tick_row_mark_price(
+        last: float | None, bid: float | None, ask: float | None
+    ) -> float | None:
+        """Prefer a positive finite last price and fall back to a two-sided midpoint."""
+        if is_positive_finite(last):
+            return float(last)
+        if is_positive_finite(bid) and is_positive_finite(ask):
+            midpoint = (float(bid) + float(ask)) / 2.0
+            if is_positive_finite(midpoint):
+                return midpoint
+        return None
+
+    @staticmethod
+    def _tick_mark_timestamp(value: datetime) -> datetime:
+        """Normalize a tick timestamp to timezone-aware UTC."""
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+    async def get_latest_fresh_tick_marks(
+        self,
+        instruments: Sequence[str],
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Return latest usable ``(price, tick_timestamp)`` per instrument in window.
+
+        Args:
+            instruments: Canonical native symbols (e.g. ``ETH-USD-PERP``).
+            exchange: Venue exchange identifier (e.g. ``kraken_futures``).
+            as_of: Upper timezone-aware timestamp bound for tick freshness.
+            max_age: Maximum age window relative to ``as_of``.
+
+        Returns:
+            Mapping from native symbol to ``(price, tick_timestamp)`` using
+            positive finite ``last`` or ``(bid + ask) / 2`` midpoint from the
+            newest active tick per instrument.
+        """
+        unique_instruments = sorted(set(instruments))
+        if not unique_instruments:
+            return {}
+        upper = self._aware_missing_candle_time(as_of)
+        lower = upper - max_age
+        ranked = (
+            select(
+                Symbol.native_symbol.label("native_symbol"),
+                Tick.last.label("last"),
+                Tick.bid.label("bid"),
+                Tick.ask.label("ask"),
+                Tick.timestamp.label("timestamp"),
+                func.row_number()
+                .over(
+                    partition_by=Symbol.native_symbol,
+                    order_by=(Tick.timestamp.desc(), Tick.id.desc()),
+                )
+                .label("row_rank"),
+            )
+            .select_from(Instrument)
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .join(Tick, Tick.instrument_public_id == Instrument.public_id)
+            .where(
+                Symbol.native_symbol.in_(unique_instruments),
+                *where_active(Symbol, upper),
+                Instrument.exchange == exchange,
+                *where_active(Instrument, upper),
+                Tick.timestamp >= lower,
+                Tick.timestamp <= upper,
+                *where_active(Tick, upper),
+            )
+            .subquery("ranked_fresh_ticks")
+        )
+        stmt = select(
+            ranked.c.native_symbol,
+            ranked.c.last,
+            ranked.c.bid,
+            ranked.c.ask,
+            ranked.c.timestamp,
+        ).where(ranked.c.row_rank == 1)
+        async with self.session() as session:
+            rows = (await session.execute(stmt)).all()
+        marks: dict[str, tuple[float, datetime]] = {}
+        for row in rows:
+            price = self._tick_row_mark_price(row.last, row.bid, row.ask)
+            if price is not None:
+                marks[row.native_symbol] = (price, self._tick_mark_timestamp(row.timestamp))
+        return marks
 
     async def get_candles(
         self,
@@ -38977,32 +39123,43 @@ class SQLAlchemyRepository(Repository):
         await self._validate_portfolio_reconciliation_spot_lineage(s, evaluation)
         if margin_evidence is not None:
             await self._require_margin_cash_execution_prefix(
-                s, margin_evidence.closing, margin_evidence.certificate["opening_cut_public_id"]
+                s,
+                margin_evidence.closing,
+                margin_evidence.certificate["opening_cut_public_id"],
+                check_checkpoint_sources=False,
             )
-            await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
-        await self._validate_portfolio_reconciliation_margin_lineage(s, evaluation, context.config)
-        outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
-        observation_id = await self._append_portfolio_reconciliation_observation(
-            s,
-            evaluation,
-            outcome,
-        )
-        await self._apply_portfolio_reconciliation_episode_transition(
-            s,
-            evaluation,
-            context,
-            outcome,
-            observation_id,
-        )
-        state_id = await self._append_portfolio_reconciliation_state(
-            s,
-            evaluation,
-            context,
-            outcome,
-            observation_id,
-        )
-        if margin_evidence is not None and outcome.status == "matched":
-            await self._checkpoint_matched_cash(s, margin_evidence)
+        with (
+            verified_margin_cash_checkpoint_sources(s)
+            if margin_evidence is not None
+            else nullcontext()
+        ):
+            if margin_evidence is not None:
+                await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
+            await self._validate_portfolio_reconciliation_margin_lineage(
+                s, evaluation, context.config
+            )
+            outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
+            observation_id = await self._append_portfolio_reconciliation_observation(
+                s,
+                evaluation,
+                outcome,
+            )
+            await self._apply_portfolio_reconciliation_episode_transition(
+                s,
+                evaluation,
+                context,
+                outcome,
+                observation_id,
+            )
+            state_id = await self._append_portfolio_reconciliation_state(
+                s,
+                evaluation,
+                context,
+                outcome,
+                observation_id,
+            )
+            if margin_evidence is not None and outcome.status == "matched":
+                await self._checkpoint_matched_cash(s, margin_evidence)
         return state_id
 
     @staticmethod
@@ -39163,6 +39320,9 @@ class SQLAlchemyRepository(Repository):
 
         Returns:
             Public ID of the new or exactly replayed opening.
+
+        Raises:
+            RuntimeError: When the opening evidence changed or a replacement needs review.
         """
         cut = write.opening
         wallet = _canonicalize_reconciliation_wallet_public_id(cut["wallet_public_id"])
@@ -39182,12 +39342,153 @@ class SQLAlchemyRepository(Repository):
             if active_wallet.is_paper:
                 raise RuntimeError("Cash opening requires a live wallet")
             await self._require_margin_cash_opening_key(s, cut)
+            if write.expected_previous_opening_cut_public_id is not None:
+                await self._require_margin_cash_opening_replacement(s, write)
             await self._require_margin_cash_execution_prefix(
                 s, cut, write.expected_previous_opening_cut_public_id
             )
             opening = await append_margin_cash_opening_evidence(s, write, now=datetime.now(UTC))
             await s.commit()
         return opening
+
+    @staticmethod
+    async def require_margin_cash_reopen_review_clear(
+        session: AsyncSession, wallet: str, previous_public_id: str
+    ) -> None:
+        """Check retained drift and mismatch evidence in the live Kraken cash scope.
+
+        Args:
+            session: Preparation session or wallet-fenced write transaction.
+            wallet: Live Kraken Spot wallet UUID.
+            previous_public_id: Active opening or promoted checkpoint cut.
+
+        Raises:
+            RuntimeError: When unresolved drift or a mismatch requires operator review.
+        """
+        state = PortfolioReconciliationState
+        drift = select(state.id).where(
+            state.wallet_public_id == wallet,
+            state.exchange == "kraken",
+            state.mode == "live",
+            state.method == "margin_ledger_replay",
+            where_current_revision(state.known_to),
+            or_(
+                state.open_drift_episode_public_id.is_not(None),
+                state.last_full_outcome == "mismatched",
+                state.current_evaluation_status == "mismatched",
+            ),
+        )
+        certificate = PortfolioMarginCashCertificate
+        mismatch = select(certificate.public_id).where(
+            certificate.opening_cut_public_id == previous_public_id,
+            certificate.evaluation_status == "mismatched",
+        )
+        if await session.scalar(select(or_(drift.exists(), mismatch.exists()))):
+            raise RuntimeError("operator_review_required")
+
+    @staticmethod
+    async def require_margin_cash_reopen_refusal_stored(
+        session: AsyncSession, wallet: str, previous_public_id: str
+    ) -> None:
+        """Require the newest stored reconciliation result for the current opening to be a lasting refusal.
+
+        Args:
+            session: Preparation session or wallet-fenced write transaction.
+            wallet: Live Kraken Spot wallet UUID.
+            previous_public_id: Current opening or promoted checkpoint cut.
+
+        Raises:
+            RuntimeError: When the newest stored state is missing, stale, or not a lasting refusal.
+        """
+        previous = await session.get(PortfolioMarginCashCut, previous_public_id)
+        if previous is None:
+            raise RuntimeError("cash_opening_evidence_missing")
+        state = PortfolioReconciliationState
+        current = (
+            await session.scalars(
+                select(state).where(
+                    state.wallet_public_id == wallet,
+                    state.exchange == "kraken",
+                    state.mode == "live",
+                    state.method == "margin_ledger_replay",
+                    where_current_revision(state.known_to),
+                )
+            )
+        ).one_or_none()
+        if (
+            current is None
+            or current.current_evaluation_status != "incomplete"
+            or current.error not in MARGIN_CASH_LASTING_REFUSALS
+        ):
+            raise RuntimeError("cash_reopen_requires_stored_refusal")
+        cutoff = datetime.fromtimestamp(int(previous.cutoff_text), UTC)
+        obs_time = await session.scalar(
+            select(VenueAccountObservation.timestamp).where(
+                VenueAccountObservation.id == previous.venue_account_observation_id
+            )
+        )
+        receipt_time = await session.scalar(
+            select(VenueLedgerWindowObservation.completed_at).where(
+                VenueLedgerWindowObservation.observation_id == previous.terminal_receipt_id
+            )
+        )
+        floor = max(t for t in (cutoff, obs_time, receipt_time) if t is not None)
+        if current.timestamp <= floor:
+            raise RuntimeError("cash_reopen_requires_stored_refusal")
+
+    @staticmethod
+    async def require_new_margin_cash_loan_baseline(
+        session: AsyncSession, previous_public_id: str, baseline_public_id: str
+    ) -> MarginCashLoanBaseline:
+        """Require two newer looks than those supporting the previous opening.
+
+        Args:
+            session: Preparation session or wallet-fenced write transaction.
+            previous_public_id: Cut with the previous opening's dated loan evidence.
+            baseline_public_id: Witness record verified for the proposed opening.
+
+        Returns:
+            The newer, distinct witness record.
+
+        Raises:
+            RuntimeError: When either baseline is missing or the proposed one is not newer.
+        """
+        loan = await get_margin_cash_cut_loan_evidence(session, previous_public_id)
+        if loan is None:
+            raise RuntimeError("cash_opening_evidence_missing")
+        previous = await get_margin_cash_loan_baseline(session, loan.baseline_public_id)
+        baseline = await get_margin_cash_loan_baseline(session, baseline_public_id)
+        if previous is None or baseline is None:
+            raise RuntimeError("cash_loan_baseline_missing")
+        if baseline.public_id == previous.public_id or baseline.observed_at <= previous.observed_at:
+            raise RuntimeError("cash_reopen_requires_newer_loan_baseline")
+        return baseline
+
+    async def _require_margin_cash_opening_replacement(
+        self, session: AsyncSession, write: MarginCashOpeningWrite
+    ) -> None:
+        """Recheck the predecessor, mismatch veto and newer baseline under the wallet fence.
+
+        Args:
+            session: Transaction holding the wallet fence.
+            write: Proposed replacement and its exact expected predecessor.
+
+        Raises:
+            MarginCashOpeningConflictError: When a competing transition changed the head.
+            RuntimeError: When drift, mismatch or missing fresh evidence blocks the replacement.
+        """
+        previous = write.expected_previous_opening_cut_public_id
+        assert previous is not None
+        wallet = write.opening["wallet_public_id"]
+        head = await get_margin_cash_opening_head(session, wallet)
+        if head is None or head.opening_cut_public_id not in (previous, write.opening["public_id"]):
+            raise MarginCashOpeningConflictError("cash_checkpoint_conflict")
+        await self.require_margin_cash_reopen_review_clear(session, wallet, previous)
+        if head.opening_cut_public_id == previous:
+            await self.require_margin_cash_reopen_refusal_stored(session, wallet, previous)
+        await self.require_new_margin_cash_loan_baseline(
+            session, previous, write.loan_evidence.baseline_public_id
+        )
 
     @staticmethod
     async def _require_margin_cash_opening_key(s: AsyncSession, cut: MarginCashCutRow) -> None:
@@ -39204,7 +39505,12 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("The Kraken credential for this cash opening has changed")
 
     async def _require_margin_cash_execution_prefix(
-        self, s: AsyncSession, cut: MarginCashCutRow, previous_public_id: str | None
+        self,
+        s: AsyncSession,
+        cut: MarginCashCutRow,
+        previous_public_id: str | None,
+        *,
+        check_checkpoint_sources: bool = True,
     ) -> None:
         """Pin the execution prefix and its corrections before checking native history.
 
@@ -39229,7 +39535,9 @@ class SQLAlchemyRepository(Repository):
         )
         if previous_public_id is not None and (prior is None or prior.wallet_public_id != wallet):
             raise RuntimeError("The margin cash opening prefix is missing or foreign")
-        if prior is not None and not prior.is_opening:
+        if cut["is_opening"]:
+            prior = None
+        if check_checkpoint_sources and prior is not None and not prior.is_opening:
             if not await margin_cash_checkpoint_sources_are_current(s, prior):
                 raise RuntimeError("cash_checkpoint_source_revoked")
         from_watermark = prior.source_watermark if prior is not None else 0

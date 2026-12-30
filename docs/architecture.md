@@ -314,6 +314,22 @@ path remains the only builder of the time-sensitive, fail-closed view. A
 60-second safety-net poll covers lossy bridge delivery and raises the client
 transport-staleness ceiling after three missed polls.
 
+Clients that can display positions with a missing mark price or unrealized
+funding request `GET /api/portfolio/accounts?include_optional_position_marks=true`.
+The venue mark takes precedence. If it is absent, one bounded lookup for all
+affected Futures symbols can supply a local ticker price at or before the
+inventory observation, within the freshness window. The response identifies
+this indicative price with `mark_source=futures_ticker` and gives the tick time
+in `mark_as_of`. Times with an explicit offset are normalized to UTC. An invalid
+or timezone-free time string suppresses that mark, preserving the position and
+its reported P&L. Legacy rows may omit the time. Unavailable operands remain
+null and unavailable source and time metadata are omitted. Missing funding
+prevents a complete position valuation.
+
+The default response preserves the contract for installed clients. It omits
+both metadata fields and reports positions as unavailable if displaying them
+would require an indicative price or a nullable operand.
+
 ### Spot precision certification
 
 Spot reconciliation consumes the persisted exchange column and evaluates each
@@ -411,6 +427,36 @@ fee that becomes visible only after the totals were read lets the seal stand
 and then refuses the first anchored certificate. That never yields a false
 `matched`, but the immutable anchor stays uncertified, with no automatic
 re-anchor.
+
+While a wallet has no anchor, the Walutomat executor runs a bounded opening
+scan after it captures the venue history tip. It reads balances, active orders,
+and both unfiltered and `dateFrom` history. The unfiltered walk follows each
+relevant currency through the pre-window row that links its history. The
+filtered walk independently checks which rows belong to the window. Two passes
+at the same current tip and credential revision must return the same evidence
+digest.
+The executor logs the scan verdict and any refusal reasons in `opening
+history scan result`. The scan is read-only. Recording the opening balance
+remains a separate step that requires execution and balance witnesses.
+For history attribution refusals, both passes log counts grouped by window
+scope, recognised operation type, UTC day and the reasons that appeared
+together. Tip-only records have no operation day in this diagnostic. The
+summary also gives distinct and missing transaction, order and submission
+counts across those rows. The groups contain no row identifiers or amounts.
+Before-window groups describe individual timestamps. A per-currency opening
+cut also needs the complete transaction and balance history at that boundary.
+
+A fee can hide the credit leg when the scan stops at the last pre-window
+entry for each currency. If the two retained API entries are a currency
+exchange and a commission in different currencies with the same transaction,
+order, submission and origin, each pass can read a wider history at the same
+tip and look up that order. The wider history must reproduce the original
+rows and the balance chain. Both exchange legs and the commission must agree
+with the totals of a closed, fully filled order that finished before the
+window. Any conflicting identity, correction, active order, local overlap or
+incomplete evidence preserves the refusal. Only the two retained entries can
+then lose their unknown-order and unknown-submission refusals. The scan
+neither claims the historical order nor records an opening balance.
 
 Once an anchor exists, spot execution replay is live: the dispatch
 feeds the evaluator a transactionally consistent bundle — the anchor, the
@@ -1328,10 +1374,15 @@ Other methods retain the usual 240-second delay after each poll.
 Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and
-budget for at most two `Ledgers` pages. The shared per-key limiter charges
-actual calls and applies the configured Kraken account tier. Observation
-gives order submissions and busy private REST work priority. An open resting
-order alone does not pause collection.
+budget for at most two `Ledgers` calls. A timed-out page can be retried once
+with the same bounds and token if the capture remains current, enough time
+remains, and there is a second call within that budget. The timed-out read
+uses its reserved points. If the retry loses its remaining time while waiting
+for private REST, the observer skips it before sending and charges no additional
+points. The shared per-key limiter charges actual calls and applies the
+configured Kraken account tier. Observation gives order
+submissions and busy private REST work priority. An open resting order
+alone does not pause collection.
 
 Postings append to `venue_ledger_entries` with uniqueness on
 `(wallet_public_id, exchange, mode, venue_ledger_id)`. A confirmed
@@ -1414,6 +1465,16 @@ dated loan observation. The original observation time stays fixed across
 the 24-hour boundary. The comparison cannot attest to the current absence of
 external debt. A new credit liability, an unsupported posting, a gap in
 coverage or a revoked source prevents continuation.
+
+A lasting refusal can lead to a new independent opening once the newest stored
+result for the current opening is `incomplete` with a lasting reason. Two fresh
+loan observations must follow both the previous opening cutoff and any blocking
+postings, and every local fill since the first look must have its matching
+native Spot legs. The writer verifies continuous clean history from the first
+look, checks the current Kraken balances, and repeats those checks under the
+wallet fence. The refused interval stays incomplete. A retained mismatch against
+the opening or unresolved drift requires operator review. Transient refusals
+leave the current opening in place.
 
 Transfers and borrowing require evidence outside this comparison. A trade with
 leverage is compared if its position starts flat and ends flat in the interval

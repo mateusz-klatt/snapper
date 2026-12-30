@@ -89,6 +89,12 @@ from snapper.infrastructure.exchanges._subscription_request import SubscriptionR
 from snapper.infrastructure.exchanges._subscription_request import canonicalise_parameters
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
 from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
+from snapper.infrastructure.exchanges._ws_queue import WS_QUEUE_WAKE
+from snapper.infrastructure.exchanges._ws_queue import attach_connector_wake_hooks
+from snapper.infrastructure.exchanges._ws_queue import dequeue_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.adapters.kraken import kraken_venue_time
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_candle_list
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_execution
@@ -146,6 +152,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
@@ -254,6 +261,9 @@ _CCXT_LEDGERS_COST: Final[int] = 6
 _OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
     "kraken_observer_order_guard", default=None
 )
+_LEDGER_RETRY_CAN_SEND: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
+    "kraken_ledger_retry_can_send", default=None
+)
 _BACKGROUND_READ: Final[ContextVar[bool]] = ContextVar(
     "kraken_background_read",
     default=False,
@@ -335,6 +345,23 @@ def background_ledger_reads(order_changed: Callable[[], bool]) -> Iterator[None]
         _OBSERVER_GUARD.reset(token)
 
 
+@contextlib.contextmanager
+def ledger_retry_dispatch(can_send: Callable[[], bool]) -> Iterator[None]:
+    """Apply the observation's synchronous dispatch guard to its single retry.
+
+    Args:
+        can_send: Check capture and pass time without performing I/O.
+
+    Yields:
+        Nothing.
+    """
+    token = _LEDGER_RETRY_CAN_SEND.set(can_send)
+    try:
+        yield
+    finally:
+        _LEDGER_RETRY_CAN_SEND.reset(token)
+
+
 class PrivateRestBusyError(RuntimeError):
     """A budgeted private read skipped rather than queue for the nonce lock."""
 
@@ -344,6 +371,12 @@ def _check_observer_order() -> None:
     guard = _OBSERVER_GUARD.get()
     if guard is not None and guard():
         raise PrivateRestBusyError("Order interrupted Kraken ledger observation")
+
+
+def _check_ledger_retry_window(can_send: Callable[[], bool]) -> None:
+    """Skip a retry whose capture or pass can no longer admit a request."""
+    if not can_send():
+        raise PrivateRestBusyError("Kraken ledger retry dispatch cutoff reached")
 
 
 def _equity_balance(payload: object) -> KrakenTradeBalance:
@@ -1630,6 +1663,24 @@ class KrakenExchangeClient(ExchangeClientBase):
                 self._ws_connected = False
                 if was_connected:
                     logger.info("Kraken WebSocket disconnected")
+            self._wake_public_ws_queues()
+
+    def _wake_trade_built_candle_queue(self) -> None:
+        """Wake an active trade-built candle stream consumer after a feed break."""
+        if getattr(self, "_trade_candle_stream_owner", None) is not None:
+            wake_ws_queue(self._trade_built_candle_queue)
+
+    def _wake_public_ws_queues(self) -> None:
+        """Wake public market-data queue consumers on disconnect or socket close."""
+        for attr in ("_tick_queue", "_trade_queue"):
+            queue = getattr(self, attr, None)
+            if queue is not None:
+                wake_ws_queue(queue)
+        self._wake_trade_built_candle_queue()
+        candle_queues = getattr(self, "_candle_queues", None)
+        if candle_queues is not None:
+            for candle_queue in candle_queues.values():
+                wake_ws_queue(candle_queue)
 
     async def disconnect_websocket(self) -> None:
         """Close WebSocket connection without disconnecting REST client."""
@@ -1812,6 +1863,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             return
         pending = self._trade_candle_pending_break
         self._trade_candle_pending_break = brk if pending is None else pending.followed_by(brk)
+        self._wake_trade_built_candle_queue()
 
     def _take_pending_trade_candle_break(self) -> TradeCandleBreak | None:
         """Take the break of a client-detected reset that is not yet delivered.
@@ -1861,7 +1913,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         lost = self._trade_candle_overflow or LostBars()
         while not self._trade_built_candle_queue.empty():
-            lost.add_item(self._trade_built_candle_queue.get_nowait())
+            queued = self._trade_built_candle_queue.get_nowait()
+            if queued is not WS_QUEUE_WAKE:
+                lost.add_item(queued)
         self._trade_candle_overflow = None
         self._trade_candle_marked_through = None
         self._trade_candle_generation += 1
@@ -3256,6 +3310,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             RuntimeError: When API credentials are missing.
             KrakenLedgerPermissionMissingError: When the key cannot query ledgers.
+            KrakenLedgerRequestTimeoutError: When a bounded observer page times out.
             ValueError: When the request token or response envelope is malformed.
         """
         params: dict[str, object] = {"start": start, "end": end, "with_cursor": "true"}
@@ -3263,7 +3318,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         if token is not None:
             params["cursor"] = token
         if _OBSERVER_GUARD.get() is not None:
-            return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            try:
+                return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            except TimeoutError as exc:
+                if isinstance(exc.__cause__, ccxt.RequestTimeout):
+                    raise KrakenLedgerRequestTimeoutError(str(exc)) from exc
+                raise
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostLedgers,
             params,
@@ -3538,6 +3598,23 @@ class KrakenExchangeClient(ExchangeClientBase):
         async def send(params: dict[str, object]) -> object:
             """Start the deadline at lock acquisition, including the first scheduling delay."""
             _check_observer_order()
+            can_send = _LEDGER_RETRY_CAN_SEND.get()
+            if endpoint == "Ledgers" and can_send is not None:
+                _check_ledger_retry_window(can_send)
+
+                def admit_retry() -> None:
+                    """Check the latest cutoff before charging for the HTTP request."""
+                    _check_observer_order()
+                    _check_ledger_retry_window(can_send)
+                    self._call_counter.add(self._call_counter.limit.points("privatePostLedgers"))
+
+                return await read_cut_payload(
+                    self._get_ledger_ccxt_client(),
+                    endpoint,
+                    params,
+                    started_at=self._private_rest_started,
+                    before_send=admit_retry,
+                )
             return await read_cut_payload(
                 self._get_ledger_ccxt_client(),
                 endpoint,
@@ -3918,15 +3995,13 @@ class KrakenExchangeClient(ExchangeClientBase):
                     seeded,
                     "confirmed; data pending" if is_wildcard else "data/ACK pending",
                 )
-                while not hasattr(ws, "exception_occur") or not ws.exception_occur:
-                    try:
-                        message = await asyncio.wait_for(self._tick_queue.get(), timeout=0.1)
+                try:
+                    async for message in iter_ws_queue(
+                        self._tick_queue, lambda: self._ws_exception_occurred(ws)
+                    ):
                         yield message
-                    except TimeoutError:
-                        await asyncio.sleep(0.01)
-                    except Exception as e:
-                        logger.error(f"Error receiving WebSocket message: {e}")
-                        break
+                except Exception as e:
+                    logger.error(f"Error receiving WebSocket message: {e}")
         except Exception as e:
             logger.error(f"WebSocket tick subscription error: {e}")
             raise
@@ -4325,7 +4400,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         generation, because the minutes in between lack trades.
         """
         owner = object()
+        previous_owner = getattr(self, "_trade_candle_stream_owner", None)
         self._trade_candle_stream_owner = owner
+        if previous_owner is not None:
+            self._trade_built_candle_queue = handoff_ws_queue(self._trade_built_candle_queue)
+        queue = self._trade_built_candle_queue
         if not self._trade_built_candles_enabled and (
             self._trade_built_candle_builder.update_count > 0
         ):
@@ -4341,20 +4420,19 @@ class KrakenExchangeClient(ExchangeClientBase):
                 self._trade_built_candle_aggregator()
             )
         try:
-            while True:
+            ready_burst = 0
+            while self._trade_candle_stream_owner is owner:
                 brk = self._next_trade_candle_break()
                 if brk is not None:
                     yield brk
                     continue
-                try:
-                    item = await asyncio.wait_for(self._trade_built_candle_queue.get(), timeout=0.1)
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+                item_or_wake, ready_burst = await dequeue_ws_queue(queue, ready_burst)
+                if item_or_wake is WS_QUEUE_WAKE:
                     continue
                 pending = self._take_pending_trade_candle_break()
                 if pending is not None:
                     yield pending
-                yield item
+                yield cast(TradeCandleItem, item_or_wake)
         finally:
             if self._trade_candle_stream_owner is owner:
                 self._trade_candle_stream_owner = None
@@ -4610,15 +4688,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         Yields:
             Candle updates from the interval queue.
         """
-        while not self._ws_exception_occurred(ws):
-            try:
-                message = await asyncio.wait_for(self._candle_queues[interval].get(), timeout=0.1)
+        try:
+            async for message in iter_ws_queue(
+                self._candle_queues[interval], lambda: self._ws_exception_occurred(ws)
+            ):
                 yield message
-            except TimeoutError:
-                await asyncio.sleep(0.01)
-            except Exception as e:
-                logger.error(f"Error receiving WebSocket message: {e}")
-                break
+        except Exception as e:
+            logger.error(f"Error receiving WebSocket message: {e}")
 
     @staticmethod
     def _ws_exception_occurred(ws: SpotWSClient) -> bool:
@@ -4744,15 +4820,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         Yields:
             Trade updates from the producer queue.
         """
-        while not self._ws_exception_occurred(ws):
-            try:
-                message = await asyncio.wait_for(self._trade_queue.get(), timeout=0.1)
+        try:
+            async for message in iter_ws_queue(
+                self._trade_queue, lambda: self._ws_exception_occurred(ws)
+            ):
                 yield message
-            except TimeoutError:
-                await asyncio.sleep(0.01)
-            except Exception as e:
-                logger.error(f"Error receiving WebSocket trade message: {e}")
-                break
+        except Exception as e:
+            logger.error(f"Error receiving WebSocket trade message: {e}")
 
     def subscribe_executions(
         self,
@@ -5560,6 +5634,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             await start_kraken_ws(
                 client.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
             )
+            attach_connector_wake_hooks(client, self._wake_public_ws_queues)
             logger.info("Kraken WebSocket client started")
             if self._subscription_cache:
                 await self._replay_subscriptions()
@@ -5594,6 +5669,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         except Exception as exc:
             logger.warning(f"Disowned WebSocket close failed - forcing cleanup: {exc!r}")
             await force_close_ws_client(client)
+        self._wake_public_ws_queues()
 
     async def _replay_subscriptions(self) -> None:
         """Replay cached public market-data subscriptions after reconnect.
@@ -5850,9 +5926,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
         observer = _OBSERVER_GUARD.get() is not None
+        retry_guard = (
+            _LEDGER_RETRY_CAN_SEND.get() if turn.operation == "privatePostLedgers" else None
+        )
         queued_seconds = 0.0
         while True:
             _check_observer_order()
+            if retry_guard is not None:
+                _check_ledger_retry_window(retry_guard)
             if observer and self._observer_should_yield():
                 await _turn_sleep(0.25)
                 continue
@@ -5863,9 +5944,16 @@ class KrakenExchangeClient(ExchangeClientBase):
                 continue
             queued_seconds += await self._acquire_turn_lock(observer=observer)
             if not self._seconds_until_turn(turn):
-                self._call_counter.add(turn.points)
-                if turn.loss is not None:
-                    turn.loss.remaining = max(0, turn.loss.remaining - 1)
+                if retry_guard is not None:
+                    try:
+                        _check_ledger_retry_window(retry_guard)
+                    except BaseException:
+                        self._private_rest_lock.release()
+                        raise
+                else:
+                    self._call_counter.add(turn.points)
+                    if turn.loss is not None:
+                        turn.loss.remaining = max(0, turn.loss.remaining - 1)
                 return queued_seconds
             self._private_rest_lock.release()
 

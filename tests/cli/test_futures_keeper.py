@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from typing import cast
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import UUID
 from uuid import uuid7
@@ -22,11 +24,15 @@ from snapper.cli import futures_keeper
 from snapper.cli.app import app
 from snapper.core.json_types import JsonObject
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 from snapper.data.models import User
 from snapper.data.repository import SQLAlchemyRepository
 
 _FLAT = ["futures-keeper", "flat", "--instrument", "ETH-USD-PERP", "--mode", "dry_run"]
 _TEST = ["futures-keeper", "test-target", "--instrument", "ETH-USD-PERP", "--side", "buy"]
+_TRIP_TIMESTAMP = "2026-12-30T09:00:00+00:00"
+_RESET = ["futures-keeper", "reset-loss"]
+_WALLET = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 
 
 async def _prepare(url: str) -> None:
@@ -85,6 +91,9 @@ def test_status_prints_json_only_on_stdout() -> None:
     assert shown["switch"] == "off"
     assert shown["live_obstacle"] == "the switch is off"
     assert shown["contracts"] == []
+    assert shown["loss_guard"]["scope"] == "wallet_and_mode"
+    assert shown["loss_guard"]["currency"] == "USD"
+    assert shown["loss_guard"]["funding_included"] is False
     assert "Target database dialect=sqlite" in result.stderr
 
 
@@ -116,6 +125,112 @@ def test_only_an_administrator_may_ask(operator: str) -> None:
     assert "must be an active administrator" in result.stderr
     assert _status()["last_request"] is None
     assert _status()["last_rehearsal"] is None
+
+
+@pytest.mark.parametrize("mode", ["live", "dry_run"])
+def test_reset_loss_audits_the_one_requested_scope(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass only the canonical requested scope and the resolved administrator.
+
+    Given: The authenticated admin supplies one wallet, mode, and reason.
+    When: The CLI dispatches an explicit reset.
+    Then: The desk receives one scoped call with the admin public ID and trimmed reason.
+    """
+    reset = AsyncMock(return_value="Loss guard reset.")
+    monkeypatch.setattr(KeeperDesk, "reset_loss", reset)
+    result = CliRunner().invoke(
+        app,
+        [
+            *_RESET,
+            "--wallet",
+            _WALLET.upper(),
+            "--mode",
+            mode,
+            "--operator",
+            " admin ",
+            "--reason",
+            "  verified flat  ",
+            "--expected-trip",
+            _TRIP_TIMESTAMP,
+        ],
+    )
+    assert (result.exit_code, result.stdout) == (0, "Loss guard reset.\n")
+    call = reset.await_args
+    assert call is not None
+    wallet, passed_mode, request = call.args
+    assert (wallet, passed_mode) == (_WALLET, mode)
+    assert request.reason == "verified flat"
+    assert request.expected_trip_at == datetime.fromisoformat(_TRIP_TIMESTAMP)
+    operator = request.operator_public_id
+    assert str(UUID(operator)) == operator
+    assert "Target database dialect=sqlite" in result.stderr
+
+
+@pytest.mark.parametrize("operator", ["ai_delegate", "unknown", "nobody"])
+def test_reset_loss_requires_existing_authorized_admin(
+    operator: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a reset request from an unauthorized identity.
+
+    Given: An unknown operator, an AI delegate, or a stale unsupported role.
+    When: The caller requests a keeper loss reset.
+    Then: The permission check rejects the command before the desk acts.
+    """
+    reset = AsyncMock()
+    monkeypatch.setattr(KeeperDesk, "reset_loss", reset)
+    result = CliRunner().invoke(
+        app,
+        [
+            *_RESET,
+            "--wallet",
+            _WALLET,
+            "--mode",
+            "live",
+            "--operator",
+            operator,
+            "--reason",
+            "verified flat",
+            "--expected-trip",
+            _TRIP_TIMESTAMP,
+        ],
+    )
+    assert result.exit_code == 1
+    assert "must be an active administrator" in result.stderr
+    reset.assert_not_awaited()
+
+
+def _plain_error(text: str) -> str:
+    """Strip ANSI styling and join lines wrapped inside Rich's error panel."""
+    unstyled = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    return " ".join(unstyled.replace("│", "").split())
+
+
+@pytest.mark.parametrize(
+    ("wallet", "mode", "reason", "message"),
+    [
+        ("bad-wallet", "live", "verified", "valid UUID"),
+        (_WALLET, "off", "verified", "mode must be live or dry_run"),
+        (_WALLET, "live", "  ", "nonempty reset reason is required"),
+    ],
+)
+def test_invalid_reset_scope_is_refused_before_opening_database(
+    wallet: str, mode: str, reason: str, message: str
+) -> None:
+    """Validate the scope and audit reason before reading the configured database.
+
+    Given: An invalid wallet UUID, mode, or blank reason.
+    When: The CLI receives a reset command.
+    Then: It refuses the request before a database connection is used.
+    """
+    result = CliRunner().invoke(
+        app,
+        [*_RESET, "--wallet", wallet, "--mode", mode, "--operator", "admin", "--reason", reason],
+    )
+    assert result.exit_code != 0
+    error = _plain_error(result.stderr)
+    assert message.strip() in error
+    assert "Target database" not in error
 
 
 @pytest.mark.parametrize(("flags", "mode"), [([], "dry_run"), (["--confirm-real-money"], "live")])
@@ -162,8 +277,9 @@ def test_request_that_the_loop_cannot_read_is_refused(arguments: list[str], mess
     """
     result = CliRunner().invoke(app, arguments)
     assert result.exit_code == 1
-    assert message in result.stderr
-    assert "Target database" not in result.stderr
+    error = _plain_error(result.stderr)
+    assert message.strip() in error
+    assert "Target database" not in error
 
 
 def test_test_that_cannot_begin_fails() -> None:
@@ -195,6 +311,85 @@ def test_unexpected_error_shows_no_details(monkeypatch: pytest.MonkeyPatch) -> N
     assert result.exit_code == 1
     assert "Could not complete the futures keeper command: RuntimeError" in result.stderr
     assert "fake-secret" not in result.output
+
+
+def test_reset_names_a_trip_and_explicit_finished_round(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pass the loss trip and accepted round from status into one audited command.
+
+    Given: An operator naming the trip timestamp and a finished round UUID.
+    When: The CLI sends the reset to the keeper desk.
+    Then: The desk receives those exact targets with the operator's reason.
+    """
+    round_id = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+    reset = AsyncMock(return_value="Loss guard reset.")
+    monkeypatch.setattr(KeeperDesk, "reset_loss", reset)
+    result = CliRunner().invoke(
+        app,
+        [
+            *_RESET,
+            "--wallet",
+            _WALLET,
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+            "--reason",
+            "Reviewed Kraken history",
+            "--expected-trip",
+            _TRIP_TIMESTAMP,
+            "--accept-round",
+            round_id,
+        ],
+    )
+    assert result.exit_code == 0
+    call = reset.await_args
+    assert call is not None
+    request = call.args[2]
+    assert isinstance(request, KeeperLossResetRequest)
+    assert request.expected_trip_at == datetime.fromisoformat(_TRIP_TIMESTAMP)
+    assert request.accept_unknown_rounds == (round_id,)
+
+
+@pytest.mark.parametrize(
+    ("targets", "message"),
+    [
+        ([], "name the active trip"),
+        (["--expected-trip", "not-a-trip"], "use the ISO timestamp"),
+        (["--expected-trip", _WALLET], "use the ISO timestamp"),
+        (["--accept-round", _TRIP_TIMESTAMP], "Invalid value for '--accept-round'"),
+        (["--expected-trip", "2026-12-30T09:00:00"], "must include its timezone"),
+        (
+            ["--expected-trip", _TRIP_TIMESTAMP, "--expected-trip", _TRIP_TIMESTAMP],
+            "only one expected trip",
+        ),
+    ],
+)
+def test_reset_refuses_missing_or_ambiguous_targets(targets: list[str], message: str) -> None:
+    """Check that the reset always names valid and unambiguous evidence.
+
+    Given: A missing, malformed, naive or repeated trip target.
+    When: The operator submits the reset command.
+    Then: The CLI refuses before connecting to the database.
+    """
+    result = CliRunner().invoke(
+        app,
+        [
+            *_RESET,
+            "--wallet",
+            _WALLET,
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+            "--reason",
+            "Reviewed Kraken history",
+            *targets,
+        ],
+    )
+    assert result.exit_code != 0
+    error = _plain_error(result.stderr)
+    assert message.strip() in error
+    assert "Target database" not in error
 
 
 def test_live_cli_forwards_idempotency_key_and_reference_price(

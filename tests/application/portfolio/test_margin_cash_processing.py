@@ -36,7 +36,6 @@ from snapper.data.models import PortfolioReconciliationState
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from tests.application.portfolio.test_margin_cash_processing_integration import _CATALOG
-from tests.application.portfolio.test_margin_cash_processing_integration import _baseline
 from tests.application.portfolio.test_margin_cash_processing_integration import _Cycle
 from tests.application.portfolio.test_margin_cash_processing_integration import _Posting
 from tests.application.portfolio.test_margin_cash_processing_integration import _process
@@ -296,8 +295,6 @@ async def test_valid_cut_cannot_publish_without_complete_comparison(
         run, first.receipt, first.pending.public_id, 1
     ) == MarginCashProcessingResult("opening_recorded")
     if defect == "leading_gap":
-        async with run.repository.session() as session, session.begin():
-            await _baseline(session, run.scope, run.origin + timedelta(seconds=110))
         cycle = _Cycle(2, 180, 110, 195)
     else:
         cycle = _Cycle(2, 180, 105, 195, posting=_Posting(110, "10.9900", "margin", ""))

@@ -5,8 +5,11 @@ which must be the executor's existing Kraken client. It does not change
 reconciliation verdicts. Evidence statuses are stored on the cursor row.
 """
 
+from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -36,6 +39,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPag
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerReadPausedError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerCollectRequest
 from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerPageQuery
@@ -166,6 +170,8 @@ class MarginLedgerObservationRequest:
     paused: bool
     pause_check: Callable[[], bool] | None = None
     credential_revision: CredentialVersion | None = None
+    retry_timeout: Callable[[], Awaitable[bool]] | None = None
+    retry_scope: Callable[[], AbstractContextManager[None]] = nullcontext
 
 
 @dataclass(frozen=True)
@@ -464,6 +470,8 @@ async def _collect(
             raise KrakenLedgerReadPausedError from exc
         except ccxt.BadRequest as exc:
             raise ValueError("Kraken rejected the ledger page request") from exc
+        except ccxt.RequestTimeout as exc:
+            raise KrakenLedgerRequestTimeoutError("Kraken ledger page timed out") from exc
         except ccxt.NetworkError as exc:
             raise TimeoutError("Kraken ledger page did not return") from exc
 
@@ -475,6 +483,8 @@ async def _collect(
             call_cost=KRAKEN_LEDGER_CALL_COST,
             cursor=window.resume_token,
             seen_cursors=window.seen_tokens,
+            retry_timeout=request.retry_timeout,
+            retry_scope=request.retry_scope,
         ),
         fetch_page,
     )
@@ -618,7 +628,12 @@ def _entry_rows(
 def _log_outcome(exchange: str, outcome: NativeLedgerWindowOutcome) -> None:
     """Log the result without exposing venue IDs or pagination tokens."""
     if outcome.status == "ok":
-        logger.info("[{}] kraken margin ledger window drained in {} pages", exchange, outcome.calls)
+        logger.info(
+            "[{}] kraken margin ledger window drained in {} pages over {} calls",
+            exchange,
+            len(outcome.pages),
+            outcome.calls,
+        )
         return
     logger.warning(
         "[{}] kraken margin ledger status {} entries={}",

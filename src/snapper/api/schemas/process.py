@@ -78,6 +78,10 @@ __all__ = [
     "ProcessStopResponse",
     "StrategyProcess",
     "StrategyListResponse",
+    "StrategyVisibilityRead",
+    "StrategyVisibilityBody",
+    "UpdateStrategyVisibilityCommand",
+    "StrategyVisibilityResponse",
     "ProcessLifecycleType",
     "ProcessRoleType",
     "ProcessRunStatusType",
@@ -670,6 +674,61 @@ class StrategyListResponse(PayloadListResponse[Literal["strategy_list"], Strateg
     """
 
     type: Literal["strategy_list"] = "strategy_list"
+
+
+class StrategyVisibilityRead(StrictDataSchema[Literal["strategy_visibility"]]):
+    """Current built-in strategy visibility state and hidden process names.
+
+    Carried on its own endpoint so ``StrategyProcess``, ``AvailableProcess``,
+    and ``ConfiguredProcess`` keep their strict legacy wire shapes.
+
+    Attributes:
+        type: Payload item type discriminator.
+        show_builtin: Whether bundled ``snapper.strategies`` entries are shown.
+        hidden_strategy_names: Configured strategy names currently hidden.
+        hidden_template_names: Registered template names currently hidden.
+    """
+
+    type: Literal["strategy_visibility"] = "strategy_visibility"
+    show_builtin: bool = Field(
+        description="Whether bundled snapper.strategies entries appear in lists and pickers"
+    )
+    hidden_strategy_names: list[str] = Field(
+        default_factory=list,
+        description="Configured built-in strategy names omitted when include_hidden=false",
+    )
+    hidden_template_names: list[str] = Field(
+        default_factory=list,
+        description="Registered built-in strategy template names omitted when include_hidden=false",
+    )
+
+
+class StrategyVisibilityBody(StrictBody):
+    """Body updating whether built-in strategies appear in lists and pickers.
+
+    Attributes:
+        show_builtin: Desired ``strategies_show_builtin`` setting value.
+    """
+
+    show_builtin: bool = Field(
+        description="Show bundled snapper.strategies entries in lists and pickers"
+    )
+
+
+class UpdateStrategyVisibilityCommand(
+    PayloadRequest[Literal["update_strategy_visibility_command"], StrategyVisibilityBody]
+):
+    """Request envelope for ``POST /api/strategies/visibility``."""
+
+    type: Literal["update_strategy_visibility_command"] = "update_strategy_visibility_command"
+
+
+class StrategyVisibilityResponse(
+    PayloadResponse[Literal["strategy_visibility_response"], StrategyVisibilityRead]
+):
+    """Response envelope returned by GET and POST ``/api/strategies/visibility``."""
+
+    type: Literal["strategy_visibility_response"] = "strategy_visibility_response"
 
 
 class ProcessCreateData(StrictDataSchema[Literal["process_create"]]):

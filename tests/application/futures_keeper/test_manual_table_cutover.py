@@ -47,6 +47,8 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
+from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
 from snapper.core.types import ExchangeEnum
@@ -79,6 +81,21 @@ BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
 ACTOR = "01975a8b-3c7d-7000-8000-dddddddddddd"
 SESSION = "01975a8b-3c7d-7000-8000-cccccccccccc"
 SIZE = Decimal("0.005")
+_CREDENTIAL = "01975a8b-3c7d-7000-8000-eeeeeeeeeeee"
+_CREDENTIAL_AT = MIDNIGHT - timedelta(days=1)
+
+
+def _selection(wallet_id: str, credential_id: str) -> ExecutionClientSelection:
+    """Identify the synthetic executor credential whose retained proof protects openings."""
+    return ExecutionClientSelection(
+        wallet_public_id=wallet_id,
+        exchange="kraken_futures",
+        mode="live",
+        environment="production",
+        credential_public_id=credential_id,
+        credential_timestamp=_CREDENTIAL_AT,
+        public_api_origin="https://futures.kraken.com",
+    )
 
 
 class _FixedDateTime:
@@ -102,8 +119,7 @@ async def _seed_identity_proof(
     seq_base: int = 1,
 ) -> str:
     """Persist a real wallet, credential, read attempt, and retained native identity proof."""
-    cred_id = str(uuid7())
-    cred_at = MIDNIGHT - timedelta(days=1)
+    cred_id = _CREDENTIAL if wallet_id == WALLET else str(uuid7())
     async with repository.session() as session:
         session.add_all(
             [
@@ -111,7 +127,7 @@ async def _seed_identity_proof(
                     public_id=wallet_id,
                     session_id=SESSION,
                     sequence_id=seq_base,
-                    timestamp=cred_at,
+                    timestamp=_CREDENTIAL_AT,
                     known_to=KNOWN_TO_MAX,
                     label=f"futures-live-{seq_base}",
                     is_paper=False,
@@ -120,7 +136,7 @@ async def _seed_identity_proof(
                     public_id=cred_id,
                     session_id=SESSION,
                     sequence_id=seq_base + 1,
-                    timestamp=cred_at,
+                    timestamp=_CREDENTIAL_AT,
                     known_to=KNOWN_TO_MAX,
                     wallet_public_id=wallet_id,
                     exchange="kraken_futures",
@@ -130,15 +146,7 @@ async def _seed_identity_proof(
             ]
         )
         await session.commit()
-    selection = ExecutionClientSelection(
-        wallet_public_id=wallet_id,
-        exchange="kraken_futures",
-        mode="live",
-        environment="production",
-        credential_public_id=cred_id,
-        credential_timestamp=cred_at,
-        public_api_origin="https://futures.kraken.com",
-    )
+    selection = _selection(wallet_id, cred_id)
     attempt_id = str(uuid7())
     await begin_native_account_read(
         repository,
@@ -225,7 +233,9 @@ async def live_db(
         FUTURES_KEEPER_TARGETS: {ETH: TARGET, BTC: TARGET},
     }
     try:
-        yield repo, settings, KeeperTables(repo, settings)
+        yield repo, settings, KeeperTables(
+            repo, settings, selection=_selection(WALLET, _CREDENTIAL)
+        )
     finally:
         await repo.engine.dispose()
 
@@ -272,11 +282,13 @@ async def test_real_sqlite_manual_open_idempotency_and_child_close_lifecycle(
 
     original_send = kraken.send
 
-    async def send_with_record_check(record: KeeperRecord) -> object:
+    async def send_with_record_check(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Let ``FakeKraken`` verify against records already committed in SQLite."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     kraken.send = send_with_record_check
 
@@ -363,11 +375,13 @@ async def test_real_sqlite_rejects_empty_keys_and_allows_omitted_keys(
 
     original_send = kraken.send
 
-    async def send_with_record_check(record: KeeperRecord) -> object:
+    async def send_with_record_check(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Let ``FakeKraken`` verify against records already committed in SQLite."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     kraken.send = send_with_record_check
 
@@ -1140,11 +1154,13 @@ async def _sqlite_world(
     loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
     original_send = kraken.send
 
-    async def checked_send(record: KeeperRecord) -> object:
+    async def checked_send(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Sync SQLite live records into ``FakeTables`` before ``FakeKraken.send`` checks them."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     async def read_wish(target: object, now: datetime) -> KeeperWish | None:
         """Return the active test strategy signal for ETH."""
@@ -1662,7 +1678,7 @@ async def _real_settings_world(tmp_path: Path, name: str, monkeypatch: pytest.Mo
         FUTURES_KEEPER_TARGETS, {ETH: TARGET, BTC: TARGET}, updated_by=ACTOR
     )
     await settings.update_setting(LIVE_TRADING_MODE, "enabled", updated_by=ACTOR)
-    tables = KeeperTables(repo, settings)
+    tables = KeeperTables(repo, settings, selection=_selection(WALLET, _CREDENTIAL))
     await _seed_identity_proof(repo, WALLET, str(uuid7()))
     await _seed_candle(repo, ETH, float(PRICE))
     await _seed_candle(repo, BTC, float(PRICE))
@@ -1672,11 +1688,13 @@ async def _real_settings_world(tmp_path: Path, name: str, monkeypatch: pytest.Mo
     loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
     original_send = kraken.send
 
-    async def checked_send(record: KeeperRecord) -> object:
+    async def checked_send(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Sync SQLite live records into ``FakeTables`` before ``FakeKraken.send`` checks them."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     async def wait(seconds: float) -> None:
         """Advance clock and run one real keeper pass."""

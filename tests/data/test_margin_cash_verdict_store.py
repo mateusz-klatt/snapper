@@ -17,6 +17,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
+from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
 from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
@@ -49,6 +51,7 @@ from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
@@ -350,10 +353,24 @@ def _evaluation(
 
 
 async def _seed_loan_baseline(
-    session: AsyncSession, scope: MarginCashPendingScope, now: datetime
+    session: AsyncSession,
+    scope: MarginCashPendingScope,
+    now: datetime,
+    *,
+    age: timedelta = timedelta(minutes=4),
 ) -> str:
-    """Store references for the separately verified loan observations in the fixture."""
-    observed_at = now - timedelta(minutes=4)
+    """Store references for the separately verified loan observations in the fixture.
+
+    Args:
+        session: Open transaction to append the baseline.
+        scope: Exact account and credential.
+        now: Clock of the witness recording.
+        age: Time since the dated observations were taken.
+
+    Returns:
+        The retained baseline public ID.
+    """
+    observed_at = now - age
     digest = kraken_spot_loan_account_hash(scope.account_scope)
     baseline = MarginCashLoanBaseline(
         str(uuid7()),
@@ -630,6 +647,79 @@ async def test_margin_writer_refuses_changed_verification_under_the_fence(
     await _assert_verdict_rolled_back(verdict)
 
 
+async def _seed_stored_refusal(
+    verdict: _PreparedVerdict, reason: str = "unsupported_posting"
+) -> None:
+    """Persist a lasting incomplete refusal after the fixture's current opening."""
+    async with verdict.repository.session() as session:
+        state = (
+            await session.scalars(
+                select(VenueAccountState).where(
+                    VenueAccountState.wallet_public_id == verdict.pending.scope.wallet_public_id,
+                    where_current_revision(VenueAccountState.known_to),
+                )
+            )
+        ).one()
+    evaluation = await record_margin_cash_fallback(
+        verdict.repository,
+        MarginCashFallback(
+            verdict.pending.scope.wallet_public_id,
+            state.id,
+            state.session_id,
+            state.sequence_id,
+            verdict.pending.scope.method_config_public_id,
+            verdict.pending.scope.method_config_revision_id,
+            reason,
+        ),
+        verdict.evaluation["bus_time"],
+    )
+    assert evaluation is not None
+
+
+async def _replacement_opening_write(
+    verdict: _PreparedVerdict, *, store_refusal: bool = True
+) -> MarginCashOpeningWrite:
+    """Give the synthetic replacement a distinct, newer, stored loan baseline.
+
+    Args:
+        verdict: Earlier opening and a later retained capture.
+        store_refusal: Persist a lasting incomplete refusal on the active opening first.
+
+    Returns:
+        A replacement whose proof callback agrees with its prepared loan evidence.
+    """
+    if store_refusal:
+        await _seed_stored_refusal(verdict)
+    prepared = verdict.evidence
+    async with verdict.repository.session() as session, session.begin():
+        baseline = await _seed_loan_baseline(
+            session, verdict.pending.scope, verdict.evaluation["bus_time"], age=timedelta(minutes=1)
+        )
+    loan = replace(prepared.loan_evidence, baseline_public_id=baseline)
+    opening = prepared.closing.copy()
+    opening["is_opening"] = True
+    opening["opening_generation_public_id"] = opening["public_id"]
+
+    async def verify(
+        session: AsyncSession, pending: MarginCashPendingCapture, now: datetime
+    ) -> MarginCashVerdictVerification:
+        """Verify account binding and substitute the replacement witness evidence.
+
+        Args:
+            session: Wallet-fenced transaction.
+            pending: Candidate for the replacement opening.
+            now: Clock of the proposed publication.
+
+        Returns:
+            The synthetic proof bound to the newer baseline.
+        """
+        return replace(await prepared.reverify(session, pending, now), loan_evidence=loan)
+
+    return MarginCashOpeningWrite(
+        opening, prepared.settled, loan, verdict.opening["public_id"], verify
+    )
+
+
 async def test_opening_writer_links_loan_evidence_and_advances_exact_predecessor(
     verdict: _PreparedVerdict,
 ) -> None:
@@ -639,17 +729,8 @@ async def test_opening_writer_links_loan_evidence_and_advances_exact_predecessor
     When: The new opening becomes the active generation and is then retried.
     Then: Only one transition and loan link exist, and the original candidate is consumed.
     """
-    prepared = verdict.evidence
-    opening = prepared.closing.copy()
-    opening["is_opening"] = True
-    opening["opening_generation_public_id"] = opening["public_id"]
-    write = MarginCashOpeningWrite(
-        opening,
-        prepared.settled,
-        prepared.loan_evidence,
-        verdict.opening["public_id"],
-        prepared.reverify,
-    )
+    write = await _replacement_opening_write(verdict)
+    opening = write.opening
 
     assert (
         await verdict.repository.record_certified_margin_cash_opening(write) == opening["public_id"]
@@ -665,7 +746,7 @@ async def test_opening_writer_links_loan_evidence_and_advances_exact_predecessor
         assert recorded.previous_opening_cut_public_id == verdict.opening["public_id"]
         assert (
             await get_margin_cash_cut_loan_evidence(session, opening["public_id"])
-            == prepared.loan_evidence
+            == write.loan_evidence
         )
         disposition = await session.get(
             PortfolioMarginCashPendingDisposition, verdict.pending.public_id

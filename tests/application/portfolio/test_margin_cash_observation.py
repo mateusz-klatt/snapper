@@ -3,6 +3,8 @@
 import asyncio
 from collections.abc import AsyncIterator
 from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -13,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio import margin_cash_observation as observer
@@ -516,14 +519,14 @@ async def test_partial_or_foreign_receipt_cannot_support_a_cut(
 
 
 @pytest.mark.parametrize("rejected", [False, True])
-async def test_failing_ledger_is_not_retried(
+async def test_failing_ledger_pass_is_not_restarted(
     cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, rejected: bool
 ) -> None:
     """Bound the ledger work to one attempt.
 
     Given a committed or rejected capture,
-    When the ledger request times out,
-    Then a prior failed cash check remains visible and the request is never repeated.
+    When the whole ledger pass times out,
+    Then a prior failed cash check remains visible and the pass is never restarted.
     """
     if rejected:
         cycle.client.read_cut_trade_balance.return_value = replace(_FLAT, m="1")
@@ -534,6 +537,161 @@ async def test_failing_ledger_is_not_retried(
     assert (result.pending is None) is rejected
     assert len(cycle.watches) == 1
     ledger.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("current", True),
+        ("missing_capture", False),
+        ("capture_deadline", False),
+        ("pass_deadline", False),
+        ("order_started", False),
+        ("ledger_paused", False),
+    ],
+)
+async def test_retry_permission_requires_original_capture_and_remaining_time(
+    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, case: str, expected: bool
+) -> None:
+    """Keep retry permission conditional on the original evidence and guards.
+
+    Given a collector that needs retry permission after a timed-out page,
+    When the original capture or either budget is no longer usable,
+    Then one ordinary ledger pass remains and the invalidated retry is refused.
+    """
+    if case == "missing_capture":
+        cycle.client.read_cut_trade_balance.return_value = replace(_FLAT, m="1")
+
+    async def ledger(request: MarginLedgerObservationRequest) -> MarginLedgerPass | None:
+        receipt = await cycle.ledger(request)
+        assert request.retry_timeout is not None
+        with monkeypatch.context() as retry:
+            if case == "capture_deadline":
+                cycle.at = NOW + timedelta(seconds=299)
+            elif case == "pass_deadline":
+                loop = asyncio.get_running_loop()
+                late = loop.time() + 28
+                retry.setattr(loop, "time", lambda: late)
+            elif case == "order_started":
+                cycle.interrupted = True
+            elif case == "ledger_paused":
+                cycle.ledger_blocked = True
+            assert await request.retry_timeout() is expected
+        return receipt
+
+    monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", ledger)
+    result = await run_margin_cash_observation(cycle.request)
+    assert len(cycle.passes) == 1
+    if expected:
+        assert result.pending is not None and result.reason is None
+
+
+@pytest.mark.parametrize("cutoff", ["capture_time", "pass_time", "capture_guard", "ledger_guard"])
+async def test_retry_dispatch_rechecks_cutoff_after_cash_validation(
+    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, cutoff: str
+) -> None:
+    """Veto the retry if time or order priority changes after authorization.
+
+    Given: A retained capture that passes the asynchronous retry validation.
+    When: The request enters retry scope and loses time or order priority before dispatch.
+    Then: The synchronous dispatch guard refuses the retry without reloading database evidence.
+    """
+    guards: list[Callable[[], bool]] = []
+
+    @contextmanager
+    def dispatch_scope(can_send: Callable[[], bool]) -> Iterator[None]:
+        """Expose the real retry guard at the dispatch seam without a venue call."""
+        guards.append(can_send)
+        yield
+
+    async def ledger(request: MarginLedgerObservationRequest) -> MarginLedgerPass | None:
+        receipt = await cycle.ledger(request)
+        assert request.retry_timeout is not None
+        load_binding = AsyncMock(wraps=observer.load_margin_capture_binding)
+        read_tip = AsyncMock(wraps=observer.margin_execution_tip)
+        with monkeypatch.context() as retry:
+            retry.setattr(observer, "load_margin_capture_binding", load_binding)
+            retry.setattr(observer, "margin_execution_tip", read_tip)
+            assert await request.retry_timeout()
+            assert not guards
+            with request.retry_scope():
+                (can_send,) = guards
+                assert can_send()
+                if cutoff == "capture_time":
+                    retry.setattr(cycle, "at", NOW + timedelta(seconds=297))
+                elif cutoff == "pass_time":
+                    loop = asyncio.get_running_loop()
+                    late = loop.time() + 28
+                    retry.setattr(loop, "time", lambda: late)
+                elif cutoff == "capture_guard":
+                    retry.setattr(cycle, "interrupted", True)
+                else:
+                    retry.setattr(cycle, "ledger_blocked", True)
+                assert not can_send()
+            load_binding.assert_awaited_once()
+            read_tip.assert_awaited_once()
+        return receipt
+
+    monkeypatch.setattr(observer, "ledger_retry_dispatch", dispatch_scope)
+    monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", ledger)
+    result = await run_margin_cash_observation(cycle.request)
+    assert result.pending is not None and result.reason is None
+    assert len(cycle.passes) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "binding_changed",
+        "watermark_changed",
+        "paused_after_binding",
+        "database_unavailable",
+        "invalid_binding",
+    ],
+)
+async def test_retry_revalidates_current_authority(
+    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Refuse the retry if the original authority changes during the pass.
+
+    Given: A valid captured account and an active ledger observation.
+    When: Its binding, watermark, pause state, or database availability changes.
+    Then: The retry is refused while the already captured ledger result is retained.
+
+    Args:
+        cycle: Simulated account and ledger observation harness.
+        monkeypatch: Fixture for the changed state during the pass.
+        case: Authority condition to change before checking the retry.
+    """
+
+    async def pause_before_retry(*_args: object) -> int:
+        cycle.ledger_blocked = True
+        return _MARK.source_watermark
+
+    async def ledger(request: MarginLedgerObservationRequest) -> MarginLedgerPass | None:
+        receipt = await cycle.ledger(request)
+        assert request.retry_timeout is not None
+        with monkeypatch.context() as retry:
+            if case == "binding_changed":
+                retry.setattr(observer, "load_margin_capture_binding", AsyncMock(return_value=None))
+            elif case == "watermark_changed":
+                retry.setattr(observer, "margin_execution_tip", AsyncMock(return_value=1))
+            elif case == "database_unavailable":
+                retry.setattr(
+                    observer, "load_margin_capture_binding", AsyncMock(side_effect=SQLAlchemyError)
+                )
+            elif case == "invalid_binding":
+                retry.setattr(
+                    observer, "load_margin_capture_binding", AsyncMock(side_effect=ValueError)
+                )
+            else:
+                retry.setattr(observer, "margin_execution_tip", pause_before_retry)
+            assert not await request.retry_timeout()
+        return receipt
+
+    monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", ledger)
+    result = await run_margin_cash_observation(cycle.request)
+    assert result.pending is not None and len(cycle.passes) == 1
 
 
 @pytest.mark.parametrize(

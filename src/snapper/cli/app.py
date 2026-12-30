@@ -109,6 +109,7 @@ from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.result_collector import ResultCollector
+from snapper.application.backtest.zmq_engine import ZmqReplayEngine
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.android_runtime import android_runtime_context
 from snapper.application.notify.apns_client import build_apns_client_pool
@@ -3071,7 +3072,12 @@ def backtest_run(
         typer.echo(f"Commission per fill: {charged_bps:g} bps")
 
         try:
-            engine = DirectDbEngine(repo, now)
+            engine_class = (
+                ZmqReplayEngine
+                if config.execution_mode == BacktestExecutionMode.ZMQ_REPLAY
+                else DirectDbEngine
+            )
+            engine = engine_class(repo, now)
             collector = ResultCollector()
             await engine.run(public_id, config, collector)
 

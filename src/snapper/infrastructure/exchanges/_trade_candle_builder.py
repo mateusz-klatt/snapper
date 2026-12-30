@@ -34,11 +34,12 @@ from time import monotonic
 
 from loguru import logger
 
+from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 
 _DROP_LOG_INTERVAL_S = 1.0
-_QUEUE_DRAIN_TIMEOUT_S = 0.1
 _drop_counters: dict[str, list[float]] = {}
 
 
@@ -125,18 +126,18 @@ class QueuedCandleStream(ABC):
                 f"Got {timeframe!r}; use get_ohlcv() for other intervals."
             )
         owner = object()
+        previous_owner = self._candle_stream_owner
         self._candle_stream_owner = owner
+        if previous_owner is not None:
+            self._candle_queue = handoff_ws_queue(self._candle_queue)
+        queue = self._candle_queue
         if self._candle_aggregator_task is None or self._candle_aggregator_task.done():
             self._candle_aggregator_task = asyncio.create_task(self._candle_aggregator())
         try:
-            while True:
-                try:
-                    candle = await asyncio.wait_for(
-                        self._candle_queue.get(), timeout=_QUEUE_DRAIN_TIMEOUT_S
-                    )
-                    yield candle
-                except TimeoutError:
-                    await asyncio.sleep(0.01)
+            async for candle in iter_ws_queue(
+                queue, lambda: self._candle_stream_owner is not owner
+            ):
+                yield candle
         finally:
             if self._candle_stream_owner is owner:
                 self._candle_stream_owner = None
