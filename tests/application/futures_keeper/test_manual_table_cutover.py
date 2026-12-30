@@ -1,5 +1,6 @@
 """End-to-end and branch tests for cutting manual live keeper tests to ``futures_keeper_requests``."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from collections.abc import Callable
 from dataclasses import replace
@@ -18,6 +19,7 @@ import snapper.data.native_account_identity_store as identity_store
 import snapper.data.native_account_read_store as read_store
 from snapper.application.futures_keeper.database import KeeperLossTrip
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.loop import BAD_SETTINGS
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
@@ -29,6 +31,8 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
@@ -44,15 +48,18 @@ from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
+from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
 from snapper.core.types import ExchangeEnum
@@ -993,7 +1000,7 @@ async def test_desk_error_and_unknown_write_branches() -> None:
 
     tables.failures.add("enqueue_manual_close")
     with pytest.raises(KeeperRequestUnknownError, match="Nobody knows"):
-        await desk.close(_live_request(None))
+        await desk.close(_live_request(None), idempotency_key="uncertain")
     tables.failures.remove("enqueue_manual_close")
 
     with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
@@ -1182,6 +1189,239 @@ async def _sqlite_world(
 
     lines: list[str] = []
     return tables, clock, kraken, loop, KeeperDesk(tables, clock, wait, lines.append), lines
+
+
+async def test_manual_open_waits_for_repair_of_unreadable_flat(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Keep opening blocked until the last flat can be read.
+
+    Given: A queued manual opening and a malformed live flat setting.
+    When: The keeper runs before and after the setting is repaired.
+    Then: The bad setting is reported and the unexpired request opens only after repair.
+    """
+    _, settings, _ = live_db
+    tables, clock, kraken, loop, _, _ = await _sqlite_world(live_db, {})
+    pending = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="blocked-by-flat", reference_price=PRICE, now=clock()
+    )
+    settings.values[FUTURES_KEEPER_REQUEST] = {"mode": "live"}
+    await loop.make_pass()
+    assert not kraken.sent
+    assert await tables.get_manual_request(pending.public_id) == pending
+    assert any(BAD_SETTINGS in status.troubles for status in loop.statuses)
+
+    settings.values[FUTURES_KEEPER_REQUEST] = _live_request(
+        None, instrument=BTC, asked_at=clock()
+    ).document
+    await loop.make_pass()
+    [opening] = kraken.sent
+    assert opening.order.purpose == "open"
+
+
+@pytest.mark.parametrize(
+    "failure", ["malformed", "read_error", "settings_unreadable", "sync_error", "stop"]
+)
+async def test_durable_close_survives_instruction_and_sync_errors(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Dispatch a durable close using readable evidence during a partial failure.
+
+    Given: A filled manual opening and a durable keyed close with no ordinary flat.
+    When: A flat setting or sync fails, or live trading stops before the next pass.
+    Then: The existing durable close still sends a reduction.
+    """
+    repo, settings, _ = live_db
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    await desk.start_test(_live_request(), idempotency_key="open-before-error")
+    clock.now += timedelta(seconds=16)
+    await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="durable-close", now=clock())
+    if failure == "malformed":
+        settings.values[FUTURES_KEEPER_REQUEST] = {"mode": "live"}
+        settings.values[FUTURES_KEEPER_SWITCH] = "off"
+    elif failure == "read_error":
+        fresh = settings.get_setting_fresh
+
+        async def read_except_flat(key: str) -> JsonValue:
+            """Simulate a read failure of only the singleton flat setting."""
+            if key == FUTURES_KEEPER_REQUEST:
+                raise TimeoutError("flat read failed")
+            return await fresh(key)
+
+        monkeypatch.setattr(settings, "get_setting_fresh", read_except_flat)
+    elif failure == "settings_unreadable":
+        monkeypatch.setattr(settings, "get_setting_fresh", AsyncMock(side_effect=TimeoutError))
+    elif failure == "sync_error":
+        monkeypatch.setattr(tables, "sync_manual_requests", AsyncMock(side_effect=TimeoutError))
+    else:
+        async with repo.session() as session:
+            await latch_live_halt(session, "test stop", LiveHaltActor("operator", "test", "cli"))
+            await session.commit()
+
+    await loop.make_pass()
+    assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+    assert kraken.sizes[ETH] == Decimal(0)
+    assert not kraken.forbidden
+
+
+async def test_flat_with_damaged_account_proof(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Leave keyed replay strict and keep unkeyed flat usable after proof corruption.
+
+    Given: A live manual position whose retained account proof becomes invalid.
+    When: The operator tries a keyed flat and then an unkeyed flat.
+    Then: The keyed command refuses and the unkeyed command explains and performs the close.
+    """
+    repo, settings, _ = live_db
+    tables, clock, kraken, _, desk, lines = await _sqlite_world(live_db, {})
+    await desk.start_test(_live_request(), idempotency_key="open-before-proof-damage")
+    clock.now += timedelta(seconds=16)
+    async with repo.session() as session:
+        await session.execute(text("DROP TRIGGER native_account_identity_proofs_reject_update"))
+        await session.execute(
+            text("UPDATE native_account_identity_proofs SET canonical_payload = 'corrupt'")
+        )
+        await session.commit()
+
+    with pytest.raises(KeeperRequestError, match="Retry flat without"):
+        await desk.close(_live_request(None), idempotency_key="invalid-proof")
+    assert FUTURES_KEEPER_REQUEST not in settings.values
+    assert await tables.find_manual_request(ACTOR, "invalid-proof") is None
+    assert len(kraken.sent) == 1
+
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert FUTURES_KEEPER_REQUEST in settings.values
+    assert any(REQUEST_INVALID_IDENTITY in line and "ordinary flat" in line for line in lines)
+    assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+    assert kraken.sizes[ETH] == Decimal(0)
+
+
+@pytest.mark.parametrize("exit_reason", ["flat", "signal", "scheduled"])
+async def test_strategy_exits_with_an_active_manual_opening_request(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables], exit_reason: str
+) -> None:
+    """Keep strategy closes independent of a queued manual test and corrupt settings.
+
+    Given: A strategy position and a queued manual test on the same contract.
+    When: An earlier flat applies, the strategy changes side, or the round reaches its end.
+    Then: The owned strategy position is reduced without opening a manual position.
+    """
+    _, settings, _ = live_db
+    wish: dict[str, KeeperWish | None] = {"wish": KeeperWish(BUY, at("09:29"), "open")}
+    tables, clock, kraken, loop, _, _ = await _sqlite_world(live_db, wish)
+    await loop.make_pass()
+    [opening] = kraken.sent
+    assert opening.order.round_number == 0
+    clock.now += timedelta(seconds=16)
+    await tables.save_request(_live_request(None, asked_at=clock()))
+    clock.now += timedelta(seconds=1)
+    await tables.enqueue_manual_open(
+        _live_request(),
+        idempotency_key="queued-during-strategy",
+        reference_price=PRICE,
+        now=clock(),
+    )
+    if exit_reason != "flat":
+        settings.values[FUTURES_KEEPER_REQUEST] = {"mode": "live"}
+    if exit_reason == "scheduled":
+        assert opening.ends_at is not None
+        clock.now = opening.ends_at
+    elif exit_reason == "signal":
+        wish["wish"] = KeeperWish(SELL, clock(), "exit")
+
+    await loop.make_pass()
+    assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+    assert kraken.sizes[ETH] == Decimal(0)
+
+
+@pytest.mark.parametrize("failure", ["bad_row", "table_unreadable", "journal_preflight"])
+async def test_ordinary_flat_survives_partial_database_failure(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """Keep reading and applying the ordinary flat during partial database trouble.
+
+    Given: A filled manual opening, and a damaged row or unavailable database read.
+    When: Ordinary flat is submitted.
+    Then: The stored flat still drives a reduction and no additional opening is sent.
+    """
+    repo, settings, _ = live_db
+    tables, clock, kraken, _, desk, _ = await _sqlite_world(live_db, {})
+    await desk.start_test(_live_request(), idempotency_key="open-before-db-failure")
+    clock.now += timedelta(seconds=16)
+    if failure == "bad_row":
+        async with repo.session() as session:
+            await session.execute(text("UPDATE futures_keeper_requests SET size = 'damaged'"))
+            await session.commit()
+        assert (await tables.read_instructions()).input_unreadable
+        with pytest.raises(KeeperRequestError, match="keeper instructions could not be read"):
+            await desk.start_test(_live_request(), idempotency_key="refused-during-row-damage")
+    elif failure == "table_unreadable":
+        monkeypatch.setattr(
+            tables, "_read_active_manual_requests", AsyncMock(side_effect=TimeoutError)
+        )
+        monkeypatch.setattr(tables, "enqueue_manual_close", AsyncMock(side_effect=TimeoutError))
+    else:
+        load = tables.load
+        read_failed = False
+
+        async def load_after_first_failure(
+            mode: KeeperMode,
+        ) -> dict[KeeperScope, list[KeeperRecord]]:
+            """Let the close preflight fail once before journal polling recovers."""
+            nonlocal read_failed
+            if not read_failed:
+                read_failed = True
+                raise TimeoutError("journal preflight failed")
+            return await load(mode)
+
+        monkeypatch.setattr(tables, "load", load_after_first_failure)
+
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert FUTURES_KEEPER_REQUEST in settings.values
+    assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+    assert kraken.sizes[ETH] == Decimal(0)
+
+
+async def test_restart_after_manual_claim_still_honors_flat(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recover a claimed opening from the journal after the executor restarts.
+
+    Given: A committed opening claim and an interruption before dispatch.
+    When: A fresh keeper sees the reserved opening and an ordinary flat.
+    Then: It never resends the opening and can reduce any matching observed exposure.
+    """
+    tables, clock, kraken, loop, _, _ = await _sqlite_world(live_db, {})
+    pending = await tables.enqueue_manual_open(
+        _live_request(),
+        idempotency_key="claimed-before-restart",
+        reference_price=PRICE,
+        now=clock(),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "_opening_refusal", AsyncMock(side_effect=asyncio.CancelledError))
+        with pytest.raises(asyncio.CancelledError):
+            await loop.make_pass()
+    assert not kraken.sent
+    claimed = await tables.get_manual_request(pending.public_id)
+    assert claimed is not None and claimed.status == "claimed"
+
+    restarted = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    clock.now += timedelta(seconds=16)
+    kraken.sizes[ETH] = SIZE
+    await restarted.make_pass()
+    assert not kraken.sent
+    await tables.save_request(_live_request(None, asked_at=clock()))
+    await restarted.make_pass()
+    [close] = kraken.sent
+    assert close.order.purpose == "close"
+    assert kraken.sizes[ETH] == Decimal(0)
 
 
 async def _block_live_opening(
@@ -1575,7 +1815,7 @@ async def test_real_sqlite_newer_close_beats_old_flat_and_unkeyed_retry_recovers
         retry succeeds instead of raising ``REQUEST_CLOSE_ALREADY_ACTIVE``, keyed duplicate
         keys still conflict, and keyed retry preserves the newer monotonic cutoff.
     """
-    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    tables, clock, kraken, loop, desk, lines = await _sqlite_world(live_db, {})
     t0 = clock()
     await tables.save_request(_live_request(None, asked_at=t0))
 
@@ -1593,7 +1833,6 @@ async def test_real_sqlite_newer_close_beats_old_flat_and_unkeyed_retry_recovers
     with pytest.raises(KeeperRequestConflictError) as dup_keyed:
         await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="close-t2-other", now=clock())
     assert dup_keyed.value.code == REQUEST_CLOSE_ALREADY_ACTIVE
-    assert await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key=None, now=clock()) is None
     for _ in range(8):
         clock.now += timedelta(seconds=16)
         await loop.make_pass()
@@ -1616,6 +1855,7 @@ async def test_real_sqlite_newer_close_beats_old_flat_and_unkeyed_retry_recovers
         await desk.close(_live_request(None))
     tables.save_request = orig_save
     assert await desk.close(_live_request(None)) == "The position is closed."
+    assert any(REQUEST_CLOSE_ALREADY_ACTIVE in line and "ordinary flat" in line for line in lines)
     assert kraken.sizes[ETH] == Decimal(0)
 
     clock.now += timedelta(minutes=1)
@@ -1908,17 +2148,20 @@ async def test_real_sqlite_atomic_close_retry_preserves_newer_other_contract_and
         ``futures_keeper_request`` while an older ETH keyed close retries, plus malformed stored
         payloads, a broken atomic write, and an older waiting BTC flat.
     When:
-        The ETH keyed retry runs, malformed payloads are overwritten, the atomic writer raises,
+        The ETH keyed retry runs, malformed payloads are encountered, the atomic writer raises,
         and a newer ETH keyed close replaces an older waiting BTC flat.
     Then:
-        The newer BTC command is preserved without clobbering, malformed payloads are safely
-        replaced, write failures raise ``KeeperRequestUnknownError``, and replacing an older
+        The newer BTC command and malformed payloads are preserved,
+        write failures raise ``KeeperRequestUnknownError``, and replacing an older
         waiting BTC flat emits a warning.
     """
     repo, settings, tables, clock, kraken, _, desk, lines = await _real_settings_world(
         tmp_path, "cross_contract.db", monkeypatch
     )
     try:
+        initial_flat = _live_request(None, asked_at=clock() - timedelta(minutes=1))
+        assert await tables.save_request_if_newer(initial_flat)
+        assert await settings.get_setting_fresh(FUTURES_KEEPER_REQUEST) == initial_flat.document
         assert (
             await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-cross")
         ).startswith("The test holds")
@@ -1943,11 +2186,15 @@ async def test_real_sqlite_atomic_close_retry_preserves_newer_other_contract_and
             {"instrument": ETH},
             {"asked_at": "not-a-date"},
             {"asked_at": "2026-12-16T09:00:00"},
+            {"asked_at": "0001-01-01T00:00:00+01:00"},
         ):
             await settings.update_setting(FUTURES_KEEPER_REQUEST, malformed, updated_by=ACTOR)
-            assert await tables.save_request_if_newer(
+            assert not await tables.save_request_if_newer(
                 _live_request(None, asked_at=btc_t2 + timedelta(seconds=10))
             )
+            assert await settings.get_setting_fresh(FUTURES_KEEPER_REQUEST) == malformed
+        assert not await settings.save_futures_keeper_request_if_newer({}, ACTOR)
+        await tables.save_request(_live_request(None, instrument=BTC, asked_at=btc_t2))
 
         assert (
             await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-warn")

@@ -250,6 +250,7 @@ class KeeperInstructions:
         obstacle: Why the platform allows no live opening order, or None.
         rehearsal: The setting with the last request for ``dry_run``, not checked yet.
         manual_requests: Active durable live manual requests from ``futures_keeper_requests``.
+        input_unreadable: At least one keeper setting or manual request could not be read.
     """
 
     switch: KeeperSwitch
@@ -258,6 +259,7 @@ class KeeperInstructions:
     obstacle: str | None
     rehearsal: JsonValue = None
     manual_requests: tuple[ManualKeeperRequest, ...] = ()
+    input_unreadable: bool = False
 
     def request_for(self, mode: KeeperMode) -> JsonValue:
         """Return the last request for a mode as it is stored.
@@ -340,6 +342,8 @@ class KeeperInstructions:
         """
         if not self.allows(mode):
             return "the switch is off"
+        if self.input_unreadable:
+            return "the keeper instructions could not be read in full"
         return self.obstacle if mode == "live" else None
 
 

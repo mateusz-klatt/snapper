@@ -139,9 +139,9 @@ def _request_asked_at(value: JsonValue) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError:
+        return None if parsed.tzinfo is None else parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    return None if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 class SettingsService:
@@ -624,18 +624,23 @@ class SettingsService:
             updated_by: Actor identifier recorded on the setting revision.
 
         Returns:
-            ``True`` when the new value was written; ``False`` when an equal or
-            newer request was already stored.
+            ``True`` when the new value was written. ``False`` when the stored
+            request was at least as new or the timestamps could not be compared.
         """
         text, now = self._serialize_value(value), datetime.now(UTC)
         incoming_at = _request_asked_at(value)
 
         def revision(existing: Setting | None) -> dict[str, object] | None:
-            """Return the new setting version unless the stored request is already as new."""
-            stored = None if existing is None else self._parse_value(existing.value)
-            stored_at = _request_asked_at(stored)
-            if stored_at is not None and incoming_at is not None and stored_at >= incoming_at:
+            """Keep the stored setting unless a newer timestamp can be established."""
+            if incoming_at is None:
                 return None
+            if existing is not None:
+                stored_at = _request_asked_at(self._parse_value(existing.value))
+                if stored_at is None:
+                    logger.warning("Futures keeper: preserving a flat with an unreadable timestamp")
+                    return None
+                if stored_at >= incoming_at:
+                    return None
             return {
                 "key": FUTURES_KEEPER_REQUEST,
                 "value": text,
