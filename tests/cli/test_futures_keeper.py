@@ -345,7 +345,9 @@ def test_reset_names_a_trip_and_explicit_finished_round(monkeypatch: pytest.Monk
     ("targets", "message"),
     [
         ([], "name the active trip"),
-        (["--expected-trip", "not-a-trip"], "use the ISO timestamp or round ID"),
+        (["--expected-trip", "not-a-trip"], "use the ISO timestamp"),
+        (["--expected-trip", _WALLET], "use the ISO timestamp"),
+        (["--accept-round", _TRIP_TIMESTAMP], "Invalid value for '--accept-round'"),
         (["--expected-trip", "2026-12-30T09:00:00"], "must include its timezone"),
         (
             ["--expected-trip", _TRIP_TIMESTAMP, "--expected-trip", _TRIP_TIMESTAMP],
