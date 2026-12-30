@@ -32,8 +32,11 @@ from datetime import timedelta
 from typing import cast
 
 from snapper.application.backtest.batch_processor import CandleEvent
+from snapper.application.backtest.calendar import candle_close_time
+from snapper.application.backtest.calendar import parse_timeframe
 from snapper.core.types import AllExchange
 from snapper.data.repository import Repository
+from snapper.data.repository_types import CandleRow
 from snapper.strategies.base import BaseStrategy
 
 __all__ = ["merge_sorted_streams", "stream_candles_for_instrument"]
@@ -62,6 +65,47 @@ def declared_warmup_bars(strategy: BaseStrategy) -> int | None:
     return bars if type(bars) is int and bars >= 0 else None
 
 
+async def _closed_warmup_rows(
+    repository: Repository,
+    source: tuple[str, str],
+    timeframe: str,
+    window: CandleReadWindow,
+    count: int,
+) -> list[CandleRow]:
+    """Find the newest bars already closed at the start of the backtest.
+
+    The storage limit counts rows by opening time. Page farther back when a
+    completed row in the snapshot still straddles the requested start.
+    """
+    exchange, instrument = source
+    interval = parse_timeframe(timeframe)
+    earliest = datetime.min.replace(tzinfo=UTC)
+    before = window.start
+    remaining = count
+    eligible: list[CandleRow] = []
+    while remaining and before > earliest:
+        page = await repository.get_candles(
+            instrument=instrument,
+            timeframe=timeframe,
+            start=earliest,
+            end=before - timedelta(microseconds=1),
+            exchange=cast(AllExchange, exchange),
+            as_of=window.snapshot_as_of,
+            limit=remaining,
+            order="desc",
+            complete=True,
+        )
+        closed = [
+            row for row in page if candle_close_time(row["open_at"], interval) <= window.start
+        ]
+        eligible.extend(closed)
+        if len(page) < remaining:
+            break
+        remaining -= len(closed)
+        before = page[-1]["open_at"]
+    return eligible
+
+
 async def stream_candles_for_instrument(
     repository: Repository,
     source: tuple[str, str],
@@ -82,16 +126,8 @@ async def stream_candles_for_instrument(
     exchange, instrument = source
     earliest = datetime.min.replace(tzinfo=UTC)
     if window.warmup_bars and window.start > earliest:
-        warmup = await repository.get_candles(
-            instrument=instrument,
-            timeframe=timeframe,
-            start=earliest,
-            end=window.start - timedelta(microseconds=1),
-            exchange=cast(AllExchange, exchange),
-            as_of=window.snapshot_as_of,
-            limit=window.warmup_bars,
-            order="desc",
-            complete=True,
+        warmup = await _closed_warmup_rows(
+            repository, source, timeframe, window, window.warmup_bars
         )
         for row in reversed(warmup):
             yield CandleEvent(row["open_at"], exchange, instrument, row)
