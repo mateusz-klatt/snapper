@@ -26,6 +26,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.ai_integration_flag import AiIntegrationFlag
 from snapper.application.trade.live_halt import HaltWrite
@@ -127,6 +128,20 @@ class _LivePolicy:
     description: str
     audit_type: str
     known_value: Callable[[Setting | None], str | None]
+
+
+def _request_asked_at(value: JsonValue) -> datetime | None:
+    """Return aware UTC ``asked_at`` from a stored futures keeper request payload, or None."""
+    if not isinstance(value, dict):
+        return None
+    raw = value.get("asked_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+        return None if parsed.tzinfo is None else parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
 
 
 class SettingsService:
@@ -595,6 +610,65 @@ class SettingsService:
             return False
         self._cache[FUTURES_KEEPER_REHEARSAL] = value
         await self._broadcast_change(FUTURES_KEEPER_REHEARSAL, text, "system", updated_by, now=now)
+        return True
+
+    async def save_futures_keeper_request_if_newer(self, value: JsonValue, updated_by: str) -> bool:
+        """Atomically store a live futures keeper request only if its ``asked_at`` is newer.
+
+        The timestamp comparison runs under the SCD2 write lock so a retried close
+        carrying an older cutoff cannot regress a concurrent newer live flat or
+        clobber a newer live request for another contract.
+
+        Args:
+            value: Serialized request payload with an ISO-8601 ``asked_at`` field.
+            updated_by: Actor identifier recorded on the setting revision.
+
+        Returns:
+            ``True`` when the new value was written. ``False`` when the stored
+            request was at least as new or the timestamps could not be compared.
+        """
+        text, now = self._serialize_value(value), datetime.now(UTC)
+        incoming_at = _request_asked_at(value)
+
+        def revision(existing: Setting | None) -> dict[str, object] | None:
+            """Keep the stored setting unless a newer timestamp can be established."""
+            if incoming_at is None:
+                return None
+            if existing is not None:
+                stored_at = _request_asked_at(self._parse_value(existing.value))
+                if stored_at is None:
+                    logger.warning("Futures keeper: preserving a flat with an unreadable timestamp")
+                    return None
+                if stored_at >= incoming_at:
+                    return None
+            return {
+                "key": FUTURES_KEEPER_REQUEST,
+                "value": text,
+                "category": "system",
+                "description": None,
+                "is_encrypted": False,
+                "updated_by": updated_by,
+                "session_id": self._tracker.session_id,
+                "sequence_id": self._tracker.next_sequence("settings"),
+            }
+
+        async with get_repository(self.db_url).session() as session:
+            await begin_scd2_write(session)
+            result = await upsert_scd2(
+                session,
+                Scd2UpsertSpec(
+                    model=Setting,
+                    match_filters=[Setting.key == FUTURES_KEEPER_REQUEST],
+                    bus_time=now,
+                    decide=revision,
+                    active_only=True,
+                ),
+            )
+            await session.commit()
+        if result.outcome == "unchanged":
+            return False
+        self._cache[FUTURES_KEEPER_REQUEST] = value
+        await self._broadcast_change(FUTURES_KEEPER_REQUEST, text, "system", updated_by, now=now)
         return True
 
     async def delete_setting(self, key: str, updated_by: str | None = None) -> bool:

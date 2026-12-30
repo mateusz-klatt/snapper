@@ -223,6 +223,7 @@ from snapper.data.repository import upsert_scd2
 from snapper.data.repository import where_active_now
 from snapper.data.repository_types import BacktestResultInsertRow
 from snapper.data.repository_types import BacktestRunRow
+from snapper.data.seed.loader import load_seed_profile
 from snapper.data.seed.loader import run_seed
 from snapper.infrastructure.market_data.kraken import run_snapshot_update
 from snapper.infrastructure.market_data.kraken_equities import run_kraken_equities_snapshot_update
@@ -508,9 +509,22 @@ def db_downgrade(revision: str = typer.Option("-1", help="Revision to downgrade 
     typer.echo(f"DB downgraded by {revision}")
 
 
+def _check_seed_profile(profile: str) -> None:
+    """Read and validate a seed profile, and exit with a message if it can't be used."""
+    try:
+        load_seed_profile(profile)
+    except (OSError, ValueError) as error:
+        typer.echo(f"Error: seed profile '{profile}' can't be used: {error}")
+        raise typer.Exit(code=1) from error
+    typer.echo(f"Seed profile '{profile}' is readable and valid")
+
+
 @app.command(name="db-seed")
 def db_seed(
     profile: str = typer.Option("dev", help="Seed profile name (e.g. dev, prod)"),
+    check: bool = typer.Option(
+        False, "--check", help="Only read and validate the profile, without the database"
+    ),
 ) -> None:
     """Seed the database with environment-specific data from TOML profiles.
 
@@ -520,7 +534,12 @@ def db_seed(
 
     Args:
         profile: Seed profile name.
+        check: Only read and validate the profile. A migration can then stop before it
+            changes anything.
     """
+    if check:
+        _check_seed_profile(profile)
+        return
     try:
         users_count, settings_count = run_seed(profile)
         typer.echo(f"Seeded {users_count} users and {settings_count} settings (profile: {profile})")

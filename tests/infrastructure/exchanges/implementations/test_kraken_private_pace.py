@@ -181,9 +181,9 @@ class _Venue:
         return {"error": [], "result": _ANSWERS[endpoint]}
 
     def _cancel(self, *_: object) -> dict[str, object]:
-        """Accept a cancel."""
+        """Return the CCXT acknowledgement for one accepted cancel."""
         self._note("CancelOrder")
-        return {}
+        return {"info": {"error": [], "result": {"count": 1}}}
 
     def _fetch_order(self, *_: object) -> dict[str, object]:
         """Report the canceled order."""

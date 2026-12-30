@@ -79,19 +79,47 @@ class TestResolveSeedPath:
     def test_package_bundled_fallback(self, tmp_path: Path) -> None:
         """Test package-bundled seed file is used as final fallback.
 
-        Given: no seed file in CWD tiers but package dir has it,
+        Given: data/seed is a file, the private tier is absent, and the package has a profile,
         When: resolving seed path for 'bundled' profile,
         Then: package-bundled path is returned.
         """
         pkg_dir = tmp_path / "pkg"
         pkg_dir.mkdir()
         (pkg_dir / "bundled.toml").write_text("")
+        (tmp_path / "data").mkdir()
+        (tmp_path / "data" / "seed").touch()
         with (
             patch("snapper.data.seed.loader.Path.cwd", return_value=tmp_path),
             patch("snapper.data.seed.loader._package_dir", return_value=pkg_dir),
         ):
             path = resolve_seed_path("bundled")
         assert path == pkg_dir / "bundled.toml"
+
+    @pytest.mark.parametrize("seed_dir", ["data/seed", "proprietary/data/seed"])
+    def test_untraversable_override_does_not_fall_back(self, tmp_path: Path, seed_dir: str) -> None:
+        """Propagate a permission error from either override tier before using bundled dev."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "dev.toml").touch()
+        blocked_path = tmp_path / seed_dir / "dev.toml"
+        stat = Path.stat
+
+        def stat_with_untraversable_directory(path: Path) -> object:
+            """Fail when probing the profile within the blocked directory."""
+            if path == blocked_path:
+                raise PermissionError(13, "Permission denied", str(path))
+            return stat(path)
+
+        with (
+            patch("snapper.data.seed.loader.Path.cwd", return_value=tmp_path),
+            patch("snapper.data.seed.loader._package_dir", return_value=pkg_dir),
+            patch.object(
+                Path, "stat", autospec=True, side_effect=stat_with_untraversable_directory
+            ),
+            pytest.raises(PermissionError, match="Permission denied") as exception,
+        ):
+            resolve_seed_path("dev")
+        assert exception.value.filename == str(blocked_path)
 
     def test_missing_profile_raises_file_not_found(self, tmp_path: Path) -> None:
         """Test missing profile raises FileNotFoundError.
@@ -887,10 +915,9 @@ note = "single instrument delegation"
     ) -> None:
         """The declared tier records authorship, not the resolved slot.
 
-        The container image copies the proprietary tier-2 profiles into
-        the package-bundled tier-3 slot, so one authored file resolves
-        from different tiers depending on packaging and the declared tier
-        cannot be an equality check.
+        A deployment may keep a copy of a proprietary tier-2 profile in
+        ``data/seed``, so one authored file resolves from different tiers
+        and the declared tier cannot be an equality check.
 
         Given: a profile declaring tier 2 loaded from an arbitrary path,
         When: the profile is loaded,

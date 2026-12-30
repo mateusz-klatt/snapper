@@ -393,7 +393,7 @@ an Order of the wallet and mode without one (on any exchange), a live status, a
 status outside the closed set, an in-scope command left without a current
 version in scope — refuses `own_submit_unresolved` before any row is classified,
 so an own order whose acceptance is not yet persisted can never pass as
-external. The one exception is a reviewed never-submitted exclusion
+external. The ordinary exception is a reviewed never-submitted exclusion
 (`never_submitted_commands.py`): a `failed` or `rejected` command whose whole
 history stayed before acknowledgement, with exactly one pre-venue or refusal
 event, no venue order id and no Order, is settled only when the SHA-256 digest
@@ -419,9 +419,10 @@ history. An excluded venue refusal needs a third premise: a create answered
 with HTTP 200, a valid `success=false` envelope, a documented definitive error
 and no contradictory order evidence leaves no order. The three premises and
 any reviewed sources are represented by `walutomat_order_ownership_artifact.py`.
-The guarantee ships unrecorded, so every Walutomat seal refuses
-`venue_ownership_guarantee_unrecorded` until a reviewed change records the
-venue's answer. Without order-finality seals, an owned order's economics that
+The general guarantee ships unrecorded. The ordinary bootstrap therefore
+reports `venue_ownership_guarantee_unrecorded`. A separate reviewed opening
+can establish what happened in one specific history window, as described
+below. Without order-finality seals, an owned order's economics that
 the venue's totals already show beyond the cut refuse the seal, while a fill or
 fee that becomes visible only after the totals were read lets the seal stand
 and then refuses the first anchored certificate. That never yields a false
@@ -445,6 +446,29 @@ summary also gives distinct and missing transaction, order and submission
 counts across those rows. The groups contain no row identifiers or amounts.
 Before-window groups describe individual timestamps. A per-currency opening
 cut also needs the complete transaction and balance history at that boundary.
+
+An unreviewed scan cannot establish the opening balance. An independent
+review must cover the exact command histories, venue events, order linkage,
+refusals and two matching passes. Only the digest of that evidence belongs
+in `REVIEWED_WALUTOMAT_OPENING_DIGESTS` in `walutomat_opening_proof.py`.
+The set starts empty. A review of one window grants no authority for a later
+tip, a rotated key or a changed account. Keep identifiers and balances private.
+
+For a reviewed digest the executor runs both passes again, checks that the
+wallet, key revision, history tip, command population and exact balances
+still agree, and requires zero reserves. Only eligible failed or refused
+commands in that window can be excluded for this one opening. The execution
+witnesses, currency precision, no-margin and watermark checks still apply.
+The writer rechecks the credential, fresh account observation, command
+history and committed execution tip in the insertion transaction. For
+PostgreSQL the writer tries the wallet execution fence and locks the
+ownership tables in share mode with `NOWAIT` only after all venue reads.
+An active writer defers the opening. The guarded transaction has a
+two-second budget. The immutable row records the digest in its
+`walutomat-window-v1` provenance.
+An interrupted attempt must gather fresh evidence. After insertion the
+next independent observation must reconcile against the opening before
+the account can report `matched`.
 
 A fee can hide the credit leg when the scan stops at the last pre-window
 entry for each currency. If the two retained API entries are a currency
@@ -1361,10 +1385,18 @@ unlevered spot holdings do not accrue rollover. Live Kraken spot financing costs
 require native ledger postings. The coordinator skips schedule-based rollover
 both when scanning an engine and before applying an individual boundary, so a
 closed margin lot, a fill-derived residual or a concurrent close cannot create
-another authoritative internal charge. No quantity threshold applies. Actual
-financing cost remains unavailable until native posting evidence is supported.
-The first live `margin_ledger_replay` comparison refuses an interval in which
-Kraken charged for an open position (`margin_rollover_unproven`).
+another authoritative internal charge. No quantity threshold applies. Financing
+cost in the position model requires native rollover accrual ingestion.
+
+Live `margin_ledger_replay` accepts proven four-hour charges in ZEUR or in EURC
+with a conversion that allows up to 10% deviation from the opening price for
+the traded coin. Earlier closes consume openings in FIFO order. Each charge
+requires positive remaining quantity on the opening named by its reference at
+the ledger timestamp. Replay checks a charge before a close at the same
+timestamp. A close that consumes only part of a group of simultaneous openings
+leaves the FIFO order unproven. The cap remains 0.04% of the original opening
+cost plus one posting unit. Kraken describes the margin extended as the fee
+basis and leaves the calculation after a partial close unspecified. [Kraken margin fee guide](https://support.kraken.com/articles/206161568-what-are-the-fees-opening-and-rollover-for-trading-using-margin-)
 
 Kraken spot accounts whose active method is `margin_ledger_replay` persist
 private `Ledgers` and `TradeBalance` evidence on the account observer's own

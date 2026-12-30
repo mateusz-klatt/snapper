@@ -1211,6 +1211,10 @@ snapper db-seed [OPTIONS]
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `--profile` | string | `dev` | Seed profile name (e.g. dev, prod) |
+| `--check` | flag | off | Only read and validate the profile, without the database |
+
+`make docker-migrate-dev` and `make docker-migrate-prod` run `--check` before `db-init`. A profile
+that is missing, unreadable or invalid then stops them before the database changes.
 
 ## Users
 
@@ -2251,13 +2255,16 @@ became of it. The operator must be an active administrator.
 ```shell
 snapper futures-keeper status
 snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator NAME
+snapper futures-keeper flat --instrument ETH-USD-PERP --mode live --operator NAME [--idempotency-key KEY]
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
+snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME --confirm-real-money [--idempotency-key KEY] [--reference-price USD]
 snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --expected-trip TRIPPED_AT --reason "Reviewed all keeper rounds"
 snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
-    the targets, the last request of each mode, and open positions and results per contract.
+    the targets, the last request of each mode, active durable live requests in
+    `manual_requests`, and open positions and results per contract.
     `loss_scopes` contains active trip timestamps, outside-position onset times,
     and finished round IDs with missing P&L. Keeper results exclude funding.
     While Kraken's fill is absent from the journal, the keeper estimates the
@@ -2272,24 +2279,47 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
     when resetting an active trip. The audit records the reason and the trip's
     settled baseline. The selected mode stays disabled.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
-    `off`. With `--mode live` it sends a closing order. It waits up to five and a
-    half minutes and fails if the position is still open by then. The loop goes on
-    trying, unless its heartbeat says `reduce_only_ignored`. What the strategy
-    decided before the request is done with, so it opens nothing on it any more. A
-    newer signal of the strategy counts again, but a contract whose position was
-    closed gets no second one on the same day.
+    `off`, the loss guard has tripped, or the wallet's loss result is unreadable.
+    It reduces only positions the keeper can close under its normal rules.
+    With `--mode live` it cancels any waiting manual test, enqueues a
+    durable close child when a manual test is open, stores the live `flat`
+    request so older strategy signals stay suppressed, and sends a reduce-only
+    closing order even if an opening order is still unanswered (`claimed` or
+    `venue_unknown`). It waits up to five and a half minutes and fails if the
+    position is still open by then. The loop goes on trying, unless its
+    heartbeat says `reduce_only_ignored`. What the strategy decided before the
+    request is done with, so it opens nothing on it any more. A newer signal of
+    the strategy counts again, but a contract whose position was closed gets no
+    second one on the same day.
+    Passing `--idempotency-key KEY` records a durable keyed close for an open
+    manual test so retries return the same close (and never close a newer test
+    once closed); keyed `flat` is refused when the manual test is still waiting
+    (`queued`), already `closing`, unanswered (`claimed`/`venue_unknown`), or
+    absent, or when the account proof cannot validate the durable close.
+    Without a key, `flat` reports a durable request failure and stores the
+    ordinary reduce-only request so the keeper can still close what it holds.
 - **`test-target`** opens one small position that ends by itself after an hour. It
-    is only played, unless you add `--confirm-real-money`. Then the loop sends a
-    real order. The switch has to be `dry_run` for a played test and `on` for a real
-    one. The command refuses at once if the switch, the stop, the target, the loss
-    limit, an open position or another request speaks against the test. Otherwise it
-    says whether the test holds something, or why not, also if the strategy opened a
-    position first.
+    is only played, unless you add `--confirm-real-money`. Then the loop stores a
+    durable request in `futures_keeper_requests` (bound to the verified Kraken
+    Futures account identity) and sends a real order. Optional
+    `--idempotency-key KEY` makes retries idempotent (explicit blank keys are
+    refused before touching the database; omitting the flag generates a fresh
+    key). Optional `--reference-price USD` overrides the stored candle price
+    used to check the 25 USD cap. The switch has to
+    be `dry_run` for a played test and `on` for a real one. The command refuses
+    at once if the switch, the stop, the target, the loss limit, an open
+    position or another request speaks against the test. The loop also checks
+    wallet-wide risk, including outside positions, before an opening can leave.
+    If there is no evidence of what an opening order did, the command reports
+    an unknown outcome.
 
-The loop knows only the last request of each mode. So finish one before you ask for the
-next. Any other request after `flat` in the same mode, also one for the other contract, lets
-the strategy's older decision count again. To keep it out, set the switch to `off`.
-`flat` says so when it replaces a request that isn't done yet.
+The live `flat` setting and an active durable close for the same contract are
+ordered by request time. The later one takes precedence. A keyed retry keeps
+an existing setting whose timestamp it cannot read. The durable close can
+still run. A later `flat` for another contract can replace the singleton
+setting. A durable close or recorded cancellation preserves the cutoff for
+its wallet and contract after the request settles. `flat` reports when it
+replaces an unfinished request.
 
 ## Live loss
 

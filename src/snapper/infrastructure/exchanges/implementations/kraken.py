@@ -38,6 +38,8 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
+from collections.abc import Sequence
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace
@@ -144,11 +146,20 @@ from snapper.infrastructure.exchanges.kraken_call_counter import ACCOUNT_READING
 from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
 from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
+from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_ccxt_cancel_method
+from snapper.infrastructure.exchanges.kraken_cancel_client import interpret_spot_cancel_send
+from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
+from snapper.infrastructure.exchanges.kraken_cancel_client import verify_spot_cancel_reply
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
 from snapper.infrastructure.exchanges.kraken_cut_transport import read_cut_payload
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentFrame
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentInbox
+from snapper.infrastructure.exchanges.kraken_instrument_feed import ScopedKrakenCatalogSnapshot
+from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_scoped_rest_catalog
+from snapper.infrastructure.exchanges.kraken_instrument_feed import scoped_catalog_result
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
@@ -187,6 +198,7 @@ from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBrea
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBreakReason
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleItem
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
+from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
@@ -2704,24 +2716,37 @@ class KrakenExchangeClient(ExchangeClientBase):
             The native fallback does not invent a canceled, zero-filled order.
 
         Raises:
-            RuntimeError: If API credentials are missing, or the read-back is malformed.
-            Exception: If the cancel request or the read-back fails.
+            RuntimeError: If API credentials are missing.
+            AmbiguousOrderCancelError: If the cancel may have executed without proof.
+            Exception: If the venue refuses the cancel or the request fails before send.
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_CREDENTIALS_REQUIRED_MSG)
-        try:
-            ccxt_symbol = native_to_ccxt(symbol) if symbol else None
+        ccxt_symbol = None
+        if symbol:
+            try:
+                ccxt_symbol = native_to_ccxt(symbol)
+            except ValueError as exc:
+                if "Unknown native symbol" not in str(exc):
+                    raise
+                logger.info(
+                    f"Symbol {symbol} not supported by CCXT, using native Kraken API fallback"
+                )
+                return await self._cancel_order_native(order_id, symbol)
+        with interpret_spot_cancel_send():
             await self._with_retry(
-                self._ccxt_client.cancel_order,
+                bounded_ccxt_cancel_method(self._ccxt_client, "cancel_order"),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
+                retry_rate_limit_errors=False,
                 egress_kind="private_mutation",
                 egress_operation="cancel_order",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
+        with verify_spot_cancel_reply():
             order_data = await self._with_retry(
-                self._ccxt_client.fetch_order,
+                bounded_ccxt_cancel_method(self._ccxt_client, "fetch_order"),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
@@ -2729,27 +2754,22 @@ class KrakenExchangeClient(ExchangeClientBase):
                 egress_operation="fetch_order_after_cancel",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
-            canceled_order = self._convert_ccxt_order(order_data)
-            return canceled_order
-        except ValueError as e:
-            if not symbol or "Unknown native symbol" not in str(e):
-                raise
-            logger.info(f"Symbol {symbol} not supported by CCXT, using native Kraken API fallback")
-            try:
-                trade_client = self._get_trade_client()
-                await self._dispatch_routed_rest(
-                    operation="native_cancel_order",
-                    kind="private_mutation",
-                    target=spot_sdk_proxy_target(trade_client),
-                    sync_call=lambda: trade_client.cancel_order(txid=order_id),
-                )
-                return await self._get_order_native(order_id, symbol)
-            except Exception as fallback_error:
-                logger.error(f"Failed to cancel order with native Kraken API: {fallback_error}")
-                raise
-        except Exception as e:
-            logger.error(f"Failed to cancel order {order_id}: {e}")
-            raise
+            return self._convert_ccxt_order(order_data)
+
+    async def _cancel_order_native(self, order_id: str, symbol: str) -> ExchangeOrderSnapshot:
+        """Cancel a native-only instrument and verify its order on the native API."""
+        trade_client = self._get_trade_client()
+        with interpret_spot_cancel_send():
+            await self._dispatch_routed_rest(
+                operation="native_cancel_order",
+                kind="private_mutation",
+                target=spot_sdk_proxy_target(trade_client),
+                sync_call=lambda: run_bounded_spot_sdk_cancel(
+                    trade_client, lambda: trade_client.cancel_order(txid=order_id)
+                ),
+            )
+        with verify_spot_cancel_reply():
+            return await self._get_order_native(order_id, symbol)
 
     async def get_order(
         self,
@@ -4995,6 +5015,117 @@ class KrakenExchangeClient(ExchangeClientBase):
         except Exception as e:
             logger.error(f"WebSocket instrument subscription error: {e}")
             raise
+
+    async def subscribe_instrument_envelopes(
+        self,
+        *,
+        req_id: int | None = None,
+        include_tokenized_assets: bool = False,
+    ) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Yield intact Kraken WS v2 ``instrument`` frames preserving snapshot boundaries.
+
+        Args:
+            req_id: Optional Kraken request identifier for subscription ack correlation.
+            include_tokenized_assets: Whether to request tokenized assets on the stream.
+
+        Yields:
+            Decoded :class:`KrakenInstrumentFrame` envelopes with explicit frame type,
+            assets, pairs, reconnect epoch, and prior overflow count.
+        """
+        params = KrakenInstrumentSubscribeParamsSchema(
+            snapshot=True,
+            include_tokenized_assets=include_tokenized_assets,
+        ).as_params()
+        epoch = time.monotonic_ns()
+        overflows = 0
+        while True:
+            inbox = KrakenInstrumentInbox(epoch, overflows)
+            async with aclosing(self._instrument_envelope_session(inbox, params, req_id)) as frames:
+                async for frame in frames:
+                    yield frame
+            epoch += 1
+            overflows = inbox.overflow_count
+            await asyncio.sleep(1)
+
+    async def _instrument_envelope_session(
+        self, inbox: KrakenInstrumentInbox, params: dict[str, object], req_id: int | None
+    ) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Use a separate public socket and discard its backlog on any stream break."""
+        ws = SpotWSClient(callback=inbox.receive)
+        try:
+            with egress_identity(
+                exchange=self.exchange_name,
+                traffic_class="public",
+                owner="kraken_spot_listing_observer",
+                operation="instrument_subscription",
+            ):
+                await start_kraken_ws(
+                    ws.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
+                )
+            attach_connector_wake_hooks(ws, inbox.wake)
+            async with asyncio.timeout(_SDK_SEND_TIMEOUT_S):
+                await ws.subscribe(params=params, req_id=req_id)
+            async with aclosing(inbox.frames(lambda: self._ws_exception_occurred(ws))) as frames:
+                snapshot = await asyncio.wait_for(anext(frames, None), _WS_CONNECT_TIMEOUT_S)
+                if snapshot is not None:
+                    yield snapshot
+                    async for frame in frames:
+                        yield frame
+            if self._ws_exception_occurred(ws):
+                raise ConnectionError("Kraken instrument observation connection lost")
+        finally:
+            try:
+                async with asyncio.timeout(self._WS_CLOSE_TIMEOUT_SECONDS):
+                    await ws.close()
+            except Exception:
+                await force_close_ws_client(ws)
+
+    async def fetch_scoped_catalog(
+        self,
+        *,
+        pairs: Sequence[str],
+        assets: Sequence[str],
+    ) -> ScopedKrakenCatalogSnapshot:
+        """Query only specified Spot pairs and assets via existing routed REST egress.
+
+        Args:
+            pairs: Candidate Kraken Spot pair identifiers to verify.
+            assets: Candidate Kraken Spot asset codes to verify.
+
+        Returns:
+            Decoded :class:`ScopedKrakenCatalogSnapshot` without polling full tickers.
+        """
+        observed_at = datetime.now(UTC)
+        clean_pairs = tuple(dict.fromkeys(p.strip() for p in pairs if p.strip()))
+        clean_assets = tuple(dict.fromkeys(a.strip() for a in assets if a.strip()))
+        pairs_result: dict[str, object] = {}
+        assets_result: dict[str, object] = {}
+        target = ccxt_proxy_target(self._ccxt_client)
+        if clean_pairs:
+            pair_param = ",".join(clean_pairs)
+            pair_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_asset_pairs",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssetPairs({"pair": pair_param}),
+            )
+            pairs_result = scoped_catalog_result(pair_response)
+        if clean_assets:
+            asset_param = ",".join(clean_assets)
+            asset_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_assets",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssets({"asset": asset_param}),
+            )
+            assets_result = scoped_catalog_result(asset_response)
+        return parse_scoped_rest_catalog(
+            assets_result=assets_result,
+            pairs_result=pairs_result,
+            observed_at=observed_at,
+            queried_pairs=clean_pairs,
+            queried_assets=clean_assets,
+        )
 
     async def _on_message(self, message: dict[str, Any] | list[Any]) -> None:
         """Route incoming WebSocket messages to appropriate handlers.

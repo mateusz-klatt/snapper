@@ -97,10 +97,17 @@ class KrakenInstrumentSubscriptionAckSchema(ExchangeResponse):
 class KrakenInstrumentAssetSchema(ExchangeResponse):
     """Kraken asset/currency metadata."""
 
+    id: str | None = None
     asset: str | None = None
     status: str | None = None
     altname: str | None = None
+    aclass: str | None = None
     decimals: int | None = None
+    precision: int | None = None
+    precision_display: int | None = None
+    borrowable: bool | None = None
+    collateral_value: float | None = None
+    margin_rate: float | None = None
 
 
 class KrakenInstrumentFeeScheduleSchema(ExchangeResponse):
@@ -122,6 +129,8 @@ class KrakenInstrumentPairSchema(ExchangeResponse):
     quote_currency: str | None = Field(default=None, alias="quoteCurrency")
     base_asset: str | None = Field(default=None, alias="base")
     quote_asset: str | None = Field(default=None, alias="quote")
+    aclass_base: str | None = None
+    aclass_quote: str | None = None
     fees: list[KrakenInstrumentFeeScheduleSchema] | None = None
     qty_precision: int | None = None
     qty_increment: float | None = None

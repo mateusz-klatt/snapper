@@ -47,6 +47,17 @@ Kraken's [current xStocks availability rules](https://support.kraken.com/article
 separate EEA buy/sell/convert access from Pro/API order-book access. Account
 eligibility requires independent venue evidence.
 
+## Kraken Spot cancel outcomes
+
+For a dispatched Kraken Spot cancel command, the executor publishes an unknown
+outcome when the reply is missing or unusable, or when the subsequent order
+lookup fails. The executor leaves the command dispatched for reconciliation.
+A confirmed Kraken refusal, including a rate limit, invalid nonce or temporary
+lockout, follows the normal refusal path.
+If the target still works, the STOP sweep can retry the failed attempt. The
+cancel request and its CCXT lookup use five-second socket timeouts. Queueing,
+read retries and the native order lookup can add to the elapsed time.
+
 ## Walutomat request validation
 
 Walutomat limit orders require an explicit positive finite price. The adapter
@@ -223,6 +234,21 @@ lost response and rotates it when the payload changes. Request generations keep
 an earlier completion from changing a reopened ticket. Confirmation amounts use
 the selected quote currency. Supported maker-only and reduce-only controls are
 shown according to the selected execution route.
+
+## Kraken Spot margin closes below the order minimum
+
+A partial fill can leave a margin position smaller than Kraken's minimum
+order size. A market close that meets the base minimum uses the requested
+quantity even when a cached candle estimates a quote notional below Kraken's
+minimum. If Kraken returns `Order minimum not met`, Snapper records a durable
+incident and alerts the wallet owner and live-halt resetters.
+
+The residual close path requires an adapter that can read individual Kraken
+margin positions and submit a zero-volume close. That adapter integration is
+pending. The reservation pins the account, opening order, and strategy. At
+dispatch, a change in the reserved close mode, a change in that identity, or
+a working order on the pair blocks the residual close. The notification
+sidecar retries unconfirmed alert writes on later scans of recent incidents.
 
 ## Live Kraken loss checks
 

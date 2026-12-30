@@ -5,14 +5,23 @@ closing a position in time.
 """
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import cast
 from uuid import UUID
 from uuid import uuid7
 
+from loguru import logger
+from sqlalchemy import Select
+from sqlalchemy import and_
+from sqlalchemy import case
+from sqlalchemy import func
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -25,6 +34,8 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import ManualKeeperRequest
+from snapper.application.futures_keeper.settings import ManualRequestAction
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import stored_usd_fx_rate
@@ -33,7 +44,30 @@ from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_keeper_loss import settled_keeper_result
+from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
+from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
+from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
+from snapper.core.futures_keeper_requests import REQUEST_INVALID_IDENTITY
+from snapper.core.futures_keeper_requests import REQUEST_INVALID_PAYLOAD
+from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperAccountSlot
+from snapper.core.futures_keeper_requests import KeeperRequestConflictError
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperRequestStoreError
+from snapper.core.futures_keeper_requests import KeeperRequestValidationError
+from snapper.core.futures_keeper_requests import KeeperRoundBinding
+from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
+from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
+from snapper.core.futures_keeper_requests import normalize_idempotency_key
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import NEWS_TIME
+from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
@@ -60,12 +94,33 @@ from snapper.data.futures_keeper_loss_store import record_keeper_loss_rounds
 from snapper.data.futures_keeper_loss_store import store_keeper_loss_reset
 from snapper.data.futures_keeper_loss_store import write_keeper_foreign_position
 from snapper.data.futures_keeper_loss_store import write_keeper_loss_unknown
+from snapper.data.futures_keeper_request_store import bind_open_round
+from snapper.data.futures_keeper_request_store import claim_next_request
+from snapper.data.futures_keeper_request_store import enqueue_close_request
+from snapper.data.futures_keeper_request_store import enqueue_open_request
+from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
+from snapper.data.futures_keeper_request_store import get_request_by_id
+from snapper.data.futures_keeper_request_store import mark_request_closed
+from snapper.data.futures_keeper_request_store import mark_request_closing
+from snapper.data.futures_keeper_request_store import mark_request_expired
+from snapper.data.futures_keeper_request_store import mark_request_open
+from snapper.data.futures_keeper_request_store import mark_request_refused
+from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
+from snapper.data.futures_keeper_request_store import settle_sent_request_no_execution
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_keeper_scope_rounds
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.futures_target_keeper_store import lock_keeper_journal
 from snapper.data.futures_target_keeper_store import store_records
+from snapper.data.models import Candle
+from snapper.data.models import FuturesKeeperRequest
+from snapper.data.models import Instrument
+from snapper.data.models import NativeAccountIdentityProof
 from snapper.data.models import Setting
+from snapper.data.models import Symbol
+from snapper.data.models import where_current_revision
+from snapper.data.native_account_identity_store import NativeAccountIdentityBindingError
+from snapper.data.native_account_identity_store import get_bound_native_account_identity
 from snapper.data.repository import Repository
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
@@ -82,6 +137,161 @@ __all__ = [
 
 DATABASE_PATIENCE: Final[float] = 5.0
 """Longest wait in seconds for one of the calls below."""
+
+
+def _utc_now() -> datetime:
+    """Return the current UTC instant for post-lock manual claim checks."""
+    return datetime.now(UTC)
+
+
+async def _read_input[T](read: Awaitable[T]) -> T | Exception:
+    """Bound each read and retain ordinary failures while propagating cancellation."""
+    try:
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            return await read
+    except Exception as error:
+        return error
+
+
+def _readable[T](result: T | Exception, default: T) -> T:
+    """Keep the other instructions usable after one read fails."""
+    return default if isinstance(result, Exception) else result
+
+
+def _active_live_query(
+    wallet_public_id: str | None = None, instrument: str | None = None
+) -> Select[FuturesKeeperRequest]:
+    """Build the oldest-first query for active live rows in ``futures_keeper_requests``."""
+    model = FuturesKeeperRequest
+    statement = select(model).where(
+        model.mode == "live",
+        or_(
+            and_(model.action == "open", model.status.in_(ACTIVE_OPEN_STATUSES)),
+            and_(model.action == "close", model.status.in_(ACTIVE_CLOSE_STATUSES)),
+        ),
+    )
+    if wallet_public_id is not None:
+        statement = statement.where(model.wallet_public_id == wallet_public_id)
+    if instrument is not None:
+        statement = statement.where(model.instrument == instrument)
+    return statement.order_by(model.created_at.asc(), model.public_id.asc())
+
+
+def _manual_view(row: FuturesKeeperRequest) -> ManualKeeperRequest:
+    """Convert one persisted ``futures_keeper_requests`` row to a frozen view."""
+    return ManualKeeperRequest(
+        public_id=row.public_id,
+        parent_open_public_id=row.parent_open_public_id,
+        wallet_public_id=row.wallet_public_id,
+        instrument=row.instrument,
+        action=cast(ManualRequestAction, row.action),
+        status=row.status,
+        side=None if row.side is None else TradeSideEnum(row.side),
+        size=None if row.size is None else Decimal(row.size),
+        asked_at=row.created_at.astimezone(UTC),
+        asked_by=row.requested_by_user_public_id,
+        expires_at=None if row.expires_at is None else row.expires_at.astimezone(UTC),
+        round_number=row.round_number,
+        first_sent_client_order_id=row.first_sent_client_order_id,
+        refusal_code=row.refusal_code,
+    )
+
+
+def _slot_of(row: FuturesKeeperRequest) -> KeeperAccountSlot:
+    """Extract the concurrency slot from a persisted request row."""
+    return KeeperAccountSlot(
+        native_account_id=row.native_account_id,
+        environment=cast(KeeperRequestEnvironment, row.environment),
+        mode=cast(KeeperMode, row.mode),
+    )
+
+
+def _no_execution_kind(outcome: str | None) -> tuple[ConclusiveNoExecutionKind, str]:
+    """Map a zero-fill round outcome to conclusive no-execution settlement terms."""
+    if outcome == EXPIRED:
+        return "venue_expired", "venue_expired"
+    if outcome is None:
+        return "venue_expired", "opening_unanswered_settled"
+    return "venue_refused", f"venue_{outcome}"
+
+
+async def _sync_opened_manual_request(
+    session: AsyncSession,
+    open_row: FuturesKeeperRequest,
+    close_row: FuturesKeeperRequest | None,
+    matched: KeeperRound,
+    now: datetime,
+) -> None:
+    """Advance an opened manual request (and any child close) from current round facts."""
+    if open_row.opened_at is None:
+        open_row = await mark_request_open(session, open_row.public_id, now=now)
+    if close_row is not None:
+        if close_row.status == "queued" and (matched.closings or matched.is_over):
+            claimed = await claim_next_request(session, _slot_of(close_row), now=now)
+            close_row = claimed or close_row
+        if matched.is_over:
+            await mark_request_closed(session, close_row.public_id, now=now)
+        elif matched.closings and close_row.status == "claimed":
+            await mark_request_closing(session, close_row.public_id)
+        return
+    if matched.is_over:
+        await mark_request_closed(session, open_row.public_id, now=now)
+    elif matched.closings and open_row.status == "open":
+        await mark_request_closing(session, open_row.public_id)
+
+
+async def _sync_bound_manual_open(
+    session: AsyncSession,
+    open_row: FuturesKeeperRequest,
+    close_row: FuturesKeeperRequest | None,
+    matched: KeeperRound,
+    now: datetime,
+) -> None:
+    """Sync one bound manual open row from its exact matching keeper round."""
+    has_opened = (
+        open_row.opened_at is not None
+        or matched.held > 0
+        or any(state.outcome == ACCEPTED for state in matched.openings)
+        or any(state.executed > 0 for state in matched.closings)
+    )
+    if has_opened:
+        await _sync_opened_manual_request(session, open_row, close_row, matched, now)
+        return
+    if matched.is_over:
+        kind, reason = _no_execution_kind(matched.openings[0].outcome)
+        claimed_floor = (open_row.claimed_at or open_row.created_at).astimezone(UTC)
+        finished = (matched.finished_at or now).astimezone(UTC)
+        observed_at = max(claimed_floor, min(now.astimezone(UTC), finished))
+        evidence = ConclusiveNoExecutionEvidence(
+            kind=kind,
+            client_order_id=cast(str, open_row.first_sent_client_order_id),
+            reason=reason,
+            observed_at=observed_at,
+        )
+        await settle_sent_request_no_execution(session, open_row.public_id, evidence, now=now)
+        return
+    first = matched.openings[0]
+    if first.outcome is None and open_row.status == "claimed" and now - first.sent_at > SEND_WINDOW:
+        await mark_request_venue_unknown(session, open_row.public_id)
+
+
+async def _sync_unbound_manual_open(
+    session: AsyncSession,
+    open_row: FuturesKeeperRequest,
+    rounds: Sequence[KeeperRound],
+    now: datetime,
+) -> None:
+    """Expire an overdue unbound open or refuse it if a strategy round took the contract."""
+    if open_row.expires_at is not None and now >= open_row.expires_at.astimezone(UTC):
+        await mark_request_expired(session, open_row.public_id, now=now)
+        return
+    created = open_row.created_at.astimezone(UTC)
+    strategy_active = any(
+        item.first.round_number == 0 and (not item.is_over or item.openings[0].sent_at >= created)
+        for item in rounds
+    )
+    if strategy_active:
+        await mark_request_refused(session, open_row.public_id, STRATEGY_CONFLICT_REASON, now=now)
 
 
 async def _lock_keeper_switch(session: AsyncSession) -> Setting | None:
@@ -205,16 +415,83 @@ class KeeperTables:
 
         Returns:
             What they say right now.
+
+        Raises:
+            Exception: All settings reads failed and no readable manual request is available.
         """
-        async with asyncio.timeout(DATABASE_PATIENCE):
-            fresh = self._settings.get_setting_fresh
-            return KeeperInstructions(
-                switch=read_switch(await fresh(FUTURES_KEEPER_SWITCH)),
-                targets=await fresh(FUTURES_KEEPER_TARGETS),
-                request=await fresh(FUTURES_KEEPER_REQUEST),
-                obstacle=await self._read_obstacle(),
-                rehearsal=await fresh(FUTURES_KEEPER_REHEARSAL),
-            )
+        fresh = self._settings.get_setting_fresh
+        switch, targets, request, rehearsal, obstacle, (manual, cutoffs) = await asyncio.gather(
+            _read_input(fresh(FUTURES_KEEPER_SWITCH)),
+            _read_input(fresh(FUTURES_KEEPER_TARGETS)),
+            _read_input(fresh(FUTURES_KEEPER_REQUEST)),
+            _read_input(fresh(FUTURES_KEEPER_REHEARSAL)),
+            _read_input(self._read_obstacle()),
+            asyncio.gather(
+                _read_input(self._read_active_manual_requests()),
+                _read_input(self._read_durable_flat_cutoffs()),
+            ),
+        )
+        manual_requests, bad_rows = _readable(manual, ((), False))
+        failures = [
+            type(result).__name__
+            for result in (switch, targets, request, rehearsal, obstacle, manual, cutoffs)
+            if isinstance(result, Exception)
+        ]
+        if (
+            isinstance(switch, Exception)
+            and not manual_requests
+            and all(isinstance(result, Exception) for result in (targets, request, rehearsal))
+        ):
+            raise switch
+        if failures:
+            logger.warning("Futures keeper: instruction reads failed: {}", ", ".join(failures))
+        return KeeperInstructions(
+            switch=read_switch(_readable(switch, None)),
+            targets=_readable(targets, None),
+            request=_readable(request, None),
+            obstacle=_readable(obstacle, None),
+            rehearsal=_readable(rehearsal, None),
+            manual_requests=manual_requests,
+            input_unreadable=bad_rows or bool(failures),
+            flat_cutoffs=_readable(cutoffs, {}),
+        )
+
+    async def _read_durable_flat_cutoffs(self) -> dict[KeeperScope, datetime]:
+        """Recover the last flat from accepted close rows and recorded cancellations."""
+        row = FuturesKeeperRequest
+        cancelled = and_(
+            row.action == "open",
+            row.status == "refused",
+            row.refusal_code == "operator_cancelled",
+        )
+        cutoff = func.max(case((row.action == "close", row.created_at), else_=row.resolved_at))
+        query = (
+            select(row.wallet_public_id, row.instrument, cutoff)
+            .where(row.mode == "live", or_(row.action == "close", cancelled))
+            .group_by(row.wallet_public_id, row.instrument)
+        )
+        async with self._repository.session() as session:
+            results = await session.execute(query)
+        return {KeeperScope(wallet, "live", instrument): at for wallet, instrument, at in results}
+
+    async def _read_active_manual_requests(self) -> tuple[tuple[ManualKeeperRequest, ...], bool]:
+        """Retain usable manual rows and flag damaged rows as an opening obstacle."""
+        async with self._repository.session() as session:
+            rows = (await session.scalars(_active_live_query())).all()
+        requests = []
+        bad_rows = False
+        for row in rows:
+            try:
+                manual = _manual_view(row)
+                manual.to_keeper_request()
+            except (ValueError, ArithmeticError, TypeError) as error:
+                logger.warning(
+                    "Futures keeper: manual request could not be read: {}", type(error).__name__
+                )
+                bad_rows = True
+            else:
+                requests.append(manual)
+        return tuple(requests), bad_rows
 
     async def _read_obstacle(self) -> str | None:
         """Return why the platform allows no live opening order."""
@@ -543,16 +820,26 @@ class KeeperTables:
             await session.commit()
             return True
 
-    async def claim_live_opening(self, record: KeeperRecord) -> bool:
-        """Commit a live opening while holding both the global and scoped stops steady.
+    async def claim_live_opening(
+        self,
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        claim_clock: Callable[[], datetime] | None = None,
+    ) -> bool:
+        """Commit a live opening under both stops and bind its manual request atomically.
 
         Args:
             record: The live opening order's sent record.
+            manual_request_id: Durable request ID for a manual test.
+            claim_clock: UTC clock read after taking the opening fences.
 
         Returns:
             Whether the transaction committed a new order claim.
         """
-        return await self._claim_opening(record, "live")
+        return await self._claim_opening(
+            record, "live", manual_request_id=manual_request_id, claim_clock=claim_clock
+        )
 
     async def claim_rehearsal_opening(self, record: KeeperRecord) -> bool:
         """Commit a rehearsal opening while holding the scoped stop steady.
@@ -565,12 +852,21 @@ class KeeperTables:
         """
         return await self._claim_opening(record, "dry_run")
 
-    async def _claim_opening(self, record: KeeperRecord, mode: KeeperMode) -> bool:
+    async def _claim_opening(
+        self,
+        record: KeeperRecord,
+        mode: KeeperMode,
+        *,
+        manual_request_id: str | None = None,
+        claim_clock: Callable[[], datetime] | None = None,
+    ) -> bool:
         """Serialize opening against a loss trip without fencing closes.
 
         Args:
             record: The opening order's sent record.
             mode: The mode admitted by the caller.
+            manual_request_id: Durable request ID for a manual test.
+            claim_clock: UTC clock read after taking the opening fences.
 
         Returns:
             Whether the transaction committed a new order claim.
@@ -589,9 +885,362 @@ class KeeperTables:
             loss = await read_keeper_loss_state(session, scope.wallet_public_id, mode)
             if loss.trip is not None or loss.foreign_position_since is not None:
                 return False
+            if manual_request_id is not None:
+                claim_now = (claim_clock or _utc_now)()
+                if not await self._bind_manual_open_in_tx(
+                    session, record, manual_request_id, now=claim_now
+                ):
+                    return False
             inserted = await insert_keeper_records(session, [record])
+            if inserted != 1:
+                return False
             await session.commit()
-        return inserted == 1
+        return True
+
+    @staticmethod
+    async def _bind_manual_open_in_tx(
+        session: AsyncSession,
+        record: KeeperRecord,
+        manual_request_id: str,
+        *,
+        now: datetime,
+    ) -> bool:
+        """Claim and bind one manual open row to ``record`` inside the live claim tx."""
+        row = await get_request_by_id(session, manual_request_id)
+        if (
+            row is None
+            or row.action != "open"
+            or row.mode != "live"
+            or row.wallet_public_id != record.order.scope.wallet_public_id
+            or row.instrument != record.order.scope.instrument
+            or (row.expires_at is not None and now >= row.expires_at.astimezone(UTC))
+        ):
+            return False
+        try:
+            if row.status == "queued":
+                claimed = await claim_next_request(session, _slot_of(row), now=now)
+                if claimed is None or claimed.public_id != row.public_id:
+                    return False
+            binding = KeeperRoundBinding(
+                trading_day=record.order.trading_day,
+                round_number=record.order.round_number,
+                first_sent_client_order_id=record.order.client_order_id,
+            )
+            await bind_open_round(session, row.public_id, binding, now=now)
+        except KeeperRequestStoreError:
+            return False
+        return True
+
+    async def sync_manual_requests(
+        self, scope: KeeperScope, rounds: Sequence[KeeperRound], now: datetime
+    ) -> None:
+        """Advance durable live manual requests for ``scope`` from the round facts.
+
+        Args:
+            scope: Wallet, mode, and contract being processed.
+            rounds: Current keeper rounds reconstructed for ``scope``.
+            now: Current UTC timestamp.
+        """
+        if scope.mode != "live":
+            return
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            rows = (
+                await session.scalars(_active_live_query(scope.wallet_public_id, scope.instrument))
+            ).all()
+            open_row = next((row for row in rows if row.action == "open"), None)
+            if open_row is None:
+                return
+            close_row = next(
+                (
+                    row
+                    for row in rows
+                    if row.action == "close" and row.parent_open_public_id == open_row.public_id
+                ),
+                None,
+            )
+            if open_row.first_sent_client_order_id is None:
+                await _sync_unbound_manual_open(session, open_row, rounds, now)
+            else:
+                matched = next(
+                    (
+                        item
+                        for item in rounds
+                        if item.openings[0].order.client_order_id
+                        == open_row.first_sent_client_order_id
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    await _sync_bound_manual_open(session, open_row, close_row, matched, now)
+            await session.commit()
+
+    async def find_manual_request(
+        self, actor_user_public_id: str, idempotency_key: str
+    ) -> ManualKeeperRequest | None:
+        """Look up a durable manual request by ``(actor, idempotency_key)``.
+
+        Args:
+            actor_user_public_id: Authenticated requesting user UUID.
+            idempotency_key: Caller-supplied idempotency token.
+
+        Returns:
+            The stored manual request view, or None when absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await find_request_by_idempotency_key(
+                session, actor_user_public_id, idempotency_key
+            )
+        return None if row is None else _manual_view(row)
+
+    async def get_manual_request(self, public_id: str) -> ManualKeeperRequest | None:
+        """Fetch one durable manual request by UUID.
+
+        Args:
+            public_id: Durable manual request UUID.
+
+        Returns:
+            The stored manual request view, or None when absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await get_request_by_id(session, public_id)
+        return None if row is None else _manual_view(row)
+
+    async def _resolve_live_binding(
+        self, session: AsyncSession, wallet_public_id: str | None = None
+    ) -> KeeperAccountBinding:
+        """Load the already-retained live Kraken Futures identity proof without binding anew."""
+        proof = NativeAccountIdentityProof
+        statement = select(proof).where(
+            proof.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
+            proof.mode == "live",
+            where_current_revision(proof.known_to),
+        )
+        if wallet_public_id is not None:
+            statement = statement.where(proof.wallet_public_id == wallet_public_id)
+        rows = (
+            await session.scalars(statement.order_by(proof.observed_at.desc(), proof.id.desc()))
+        ).all()
+        wallets = {row.wallet_public_id for row in rows}
+        if not wallets:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY,
+                "no verified Kraken Futures account identity proof is stored",
+            )
+        if len(wallets) > 1:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY,
+                "more than one live Kraken Futures wallet has an identity proof",
+            )
+        latest = rows[0]
+        try:
+            bound = await get_bound_native_account_identity(session, latest.public_id)
+        except NativeAccountIdentityBindingError as error:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY,
+                "stored Kraken Futures account identity proof is not valid",
+            ) from error
+        return KeeperAccountBinding.from_identity_proof(bound.public_id, bound.payload)
+
+    @staticmethod
+    async def _read_reference_price(
+        session: AsyncSession, instrument: str
+    ) -> tuple[Decimal, datetime] | None:
+        """Read the newest stored close price for ``instrument`` without venue I/O."""
+        statement = (
+            select(Candle.close, Candle.open_at)
+            .join(Instrument, Instrument.public_id == Candle.instrument_public_id)
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                Symbol.native_symbol == instrument,
+                Instrument.exchange.in_(
+                    (ExchangeEnum.KRAKEN_FUTURES.value, ExchangeEnum.PAPER.value)
+                ),
+                where_current_revision(Candle.known_to),
+                where_current_revision(Instrument.known_to),
+                where_current_revision(Symbol.known_to),
+            )
+            .order_by(Candle.open_at.desc(), Candle.id.desc())
+            .limit(1)
+        )
+        row = (await session.execute(statement)).first()
+        if row is None or row[0] <= 0:
+            return None
+        return Decimal(str(row[0])), row[1].astimezone(UTC)
+
+    async def enqueue_manual_open(
+        self,
+        request: KeeperRequest,
+        *,
+        idempotency_key: str,
+        reference_price: Decimal | None,
+        now: datetime,
+    ) -> ManualKeeperRequest:
+        """Store one durable live manual open request or return its idempotent replay.
+
+        Args:
+            request: Validated live manual open request.
+            idempotency_key: Caller-supplied idempotency token.
+            reference_price: Optional USD price override; falls back to stored candles.
+            now: Current UTC timestamp.
+
+        Returns:
+            The persisted or replayed manual open view.
+        """
+        if request.side is None or request.size is None:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, "manual open request requires side and size"
+            )
+        key = normalize_idempotency_key(idempotency_key)
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            existing = await find_request_by_idempotency_key(session, request.asked_by, key)
+            binding = await self._resolve_live_binding(
+                session, None if existing is None else existing.wallet_public_id
+            )
+            if reference_price is not None:
+                price, price_at = reference_price, now
+            elif existing is not None and existing.reference_price is not None:
+                price = Decimal(existing.reference_price)
+                price_at = (existing.reference_price_at or now).astimezone(UTC)
+            else:
+                stored_price = await self._read_reference_price(session, request.instrument)
+                if stored_price is None:
+                    raise KeeperRequestValidationError(
+                        REQUEST_INVALID_PAYLOAD,
+                        "no stored market price found; pass --reference-price",
+                    )
+                price, price_at = stored_price
+            open_spec = NewKeeperOpenRequest(
+                binding=binding,
+                requested_by_user_public_id=request.asked_by,
+                mode="live",
+                instrument=request.instrument,
+                side=request.side,
+                size=request.size,
+                reference_price=price,
+                reference_price_at=price_at,
+                idempotency_key=key,
+            )
+            row = await enqueue_open_request(session, open_spec, now=now)
+            await session.commit()
+        return _manual_view(row)
+
+    async def enqueue_manual_close(
+        self,
+        instrument: str,
+        asked_by: str,
+        *,
+        idempotency_key: str | None,
+        now: datetime,
+    ) -> ManualKeeperRequest | None:
+        """Enqueue a durable close for an active live manual open, or return None.
+
+        Keyed requests (``idempotency_key is not None``) never mutate or fall
+        back when durable key replay is unavailable; unkeyed ``flat`` falls
+        back cleanly on ``claimed``/``venue_unknown`` opens so an emergency
+        reduce-only close is never blocked.
+
+        Args:
+            instrument: Canonical contract symbol to flatten.
+            asked_by: Authenticated requesting user UUID.
+            idempotency_key: Optional caller-supplied idempotency token.
+            now: Current UTC timestamp.
+
+        Returns:
+            The created or replayed close row, a cancelled/closing open row, or None.
+        """
+        key = None if idempotency_key is None else normalize_idempotency_key(idempotency_key)
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            if key is not None:
+                existing = await find_request_by_idempotency_key(session, asked_by, key)
+                if existing is not None:
+                    if existing.action != "close" or existing.instrument != instrument:
+                        raise KeeperRequestConflictError(
+                            REQUEST_IDEMPOTENCY_CONFLICT,
+                            "idempotency_key was already used for another request",
+                        )
+                    return _manual_view(existing)
+            open_row = await self._active_manual_open_row(session, instrument)
+            if open_row is None:
+                if key is not None:
+                    raise KeeperRequestConflictError(
+                        REQUEST_CLOSE_TARGET_NOT_FOUND,
+                        "idempotent close requires an active open manual request",
+                    )
+                return None
+            return await self._handle_active_open_close(
+                session, open_row, asked_by, idempotency_key=key, now=now
+            )
+
+    @staticmethod
+    async def _active_manual_open_row(
+        session: AsyncSession, instrument: str
+    ) -> FuturesKeeperRequest | None:
+        """Load the oldest active live manual open row for ``instrument``."""
+        return await session.scalar(
+            select(FuturesKeeperRequest)
+            .where(
+                FuturesKeeperRequest.mode == "live",
+                FuturesKeeperRequest.instrument == instrument,
+                FuturesKeeperRequest.action == "open",
+                FuturesKeeperRequest.status.in_(ACTIVE_OPEN_STATUSES),
+            )
+            .order_by(FuturesKeeperRequest.created_at.asc(), FuturesKeeperRequest.public_id.asc())
+            .limit(1)
+        )
+
+    async def _handle_active_open_close(
+        self,
+        session: AsyncSession,
+        open_row: FuturesKeeperRequest,
+        asked_by: str,
+        *,
+        idempotency_key: str | None,
+        now: datetime,
+    ) -> ManualKeeperRequest | None:
+        """Cancel a queued unkeyed open, fall back on unanswered unkeyed opens, or enqueue close."""
+        if open_row.status == "queued":
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(
+                    REQUEST_CLOSE_TARGET_NOT_OPEN,
+                    "queued manual open cannot record a durable close key; "
+                    "retry flat without --idempotency-key to cancel",
+                )
+            refused = await mark_request_refused(
+                session, open_row.public_id, "operator_cancelled", now=now
+            )
+            await session.commit()
+            return _manual_view(refused)
+        if open_row.status == "closing":
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(
+                    REQUEST_CLOSE_TARGET_NOT_OPEN,
+                    "manual position is already closing; "
+                    "retry flat without --idempotency-key to wait",
+                )
+            return _manual_view(open_row)
+        if open_row.status != "open":
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(
+                    REQUEST_CLOSE_TARGET_NOT_OPEN,
+                    "manual opening order is still unanswered; "
+                    "retry flat without --idempotency-key to send a reduce-only close",
+                )
+            return None
+        binding = await self._resolve_live_binding(session, open_row.wallet_public_id)
+        close_spec = NewKeeperCloseRequest(
+            binding=binding,
+            requested_by_user_public_id=asked_by,
+            mode="live",
+            parent_open_public_id=open_row.public_id,
+            idempotency_key=str(uuid7()) if idempotency_key is None else idempotency_key,
+            allow_operator_override=True,
+        )
+        row = await enqueue_close_request(session, close_spec, now=now)
+        await session.commit()
+        return _manual_view(row)
 
     async def save_request(self, request: KeeperRequest) -> None:
         """Store what an operator asks for. It replaces the last request for the same mode.
@@ -604,6 +1253,20 @@ class KeeperTables:
                 FUTURES_KEEPER_REQUEST if request.mode == "live" else FUTURES_KEEPER_REHEARSAL,
                 request.document,
                 updated_by=request.asked_by,
+            )
+
+    async def save_request_if_newer(self, request: KeeperRequest) -> bool:
+        """Atomically store a live request only when its cutoff is newer or the slot is empty.
+
+        Args:
+            request: The live request to store if its ``asked_at`` advances the setting.
+
+        Returns:
+            ``True`` when stored, ``False`` when ordering did not allow a replacement.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            return await self._settings.save_futures_keeper_request_if_newer(
+                request.document, updated_by=request.asked_by
             )
 
     async def replace_rehearsal(self, request: KeeperRequest, expected: JsonValue) -> bool:

@@ -31,7 +31,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY pyproject.toml poetry.lock README.md LICENSE NOTICE ./
 COPY src/ ./src/
-COPY *proprietary/data/seed/ ./src/snapper/data/seed/
 
 RUN python -m venv /opt/poetry \
  && /opt/poetry/bin/pip install --only-binary :all: "poetry==${POETRY_VERSION}" \
@@ -83,10 +82,11 @@ COPY docker/web/Caddyfile /etc/caddy/Caddyfile
 
 COPY alembic.ini ./
 COPY src/snapper/data/migrations ./src/snapper/data/migrations
-COPY *proprietary/data/migrations ./proprietary/data/migrations
 COPY integrations/snapper-delegate/src ./integrations/snapper-delegate/src
 
-RUN mkdir -p /app/data/log/delegate/model \
+RUN chmod 0644 LICENSE NOTICE alembic.ini /etc/caddy/Caddyfile \
+ && chmod -R u=rwX,go=rX /app/src/snapper/data/migrations /app/integrations/snapper-delegate/src \
+ && mkdir -p /app/data/log/delegate/model \
  && chown -R snapper:snapper /app/data
 
 # start-period must cover a legitimate slow boot: the DB readiness gate
@@ -98,6 +98,12 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=180s --retries=3 \
     CMD ["curl", "--fail", "--silent", "--show-error", "--connect-timeout", "1", "--max-time", "2", "http://localhost:8000/api/health"]
 
 USER snapper
+
+RUN test -r alembic.ini \
+ && test -r /etc/caddy/Caddyfile \
+ && test -r src/snapper/data/migrations/env.py \
+ && test -r src/snapper/data/migrations/versions/0001_init.py \
+ && test -r integrations/snapper-delegate/src/snapper_delegate/pid1.py
 
 RUN python -c "from pathlib import Path; \
     assert all(Path(path).read_bytes()[:5] == b'%PDF-' for path in \
