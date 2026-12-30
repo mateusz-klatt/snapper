@@ -1,6 +1,7 @@
 """End-to-end and branch tests for cutting manual live keeper tests to ``futures_keeper_requests``."""
 
 from collections.abc import AsyncIterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -15,6 +16,7 @@ from sqlalchemy import text
 
 import snapper.data.native_account_identity_store as identity_store
 import snapper.data.native_account_read_store as read_store
+from snapper.application.futures_keeper.database import KeeperLossTrip
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.requests import KeeperDesk
@@ -43,11 +45,13 @@ from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
@@ -1180,6 +1184,124 @@ async def _sqlite_world(
     return tables, clock, kraken, loop, KeeperDesk(tables, clock, wait, lines.append), lines
 
 
+async def _block_live_opening(
+    guard: str, tables: KeeperTables, clock: FakeClock, kraken: FakeKraken
+) -> None:
+    """Make the scoped live loss guard trip, lose a risk reading, or see outside exposure."""
+    if guard == "trip":
+        digest = await tables.read_account_digest()
+        assert digest is not None
+        await tables.trip_loss(
+            KeeperLossTrip(WALLET, "live", clock(), Decimal(-25), Decimal(20), digest)
+        )
+    elif guard == "outside":
+        kraken.sizes[BTC] = LOT
+    else:
+        read_position = kraken.read_position
+
+        async def unknown_position(instrument: str) -> KeeperPosition:
+            """Keep ETH readable for a close while the BTC risk reading is unavailable."""
+            if instrument == BTC:
+                raise KeeperVenueError("position unavailable")
+            return await read_position(instrument)
+
+        kraken.read_position = unknown_position
+
+
+@pytest.mark.parametrize("guard", ["trip", "unknown", "outside"])
+async def test_loss_guard_blocks_queued_manual_open_but_allows_flat(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables], guard: str
+) -> None:
+    """Keep opening risk fail closed after a manual request has been accepted.
+
+    Given: A durable live open queued before the loss guard trips or loses usable risk evidence.
+    When: The keeper visits the request and the desk then receives an unkeyed flat.
+    Then: The opening never claims a journal entry and flat cancels the queued request.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    pending = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="queued-before-guard", reference_price=PRICE, now=clock()
+    )
+    await _block_live_opening(guard, tables, clock, kraken)
+    await loop.make_pass()
+    assert (await tables.read_instructions()).manual_requests == (pending,)
+    assert await tables.load("live") == {}
+    assert await desk.close(_live_request(None)) == "Nothing was open."
+    cancelled = await tables.get_manual_request(pending.public_id)
+    assert cancelled is not None and cancelled.refusal_code == "operator_cancelled"
+    assert not kraken.sent
+
+
+@pytest.mark.parametrize("guard", ["trip", "unknown", "outside"])
+async def test_durable_manual_close_runs_while_loss_guard_blocks_openings(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables], guard: str
+) -> None:
+    """Reduce a proven manual position while the same wallet cannot open.
+
+    Given: A confirmed manual position and a tripped guard, unreadable risk, or outside exposure.
+    When: A keyed flat creates a durable close and the keeper processes it.
+    Then: The close sends once, completes durably, and leaves outside holdings untouched.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    assert (await desk.start_test(_live_request(), idempotency_key="open-first")).startswith(
+        "The test holds"
+    )
+    await _block_live_opening(guard, tables, clock, kraken)
+    clock.now += timedelta(seconds=16)
+    await loop.make_pass()
+    outside_size = kraken.sizes[BTC]
+    assert await desk.close(_live_request(None), idempotency_key="close-under-guard") == (
+        "The position is closed."
+    )
+    close_row = await tables.find_manual_request(ACTOR, "close-under-guard")
+    assert close_row is not None and close_row.status == "closed"
+    assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+    assert kraken.sizes == {ETH: Decimal(0), BTC: outside_size}
+    assert not kraken.forbidden
+
+
+@pytest.mark.parametrize("when", ["before_claim", "after_claim"])
+async def test_manual_open_stays_local_if_loss_trip_races_the_claim(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    """Make the claim fence and final loss-state read cover durable manual openings.
+
+    Given: A queued manual request and initially usable wallet evidence.
+    When: A loss trip commits just before or just after the keeper's opening claim.
+    Then: The pre-claim trip prevents the binding and the post-claim trip expires it unsent.
+    """
+    tables, clock, kraken, loop, _, _ = await _sqlite_world(live_db, {})
+    pending = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="trip-race", reference_price=PRICE, now=clock()
+    )
+    claim = tables.claim_live_opening
+
+    async def claim_with_trip(
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        claim_clock: Callable[[], datetime] | None = None,
+    ) -> bool:
+        """Insert a real loss trip on the selected side of the transaction."""
+        assert manual_request_id == pending.public_id
+        if when == "before_claim":
+            await _block_live_opening("trip", tables, clock, kraken)
+        claimed = await claim(record, manual_request_id=manual_request_id, claim_clock=claim_clock)
+        if when == "after_claim":
+            assert claimed
+            await _block_live_opening("trip", tables, clock, kraken)
+        return claimed
+
+    monkeypatch.setattr(tables, "claim_live_opening", claim_with_trip)
+    await loop.make_pass()
+    assert not kraken.sent
+    records = (await tables.load("live")).get(scope_of(), [])
+    expected_events = [SENT, EXPIRED] if when == "after_claim" else []
+    assert [record.event for record in records] == expected_events
+
+
 async def test_real_sqlite_flat_closes_venue_unknown_and_settles_unfilled_as_expired(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
 ) -> None:
@@ -1214,6 +1336,8 @@ async def test_real_sqlite_flat_closes_venue_unknown_and_settles_unfilled_as_exp
     done = await tables.get_manual_request(opened.public_id)
     assert done is not None and done.status == "closed"
 
+    kraken.failures.remove("read_fills")
+    await loop.make_pass()
     clock.now += timedelta(minutes=5)
     unfilled = await tables.enqueue_manual_open(
         _live_request(asked_at=clock()),
@@ -1413,6 +1537,9 @@ async def test_real_sqlite_first_open_no_reply_raises_unknown_and_timeout_unknow
     assert kraken.sizes[ETH] == Decimal(0)
     assert len(kraken.sent) == 2
 
+    kraken.failures.remove("read_fills")
+    await loop.make_pass()
+    kraken.failures.add("read_fills")
     clock.now += timedelta(minutes=2)
     kraken.problem = NO_REPLY
     orig_get = tables.get_manual_request

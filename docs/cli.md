@@ -2275,7 +2275,9 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
     when resetting an active trip. The audit records the reason and the trip's
     settled baseline. The selected mode stays disabled.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
-    `off`. With `--mode live` it cancels any waiting manual test, enqueues a
+    `off`, the loss guard has tripped, or the wallet's loss result is unreadable.
+    It reduces only positions the keeper can close under its normal rules.
+    With `--mode live` it cancels any waiting manual test, enqueues a
     durable close child when a manual test is open, stores the live `flat`
     request so older strategy signals stay suppressed, and sends a reduce-only
     closing order even if an opening order is still unanswered (`claimed` or
@@ -2297,18 +2299,19 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
     Futures account identity) and sends a real order. Optional
     `--idempotency-key KEY` makes retries idempotent (explicit blank keys are
     refused before touching the database; omitting the flag generates a fresh
-    key). Optional `--reference-price USD` supplies the USD price used to check
-    the 25 USD cap when no stored candle price is available. The switch has to
+    key). Optional `--reference-price USD` overrides the stored candle price
+    used to check the 25 USD cap. The switch has to
     be `dry_run` for a played test and `on` for a real one. The command refuses
     at once if the switch, the stop, the target, the loss limit, an open
-    position or another request speaks against the test. Otherwise it says
-    whether the test holds something, or why not, also if the strategy opened a
-    position first.
+    position or another request speaks against the test. The loop also checks
+    wallet-wide risk, including outside positions, before an opening can leave.
+    If there is no evidence of what an opening order did, the command reports
+    an unknown outcome.
 
-The loop knows only the last request of each mode. So finish one before you ask for the
-next. Any other request after `flat` in the same mode, also one for the other contract, lets
-the strategy's older decision count again. To keep it out, set the switch to `off`.
-`flat` says so when it replaces a request that isn't done yet.
+The live `flat` setting and an active durable close for the same contract are
+ordered by request time. The later one takes precedence. A later `flat` for
+another contract can replace the singleton setting and remove its previous
+strategy cutoff. `flat` reports when it replaces an unfinished request.
 
 ## Live loss
 

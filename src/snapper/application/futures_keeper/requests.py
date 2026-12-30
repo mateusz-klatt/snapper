@@ -477,17 +477,13 @@ class KeeperDesk:
             f"The baseline of {reset.baseline_usd} USD excludes funding."
         )
 
-    async def _ask(
-        self, request: KeeperRequest, *, asked_at: datetime | None = None
-    ) -> KeeperRequest:
-        """Store a request with the given or current timestamp, and return it.
+    async def _ask(self, request: KeeperRequest) -> KeeperRequest:
+        """Store a request with the current timestamp, and return it.
 
         The loop closes what was opened before that time, so the time must not be older than
         the last look at the records.
         """
-        stamped = request.model_copy(
-            update={"asked_at": self.clock() if asked_at is None else asked_at}
-        )
+        stamped = request.model_copy(update={"asked_at": self.clock()})
         try:
             await self.tables.save_request(stamped)
         except Exception as error:

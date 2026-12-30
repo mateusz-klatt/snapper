@@ -538,8 +538,9 @@ def test_live_cli_forwards_idempotency_key_and_reference_price(
     ):
         bad = CliRunner().invoke(app, bad_args)
         assert bad.exit_code == 1
-        assert expected in bad.stderr
-        assert "Target database" not in bad.stderr
+        error = _plain_error(bad.stderr)
+        assert expected.strip() in error
+        assert "Target database" not in error
 
 
 def test_live_cli_omitted_idempotency_key_calls_desk_without_key(

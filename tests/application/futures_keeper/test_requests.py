@@ -367,25 +367,37 @@ async def test_test_that_cannot_begin_is_refused_at_once(
     assert office.tables.instructions.request == stored
 
 
-@pytest.mark.parametrize("past", ["late", "begun", "closed", "wrong"])
-async def test_finished_or_unreadable_request_does_not_block(office: Office, past: str) -> None:
+@pytest.mark.parametrize("past", ["late", "begun", "closed"])
+async def test_finished_request_does_not_block(office: Office, past: str) -> None:
     """Take a new test when nothing is left of the last request.
 
-    Given: A request that is too old, done, or not valid.
+    Given: A request that is too old, begun, or done.
     When: An operator asks for a test.
     Then: The test begins.
     """
-    if past == "wrong":
-        office.tables.instructions = replace(office.tables.instructions, request={"mode": "x"})
-    else:
-        side = None if past == "closed" else BUY
-        await office.tables.save_request(office.request(side, instrument=BTC))
+    side = None if past == "closed" else BUY
+    await office.tables.save_request(office.request(side, instrument=BTC))
     if past == "late":
         office.clock.now += timedelta(minutes=5)
     if past == "begun":
         office.book("09:31", result=Decimal(0), instrument=BTC)
     answer = await office.desk.start_test(office.request())
     assert answer.startswith("The test holds")
+
+
+async def test_unreadable_flat_setting_blocks_manual_open(office: Office) -> None:
+    """Keep opening risk fail closed when a legacy singleton cannot be interpreted.
+
+    Given: A malformed singleton that a durable manual request does not replace.
+    When: An operator waits for the manual test.
+    Then: The request expires without sending and the singleton remains available for inspection.
+    """
+    malformed = {"mode": "x"}
+    office.tables.instructions = replace(office.tables.instructions, request=malformed)
+    with pytest.raises(KeeperRequestError, match="request expired"):
+        await office.desk.start_test(office.request())
+    assert not office.kraken.sent
+    assert office.tables.instructions.request == malformed
 
 
 async def test_closing_names_the_request_that_it_replaces(office: Office) -> None:

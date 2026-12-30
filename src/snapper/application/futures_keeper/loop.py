@@ -588,8 +588,7 @@ class FuturesTargetKeeper:
         desk.position_read_at = desk.mark_read_at = None
         await self._load(desk)
         is_done = all(book.is_done for book in desk.books.values())
-        has_manual = desk.mode == "live" and bool(instructions.manual_requests)
-        if not desk.is_known or (is_done and not instructions.allows(desk.mode) and not has_manual):
+        if not desk.is_known or (is_done and not instructions.allows(desk.mode)):
             return []
         if desk.mode == "live" and is_done and isinstance(desk.venue, KeeperWalletPositionReader):
             return None
@@ -1300,7 +1299,7 @@ class FuturesTargetKeeper:
         return False
 
     async def _opening_claim(self, step: KeeperRecord, manual: ManualKeeperRequest | None) -> bool:
-        """Use the master opening fences and bind the request when opening a live test."""
+        """Use the scoped opening fences and bind the request when opening a live test."""
         if step.order.scope.mode == "dry_run":
             return await self._tables.claim_rehearsal_opening(step)
         if manual is None:
