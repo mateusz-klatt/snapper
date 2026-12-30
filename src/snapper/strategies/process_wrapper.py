@@ -18,6 +18,7 @@ from loguru import logger
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.process_manager.registry import set_process_source_module
 from snapper.config.settings import AppSettings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
@@ -118,6 +119,13 @@ def _dead_strategy_task(
         if exc is None:
             raise error
         raise error from exc
+
+
+def _record_factory_source_module(process_name: str, strategy_class: str) -> None:
+    """Record the registered strategy class module before wrapper fallback."""
+    resolved = StrategyFactory.STRATEGY_CLASSES.get(strategy_class)
+    if resolved is not None:
+        set_process_source_module(process_name, resolved.__module__)
 
 
 def create_strategy_process(
@@ -287,4 +295,5 @@ def create_strategy_process(
                 "running": is_running,
             }
 
+    _record_factory_source_module(process_name, strategy_class)
     return StrategyProcess

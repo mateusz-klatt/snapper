@@ -14,7 +14,9 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from enum import Enum
 from typing import Final
+from typing import Literal
 
 from snapper.data.repository_types import PortfolioPnlSampleRow
 
@@ -25,6 +27,18 @@ _HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 
 class PortfolioPnlCorrectionConflictError(RuntimeError):
     """A checkpoint or financial-row CAS lost and the whole chunk must roll back."""
+
+
+class UnpinnedPriorPeakEnum(Enum):
+    """Sentinel requesting fenced repository derivation of the initial causal peak."""
+
+    DERIVE_UNDER_LOCK = "derive_under_lock"
+
+
+DERIVE_PRIOR_PEAK: Final[Literal[UnpinnedPriorPeakEnum.DERIVE_UNDER_LOCK]] = (
+    UnpinnedPriorPeakEnum.DERIVE_UNDER_LOCK
+)
+type PriorPeakInput = float | None | Literal[UnpinnedPriorPeakEnum.DERIVE_UNDER_LOCK]
 
 
 @dataclass(frozen=True)
@@ -91,13 +105,28 @@ class PnlCorrectionRequest:
     as_of: datetime
     baseline_watermarks: Mapping[str, int]
     pending_watermarks: Mapping[str, int]
-    prior_peak: float | None
+    prior_peak: PriorPeakInput = DERIVE_PRIOR_PEAK
     raw_execution_watermarks: Mapping[str, int] | None = None
     execution_manifest_digest: str | None = None
     has_fill_gap: bool | None = None
     expected_venues: frozenset[str] | None = None
     venue_event_watermarks: Mapping[str, int] | None = None
     fill_witness_digest: str | None = None
+
+    @property
+    def derives_prior_peak(self) -> bool:
+        """Return True when the repository should derive ``prior_peak`` under its write fence."""
+        return self.prior_peak is DERIVE_PRIOR_PEAK
+
+    def effective_window_start(self, current: PnlCorrectionFrontier | None) -> datetime:
+        """Return the causal window start selected against an existing frontier."""
+        if (
+            current is not None
+            and current.next_minute is not None
+            and current.next_minute <= self.start
+        ):
+            return current.next_minute
+        return self.start
 
 
 @dataclass(frozen=True)
@@ -177,17 +206,24 @@ def validate_correction_minute(value: datetime) -> None:
         raise ValueError("P&L correction boundaries must be aware exact minutes")
 
 
-def validate_correction_peak(value: float | None) -> None:
-    """Refuse a nonfinite causal peak without inventing a zero.
+def validate_correction_peak(value: PriorPeakInput) -> float | None:
+    """Refuse an unresolved or nonfinite causal peak without inventing a zero.
 
     Args:
-        value: A causal peak, or honest absence of prior complete evidence.
+        value: A causal peak, honest absence of prior complete evidence, or an
+            unpinned sentinel that must be resolved under the repository lock.
+
+    Returns:
+        The validated finite causal peak or ``None``.
 
     Raises:
-        ValueError: When the supplied peak is nonfinite.
+        ValueError: When the supplied peak is unresolved or nonfinite.
     """
+    if isinstance(value, UnpinnedPriorPeakEnum):
+        raise ValueError("P&L correction frontier requires a resolved causal peak")
     if value is not None and not math.isfinite(value):
         raise ValueError("P&L correction peak must be finite or absent")
+    return value
 
 
 def validate_correction_manifest_digest(value: str | None) -> None:
@@ -333,7 +369,7 @@ def start_correction_frontier(
     """
     validate_correction_minute(request.start)
     validate_correction_minute(request.tip)
-    validate_correction_peak(request.prior_peak)
+    resolved_peak = validate_correction_peak(request.prior_peak)
     validate_correction_manifest_digest(request.execution_manifest_digest)
     expected_venues = correction_expected_venues(request.expected_venues)
     witness = correction_fill_witness_watermarks(
@@ -348,7 +384,7 @@ def start_correction_frontier(
         if request.raw_execution_watermarks is not None
         else None
     )
-    start, tip, peak = request.start, request.tip, request.prior_peak
+    start, tip, peak = request.start, request.tip, resolved_peak
     if current is not None:
         if current.key != key or request.as_of < current.as_of:
             raise ValueError("P&L correction must retain its scope and knowledge horizon")

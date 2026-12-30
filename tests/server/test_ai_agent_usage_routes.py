@@ -1,5 +1,6 @@
 """HTTP contract tests for reporting and reading AI agent subscription usage."""
 
+import logging
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -9,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from loguru import logger
 
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.domain.permissions import Permission
@@ -97,6 +99,61 @@ def test_agent_usage_routes_are_mounted() -> None:
     paths = create_app().openapi()["paths"]
     assert set(paths[_PATH]) >= {"get", "post"}
     assert "get" in paths[f"{_PATH}/answers/{{role}}/{{answer_public_id}}"]
+
+
+def test_agent_usage_rejects_anonymous_requests() -> None:
+    """Check authentication on all production routes.
+
+    Given: The main FastAPI application and an anonymous caller.
+    When: The caller requests telemetry or submits a report.
+    Then: The routes reject the calls before accessing telemetry.
+    """
+    app = create_app()
+    repo = AsyncMock(spec=Repository)
+    app.dependency_overrides[get_repository_dependency] = lambda: cast(Repository, repo)
+    client = TestClient(app)
+    responses = (
+        client.get(_PATH),
+        client.get(f"{_PATH}/answers/review/{_ANSWER_ID}"),
+        client.post(_PATH, json=_report()),
+    )
+    for response in responses:
+        assert response.status_code == 401
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {"detail": "Authentication required"}
+    assert repo.mock_calls == []
+
+
+def test_agent_usage_storage_failure_is_private(caplog: pytest.LogCaptureFixture) -> None:
+    """Contain a storage exception that echoes a submitted subscription field.
+
+    Given: A verified reporting agent and a storage exception with private data.
+    When: The agent submits a valid report through the main application.
+    Then: The response and server logs omit the data echoed by the exception.
+    """
+    sentinel = "private-subscription-fixture"
+    repo = AsyncMock(spec=Repository)
+    repo.insert_ai_agent_usage_report.side_effect = RuntimeError(sentinel)
+    app = create_app()
+    app.dependency_overrides[require_authentication] = lambda: _principal(UserRole.AI_REVIEWER)
+    app.dependency_overrides[get_repository_dependency] = lambda: cast(Repository, repo)
+    caplog.set_level(logging.DEBUG)
+    messages: list[str] = []
+    sink_id = logger.add(lambda message: messages.append(str(message)), level="DEBUG")
+    try:
+        response = TestClient(app).post(
+            _PATH, json={**_report(), "model": sentinel}, headers=_BEARER
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert response.status_code == 500
+    assert response.headers["cache-control"] == "no-store"
+    repo.insert_ai_agent_usage_report.assert_awaited_once()
+    assert sentinel not in response.text
+    assert sentinel not in caplog.text
+    assert all(sentinel not in message for message in messages)
+    assert any("Unhandled RuntimeError on AI agent telemetry request" in msg for msg in messages)
 
 
 @pytest.mark.parametrize(
@@ -325,6 +382,21 @@ def test_agent_usage_overview_reads_bounded_history() -> None:
     assert kwargs["until"] - kwargs["since"] == timedelta(days=7)
     assert kwargs["until"] <= datetime.now(UTC)
     assert kwargs["limit"] == 10_000
+
+
+def test_agent_usage_overview_without_reports_is_explicitly_unknown() -> None:
+    """Return no known usage before a reporter has supplied a reading.
+
+    Given: A global reader and an empty subscription history.
+    When: The reader requests the overview.
+    Then: The overall status is unknown and there are no pools.
+    """
+    repo = AsyncMock(spec=Repository)
+    repo.list_ai_agent_usage_reports.return_value = []
+    response = _client(repo, _principal(UserRole.ADMIN)).get(_PATH)
+    assert response.status_code == 200
+    assert response.json()["status"] == "unknown"
+    assert response.json()["pools"] == []
 
 
 @pytest.mark.parametrize("known", [True, False])

@@ -118,6 +118,7 @@ class AiAgentUsageOverview(StrictBody):
     """Server-computed subscription overview for the AI reviews page."""
 
     generated_at: datetime
+    status: AiAgentUsageStatus
     pools: list[AiAgentUsagePoolStatus]
 
 

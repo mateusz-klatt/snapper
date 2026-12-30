@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.application.backtest.batch_processor import CandleEvent
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.backtest.zmq_engine import ZmqReplayEngine
+from snapper.data.repository_types import CandleRow
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -183,7 +185,12 @@ class TestZmqReplayEngineLifecycle:
 
     @pytest.mark.timeout(10)
     async def test_run_flushes_pending_batch_before_return(self) -> None:
-        """A residual pending batch is flushed through process_time_batch on success."""
+        """Include a final pending candle in the data check.
+
+        Given: The only candle opens at the requested start.
+        When: The publisher finishes with that candle still pending.
+        Then: The final flush records equity even though the strategy stays flat.
+        """
         engine = ZmqReplayEngine(AsyncMock(), NOW)
         config = _make_config_with_instruments({"kraken": ["BTC-USD"]})
         collector = ResultCollector()
@@ -208,12 +215,30 @@ class TestZmqReplayEngineLifecycle:
         publisher = MagicMock()
         publisher.start = publisher_done
 
+        strategy._handle_candle_data = AsyncMock(return_value=[])
+        row = CandleRow(
+            open_at=NOW,
+            timeframe="1h",
+            open=99.0,
+            high=101.0,
+            low=98.0,
+            close=100.0,
+            volume=1.0,
+            vwap=None,
+            trades=None,
+            source="native",
+            complete=True,
+            public_id="bar-1",
+            timestamp=NOW,
+            session_id="s1",
+            sequence_id=1,
+        )
         captured_state: dict[str, object] = {}
 
         def build_strategy(**kwargs: object) -> MagicMock:
             state = kwargs["state"]
             assert hasattr(state, "pending_batch")
-            state.pending_batch = [MagicMock()]
+            state.pending_batch = [CandleEvent(NOW, "kraken", "BTC-USD", row)]
             captured_state["state"] = state
             return strategy
 
@@ -243,25 +268,27 @@ class TestZmqReplayEngineLifecycle:
                 return_value=publisher,
             ),
             patch("snapper.application.backtest.zmq_engine.asyncio.wait", side_effect=fake_wait),
-            patch(
-                "snapper.application.backtest.zmq_engine.process_time_batch",
-                AsyncMock(),
-            ) as mock_process_time_batch,
             patch.object(ZmqReplayEngine, "_cleanup", AsyncMock()),
         ):
             portfolio, latest_closes = await engine.run("run-1", config, collector)
 
         assert portfolio.cash == pytest.approx(config.initial_balance)
-        assert latest_closes == {}
-        mock_process_time_batch.assert_awaited_once()
+        assert latest_closes == {"BTC-USD": 100.0}
+        assert [point["point_time"] for point in collector.equity_points] == [NOW]
+        strategy._handle_candle_data.assert_awaited_once()
         assert "state" in captured_state
         state = captured_state["state"]
         assert hasattr(state, "pending_batch")
         assert state.pending_batch == []
 
     @pytest.mark.timeout(10)
-    async def test_run_skips_flush_when_pending_batch_is_empty(self) -> None:
-        """A clean replay completion returns directly when no pending batch remains."""
+    async def test_run_rejects_empty_replay_without_flushing(self) -> None:
+        """Clean up when replay ends without a single candle.
+
+        Given: An empty replay and no pending batch.
+        When: The publisher and listener finish.
+        Then: The engine skips the flush, raises and cleans up.
+        """
         engine = ZmqReplayEngine(AsyncMock(), NOW)
         config = _make_config_with_instruments({"kraken": ["BTC-USD"]})
 
@@ -315,12 +342,12 @@ class TestZmqReplayEngineLifecycle:
                 "snapper.application.backtest.zmq_engine.process_time_batch",
                 AsyncMock(),
             ) as mock_process_time_batch,
-            patch.object(ZmqReplayEngine, "_cleanup", AsyncMock()),
+            patch.object(ZmqReplayEngine, "_cleanup", AsyncMock()) as cleanup,
+            pytest.raises(ValueError, match="No candles in the requested backtest period"),
         ):
-            portfolio, latest_closes = await engine.run("run-1", config, ResultCollector())
+            await engine.run("run-1", config, ResultCollector())
 
-        assert portfolio.cash == pytest.approx(config.initial_balance)
-        assert latest_closes == {}
+        cleanup.assert_awaited_once()
         mock_process_time_batch.assert_not_awaited()
 
     @pytest.mark.timeout(10)

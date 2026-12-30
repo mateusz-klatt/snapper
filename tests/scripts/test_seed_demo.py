@@ -636,7 +636,12 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "financial_publication_intents",
         "futures_inventory_read_attempts",
         "futures_inventory_read_outcomes",
+        "futures_keeper_foreign_positions",
+        "futures_keeper_loss_rounds",
+        "futures_keeper_loss_trips",
+        "futures_keeper_loss_unknown",
         "futures_keeper_records",
+        "futures_keeper_requests",
         "futures_product_read_attempts",
         "futures_product_read_outcomes",
         "native_account_read_attempts",
@@ -654,6 +659,9 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "paired_execution_legs",
         "portfolio_drift_episodes",
         "portfolio_margin_cash_cuts",
+        "portfolio_margin_cash_loan_baselines",
+        "portfolio_margin_cash_opening_transitions",
+        "portfolio_margin_cash_pending_captures",
         "portfolio_pnl_correction_frontiers",
         "portfolio_pnl_opening_checkpoints",
         "portfolio_pnl_points",
@@ -698,9 +706,13 @@ the alias fixture happens to leave empty.
 ``venue_ledger_window_observations`` (migration 0090) record live Kraken
 margin-ledger reads made by the executor. The demo seed never writes them.
 
-``portfolio_margin_cash_cuts`` (migration 0092) retains immutable reconciliation
-evidence. The demo seed excludes cuts and their source receipts from alias
-normalization so the stored wallet scope continues to agree.
+``portfolio_margin_cash_cuts`` (migration 0092) and
+``portfolio_margin_cash_loan_baselines``,
+``portfolio_margin_cash_opening_transitions`` and
+``portfolio_margin_cash_pending_captures`` (migration 0094) retain immutable
+Kraken cash reconciliation captures, loan witnesses and opening transitions.
+The demo seed excludes them and their source receipts so screenshot data never
+fabricates live margin-cash reconciliation evidence.
 
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
@@ -708,6 +720,14 @@ must not invent a buy or an exit.
 
 ``futures_keeper_records`` (migration 0088) stays out for the same reason. Only the
 futures target keeper writes it, and a seeded order would look like an open position.
+
+``futures_keeper_requests`` (migration 0095) stays out as well. Seeded demo data must
+never fabricate an owner manual open or close request for the futures target keeper.
+
+``futures_keeper_foreign_positions``, ``futures_keeper_loss_rounds``,
+``futures_keeper_loss_trips`` and
+``futures_keeper_loss_unknown`` (migration 0098)
+record safety incidents observed by the keeper. The demo seed leaves both tables empty.
 
 ``order_proposals`` (migration 0089) stays out as well. A seeded one would ask the owner to
 decide about an order that no assistant has proposed.

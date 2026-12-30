@@ -474,7 +474,11 @@ to `caps_enforcer_getter` at registration.
 - **`list_positions(wallet_public_id?, exchange?, instrument?)`** —
     active positions across the caller's accessible wallets. Requires
     `READ_POSITIONS`; wallet scope violations return
-    `position_not_found` (anti-enumeration).
+    `position_not_found` (anti-enumeration). `realized_pnl` is cumulative for
+    each `(instrument, mode, wallet)` projection across closed and open cycles
+    (net of booked quote and applicable base execution fees and funding
+    accruals; unpriced third-currency fees are excluded), whereas
+    `position_cycle_public_id` identifies only the currently open cycle.
 
 - **`get_position_cycle(cycle_public_id: str)`** — full open→close
     audit trail for a position cycle. Requires `READ_POSITIONS`;
@@ -497,7 +501,12 @@ to `caps_enforcer_getter` at registration.
     episodes remain visible, while corrupt evidence is cleared.
 
 - **`get_wallet_overview(wallet_public_id: str)`** — how one wallet stands, from
-    stored values only: P&L, open positions, balances and margin per exchange,
+    stored values only: P&L, open positions (where each position's
+    `realized_pnl` is cumulative for that `(instrument, mode, wallet)`
+    projection across closed and open cycles, net of booked quote and
+    applicable base execution fees and funding accruals while excluding
+    unpriced third-currency fees, not scoped to the current open cycle),
+    balances and margin per exchange,
     the value a live Kraken wallet holds besides euros, its loss budget, the
     trading mode, the stop, the limits and the 10 newest refused orders with
     their reason. A part that is `null` was not recorded, it doesn't mean zero.
@@ -1732,7 +1741,9 @@ Agents can report model, effort, and rate-limit observations with their existing
 review or research bearer token. Submit a report to
 `POST /api/ai-reviews/agent-usage` after answering and every 15 minutes while
 running. The server derives the reporting identity from the token. Reuse
-`report_public_id` when retrying the same reading.
+`report_public_id` when retrying the same reading. If a provider read fails,
+send an empty `windows` array for that observation so an earlier reading from
+the agent no longer supplies current quota.
 
 ```json
 {
@@ -1758,16 +1769,20 @@ Derive the opaque pool ID on the agent machine. Encode the three strings
 whitespace, using the same normalized provider sent in the report. Use the
 first 16 lowercase hex characters of the SHA-256 digest. Send `null` if the
 account ID is unavailable. Leave raw account identifiers and balances on the
-agent machine. The audit record keeps the reporting request's outcome without
-retaining its body.
+agent machine. The audit record keeps the outcome of the reporting request.
+The server omits its body, route query strings, and exception details from logs.
+Responses carry `Cache-Control: no-store`.
 
 `GET /api/ai-reviews/agent-usage` requires global AI integration read access.
 It groups known shared subscriptions once and reports each agent's model,
 effort, and last reported waiting-signal count separately. Used and free
-percentages describe the pool. A missing, expired, or stale window has status
-`unknown`. Forecasts need at least two days of observations. Reset transitions
-are excluded from the rate calculation. The server publishes a hint and leaves
-model selection to the operator.
+percentages describe the pool. The server reads persisted reports. Missing,
+expired, and stale windows have status `unknown`. A window becomes stale
+after 30 minutes. The overview has status `unknown` when no window is current,
+including before the first report. Clients can show unknown for agents absent
+from the response. Forecasts need at least two days of observations and skip
+reset transitions. The server publishes a hint and leaves model selection to
+the operator.
 
 A reviewer may include `answer_public_id` for a terminal review they resolved.
 The server verifies the responding delegate and records the actual answer time.

@@ -4801,18 +4801,23 @@ async def test_recoveries_try_all_ready_windows_before_recycling_failed_ones(
 
         async def derive(
             key: _CandleRepairKey, _minutes: frozenset[datetime] | None
-        ) -> CandleUpdate | None:
+        ) -> CandleUpdate:
             """Model a serialized bottleneck and stop once the next round starts."""
             if key in seen:
                 publisher.running = False
             seen.add(key)
             attempts.append(key)
             clock.tick(timedelta(milliseconds=50))
-            if key in holes:
-                return None
             return replace(_hour_minute(0), symbol=key.symbol, interval=3600)
 
+        hole_symbols = {key.symbol for key in holes}
+
+        async def commit(row: CandleUpdate, _exchange: object, _tf: str, _sources: object) -> bool:
+            """Fail persistence for hole symbols while succeeding for ready windows."""
+            return row.symbol not in hole_symbols
+
         publisher._derive_repair_with_sources = _sourced(AsyncMock(side_effect=derive))
+        publisher._commit_historical_candle_repair = AsyncMock(side_effect=commit)
         publisher._schedule_voided_candle_recoveries(keys)
         publisher._schedule_seeded_incomplete_candle_repair_key(
             ordinary,
@@ -7383,3 +7388,39 @@ async def test_external_cancel_during_pass_does_not_pollute_unresolved_strategy(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not worker._unresolved_strategy
+
+
+@pytest.mark.asyncio
+async def test_spot_catchup_insert_and_correct_wake_parked_repair_on_missing_minute() -> None:
+    """Spot catchup inserts and corrections immediately wake parked missing-source repairs.
+
+    Given: A Kraken Spot publisher holding a parked repair for a missing minute inside 5m.
+    When: Catchup inserts the missing 1m row or corrects a false zero row.
+    Then: Each committed 1m row clears ``waiting_for_source`` and signals the repair loop.
+    """
+    publisher = _publisher()
+    publisher._candle_aggregator = CandleAggregator(["5m"])
+    publisher._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
+    minute = START + timedelta(minutes=2)
+    key = _CandleRepairKey("BTC-USD", "5m", START)
+    expected = frozenset(START + timedelta(minutes=i) for i in range(5))
+    publisher._schedule_seeded_incomplete_candle_repair_key(key, expected, historical_only=True)
+    pending = publisher._pending_candle_repairs[key]
+    publisher._park_candle_repair_for_source(key, pending)
+    publisher._candle_repair_event.clear()
+
+    one_m_row = {**_row(27), "instrument_public_id": "inst-btc", "open_at": minute}
+    repo = MagicMock(spec=Repository)
+    repo.insert_missing_candles = AsyncMock(return_value=[one_m_row])
+    repo.correct_false_zero_candles = AsyncMock(return_value=[one_m_row])
+    publisher.repository = repo
+
+    await publisher._insert_catchup_candle_rows([cast(CandleUpsertRow, one_m_row)])
+    assert pending.waiting_for_source is False
+    assert publisher._candle_repair_event.is_set()
+
+    publisher._park_candle_repair_for_source(key, pending)
+    publisher._candle_repair_event.clear()
+    await publisher._correct_catchup_candle_rows([cast(CandleUpsertRow, one_m_row)])
+    assert pending.waiting_for_source is False
+    assert publisher._candle_repair_event.is_set()

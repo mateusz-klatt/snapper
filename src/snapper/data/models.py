@@ -39,6 +39,9 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from snapper.core.futures_keeper_requests import MAX_AMOUNT_TEXT_LENGTH
+from snapper.core.futures_keeper_requests import MAX_REFUSAL_CODE_LENGTH
+from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_ATTEMPT
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_END
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_EVENT
@@ -84,6 +87,9 @@ from snapper.data.financial_publication_triggers import install_financial_public
 from snapper.data.futures_inventory_read_schema import futures_inventory_read_attempt_constraints
 from snapper.data.futures_inventory_read_schema import futures_inventory_read_outcome_constraints
 from snapper.data.futures_inventory_read_triggers import install_futures_inventory_read_triggers
+from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUESTS_TABLE
+from snapper.data.futures_keeper_request_schema import futures_keeper_request_checks
+from snapper.data.futures_keeper_request_schema import futures_keeper_request_indexes
 from snapper.data.futures_product_read_schema import futures_product_read_attempt_constraints
 from snapper.data.futures_product_read_schema import futures_product_read_outcome_constraints
 from snapper.data.futures_product_read_triggers import install_futures_product_read_triggers
@@ -97,6 +103,11 @@ from snapper.data.ledger_triggers import install_execution_immutability_triggers
 from snapper.data.margin_cash_evidence_schema import margin_cash_certificate_constraints
 from snapper.data.margin_cash_evidence_schema import margin_cash_cut_constraints
 from snapper.data.margin_cash_evidence_triggers import install_margin_cash_evidence_triggers
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_CERTIFICATE_COLUMN
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_CERTIFICATE_TABLE
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CERTIFICATE_FK
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CHECKS
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_STATE_CHECKS
 from snapper.data.native_account_authority_schema import native_account_authority_constraints
 from snapper.data.native_account_authority_triggers import install_native_account_authority_triggers
 from snapper.data.native_account_identity_schema import native_account_identity_constraints
@@ -405,6 +416,13 @@ _KNOWN_TO_ACTIVE_SQLITE = text("known_to = '9999-12-31 23:59:59.000000'")
 _PAIRED_GROUP_ID_NOT_NULL = text("paired_group_id IS NOT NULL")
 _VENUE_FILL_OBSERVED = text("event_type = 'fill_observed'")
 _PNL_POINT_ANCHOR = text("point_kind = 'anchor'")
+_PNL_POINT_ACTIVE_PEAK_PG = text(
+    "known_to = '9999-12-31T23:59:59+00:00' "
+    "AND point_kind = 'sample' "
+    "AND valuation_status = 'complete' "
+    "AND cash_usd IS NOT NULL "
+    "AND position_value_usd IS NOT NULL"
+)
 _NOTIFICATION_DEVICE_ACTIVE_PG = text(
     "known_to = '9999-12-31T23:59:59+00:00' AND token_status = 'active'"
 )
@@ -534,21 +552,6 @@ _CK_RECONCILIATION_EVALUATION_STATUS = (
 _CK_RECONCILIATION_CURRENT_STATUS = (
     "current_evaluation_status IN ('matched', 'mismatched', 'incomplete', 'unsupported', 'error')"
 )
-_CK_RECONCILIATION_OBSERVATION_METHOD_STATUS = (
-    "method IS NOT NULL AND evaluation_status IS NOT NULL AND ("
-    "(method IN ('futures_position', 'spot_execution_replay') AND "
-    "evaluation_status IN ('matched', 'mismatched', 'incomplete', 'unsupported', 'error')) OR "
-    "(method = 'margin_ledger_replay' AND evaluation_status = 'error') OR "
-    "(method = 'unclassified' AND evaluation_status IN ('incomplete', 'error')))"
-)
-_CK_RECONCILIATION_STATE_METHOD_STATUS = (
-    "method IS NOT NULL AND current_evaluation_status IS NOT NULL AND ("
-    "(method IN ('futures_position', 'spot_execution_replay') AND "
-    "current_evaluation_status IN "
-    "('matched', 'mismatched', 'incomplete', 'unsupported', 'error')) OR "
-    "(method = 'margin_ledger_replay' AND current_evaluation_status = 'error') OR "
-    "(method = 'unclassified' AND current_evaluation_status IN ('incomplete', 'error')))"
-)
 _CK_RECONCILIATION_LAST_OUTCOME = (
     "last_full_outcome IS NULL OR last_full_outcome IN ('matched', 'mismatched')"
 )
@@ -587,15 +590,6 @@ _CK_RECONCILIATION_CHAIN_TIP = (
     "LENGTH(source_chain_tip) = 64 AND "
     "source_chain_tip = LOWER(source_chain_tip) AND "
     "source_chain_tip = TRIM(source_chain_tip))"
-)
-_CK_RECONCILIATION_OBSERVATION_NONFULL_METHOD_EVIDENCE = (
-    "method IS NOT NULL AND (method IN ('futures_position', 'spot_execution_replay') OR ("
-    "method IN ('margin_ledger_replay', 'unclassified') AND "
-    "venue_account_state_public_id IS NULL AND venue_account_observation_id IS NULL AND "
-    "account_authoritative_until IS NULL AND source_watermark_kind IS NULL AND "
-    "source_watermark IS NULL AND anchor_public_id IS NULL AND expected_json IS NULL AND "
-    "actual_json IS NULL AND difference_json IS NULL AND tolerance_json IS NULL AND "
-    "resulting_full_mismatch_count = 0 AND drift_episode_public_id IS NULL))"
 )
 _CK_RECONCILIATION_ERROR_TEXT = (
     "evaluation_status != 'error' OR (error IS NOT NULL AND LENGTH(TRIM(error)) > 0)"
@@ -662,17 +656,6 @@ _CK_RECONCILIATION_STATE_SPOT_ANCHOR = (
     "current_evaluation_status IN ('incomplete', 'unsupported', 'error') OR "
     "(current_evaluation_status IN ('matched', 'mismatched') AND "
     "anchor_public_id IS NOT NULL))))"
-)
-_CK_RECONCILIATION_STATE_NONFULL_METHOD_EVIDENCE = (
-    "method IS NOT NULL AND (method IN ('futures_position', 'spot_execution_replay') OR ("
-    "method IN ('margin_ledger_replay', 'unclassified') AND "
-    "last_full_observation_id IS NULL AND last_full_outcome IS NULL AND "
-    "detail_source_observation_id IS NULL AND consecutive_full_mismatches = 0 AND "
-    "open_drift_episode_public_id IS NULL AND anchor_public_id IS NULL AND "
-    "venue_account_state_public_id IS NULL AND venue_account_observation_id IS NULL AND "
-    "source_watermark_kind IS NULL AND source_watermark IS NULL AND expected_json IS NULL AND "
-    "actual_json IS NULL AND difference_json IS NULL AND tolerance_json IS NULL AND "
-    "reconciled_at IS NULL AND authoritative_until IS NULL))"
 )
 _CK_DRIFT_EPISODE_STATUS = "status IN ('open', 'resolved', 'rebased')"
 _CK_DRIFT_EPISODE_OBSERVATION_ORDER = "last_observation_id >= trigger_observation_id"
@@ -932,6 +915,44 @@ class Tick(TemporalMixin, Base):
     volume: Mapped[float] = mapped_column(Float)
 
 
+class MarketQuoteFundingSample(Base):
+    """Align the latest recorded Kraken spot and perpetual books on a UTC minute.
+
+    Each feed owns one nullable leg, including its own clocks. A partial row
+    records coverage on one feed without carrying a quote across minutes.
+    The funding prediction is a fraction of notional from the perpetual feed
+    and has its own clocks when the venue sends it separately from the book.
+    """
+
+    __tablename__ = "market_quote_funding_samples"
+    __table_args__ = (
+        CheckConstraint("asset IN ('BTC', 'ETH')", name="ck_market_quote_funding_asset"),
+        CheckConstraint(
+            "spot_received_at IS NOT NULL OR perp_received_at IS NOT NULL "
+            "OR funding_received_at IS NOT NULL",
+            name="ck_market_quote_funding_has_observation",
+        ),
+    )
+    minute_at: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    asset: Mapped[str] = mapped_column(String(3), primary_key=True)
+    spot_received_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    spot_venue_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    spot_bid: Mapped[float | None] = mapped_column(Float)
+    spot_bid_size: Mapped[float | None] = mapped_column(Float)
+    spot_ask: Mapped[float | None] = mapped_column(Float)
+    spot_ask_size: Mapped[float | None] = mapped_column(Float)
+    perp_received_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    perp_venue_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    perp_bid: Mapped[float | None] = mapped_column(Float)
+    perp_bid_size: Mapped[float | None] = mapped_column(Float)
+    perp_ask: Mapped[float | None] = mapped_column(Float)
+    perp_ask_size: Mapped[float | None] = mapped_column(Float)
+    funding_received_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    funding_venue_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    predicted_relative_funding: Mapped[float | None] = mapped_column(Float)
+    next_funding_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+
+
 class Trade(TemporalMixin, Base):
     """SQLAlchemy model for individual market trades.
 
@@ -1020,7 +1041,18 @@ class TradeIntegrityWorkItem(Base):
 
 
 class TradeIntegrityMonitorCursor(Base):
-    """Durable bounded-sweep progress for one trade integrity monitor."""
+    """Durable bounded-sweep progress for one trade integrity monitor.
+
+    PostgreSQL continues after (scanned_id, scanned_executed_at), with a
+    fixed allocation bound and observation time (ceiling_id, ceiling_at).
+    The next snapshot supplies ceiling_xid. While recheck_xid is set, all
+    progress since recheck_id is speculative. A null recheck_id means that
+    the bounded time scan through id_start must run again. During that
+    scan scanned_timestamp precedes the id and execution time in the key.
+    ceiling_writers captures virtual transactions holding sequence locks.
+    id_covered_through preserves certified progress across a rollback to
+    the older time sweep. SQLite uses only the original time cursor.
+    """
 
     __tablename__ = "trade_integrity_monitor_cursors"
     __table_args__ = (
@@ -1039,6 +1071,20 @@ class TradeIntegrityMonitorCursor(Base):
     scan_cursor_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     scan_end: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    scanned_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ceiling_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ceiling_xid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recheck_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recheck_xid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_allocated_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    scanned_executed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    ceiling_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    id_covered_through: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    id_start: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    scanned_timestamp: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    ceiling_writers: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
 
 
 class Order(TemporalMixin, Base):
@@ -1725,6 +1771,17 @@ class PortfolioPnlPoint(TemporalMixin, Base):
             sqlite_where=_PNL_POINT_ANCHOR,
             postgresql_where=_PNL_POINT_ANCHOR,
         ),
+        Index(
+            "ix_portfolio_pnl_points_active_peak",
+            "wallet_public_id",
+            "mode",
+            "valuation_ccy",
+            "epoch_public_id",
+            "calc_version",
+            text("(cash_usd + position_value_usd) DESC NULLS LAST"),
+            text("point_time DESC"),
+            postgresql_where=_PNL_POINT_ACTIVE_PEAK_PG,
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(_CK_MODE_LIVE_PAPER, name="ck_portfolio_pnl_points_mode"),
         CheckConstraint(_CK_PNL_POINT_KIND, name="ck_portfolio_pnl_points_kind"),
         CheckConstraint(_CK_PNL_VALUATION_STATUS, name="ck_portfolio_pnl_points_valuation_status"),
@@ -2241,6 +2298,11 @@ class VenueAccountState(TemporalMixin, Base):
             sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
             postgresql_where=_KNOWN_TO_ACTIVE_PG,
         ),
+        Index(
+            "ix_venue_account_states_public_id_attempt",
+            "public_id",
+            "current_attempt_observation_id",
+        ),
         Index("ix_venue_account_states_wallet", "wallet_public_id"),
         CheckConstraint(_CK_EXCHANGE_LOWER, name="ck_venue_account_states_exchange_lower"),
         CheckConstraint(_CK_MODE_LIVE_PAPER, name="ck_venue_account_states_mode"),
@@ -2621,9 +2683,14 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
             _CK_RECONCILIATION_EVALUATION_STATUS,
             name="ck_portfolio_recon_obs_evaluation_status",
         ),
-        CheckConstraint(
-            _CK_RECONCILIATION_OBSERVATION_METHOD_STATUS,
-            name="ck_portfolio_recon_obs_method_status",
+        ForeignKeyConstraint(
+            [MARGIN_CASH_CERTIFICATE_COLUMN],
+            [f"{MARGIN_CASH_CERTIFICATE_TABLE}.public_id"],
+            name=MARGIN_CASH_OBSERVATION_CERTIFICATE_FK,
+        ),
+        *(
+            CheckConstraint(condition, name=name)
+            for name, condition in MARGIN_CASH_OBSERVATION_CHECKS
         ),
         CheckConstraint(
             "resulting_full_mismatch_count >= 0",
@@ -2654,10 +2721,6 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
             name="ck_portfolio_recon_obs_chain_tip",
         ),
         CheckConstraint(
-            _CK_RECONCILIATION_OBSERVATION_NONFULL_METHOD_EVIDENCE,
-            name="ck_portfolio_recon_obs_nonfull_method_evidence",
-        ),
-        CheckConstraint(
             _CK_RECONCILIATION_WATERMARK_PAIR,
             name="ck_portfolio_recon_obs_watermark_pair",
         ),
@@ -2685,6 +2748,7 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
         BigInteger().with_variant(Integer, "sqlite"), nullable=True
     )
     source_chain_tip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    margin_certificate_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     anchor_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     expected_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     actual_json: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -2724,10 +2788,7 @@ class PortfolioReconciliationState(TemporalMixin, Base):
             _CK_RECONCILIATION_CURRENT_STATUS,
             name="ck_portfolio_recon_states_current_status",
         ),
-        CheckConstraint(
-            _CK_RECONCILIATION_STATE_METHOD_STATUS,
-            name="ck_portfolio_recon_states_method_status",
-        ),
+        *(CheckConstraint(condition, name=name) for name, condition in MARGIN_CASH_STATE_CHECKS),
         CheckConstraint(
             _CK_RECONCILIATION_LAST_OUTCOME,
             name="ck_portfolio_recon_states_last_outcome",
@@ -2763,10 +2824,6 @@ class PortfolioReconciliationState(TemporalMixin, Base):
         CheckConstraint(
             _CK_RECONCILIATION_STATE_SPOT_ANCHOR,
             name="ck_portfolio_recon_states_spot_anchor",
-        ),
-        CheckConstraint(
-            _CK_RECONCILIATION_STATE_NONFULL_METHOD_EVIDENCE,
-            name="ck_portfolio_recon_states_nonfull_method_evidence",
         ),
         CheckConstraint(
             _CK_RECONCILIATION_STATE_ERROR_TEXT,
@@ -4632,6 +4689,146 @@ class FuturesKeeperRecord(Base):
     ends_at: Mapped[datetime | None] = mapped_column(TZDateTime())
     happened_at: Mapped[datetime] = mapped_column(TZDateTime())
     recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class FuturesKeeperLossTrip(Base):
+    """One loss trip episode and its optional audited owner reset."""
+
+    __tablename__ = "futures_keeper_loss_trips"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_trips_mode"),
+        CheckConstraint(
+            "(reset_at IS NULL AND reset_operator_public_id IS NULL AND reset_reason IS NULL "
+            "AND baseline_usd IS NULL) OR (reset_at IS NOT NULL AND reset_at > tripped_at "
+            "AND reset_operator_public_id IS NOT NULL AND reset_reason IS NOT NULL "
+            "AND baseline_usd IS NOT NULL)",
+            name="ck_futures_keeper_loss_trips_reset",
+        ),
+        Index(
+            "uq_futures_keeper_loss_trips_current",
+            "wallet_public_id",
+            "mode",
+            unique=True,
+            sqlite_where=text("reset_at IS NULL"),
+            postgresql_where=text("reset_at IS NULL"),
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    tripped_at: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    account_digest: Mapped[str] = mapped_column(String(64))
+    result_usd: Mapped[str] = mapped_column(Text)
+    limit_usd: Mapped[str] = mapped_column(Text)
+    reset_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    reset_operator_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
+    reset_reason: Mapped[str | None] = mapped_column(Text)
+    baseline_usd: Mapped[str | None] = mapped_column(Text)
+
+
+class FuturesKeeperLossUnknown(Base):
+    """First timestamp of a still-unreadable keeper risk interval."""
+
+    __tablename__ = "futures_keeper_loss_unknown"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_unknown_mode"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    since: Mapped[datetime] = mapped_column(TZDateTime())
+    account_mismatch: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class FuturesKeeperForeignPosition(Base):
+    """Retain an outside-position episode for paging after the live wallet recovers."""
+
+    __tablename__ = "futures_keeper_foreign_positions"
+    __table_args__ = (
+        Index(
+            "uq_futures_keeper_foreign_position_active",
+            "wallet_public_id",
+            unique=True,
+            sqlite_where=text("cleared_at IS NULL"),
+            postgresql_where=text("cleared_at IS NULL"),
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    since: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    cleared_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+
+
+class FuturesKeeperLossRound(Base):
+    """Last open loss and explicit acceptance of missing finished-round P&L."""
+
+    __tablename__ = "futures_keeper_loss_rounds"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_rounds_mode"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    round_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    account_digest: Mapped[str] = mapped_column(String(64))
+    marked_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    last_loss_usd: Mapped[str | None] = mapped_column(Text)
+    unknown_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    accepted_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    accepted_by: Mapped[str | None] = mapped_column(UUIDColumn())
+    acceptance_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class FuturesKeeperRequest(Base):
+    """One durable manual open or child close request for the futures target keeper.
+
+    The bound account, credential, identity proof, actor, contract, and order
+    terms are immutable once stored; only lifecycle progression, ``opened_at``,
+    and the opening round binding update under transactional account and wallet
+    advisory locks.
+    """
+
+    __tablename__ = FUTURES_KEEPER_REQUESTS_TABLE
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["parent_open_public_id"],
+            [f"{FUTURES_KEEPER_REQUESTS_TABLE}.public_id"],
+            name=f"fk_{FUTURES_KEEPER_REQUESTS_TABLE}_parent_open",
+        ),
+        *futures_keeper_request_checks(),
+        *futures_keeper_request_indexes(),
+    )
+
+    public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    parent_open_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    native_account_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    identity_proof_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    identity_proof_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_by_user_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)
+    instrument: Mapped[str] = mapped_column(String(64), nullable=False)
+    action: Mapped[str] = mapped_column(String(8), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(MAX_REQUEST_KEY_LENGTH), nullable=False)
+    side: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    size: Mapped[str | None] = mapped_column(String(MAX_AMOUNT_TEXT_LENGTH), nullable=True)
+    reference_price: Mapped[str | None] = mapped_column(
+        String(MAX_AMOUNT_TEXT_LENGTH), nullable=True
+    )
+    reference_price_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    trading_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    round_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    first_sent_client_order_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    refusal_code: Mapped[str | None] = mapped_column(String(MAX_REFUSAL_CODE_LENGTH), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    opened_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
 
 
 class OrderProposal(Base):

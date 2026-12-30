@@ -1,6 +1,6 @@
 """Store append-only model, subscription and runtime readings from AI agents.
 
-Revises 0093.
+Revises 0099.
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ from alembic import op
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
-revision: str = "0094"
-down_revision: str | None = "0093"
+revision: str = "0100"
+down_revision: str | None = "0099"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

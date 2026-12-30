@@ -72,11 +72,16 @@ from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers.base import _CANDLE_FLUSH_INTERVAL_S
+from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_ATTEMPTS
 from snapper.messaging.publishers.base import _CANDLE_REPAIR_MAX_CONCURRENCY
 from snapper.messaging.publishers.base import _CANDLE_WRITER_TIMEOUT_MAX_RETRIES
+from snapper.messaging.publishers.base import _CATCHUP_REPAIR_SOURCE_ROW_LIMIT
 from snapper.messaging.publishers.base import _DARK_FEED_EXIT_CEILING_S
 from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
+from snapper.messaging.publishers.base import _PARKED_REPAIR_MAX_AGE_S
+from snapper.messaging.publishers.base import _PARKED_REPAIR_SLOW_RETRY_S
+from snapper.messaging.publishers.base import _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
 from snapper.messaging.publishers.base import _SWEEP_YIELD_EVERY
 from snapper.messaging.publishers.base import _TRADE_ID_LRU_MAX_PER_SYMBOL
 from snapper.messaging.publishers.base import CompletionClock
@@ -86,7 +91,6 @@ from snapper.messaging.publishers.base import VenueFeedHealth
 from snapper.messaging.publishers.base import _candle_writer_drop_counters
 from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.base import _CandleRepairResult
-from snapper.messaging.publishers.base import _cleanup_pending_future
 from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.base import _enqueue_or_drop_oldest_candle_write
 from snapper.messaging.publishers.base import _enqueue_or_drop_oldest_tick_write
@@ -6199,62 +6203,6 @@ async def test_trade_loop_publishes_and_enqueues_for_writer(
     assert pub._trade_write_queue.qsize() == 1
 
 
-def test_cleanup_pending_future_done_with_result() -> None:
-    """Verify _cleanup_pending_future consumes result from a done future.
-
-    Given: A future that completed with a result,
-    When: _cleanup_pending_future is called,
-    Then: The result is consumed without error.
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.set_result(42)
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
-def test_cleanup_pending_future_done_with_exception() -> None:
-    """Verify _cleanup_pending_future suppresses exception from a done future.
-
-    Given: A future that completed with an exception,
-    When: _cleanup_pending_future is called,
-    Then: The exception is suppressed.
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.set_exception(RuntimeError("boom"))
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
-def test_cleanup_pending_future_done_with_stop_async_iteration() -> None:
-    """Verify _cleanup_pending_future suppresses StopAsyncIteration from done future.
-
-    Given: A future that completed with StopAsyncIteration,
-    When: _cleanup_pending_future is called,
-    Then: The StopAsyncIteration is suppressed.
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.set_exception(StopAsyncIteration())
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
-def test_cleanup_pending_future_done_with_cancelled_error() -> None:
-    """Verify _cleanup_pending_future suppresses CancelledError from done future.
-
-    Given: A future that completed with CancelledError,
-    When: _cleanup_pending_future is called,
-    Then: The CancelledError is suppressed (no propagation).
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.cancel()
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
 @pytest.mark.asyncio
 async def test_candle_loop_cancelled_error_propagates_without_flush() -> None:
     """Verify candle loop re-raises CancelledError without persisting the in-flight row.
@@ -11346,7 +11294,20 @@ async def test_repair_retry_does_not_suppress_live_bar(
     pub._publish_synthesized_candle.assert_awaited_once()
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert repair_key in pub._pending_candle_repairs
+    assert pub._pending_candle_repairs[repair_key].waiting_for_source is True
     assert pub._publish_synthesized_candle.await_count == 1
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
+    pub._mark_candle_writes_committed(
+        [
+            cast(
+                CandleUpsertRow,
+                {
+                    **_persisted_candle_row(open_at=minute, close=22.0),
+                    "instrument_public_id": "inst-btc",
+                },
+            )
+        ]
+    )
     pub._candle_repair_event.clear()
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert repair_key in pub._pending_candle_repairs
@@ -11822,6 +11783,19 @@ async def test_mixed_exact_and_seeded_repair_requires_both_gates() -> None:
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     pub._publish_synthesized_candle.assert_not_awaited()
     assert pub._pending_candle_repairs[key].attempts == 1
+    assert pub._pending_candle_repairs[key].waiting_for_source is True
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
+    pub._mark_candle_writes_committed(
+        [
+            cast(
+                CandleUpsertRow,
+                {
+                    **_persisted_candle_row(open_at=_candle_minute(10, 2), close=12.0),
+                    "instrument_public_id": "inst-btc",
+                },
+            )
+        ]
+    )
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     pub._publish_synthesized_candle.assert_awaited_once()
     assert key in pub._pending_candle_repairs
@@ -12047,14 +12021,16 @@ def test_seeded_incomplete_repair_scheduling_bounds_pending_queue(
 
 @pytest.mark.asyncio
 async def test_seeded_incomplete_repair_waits_until_count_reaches_expected() -> None:
-    """A seeded repair publishes only after the settled plane catches up.
+    """A seeded repair parks without polling and publishes once the missing minute commits.
 
     Given: a seeded-incomplete repair expects two folded complete source minutes,
     When: the first settled-plane read contains only one of those minutes,
-    Then: the repair retries and later publishes once the source set is present.
+    Then: the repair parks with zero extra reads until the missing 1m row commits,
+        then wakes and publishes once the source set is present.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     pub._candle_aggregator = CandleAggregator(["5m"])
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
     window = _candle_minute(10, 0)
     key = _CandleRepairKey("BTC-USD", "5m", window)
     pub._candle_aggregator._closed_window[("BTC-USD", "5m")] = int(window.timestamp())
@@ -12069,21 +12045,32 @@ async def test_seeded_incomplete_repair_waits_until_count_reaches_expected() -> 
             )
         ]
     )
-    pub.repository = SimpleNamespace(
-        get_candles=AsyncMock(
-            side_effect=[
-                [_persisted_candle_row(open_at=_candle_minute(10, 1), open_=11.0)],
-                [
-                    _persisted_candle_row(open_at=_candle_minute(10, 1), open_=11.0),
-                    _persisted_candle_row(open_at=_candle_minute(10, 2), close=12.0),
-                ],
-            ]
-        )
+    get_candles = AsyncMock(
+        side_effect=[
+            [_persisted_candle_row(open_at=_candle_minute(10, 1), open_=11.0)],
+            [
+                _persisted_candle_row(open_at=_candle_minute(10, 1), open_=11.0),
+                _persisted_candle_row(open_at=_candle_minute(10, 2), close=12.0),
+            ],
+        ]
     )
+    pub.repository = SimpleNamespace(get_candles=get_candles)
     pub._publish_synthesized_candle = AsyncMock(return_value=100)
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     pub._publish_synthesized_candle.assert_not_awaited()
     assert pub._pending_candle_repairs[key].attempts == 1
+    assert pub._pending_candle_repairs[key].waiting_for_source is True
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert get_candles.await_count == 1
+    committed_row = cast(
+        CandleUpsertRow,
+        {
+            **_persisted_candle_row(open_at=_candle_minute(10, 2), close=12.0),
+            "instrument_public_id": "inst-btc",
+        },
+    )
+    pub._mark_candle_writes_committed([committed_row])
+    assert pub._pending_candle_repairs[key].waiting_for_source is False
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     pub._publish_synthesized_candle.assert_awaited_once()
     published = pub._publish_synthesized_candle.await_args
@@ -12104,13 +12091,14 @@ async def test_seeded_incomplete_repair_waits_until_count_reaches_expected() -> 
 async def test_seeded_incomplete_repair_abandons_when_count_never_reaches_expected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A permanently short source plane is warned without publishing.
+    """A permanently short source plane is warned without publishing after budget wakes.
 
     Given: a seeded-incomplete repair expects a source minute that never appears,
-    When: retries exhaust the bounded seeded repair budget,
+    When: source commits wake the repair until it exhausts the bounded seeded repair budget,
     Then: the repair is abandoned with a warning and no truncated publish occurs.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
     monkeypatch.setattr(
         "snapper.messaging.publishers.base._SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS", 2
     )
@@ -12133,8 +12121,17 @@ async def test_seeded_incomplete_repair_abandons_when_count_never_reaches_expect
         get_candles=AsyncMock(return_value=[_persisted_candle_row(open_at=_candle_minute(10, 1))])
     )
     pub._publish_synthesized_candle = AsyncMock()
+    wake_row = cast(
+        CandleUpsertRow,
+        {
+            **_persisted_candle_row(open_at=_candle_minute(10, 1)),
+            "instrument_public_id": "inst-btc",
+        },
+    )
     with patch("snapper.messaging.publishers.base.logger.warning") as warning:
         await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert pub._pending_candle_repairs[key].waiting_for_source is True
+        pub._mark_candle_writes_committed([wake_row])
         await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     pub._publish_synthesized_candle.assert_not_awaited()
     warning.assert_called_once()
@@ -12154,6 +12151,7 @@ async def test_seeded_incomplete_repair_abandons_when_count_passes_but_set_missi
     Then: source-set inclusion fails and the repair abandons without publishing.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
     monkeypatch.setattr(
         "snapper.messaging.publishers.base._SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS", 2
     )
@@ -12181,8 +12179,16 @@ async def test_seeded_incomplete_repair_abandons_when_count_passes_but_set_missi
         )
     )
     pub._publish_synthesized_candle = AsyncMock()
+    wake_row = cast(
+        CandleUpsertRow,
+        {
+            **_persisted_candle_row(open_at=_candle_minute(10, 3)),
+            "instrument_public_id": "inst-btc",
+        },
+    )
     with patch("snapper.messaging.publishers.base.logger.warning") as warning:
         await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        pub._mark_candle_writes_committed([wake_row])
         await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     pub._publish_synthesized_candle.assert_not_awaited()
     warning.assert_called_once()
@@ -14845,3 +14851,828 @@ async def test_candle_loop_never_skips_a_failed_break() -> None:
     run = _FailingItems([brk, _candle_update(begin=minute)], failing={0})
     assert await run.run() == 1
     assert run.publisher._candle_rows_lost == 0
+
+
+@pytest.mark.asyncio
+async def test_missing_source_repair_parks_without_polling_and_wakes_on_source_commit() -> None:
+    """Missing-source repairs park without timer polls and repair once the 1m source arrives.
+
+    Given: A settled 5m voided repair missing one minute in storage.
+    When: An initial repair pass hits missing sources, later 1m commits target an
+        unrelated symbol or outside window, and finally the missing minute commits.
+    Then: The repair parks with zero timer wakeups or premature abandonment, ignores
+        unrelated commits, and persists the full 5m bar as soon as the missing minute arrives.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_aggregator = CandleAggregator(["5m"])
+    pub._instrument_cache["BTC-USD"] = "inst-btc"
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
+    window = datetime(2026, 6, 14, 10, 0, tzinfo=UTC)
+    expected = frozenset(window + timedelta(minutes=i) for i in range(5))
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    stored: list[CandleRow] = [
+        _persisted_candle_row(open_at=window + timedelta(minutes=i)) for i in (0, 1, 3, 4)
+    ]
+    committed_rows: list[CandleUpsertRow] = []
+
+    async def read_candles(
+        _symbol: str, timeframe: str, *_args: object, **_kwargs: object
+    ) -> list[CandleRow]:
+        """Return stored complete 1m rows for BTC-USD."""
+        return list(stored) if timeframe == "1m" else []
+
+    async def persist_rows(rows: list[CandleUpsertRow], **_kwargs: object) -> bool:
+        """Record committed historical 5m output."""
+        committed_rows.extend(rows)
+        return True
+
+    get_candles = AsyncMock(side_effect=read_candles)
+    pub.repository = SimpleNamespace(get_candles=get_candles)
+    pub._persist_historical_candle_rows = AsyncMock(side_effect=persist_rows)
+    pub._voided_candle_windows.add(key)
+    pub._schedule_seeded_incomplete_candle_repair_key(key, expected, historical_only=True)
+    pub._candle_repair_event.clear()
+
+    before_park = base_module.monotonic()
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert get_candles.await_count == 1
+    assert committed_rows == []
+    pending = pub._pending_candle_repairs[key]
+    assert pending.waiting_for_source is True
+    assert not pub._candle_repair_event.is_set()
+    assert min(pub._next_candle_repair_at, pending.recovery_retry_at) >= (
+        before_park + _PARKED_REPAIR_SLOW_RETRY_S
+    )
+    assert key in pub._waiting_candle_repairs_by_symbol["BTC-USD"]
+
+    pub._track_repair_plan_update(key, pending)
+    pub._repair_round_dirty = False
+    pub._track_repair_plan_update(key, pending)
+    assert not pub._has_cached_repair_round() and (
+        pub._repair_round_next_ready_at >= before_park + _PARKED_REPAIR_SLOW_RETRY_S
+    )
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert get_candles.await_count == 1
+
+    pub._mark_candle_writes_committed(
+        [
+            cast(
+                CandleUpsertRow,
+                {
+                    **_persisted_candle_row(open_at=window + timedelta(minutes=2)),
+                    "instrument_public_id": "unknown-inst",
+                },
+            ),
+            cast(
+                CandleUpsertRow,
+                {
+                    **_persisted_candle_row(open_at=window + timedelta(minutes=2)),
+                    "instrument_public_id": "inst-btc",
+                    "timeframe": "5m",
+                },
+            ),
+            cast(
+                CandleUpsertRow,
+                {
+                    **_persisted_candle_row(open_at=window + timedelta(minutes=2), complete=False),
+                    "instrument_public_id": "inst-btc",
+                },
+            ),
+            cast(
+                CandleUpsertRow,
+                {
+                    **_persisted_candle_row(open_at=window + timedelta(minutes=10)),
+                    "instrument_public_id": "inst-btc",
+                },
+            ),
+        ]
+    )
+    assert pub._pending_candle_repairs[key].waiting_for_source is True
+    assert not pub._candle_repair_event.is_set()
+
+    missing_row = _persisted_candle_row(open_at=window + timedelta(minutes=2))
+    stored.append(missing_row)
+    pub._mark_candle_writes_committed(
+        [
+            cast(
+                CandleUpsertRow,
+                {
+                    **missing_row,
+                    "instrument_public_id": "inst-btc",
+                },
+            )
+        ]
+    )
+    assert pub._pending_candle_repairs[key].waiting_for_source is False
+    assert pub._candle_repair_event.is_set()
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert get_candles.await_count == 2
+    assert len(committed_rows) == 1
+    assert committed_rows[0]["complete"] is True
+    assert key not in pub._pending_candle_repairs
+    assert "BTC-USD" not in pub._waiting_candle_repairs_by_symbol
+
+
+@pytest.mark.asyncio
+async def test_feed_break_never_leaves_complete_candle_on_partial_or_incomplete_minutes() -> None:
+    """Feed-break repairs never emit or persist a complete bar from incomplete 1m grids.
+
+    Given: A feed break voids a settled 5m window with incomplete and missing 1m minutes.
+    When: One missing minute arrives leaving another still absent or ``complete=False``.
+    Then: The repair re-parks with zero published or committed complete candles until every
+        minute in the window is present and complete.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_aggregator = CandleAggregator(
+        ["5m"], live_epoch=datetime(2026, 6, 14, 10, 0, tzinfo=UTC)
+    )
+    window = datetime(2026, 6, 14, 10, 0, tzinfo=UTC)
+    expected = frozenset(window + timedelta(minutes=i) for i in range(5))
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    stored: dict[datetime, CandleRow] = {
+        window: _persisted_candle_row(open_at=window),
+        window
+        + timedelta(minutes=2): _persisted_candle_row(
+            open_at=window + timedelta(minutes=2), complete=False
+        ),
+    }
+
+    async def read_candles(
+        _symbol: str, _tf: str, *_args: object, **_kwargs: object
+    ) -> list[CandleRow]:
+        """Return currently persisted 1m rows."""
+        return [stored[k] for k in sorted(stored)]
+
+    published: list[CandleData] = []
+    committed: list[CandleUpsertRow] = []
+
+    async def persist_rows(rows: list[CandleUpsertRow], **_kwargs: object) -> bool:
+        """Record committed synthesized rows."""
+        committed.extend(rows)
+        return True
+
+    async def announce(_topic: str, candle: CandleData, **_kwargs: object) -> None:
+        """Record any bus announcements."""
+        published.append(candle)
+
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(side_effect=read_candles))
+    pub._persist_historical_candle_rows = AsyncMock(side_effect=persist_rows)
+    pub._publish_message = AsyncMock(side_effect=announce)
+    pub._instrument_cache["BTC-USD"] = "BTC-USD"
+    pub._instrument_id_to_symbol["BTC-USD"] = "BTC-USD"
+    pub._voided_candle_windows.add(key)
+    pub._schedule_seeded_incomplete_candle_repair_key(key, expected, historical_only=True)
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert committed == []
+    assert pub._pending_candle_repairs[key].waiting_for_source is True
+
+    for offset in (1, 3, 4):
+        minute = window + timedelta(minutes=offset)
+        stored[minute] = _persisted_candle_row(open_at=minute)
+        pub._note_committed_1m_candles("BTC-USD", [minute])
+        await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert committed == []
+        assert pub._pending_candle_repairs[key].waiting_for_source is True
+
+    final_minute = window + timedelta(minutes=2)
+    stored[final_minute] = _persisted_candle_row(open_at=final_minute, complete=True)
+    pub._note_committed_1m_candles("BTC-USD", [final_minute])
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert len(committed) == 1
+    assert committed[0]["complete"] is True
+    assert key not in pub._pending_candle_repairs
+    assert not published
+
+
+@pytest.mark.asyncio
+async def test_in_flight_1m_commit_race_during_repair_read_retries_without_parking() -> None:
+    """A 1m commit landing during a missing-source read avoids parking or lost wakeups.
+
+    Given: A pending repair whose storage read runs before a concurrent 1m commit.
+    When: ``_mark_candle_writes_committed`` bumps the symbol commit version mid-read,
+        or an exhausted retry drops a non-seeded repair at max attempts.
+    Then: The racing failure retries immediately without parking, and exhausted repairs log
+        cleanly while clearing waiting indexes.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    pub._candle_aggregator = CandleAggregator(["5m"])
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
+    window = datetime(2026, 6, 14, 10, 0, tzinfo=UTC)
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    pub._candle_aggregator._closed_window[("BTC-USD", "5m")] = int(window.timestamp())
+    expected = frozenset(window + timedelta(minutes=i) for i in range(5))
+    pub._schedule_seeded_incomplete_candle_repair_key(key, expected)
+
+    async def racy_read(
+        _symbol: str, _tf: str, *_args: object, **_kwargs: object
+    ) -> list[CandleRow]:
+        """Simulate a 1m commit completing right after the snapshot read misses it."""
+        pub._note_committed_1m_candles("BTC-USD", [window + timedelta(minutes=1)])
+        return [_persisted_candle_row(open_at=window)]
+
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(side_effect=racy_read))
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert pub._candle_repair_event.is_set()
+    assert pub._pending_candle_repairs[key].waiting_for_source is False
+    assert pub._pending_candle_repairs[key].missing_source_attempts == 0
+
+    pub._candle_repair_event.clear()
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    exact_key = _CandleRepairKey("ETH-USD", "5m", window)
+    exact_pending = _PendingCandleRepair(
+        required_sequence=None, attempts=_CANDLE_REPAIR_MAX_ATTEMPTS - 1
+    )
+    pub._set_pending_candle_repair(exact_key, exact_pending)
+    with patch("snapper.messaging.publishers.base.logger.warning") as warning:
+        assert (
+            pub._record_failed_candle_repair_attempt(
+                exact_key, None, missing_sources=True, source_version=0
+            )
+            is False
+        )
+    warning.assert_called_once()
+    assert exact_key not in pub._pending_candle_repairs
+
+    pub._note_committed_1m_candles("BTC-USD", [])
+    pub._unpark_candle_repair(_CandleRepairKey("MISSING-USD", "5m", window))
+    pub._invalidate_catchup_clean_windows("NONE-USD", {window})
+
+    key_5m = _CandleRepairKey("MULTI-USD", "5m", window)
+    key_15m = _CandleRepairKey("MULTI-USD", "15m", window)
+    orphan_key = _CandleRepairKey("MULTI-USD", "1h", window)
+    pub._set_pending_candle_repair(key_5m, _PendingCandleRepair(expected_source_minutes=expected))
+    pub._set_pending_candle_repair(key_15m, _PendingCandleRepair(expected_source_minutes=expected))
+    pub._park_candle_repair_for_source(key_5m, pub._pending_candle_repairs[key_5m])
+    pub._park_candle_repair_for_source(key_15m, pub._pending_candle_repairs[key_15m])
+    pub._waiting_candle_repairs_by_symbol["MULTI-USD"].add(orphan_key)
+    pub._note_committed_1m_candles("MULTI-USD", [window + timedelta(minutes=7)])
+    assert pub._pending_candle_repairs[key_15m].waiting_for_source is False
+    assert pub._pending_candle_repairs[key_5m].waiting_for_source is True
+    assert pub._waiting_candle_repairs_by_symbol["MULTI-USD"] == {key_5m}
+
+
+@pytest.mark.asyncio
+async def test_catchup_clean_window_helpers_merge_shrink_and_respect_truncation() -> None:
+    """Catchup clean-window cache handles TTLs, pending exclusions, and truncated reads.
+
+    Given: Verified clean higher-timeframe window pairs and catchup storage reads.
+    When: Clean windows expire or collide with pending or voided repairs, 1m commits
+        invalidate overlapping windows, or catchup hits the source row cap.
+    Then: Pending, voided, expired, invalidated, and truncated windows are excluded.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    base_time = datetime(2026, 6, 14, 16, 0, tzinfo=UTC)
+    assert pub._resolve_committed_candle_symbol("unknown") is None
+    pub._catchup_clean_windows["ALIAS-ID"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S
+    }
+    assert pub._resolve_committed_candle_symbol("ALIAS-ID") == "ALIAS-ID"
+
+    pub._record_catchup_clean_windows("BTC-USD", set())
+    pending_key = _CandleRepairKey("BTC-USD", "15m", base_time)
+    pub._set_pending_candle_repair(pending_key, _PendingCandleRepair(expected_minute_count=15))
+    pub._record_catchup_clean_windows(
+        "BTC-USD",
+        {
+            ("5m", base_time + timedelta(minutes=10)),
+            ("5m", base_time + timedelta(minutes=15)),
+            ("15m", base_time),
+            ("15m", base_time + timedelta(minutes=30)),
+        },
+    )
+    assert ("15m", base_time) not in pub._catchup_clean_windows["BTC-USD"]
+    assert ("5m", base_time + timedelta(minutes=10)) in pub._catchup_clean_windows["BTC-USD"]
+    assert ("15m", base_time + timedelta(minutes=30)) in pub._catchup_clean_windows["BTC-USD"]
+
+    pub._invalidate_catchup_clean_windows("BTC-USD", {base_time + timedelta(minutes=50)})
+    assert "BTC-USD" in pub._catchup_clean_windows
+
+    pub._invalidate_catchup_clean_windows("BTC-USD", {base_time + timedelta(minutes=16)})
+    assert ("5m", base_time + timedelta(minutes=15)) not in pub._catchup_clean_windows["BTC-USD"]
+    assert ("5m", base_time + timedelta(minutes=10)) in pub._catchup_clean_windows["BTC-USD"]
+
+    pub._invalidate_catchup_clean_windows(
+        "BTC-USD",
+        {base_time + timedelta(minutes=10), base_time + timedelta(minutes=30)},
+    )
+    assert "BTC-USD" not in pub._catchup_clean_windows
+
+    pub._candle_aggregator = CandleAggregator(["5m"])
+    pub.settings = SimpleNamespace(timeframes=["1m", "5m"])
+    pub._catchup_clean_windows["BTC-USD"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S,
+        ("5m", base_time + timedelta(minutes=5)): base_module.monotonic() - 1.0,
+    }
+    check_start, check_end, active, skip_windows = pub._uncovered_catchup_windows(
+        "BTC-USD",
+        base_time,
+        base_time + timedelta(minutes=10),
+        ["5m"],
+    )
+    assert active == ["5m"]
+    assert (check_start, check_end) == (
+        base_time + timedelta(minutes=5),
+        base_time + timedelta(minutes=10),
+    )
+    assert skip_windows == {("5m", base_time)}
+
+    pub._catchup_clean_windows["BTC-USD"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S
+    }
+    _cs, _ce, fully_clean_active, fully_clean_skip = pub._uncovered_catchup_windows(
+        "BTC-USD",
+        base_time,
+        base_time + timedelta(minutes=5),
+        ["5m"],
+    )
+    assert fully_clean_active == []
+    assert fully_clean_skip == {("5m", base_time)}
+
+    truncated = [
+        _persisted_candle_row(open_at=base_time + timedelta(minutes=idx))
+        for idx in range(_CATCHUP_REPAIR_SOURCE_ROW_LIMIT)
+    ]
+    pub.repository = SimpleNamespace(get_candles=AsyncMock(return_value=truncated))
+    pub._catchup_clean_windows.clear()
+    await pub._reconcile_catchup_repairs(
+        "ETH-USD", base_time, base_time + timedelta(minutes=1), frozenset()
+    )
+    await pub._reconcile_catchup_repairs(
+        "ETH-USD",
+        base_time,
+        base_time + timedelta(minutes=5),
+        frozenset(),
+    )
+    assert "ETH-USD" not in pub._catchup_clean_windows
+
+    pub._waiting_candle_repairs_by_symbol["BTC-USD"] = set()
+    pub._catchup_clean_windows["BTC-USD"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S
+    }
+    pub._abandon_remaining_candle_repairs()
+    assert pub._waiting_candle_repairs_by_symbol == {}
+    assert pub._catchup_clean_windows == {}
+
+
+def test_parked_repair_slow_retry_age_limit_and_resume_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parked repair slow fallback retries preserve backoff budgets until the max age ceiling.
+
+    Given: A parked missing-source repair and a throttled non-waiting repair.
+    When: Slow fallback retries fire over time, an external commit races source verification,
+        or the parked repair exceeds ``_PARKED_REPAIR_MAX_AGE_S``.
+    Then: Non-parked repairs keep their backoff, slow checks avoid burning historical attempts,
+        raced commits trigger immediate unparking, and aged repairs are abandoned.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    base_time = datetime(2026, 6, 14, 16, 0, tzinfo=UTC)
+    now_holder = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_holder[0])
+
+    absent_key = _CandleRepairKey("BTC-USD", "5m", base_time)
+    assert pub._resume_parked_candle_repair(absent_key) is False
+
+    throttled_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=5))
+    throttled = _PendingCandleRepair(expected_minute_count=5, recovery_retry_at=1015.0)
+    pub._set_pending_candle_repair(throttled_key, throttled)
+    assert pub._resume_parked_candle_repair(throttled_key) is False
+    assert throttled.recovery_retry_at == 1015.0
+
+    window = base_time + timedelta(minutes=10)
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    pending = _PendingCandleRepair(
+        expected_minute_count=5,
+        expected_source_minutes=frozenset(window + timedelta(minutes=i) for i in range(5)),
+        historical_only=True,
+    )
+    pub._set_pending_candle_repair(key, pending)
+
+    assert pub._record_missing_source_repair_failure(key, pending, None, 0) is False
+    assert pending.waiting_for_source is True
+    assert pending.missing_source_attempts == 1
+    assert pending.first_missing_source_at == 1000.0
+
+    for step in range(4):
+        now_holder[0] = pending.recovery_retry_at + step
+        assert (
+            pub._record_missing_source_repair_failure(key, pending, None, 0, slow_retry_fired=True)
+            is False
+        )
+        assert pending.attempts == 1
+        assert pending.missing_source_attempts == 1
+        assert key in pub._pending_candle_repairs
+
+    now_holder[0] = 1000.0 + _PARKED_REPAIR_MAX_AGE_S + 1.0
+    assert (
+        pub._record_missing_source_repair_failure(key, pending, None, 0, slow_retry_fired=True)
+        is False
+    )
+    assert key not in pub._pending_candle_repairs
+
+    exact_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=20))
+    exact_pending = _PendingCandleRepair(expected_minute_count=5)
+    pub._set_pending_candle_repair(exact_key, exact_pending)
+    now_holder[0] = 2000.0
+    assert pub._record_missing_source_repair_failure(exact_key, exact_pending, None, 0) is False
+    for step in range(4):
+        now_holder[0] = exact_pending.recovery_retry_at + step
+        assert (
+            pub._record_missing_source_repair_failure(
+                exact_key, exact_pending, None, 0, slow_retry_fired=True
+            )
+            is False
+        )
+        assert exact_pending.attempts == 1
+        assert exact_key in pub._pending_candle_repairs
+
+    raced_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=15))
+    raced = _PendingCandleRepair(expected_minute_count=5, historical_only=True)
+    pub._set_pending_candle_repair(raced_key, raced)
+    raced.source_version = 2
+    assert pub._record_missing_source_repair_failure(raced_key, raced, None, 1) is True
+    assert raced.waiting_for_source is False
+
+
+def test_clean_window_cache_evicts_expired_entries_over_two_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rolling catchup over two days evicts expired entries instead of growing unboundedly.
+
+    Given: A publisher running rolling hourly catchup scans over 48 simulated hours.
+    When: Each hourly scan checks uncovered windows and stores newly verified windows,
+        followed by an empty-verified pruning pass and final cleanup.
+    Then: Expired entries are evicted on every pass so the cache retains only live windows
+        and maintains per-symbol tracked timeframes without rescanning the full map.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    base_time = datetime(2026, 6, 14, 0, 0, tzinfo=UTC)
+    now_holder = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_holder[0])
+
+    for hour in range(48):
+        now_holder[0] = 1000.0 + hour * 3600.0
+        win_start = base_time + timedelta(hours=hour)
+        _cs, _ce, active, _skip = pub._uncovered_catchup_windows(
+            "BTC-USD",
+            win_start,
+            win_start + timedelta(minutes=5),
+            ["5m"],
+        )
+        assert active == ["5m"]
+        pub._record_catchup_clean_windows("BTC-USD", {("5m", win_start)})
+
+    assert len(pub._catchup_clean_windows["BTC-USD"]) == 1
+    assert pub._catchup_clean_timeframes["BTC-USD"] == {"5m"}
+
+    now_holder[0] += _PARKED_REPAIR_MAX_AGE_S
+    pub._record_catchup_clean_windows("BTC-USD", set())
+    assert "BTC-USD" not in pub._catchup_clean_windows
+    assert "BTC-USD" not in pub._catchup_clean_timeframes
+
+    pub._catchup_clean_windows["MANUAL-USD"] = {("5m", base_time): now_holder[0] + 60.0}
+    pub._invalidate_catchup_clean_windows("MANUAL-USD", {base_time + timedelta(minutes=2)})
+    assert "MANUAL-USD" not in pub._catchup_clean_windows
+    assert "MANUAL-USD" not in pub._catchup_clean_timeframes
+
+
+@pytest.mark.asyncio
+async def test_parked_slow_retry_with_in_window_commit_overlap_does_not_charge_or_abandon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-window commits arriving during a due slow retry never burn an attempt or abandon.
+
+    Given: A non-voided parked repair that already used
+        ``_SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS - 1`` attempts and whose due slow retry starts
+        while minute 2 is missing.
+    When: Minute 2 commits inside the window while the slow retry DB read is awaiting, causing
+        ``_resume_parked_candle_repair`` to clear ``waiting_for_source`` mid-flight before the
+        stale read returns incomplete inputs,
+    Then: The pre-read slow-retry flag prevents charging the final attempt, the window-scoped
+        version change triggers an immediate retry, and the next read publishes cleanly.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    window = _candle_minute(10, 0)
+    expected_minutes = frozenset(_candle_minute(10, i) for i in range(5))
+    now_mono = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_mono[0])
+    pub._candle_aggregator = CandleAggregator(["5m"], live_epoch=window - timedelta(minutes=5))
+    pub._candle_aggregator._closed_window[("BTC-USD", "5m")] = int(window.timestamp())
+    pub._instrument_id_to_symbol["inst-btc"] = "BTC-USD"
+
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    pending = _PendingCandleRepair(
+        expected_minute_count=5,
+        expected_source_minutes=expected_minutes,
+        attempts=_SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS - 1,
+        waiting_for_source=True,
+        recovery_retry_at=1000.0,
+        first_missing_source_at=100.0,
+    )
+    pub._set_pending_candle_repair(key, pending)
+    pub._waiting_candle_repairs_by_symbol["BTC-USD"] = {key}
+
+    read_calls = 0
+
+    async def get_candles(*_args: object, **_kwargs: object) -> list[CandleRow]:
+        """Commit minute 2 during the first stale slow read, then return all 5 minutes."""
+        nonlocal read_calls
+        read_calls += 1
+        base_rows = [_persisted_candle_row(open_at=_candle_minute(10, i)) for i in (0, 1, 3, 4)]
+        if read_calls == 1:
+            pub._note_committed_1m_rows(
+                [
+                    cast(
+                        CandleUpsertRow,
+                        {
+                            "instrument_public_id": "inst-btc",
+                            "timeframe": "1m",
+                            "open_at": _candle_minute(10, 2),
+                            "complete": True,
+                        },
+                    )
+                ]
+            )
+            return base_rows
+        return [
+            *base_rows,
+            _persisted_candle_row(open_at=_candle_minute(10, 2)),
+        ]
+
+    pub.repository = SimpleNamespace(get_candles=get_candles)
+    pub._publish_synthesized_candle = AsyncMock(return_value=101)
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert read_calls == 1
+    assert key in pub._pending_candle_repairs
+    assert pub._pending_candle_repairs[key].attempts == _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS - 1
+    assert pub._candle_repair_event.is_set()
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert read_calls == 2
+    pub._publish_synthesized_candle.assert_awaited_once()
+    pub._resolve_candle_repair_output(101, committed=True)
+    assert key not in pub._pending_candle_repairs
+
+
+@pytest.mark.asyncio
+async def test_unrelated_live_1m_commits_do_not_wake_or_abandon_parked_repair_over_four_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live 1m commits outside the key window do not unpark or exhaust a parked repair.
+
+    Given: A non-voided repair missing a 1m minute alongside a second key on the same symbol,
+        with ``_instrument_id_to_symbol`` initially unpopulated.
+    When: Five due reads run while every read overlaps an incoming live 1m commit for a later
+        minute outside the repair window, followed by dropping both keys.
+    Then: The repair remains parked with ``attempts == 1`` and ``source_version == 0`` across all
+        five reads, and symbol indexing stays balanced until both keys pop.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    window = _candle_minute(10, 0)
+    later_window = _candle_minute(10, 5)
+    now_mono = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_mono[0])
+    pub._candle_aggregator = CandleAggregator(["5m"], live_epoch=window - timedelta(minutes=5))
+    pub._candle_aggregator._closed_window[("BTC-USD", "5m")] = int(window.timestamp())
+
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    sibling = _CandleRepairKey("BTC-USD", "5m", later_window)
+    expected_minutes = frozenset(_candle_minute(10, i) for i in range(5))
+    sibling_minutes = frozenset(_candle_minute(10, 5 + i) for i in range(5))
+    pub._set_pending_candle_repair(
+        key,
+        _PendingCandleRepair(
+            expected_minute_count=5,
+            expected_source_minutes=expected_minutes,
+        ),
+    )
+    pub._set_pending_candle_repair(
+        sibling,
+        _PendingCandleRepair(
+            expected_minute_count=5,
+            expected_source_minutes=sibling_minutes,
+            retry_at=99999.0,
+        ),
+    )
+
+    read_calls = 0
+
+    async def get_candles(*_args: object, **_kwargs: object) -> list[CandleRow]:
+        """Commit an unrelated later live 1m bar during every missing-source read."""
+        nonlocal read_calls
+        read_calls += 1
+        pub._note_committed_1m_rows(
+            [
+                cast(
+                    CandleUpsertRow,
+                    {
+                        "instrument_public_id": "BTC-USD",
+                        "timeframe": "1m",
+                        "open_at": _candle_minute(10, 10 + read_calls),
+                        "complete": True,
+                    },
+                )
+            ]
+        )
+        return [_persisted_candle_row(open_at=_candle_minute(10, i)) for i in (0, 1, 3, 4)]
+
+    pub.repository = SimpleNamespace(get_candles=get_candles)
+    pub._publish_synthesized_candle = AsyncMock(return_value=102)
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert pub._pending_candle_repairs[key].attempts == 1
+    assert pub._pending_candle_repairs[key].waiting_for_source is True
+
+    for _ in range(4):
+        now_mono[0] = pub._pending_candle_repairs[key].recovery_retry_at + 1.0
+        await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+
+    assert read_calls == 5
+    pending = pub._pending_candle_repairs[key]
+    assert pending.attempts == 1
+    assert pending.source_version == 0
+    assert pending.waiting_for_source is True
+
+    pub._pop_pending_candle_repair(sibling)
+    assert "BTC-USD" in pub._pending_candle_repairs_by_symbol
+    pub._pending_candle_repairs.clear()
+    pub._note_committed_1m_candles("BTC-USD", {window})
+    assert key not in pub._pending_candle_repairs
+    pub._pop_pending_candle_repair(key)
+    assert "BTC-USD" in pub._pending_candle_repairs_by_symbol
+    pub._pending_candle_repairs_by_symbol.clear()
+
+
+@pytest.mark.asyncio
+async def test_first_read_priority_key_concurrent_commit_requeues_before_ordinary_backlog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First-read priority keys invalidated by an in-window commit stay ahead of ordinary tiers.
+
+    Given: A publisher with ``BTC-USD`` as a strategy priority symbol, a cached repair plan with
+        one announceable voided ``BTC-USD`` key in strategy tier and one ordinary ``ETH-USD`` key
+        waiting behind it.
+    When: Batch 1 pops the unparked strategy key on its first read, the missing minute commits
+        inside its window during ``await``, and the stale read fails with missing sources,
+    Then: Resetting ``last_repair_round`` immediately updates the cached plan so Batch 2 retries
+        ``BTC-USD`` before processing the queued ``ETH-USD`` ordinary backlog.
+    """
+
+    class _PriorityPublisher(DummyPublisher):
+        """Dummy publisher exposing a real strategy priority symbol set."""
+
+        def _candle_repair_priority_symbols(self) -> frozenset[str]:
+            return frozenset({"BTC-USD"})
+
+    pub = _PriorityPublisher(symbols=["BTC-USD", "ETH-USD"])
+    base_utc = datetime(2026, 6, 14, 12, 0, tzinfo=UTC)
+    now_mono = [1000.0]
+
+    class _FixedDatetime(datetime):
+        """Frozen UTC clock inside the 10-minute voided announcement horizon."""
+
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            return base_utc + timedelta(seconds=310)
+
+    monkeypatch.setattr(base_module, "datetime", _FixedDatetime)
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_mono[0])
+    pub._candle_aggregator = CandleAggregator(["5m"], live_epoch=base_utc - timedelta(minutes=5))
+    pub._candle_aggregator._closed_window[("BTC-USD", "5m")] = int(base_utc.timestamp())
+    pub._candle_aggregator._closed_window[("ETH-USD", "5m")] = int(base_utc.timestamp())
+    monkeypatch.setattr(base_module, "_CANDLE_REPAIR_MAX_CONCURRENCY", 1)
+
+    strat_key = _CandleRepairKey("BTC-USD", "5m", base_utc)
+    ord_key = _CandleRepairKey("ETH-USD", "5m", base_utc)
+    pub._voided_candle_windows.add(strat_key)
+    minutes = frozenset(base_utc + timedelta(minutes=i) for i in range(5))
+    pub._schedule_seeded_incomplete_candle_repair_key(strat_key, minutes, historical_only=True)
+    pub._set_pending_candle_repair(ord_key, _PendingCandleRepair(expected_minute_count=5))
+
+    order: list[str] = []
+    btc_reads = 0
+
+    async def fake_derive(
+        key: _CandleRepairKey, expected: frozenset[datetime] | None = None
+    ) -> tuple[CandleUpdate | None, frozenset[RepairSourceVersion]]:
+        """Simulate a concurrent in-window BTC commit on read 1, then return ready candles."""
+        nonlocal btc_reads
+        del expected
+        order.append(key.symbol)
+        if key == strat_key:
+            btc_reads += 1
+            if btc_reads == 1:
+                pub._note_committed_1m_rows(
+                    [
+                        cast(
+                            CandleUpsertRow,
+                            {
+                                "instrument_public_id": "BTC-USD",
+                                "timeframe": "1m",
+                                "open_at": base_utc + timedelta(minutes=2),
+                                "complete": True,
+                            },
+                        )
+                    ]
+                )
+                return None, frozenset()
+        return (
+            CandleUpdate(
+                symbol=key.symbol,
+                open=100.0,
+                high=101.0,
+                low=99.0,
+                close=100.5,
+                vwap=100.2,
+                trades=5,
+                volume=1.0,
+                interval_begin=base_utc,
+                interval=300,
+                complete=True,
+            ),
+            frozenset(),
+        )
+
+    pub.repository = SimpleNamespace()
+    pub._instrument_cache["BTC-USD"] = "inst-btc"
+    pub._derive_repair_with_sources = fake_derive
+    pub._publish_synthesized_candle = AsyncMock(return_value=1)
+    pub._persist_historical_candle_rows = AsyncMock(return_value=True)
+    pub._announce_recovered_candle = AsyncMock(return_value=True)
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert order == ["BTC-USD"]
+    assert strat_key in pub._pending_candle_repairs
+    assert pub._pending_candle_repairs[strat_key].waiting_for_source is False
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert order[:2] == ["BTC-USD", "BTC-USD"]
+    assert strat_key not in pub._pending_candle_repairs
+    assert ord_key in pub._pending_candle_repairs
+
+    await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+    assert order == ["BTC-USD", "BTC-USD", "ETH-USD"]
+
+
+def test_seeded_and_sequence_refreshes_clear_stale_six_hour_missing_source_age(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both seeded upgrades and newer write sequences clear aged missing-source timestamps.
+
+    Given: Two parked repairs whose ``first_missing_source_at`` is one second short of
+        ``_PARKED_REPAIR_MAX_AGE_S``.
+    When: One upgrades from ``expected_source_minutes=None`` via a seeded schedule and the other
+        advances to a higher ``required_sequence`` before failing a missing-source check past 6h.
+    Then: Both paths reset ``first_missing_source_at`` so neither is abandoned on inherited age.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    base_time = datetime(2026, 6, 14, 10, 0, tzinfo=UTC)
+    now_mono = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_mono[0])
+
+    seed_key = _CandleRepairKey("BTC-USD", "5m", base_time)
+    seed_pending = _PendingCandleRepair(
+        expected_minute_count=5,
+        required_sequence=1,
+        waiting_for_source=True,
+        recovery_retry_at=1015.0,
+        first_missing_source_at=1000.0,
+        attempts=2,
+        missing_source_attempts=2,
+    )
+    pub._set_pending_candle_repair(seed_key, seed_pending)
+
+    seq_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=5))
+    seq_pending = _PendingCandleRepair(
+        expected_minute_count=5,
+        required_sequence=1,
+        waiting_for_source=True,
+        recovery_retry_at=1015.0,
+        first_missing_source_at=1000.0,
+        attempts=2,
+        missing_source_attempts=2,
+    )
+    pub._set_pending_candle_repair(seq_key, seq_pending)
+
+    now_mono[0] = 1000.0 + _PARKED_REPAIR_MAX_AGE_S - 1.0
+    minutes = frozenset(base_time + timedelta(minutes=i) for i in range(5))
+    pub._schedule_seeded_incomplete_candle_repair_key(seed_key, minutes, historical_only=True)
+    assert seed_pending.first_missing_source_at is None
+    assert seed_pending.attempts == 0
+
+    late_key = _LateCandleDropKey("BTC-USD", base_time + timedelta(minutes=6))
+    pub._schedule_candle_repair_key(seq_key, 2, late_key)
+    assert seq_pending.first_missing_source_at is None
+    assert seq_pending.attempts == 0
+
+    now_mono[0] = 1000.0 + _PARKED_REPAIR_MAX_AGE_S + 5.0
+    assert pub._record_missing_source_repair_failure(seed_key, seed_pending, 1, 0) is False
+    assert seed_key in pub._pending_candle_repairs
+    assert seed_pending.first_missing_source_at == now_mono[0]
+
+    assert pub._record_missing_source_repair_failure(seq_key, seq_pending, 2, 0) is False
+    assert seq_key in pub._pending_candle_repairs
+    assert seq_pending.first_missing_source_at == now_mono[0]

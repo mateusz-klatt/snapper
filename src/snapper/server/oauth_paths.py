@@ -1,4 +1,4 @@
-"""Shared segment-aware path matchers for OAuth credential and surface endpoints.
+"""Shared segment-aware path matchers for private HTTP surfaces.
 
 Used by provenance control-table suppression, uvicorn access-log query
 redaction, and HTTP response no-store/no-referrer enforcement so every
@@ -25,6 +25,8 @@ OAUTH_SURFACE_PREFIXES: Final[tuple[str, ...]] = (
     "/.well-known/openid-configuration",
 )
 """Every path prefix belonging to the MCP OAuth and MCP resource surface."""
+
+AI_AGENT_USAGE_PREFIX: Final = "/api/ai-reviews/agent-usage"
 
 
 def _matches_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
@@ -72,3 +74,15 @@ def is_oauth_surface_path(path: str) -> bool:
         headers must be applied to responses.
     """
     return _matches_prefix(path, OAUTH_SURFACE_PREFIXES)
+
+
+def is_ai_agent_usage_path(path: str) -> bool:
+    """Identify telemetry routes whose payloads can contain private subscription data.
+
+    Args:
+        path: Request URL path without query string.
+
+    Returns:
+        True for the usage endpoint or a subpath covered by telemetry privacy protections.
+    """
+    return _matches_prefix(path, (AI_AGENT_USAGE_PREFIX,))

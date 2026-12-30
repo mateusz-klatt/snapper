@@ -38,6 +38,7 @@ from snapper.data.models import Telemetry
 from snapper.data.repository import get_repository
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.server.oauth_paths import is_ai_agent_usage_path
 from snapper.server.oauth_paths import is_oauth_credential_path
 
 _MUTATION_METHODS = {b"POST", b"PUT", b"DELETE", b"PATCH"}
@@ -57,7 +58,7 @@ def _clean_path(scope: Scope) -> str:
 
 def _has_sensitive_request_body(path: str) -> bool:
     """Keep raw OAuth and agent subscription telemetry bodies out of the audit log."""
-    return is_oauth_credential_path(path) or path.rstrip("/").endswith("/ai-reviews/agent-usage")
+    return is_oauth_credential_path(path) or is_ai_agent_usage_path(path)
 
 
 def _exception_detail(exc: Exception, path: str) -> str:

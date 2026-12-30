@@ -501,6 +501,8 @@ def _parse_margin_entries(
         quote = _native_quote_currency(position.symbol)
         if quote is None:
             return _GateFailure("position_book_unproven", "position_symbol_not_canonical")
+        if position.unrealized_funding is None:
+            return _GateFailure("position_book_unproven", "position_unrealized_funding_missing")
         amount = position.unrealized_pnl + position.unrealized_funding
         if not math.isfinite(amount):
             return _GateFailure("non_finite", "position_unrealized_non_finite")

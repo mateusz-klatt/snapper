@@ -548,21 +548,21 @@ async def create_backtest(
     try:
         await factory.start_process(config)
     except Exception as exc:
-        logger.error("Failed to launch backtest runner {}: {}", public_id[:8], exc)
-        await bt_repo.update_run_status(
+        run = await bt_repo.record_launch_failure(
             public_id=public_id,
-            new_status="failed",
-            bus_time=datetime.now(UTC),
+            bus_time=max(now, datetime.now(UTC)),
             session_id=sid,
             sequence_id=tracker.next_sequence(_REST_STREAM),
             error=f"Launch failed: {str(exc)[:512]}",
         )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to launch backtest: {str(exc)[:256]}",
-        ) from exc
-
-    run = await bt_repo.get_run(public_id, as_of=datetime.now(UTC))
+        if run is None:
+            logger.error("Failed to launch backtest runner {}: {}", public_id[:8], exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to launch backtest: {str(exc)[:256]}",
+            ) from exc
+    else:
+        run = await bt_repo.get_run(public_id, as_of=datetime.now(UTC))
     if run is None:
         raise HTTPException(status_code=500, detail="Run created but not found")
 

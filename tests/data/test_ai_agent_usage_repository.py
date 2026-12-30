@@ -140,8 +140,8 @@ async def test_report_ingest_requires_native_conflict_target(
 def test_usage_report_migration_matches_model_indexes_and_downgrades(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Use Alembic operations directly while the preceding migration is on another branch."""
-    migration = import_module("snapper.data.migrations.versions.0094_ai_agent_usage_reports")
+    """Verify upgrade and downgrade match the ORM model."""
+    migration = import_module("snapper.data.migrations.versions.0100_ai_agent_usage_reports")
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as conn:

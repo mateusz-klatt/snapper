@@ -229,4 +229,7 @@ def project_ai_agent_usage(
                 hint=_pool_hint(windows),
             )
         )
-    return AiAgentUsageOverview(generated_at=now, pools=pools)
+    has_current_usage = any(window.status == "known" for pool in pools for window in pool.windows)
+    return AiAgentUsageOverview(
+        generated_at=now, status="known" if has_current_usage else "unknown", pools=pools
+    )

@@ -163,6 +163,7 @@ from snapper.application.services.settings import SettingsService
 from snapper.application.services.settings import get_settings_service
 from snapper.application.system_metrics.snapshotter import SystemMetricsSnapshotter
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.auth.client_compatibility import adapt_account_state_for_client_contract
 from snapper.auth.dependencies import CSRFManager
 from snapper.auth.dependencies import get_csrf_manager
 from snapper.auth.dependencies import require_permission
@@ -3016,6 +3017,12 @@ def _create_orders_executions_router() -> APIRouter:
     ) -> PositionListResponse:
         """Fetch current portfolio positions.
 
+        ``realized_pnl`` on each returned position is cumulative for the
+        ``(instrument, mode, wallet)`` projection across all closed and open
+        cycles (net of booked quote and applicable base execution fees and
+        funding accruals; unpriced third-currency fees are excluded), whereas
+        ``position_cycle_public_id`` identifies only the currently open cycle.
+
         Args:
             request: FastAPI request (provides REST tracker for provenance).
             _auth: Authenticated user with READ_POSITIONS permission.
@@ -3060,7 +3067,11 @@ def _create_orders_executions_router() -> APIRouter:
 
     @router.get(
         "/portfolio/accounts",
-        responses={500: {"description": _INTERNAL_SERVER_ERROR_DESCRIPTION}},
+        response_model=None,
+        responses={
+            200: {"model": PortfolioAccountStateListResponse},
+            500: {"description": _INTERNAL_SERVER_ERROR_DESCRIPTION},
+        },
     )
     async def get_portfolio_accounts(
         request: Request,
@@ -3069,6 +3080,14 @@ def _create_orders_executions_router() -> APIRouter:
         repo: Annotated[Repository, Depends(get_repository_dependency)],
         operator_public_id: Annotated[str | None, Query(description="Scope to operator")] = None,
         wallet_public_id: Annotated[str | None, Query(description="Scope to wallet")] = None,
+        include_optional_position_marks: Annotated[
+            bool,
+            Query(
+                description=(
+                    "Opt in to nullable mark_price/unrealized_funding and mark_source/mark_as_of metadata"
+                )
+            ),
+        ] = False,
     ) -> PortfolioAccountStateListResponse:
         """Fetch venue account and reconciliation truth (PnL Phase 4).
 
@@ -3092,6 +3111,8 @@ def _create_orders_executions_router() -> APIRouter:
             repo: Database repository.
             operator_public_id: Optional operator scope (403 if foreign).
             wallet_public_id: Optional wallet scope (403 if inaccessible).
+            include_optional_position_marks: Explicit client opt-in for nullable
+                position marks/funding and ``mark_source``/``mark_as_of`` fields.
 
         Returns:
             PortfolioAccountStateListResponse wrapping the account-state data.
@@ -3106,11 +3127,14 @@ def _create_orders_executions_router() -> APIRouter:
             )
             contexts = await repo.get_portfolio_reconciliation_read_contexts(target_wallets)
             items = [
-                build_portfolio_account_state(
-                    context["account_state"],
-                    now,
-                    build_portfolio_reconciliation_view(context, now),
-                    duplicate_active_rows=context["duplicate_active_rows"],
+                adapt_account_state_for_client_contract(
+                    build_portfolio_account_state(
+                        context["account_state"],
+                        now,
+                        build_portfolio_reconciliation_view(context, now),
+                        duplicate_active_rows=context["duplicate_active_rows"],
+                    ),
+                    include_optional_position_marks=include_optional_position_marks,
                 )
                 for context in contexts
             ]

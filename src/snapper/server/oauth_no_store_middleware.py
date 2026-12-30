@@ -1,13 +1,13 @@
-"""Pure-ASGI middleware enforcing OAuth response headers and credential error containment.
+"""Pure-ASGI middleware enforcing privacy headers and sensitive error containment.
 
-Ensures every HTTP response on an OAuth surface path — including dependency
+Ensures every HTTP response on an OAuth or agent telemetry path, including dependency
 rejections (401/403/404/422/503), rate-limit responses (429), CORS errors, and
 unhandled 500s emitted by Starlette's ``ServerErrorMiddleware`` — carries
 ``Cache-Control: no-store``, ``Pragma: no-cache``, and
 ``Referrer-Policy: no-referrer`` without overriding headers already set by a
 downstream handler.
 
-On an OAuth credential path an unhandled ``Exception`` never leaves this
+On an OAuth credential or agent telemetry path an unhandled ``Exception`` never leaves this
 middleware. ``ServerErrorMiddleware`` always re-raises after sending its 500,
 and uvicorn would then log ``str(exc)`` with the full traceback, which on a
 credential endpoint can echo submitted secrets. Instead a single ``error``
@@ -31,6 +31,7 @@ from starlette.types import Receive
 from starlette.types import Scope
 from starlette.types import Send
 
+from snapper.server.oauth_paths import is_ai_agent_usage_path
 from snapper.server.oauth_paths import is_oauth_credential_path
 from snapper.server.oauth_paths import is_oauth_surface_path
 
@@ -89,7 +90,7 @@ class _OAuthResponseSend:
 
 
 def _log_credential_failure(exc: Exception, scope: Scope, path: str) -> None:
-    """Log an unhandled credential-path exception without any of its content.
+    """Log an unhandled sensitive-path exception without any of its content.
 
     The exception message, arguments, and traceback are deliberately omitted
     because on a credential endpoint they can echo submitted secrets. The path
@@ -100,9 +101,11 @@ def _log_credential_failure(exc: Exception, scope: Scope, path: str) -> None:
         scope: ASGI connection scope of the failed request.
         path: Request path without query string.
     """
+    surface = "OAuth credential" if is_oauth_credential_path(path) else "AI agent telemetry"
     logger.error(
-        "Unhandled {exc_type} on OAuth credential request {method} {path} error_id={error_id}",
+        "Unhandled {exc_type} on {surface} request {method} {path} error_id={error_id}",
         exc_type=type(exc).__name__,
+        surface=surface,
         method=str(scope.get("method", "")),
         path=ascii(path),
         error_id=uuid4().hex,
@@ -126,11 +129,11 @@ async def _send_internal_server_error(send: Send) -> None:
 
 
 class OAuthNoStoreMiddleware:
-    """Pure-ASGI middleware enforcing OAuth response headers and credential error containment.
+    """Pure-ASGI middleware protecting OAuth and agent telemetry responses.
 
-    Every HTTP response on an OAuth surface path receives any missing
+    Every HTTP response on an OAuth or agent telemetry path receives any missing
     ``Cache-Control: no-store``, ``Pragma: no-cache``, and
-    ``Referrer-Policy: no-referrer`` header. On an OAuth credential path an
+    ``Referrer-Policy: no-referrer`` header. On an OAuth credential or agent telemetry path an
     unhandled ``Exception`` is contained: only its class, the method, the
     escaped path, and a random ``error_id`` are logged; a plain 500 carrying the
     same headers is sent when no response has started; and the call returns
@@ -148,10 +151,10 @@ class OAuthNoStoreMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Inject OAuth headers and contain unhandled exceptions on credential paths.
+        """Inject privacy headers and contain exceptions on sensitive paths.
 
-        Exceptions on non-credential paths, and any ``BaseException`` that is
-        not an ``Exception`` on credential paths, propagate unchanged.
+        Exceptions on other paths, and any ``BaseException`` that is
+        not an ``Exception`` on sensitive paths, propagate unchanged.
 
         Args:
             scope: ASGI connection scope.
@@ -163,12 +166,13 @@ class OAuthNoStoreMiddleware:
             return
 
         path = str(scope.get("path", "")).split("?", 1)[0]
-        if not is_oauth_surface_path(path):
+        private_telemetry = is_ai_agent_usage_path(path)
+        if not (is_oauth_surface_path(path) or private_telemetry):
             await self.app(scope, receive, send)
             return
 
         oauth_send = _OAuthResponseSend(send)
-        if not is_oauth_credential_path(path):
+        if not (is_oauth_credential_path(path) or private_telemetry):
             await self.app(scope, receive, oauth_send)
             return
 

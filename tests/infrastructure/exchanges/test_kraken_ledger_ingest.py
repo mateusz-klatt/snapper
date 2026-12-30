@@ -1,5 +1,6 @@
 """Tests for Kraken ledger parsing, paging, and count reconciliation."""
 
+import json
 from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
@@ -243,6 +244,7 @@ def test_trade_balance_without_open_margin_omits_margin_level() -> None:
         }
     )
     assert balance.ml is None
+    assert balance.cl is None
     assert (
         trade_balance_text(balance)
         == '{"c":"0","eb":"1","m":"0","ml":null,"n":"0","tb":"2","v":"0"}'
@@ -254,6 +256,39 @@ def test_trade_balance_without_open_margin_omits_margin_level() -> None:
                 "result": {"eb": "1", "tb": "2", "m": "0", "n": "0", "c": "0", "v": "0", "ml": "x"},
             }
         )
+
+
+@pytest.mark.parametrize("liability", ["0", "0.0000", "2962.6955", "0.000000000001"])
+def test_unified_credit_liability_round_trips_exactly(liability: str) -> None:
+    """Keep the original amount of credit and Flexline borrowing.
+
+    Given a unified account reporting a credit liability,
+    When the evidence is encoded and read again,
+    Then even an explicit zero retains its original decimal places.
+    """
+    result = {"eb": "1", "tb": "2", "m": "0", "n": "0", "c": "0", "v": "0", "cl": liability}
+    balance = parse_trade_balance_payload({"error": [], "result": result})
+    assert balance.cl == liability
+    encoded = trade_balance_text(balance)
+    assert encoded == (
+        '{"c":"0","cl":"' + liability + '","eb":"1","m":"0","ml":null,"n":"0","tb":"2","v":"0"}'
+    )
+    assert parse_trade_balance_payload({"error": [], "result": json.loads(encoded)}) == balance
+
+
+@pytest.mark.parametrize(
+    "liability", [None, False, 0, 0.0, "", "0 ", "0.", ".0", "-1", "-0", "+0", "1e-5", "NaN", "０"]
+)
+def test_invalid_credit_liability_is_not_missing(liability: object) -> None:
+    """Reject an invalid credit liability even when it resembles zero.
+
+    Given an explicit cl field outside Kraken's unsigned decimal string format,
+    When the response is parsed,
+    Then the invalid value prevents use of the whole summary.
+    """
+    result = {"eb": "1", "tb": "2", "m": "0", "n": "0", "c": "0", "v": "0", "cl": liability}
+    with pytest.raises(ValueError, match="field cl is invalid"):
+        parse_trade_balance_payload({"error": [], "result": result})
 
 
 def test_ledger_unix_second_requires_an_aware_timestamp() -> None:

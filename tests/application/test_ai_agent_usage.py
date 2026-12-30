@@ -72,6 +72,7 @@ def test_two_agents_share_one_pool_capacity() -> None:
     )
 
     result = project_ai_agent_usage([research, review], now=_NOW)
+    assert result.status == "known"
 
     assert result.generated_at == _NOW
     (pool,) = result.pools

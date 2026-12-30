@@ -7,6 +7,7 @@ reply, an old price or a clock that is wrong. Only the position and the orders a
 from collections.abc import Callable
 from collections.abc import Collection
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Final
 
@@ -20,6 +21,7 @@ from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 
 REHEARSAL_EQUITY_USD: Final[Decimal] = Decimal(1000)
 """Value of the played account. The real one may be empty while we only rehearse."""
@@ -49,7 +51,7 @@ class RehearsalVenue:
             The played position.
         """
         position = await self._kraken.read_position(instrument)
-        return replace(position, size=self._held(instrument))
+        return replace(position, size=self._held(instrument), other_contract_present=False)
 
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Read the price from Kraken and show a played account without open orders.
@@ -63,6 +65,17 @@ class RehearsalVenue:
         account = await self._kraken.read_account(instrument)
         return replace(account, open_orders=0, equity_usd=REHEARSAL_EQUITY_USD)
 
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Use the real public mark during a rehearsal.
+
+        Args:
+            instrument: Canonical name of the contract.
+
+        Returns:
+            The real mark and observation time, when available.
+        """
+        return await self._kraken.read_mark(instrument)
+
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Return no fills, because every played order is answered at once.
 
@@ -74,11 +87,14 @@ class RehearsalVenue:
         """
         return ()
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Execute an order at Kraken's last price.
 
         Args:
             record: The ``sent`` record of the order.
+            evidence: Live dispatch clocks, unused by a simulated order.
 
         Returns:
             The execution, or no reply if the price could not be read.
