@@ -1002,7 +1002,18 @@ class TradeIntegrityWorkItem(Base):
 
 
 class TradeIntegrityMonitorCursor(Base):
-    """Durable bounded-sweep progress for one trade integrity monitor."""
+    """Durable bounded-sweep progress for one trade integrity monitor.
+
+    PostgreSQL continues after (scanned_id, scanned_executed_at), with a
+    fixed allocation bound and observation time (ceiling_id, ceiling_at).
+    The next snapshot supplies ceiling_xid. While recheck_xid is set, all
+    progress since recheck_id is speculative. A null recheck_id means that
+    the bounded time scan through id_start must run again. During that
+    scan scanned_timestamp precedes the id and execution time in the key.
+    ceiling_writers captures virtual transactions holding sequence locks.
+    id_covered_through preserves certified progress across a rollback to
+    the older time sweep. SQLite uses only the original time cursor.
+    """
 
     __tablename__ = "trade_integrity_monitor_cursors"
     __table_args__ = (
@@ -1021,6 +1032,20 @@ class TradeIntegrityMonitorCursor(Base):
     scan_cursor_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     scan_end: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    scanned_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ceiling_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ceiling_xid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recheck_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recheck_xid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_allocated_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    scanned_executed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    ceiling_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    id_covered_through: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    id_start: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    scanned_timestamp: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    ceiling_writers: Mapped[list[str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
 
 
 class Order(TemporalMixin, Base):

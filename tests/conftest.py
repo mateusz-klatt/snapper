@@ -80,6 +80,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 
 from snapper.api.auth.services.ws_token_service import WsTokenService
+from snapper.application.portfolio import margin_cash_observation
 from snapper.application.process_manager import manager_sessions
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade import live_cap_exemption
@@ -308,8 +309,13 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
 
 @pytest.fixture(autouse=True)
 def relax_margin_cash_write_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give margin-cash writer locks 10 seconds in tests while production keeps 1 second."""
+    """Allow loaded fixtures to reach receipt checks before either write expires.
+
+    The pending capture has its own deadline outside the repository writer.
+    Timeout tests supply a shorter deadline around the deliberate stall.
+    """
     monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(margin_cash_observation, "_PENDING_WRITE_TIMEOUT_S", 10)
 
 
 @pytest.fixture(autouse=True)

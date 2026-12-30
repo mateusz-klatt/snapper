@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data import repository as repository_module
 from snapper.data import trade_integrity as integrity_module
-from snapper.data.models import Trade
 from snapper.data.models import TradeIntegrityWorkItem
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeIntegrityFinding
@@ -24,6 +23,7 @@ from snapper.data.trade_integrity import _M1_WINDOWED_POSTGRES_QUERY
 from snapper.data.trade_integrity import _M2_WINDOWED_POSTGRES_QUERY
 from snapper.data.trade_integrity import TRADE_INTEGRITY_PROBE_WINDOW
 from snapper.data.trade_integrity import TradeIntegrityPassRequest
+from snapper.data.trade_integrity import TradeSweepRow
 from snapper.data.trade_integrity import _find_m1_postgresql
 from snapper.data.trade_integrity import _find_m1_sqlite
 from snapper.data.trade_integrity import _find_m1_windowed_postgresql
@@ -173,8 +173,8 @@ def _m2_finding(public_id: str, active_count: int) -> TradeIntegrityFinding:
     )
 
 
-def _trade(public_id: str, trade_id: str | None, executed_at: datetime) -> Trade:
-    """Build one detached swept trade.
+def _trade(public_id: str, trade_id: str | None, executed_at: datetime) -> TradeSweepRow:
+    """Build one projected sweep row.
 
     Args:
         public_id: Logical row identity.
@@ -182,9 +182,11 @@ def _trade(public_id: str, trade_id: str | None, executed_at: datetime) -> Trade
         executed_at: Venue execution time.
 
     Returns:
-        A trade that is never added to a session.
+        A row with the same shape as the monitor query.
     """
-    return Trade(
+    return TradeSweepRow(
+        id=1,
+        timestamp=_NOW,
         public_id=public_id,
         instrument_public_id="instrument-1",
         trade_id=trade_id,
