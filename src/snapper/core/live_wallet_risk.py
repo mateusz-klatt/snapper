@@ -40,6 +40,8 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import on_step
 from snapper.core.live_halt_risk import remaining_claim
+from snapper.core.live_margin_residual import BelowMinMarginClosePin
+from snapper.core.live_margin_residual import MarginOpenPosition
 from snapper.core.strategy_order_cap import CloseInventoryOwner
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -208,8 +210,8 @@ def is_wallet_proved_cash_spot_sell(order: RecoveryOrderTerms) -> bool:
 class WalletOrderTerms:
     """The executable material of one spot or margin order.
 
-    Kraken does not state the reduce-only flag of an open order, so orders read
-    from the venue carry False.
+    Wallet working-order evidence does not require the reduce-only or post-only
+    flags, so reservations reconcile it using the other terms.
     """
 
     instrument: str
@@ -219,6 +221,7 @@ class WalletOrderTerms:
     price: Decimal | None
     leverage: int | None
     reduce_only: bool = False
+    post_only: bool = False
 
     def __post_init__(self) -> None:
         """Require an identified instrument, a side and a positive size."""
@@ -303,6 +306,7 @@ class WalletOrderTerms:
             other.leverage,
         )
         same = same and (other.reduce_only or not self.reduce_only)
+        same = same and (other.post_only or not self.post_only)
         if self.price is None or other.price is None:
             return same and self.price == other.price and other.quantity <= self.quantity
         return same and other.price <= self.price and other.quantity <= self.quantity
@@ -313,7 +317,7 @@ class WalletOrderTerms:
         Returns:
             The terms with exact decimal strings.
         """
-        return {
+        doc: JsonObject = {
             "instrument": self.instrument,
             "side": self.side,
             "order_type": self.order_type,
@@ -322,6 +326,9 @@ class WalletOrderTerms:
             "leverage": self.leverage,
             "reduce_only": self.reduce_only,
         }
+        if self.post_only:
+            doc["post_only"] = True
+        return doc
 
     @classmethod
     def from_document(cls, document: JsonObject) -> WalletOrderTerms:
@@ -344,6 +351,7 @@ class WalletOrderTerms:
             None if price is None else wallet_decimal(price),
             leverage,
             document["reduce_only"] is True,
+            document.get("post_only") is True,
         )
 
 
@@ -451,6 +459,8 @@ class WalletEvidence:
     orders: tuple[WalletVenueOrder, ...] = ()
     unresolved: dict[str, str] = field(default_factory=dict)
     unreadable_orders: tuple[WalletUnreadableOrder, ...] = ()
+    margin_positions: tuple[MarginOpenPosition, ...] | None = None
+    """Individual ``OpenPositions`` records when captured, or None for older snapshots."""
 
     def __post_init__(self) -> None:
         """Reject overlapping usable and unresolved currency identities."""
@@ -548,7 +558,7 @@ class WalletEvidence:
             for order in self.orders
         ]
         orders.extend(None for _ in self.unreadable_orders)
-        return {
+        document: JsonObject = {
             "inventory": inventory,
             "unresolved": dict(self.unresolved),
             "margin": {
@@ -565,6 +575,9 @@ class WalletEvidence:
                 for order in self.unreadable_orders
             ],
         }
+        if self.margin_positions is not None:
+            document["margin_positions"] = [pos.document() for pos in self.margin_positions]
+        return document
 
     @classmethod
     def from_document(cls, document: JsonObject) -> WalletEvidence:
@@ -590,12 +603,21 @@ class WalletEvidence:
         for asset in unresolved:
             if inventory.pop(asset, None) is not None:
                 raise ValueError(f"Unresolved wallet asset {asset} also has a balance")
+        raw_margin_positions = document.get("margin_positions")
+        margin_positions: tuple[MarginOpenPosition, ...] | None = None
+        if raw_margin_positions is not None:
+            if not isinstance(raw_margin_positions, list):
+                raise ValueError("Wallet snapshot margin_positions is not a list")
+            margin_positions = tuple(
+                MarginOpenPosition.from_document(_mapping(item)) for item in raw_margin_positions
+            )
         return cls(
             _decimal_values(inventory),
             {key: WalletMarginSize(sizes["long"], sizes["short"]) for key, sizes in margin.items()},
             tuple(_venue_order(_mapping(order)) for order in orders if order is not None),
             unresolved,
             tuple(_unreadable_order(_mapping(order)) for order in unreadable),
+            margin_positions,
         )
 
 
@@ -762,6 +784,10 @@ class WalletReservation:
     """When Kraken first reported a finished order without a usable executed quantity."""
     close_inventory_owner: CloseInventoryOwner | None = None
     """Verified inventory owner whose inventory must cover the reserved sale at dispatch."""
+    below_min_margin_close: bool = False
+    """Whether reservation verified a below-minimum Kraken margin close via ``volume="0"``."""
+    below_min_margin_pin: BelowMinMarginClosePin | None = None
+    """Verified opening order, account, and strategy identity pinned at reservation."""
 
     @property
     def counted(self) -> Decimal:
@@ -778,6 +804,9 @@ class WalletReservation:
     def holds(self, order: WalletVenueOrder) -> bool:
         """Check that this reservation already counts an open venue order in full.
 
+        Compare venue-observable terms so older snapshots without order flags
+        reconcile with current reservations.
+
         Args:
             order: Order from Kraken's open set.
 
@@ -788,9 +817,9 @@ class WalletReservation:
             order.client_id == self.client_id
             and self.send is not None
             and self.terminal is None
-            and replace(self.terms, quantity=self.send.quantity, reduce_only=False).covers(
-                order.terms
-            )
+            and replace(
+                self.terms, quantity=self.send.quantity, reduce_only=False, post_only=False
+            ).covers(order.terms)
         )
 
     def next_fact(

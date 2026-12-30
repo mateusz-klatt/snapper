@@ -15,6 +15,7 @@ keep both monolith and sidecar modes working from one image:
   sidecar overrides CMD via compose to ``["egress"]``.
 """
 
+import re
 from pathlib import Path
 from typing import Final
 
@@ -223,3 +224,90 @@ def test_docker_build_context_does_not_exclude_delegate_source() -> None:
         "**/snapper-delegate/**",
     }
     assert forbidden_rules.isdisjoint(active_rules)
+
+
+def test_docker_context_allows_only_public_build_inputs() -> None:
+    """Spec — the Docker context starts with everything excluded.
+
+    A build reads ``Dockerfile.dockerignore`` instead of ``.dockerignore``
+    if that file exists, and a rule with ``!`` can bring files back.
+
+    Given: The root context and Docker ignore files,
+    When: Docker selects files to send to the builder,
+    Then: Only build inputs can enter and local secrets inside them are still excluded.
+    """
+    rules = [
+        line.strip()
+        for line in _DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert not _DOCKERFILE.with_name("Dockerfile.dockerignore").exists()
+    assert rules[0] == "**"
+    allowed = [
+        "!README.md",
+        "!LICENSE",
+        "!NOTICE",
+        "!alembic.ini",
+        "!pyproject.toml",
+        "!poetry.lock",
+        "!docker/web/Caddyfile",
+        "!frontend/",
+        "!src/snapper/",
+        "!integrations/snapper-delegate/src/",
+    ]
+    assert [rule for rule in rules if rule.startswith("!")] == allowed
+    assert {
+        "proprietary/",
+        "data/",
+        "**/.env",
+        "**/.env.*",
+        "**/prod.toml",
+        "**/.secrets",
+        "**/secrets",
+        "**/.ssh",
+        "**/*.key",
+        "**/*.pem",
+        "**/*.ppk",
+        "**/*.p12",
+        "**/*.pfx",
+        "**/*.jks",
+        "**/*.keystore",
+        "**/id_rsa*",
+        "**/id_ed25519*",
+    }.issubset(rules[rules.index(allowed[-1]) + 1 :])
+
+
+def test_dockerfile_transfers_only_reviewed_build_inputs() -> None:
+    """Spec — every Docker stage copies only the reviewed inputs and artifacts.
+
+    Given: All stages of the unified Dockerfile,
+    When: File transfer instructions are inspected,
+    Then: A new COPY or ADD requires review, even in an intermediate stage.
+    """
+    dockerfile = _DOCKERFILE.read_text(encoding="utf-8")
+    assert all(
+        "proprietary" not in line.lower()
+        for line in dockerfile.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    transfers = re.findall(
+        r"^[ \t]*(?:COPY|ADD)\b[^\r\n]*",
+        dockerfile,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    assert transfers == [
+        "COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./frontend/",
+        "COPY frontend/patches/ ./frontend/patches/",
+        "COPY frontend/ /app/frontend/",
+        "COPY pyproject.toml poetry.lock README.md LICENSE NOTICE ./",
+        "COPY src/ ./src/",
+        "COPY --from=py-build /opt/appenv /opt/appenv",
+        "COPY LICENSE NOTICE ./",
+        "COPY --from=ui-build /app/frontend/dist ./frontend/dist",
+        "COPY --from=ui-build /app/frontend/dist /srv/dist",
+        "COPY --from=caddy-source /usr/bin/caddy /usr/bin/caddy",
+        "COPY docker/web/Caddyfile /etc/caddy/Caddyfile",
+        "COPY alembic.ini ./",
+        "COPY src/snapper/data/migrations ./src/snapper/data/migrations",
+        "COPY integrations/snapper-delegate/src ./integrations/snapper-delegate/src",
+    ]

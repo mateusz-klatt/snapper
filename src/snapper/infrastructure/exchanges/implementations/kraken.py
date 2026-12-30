@@ -146,6 +146,10 @@ from snapper.infrastructure.exchanges.kraken_call_counter import ACCOUNT_READING
 from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
 from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
+from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_ccxt_cancel_method
+from snapper.infrastructure.exchanges.kraken_cancel_client import interpret_spot_cancel_send
+from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
+from snapper.infrastructure.exchanges.kraken_cancel_client import verify_spot_cancel_reply
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
@@ -2712,24 +2716,37 @@ class KrakenExchangeClient(ExchangeClientBase):
             The native fallback does not invent a canceled, zero-filled order.
 
         Raises:
-            RuntimeError: If API credentials are missing, or the read-back is malformed.
-            Exception: If the cancel request or the read-back fails.
+            RuntimeError: If API credentials are missing.
+            AmbiguousOrderCancelError: If the cancel may have executed without proof.
+            Exception: If the venue refuses the cancel or the request fails before send.
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_CREDENTIALS_REQUIRED_MSG)
-        try:
-            ccxt_symbol = native_to_ccxt(symbol) if symbol else None
+        ccxt_symbol = None
+        if symbol:
+            try:
+                ccxt_symbol = native_to_ccxt(symbol)
+            except ValueError as exc:
+                if "Unknown native symbol" not in str(exc):
+                    raise
+                logger.info(
+                    f"Symbol {symbol} not supported by CCXT, using native Kraken API fallback"
+                )
+                return await self._cancel_order_native(order_id, symbol)
+        with interpret_spot_cancel_send():
             await self._with_retry(
-                self._ccxt_client.cancel_order,
+                bounded_ccxt_cancel_method(self._ccxt_client, "cancel_order"),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
+                retry_rate_limit_errors=False,
                 egress_kind="private_mutation",
                 egress_operation="cancel_order",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
+        with verify_spot_cancel_reply():
             order_data = await self._with_retry(
-                self._ccxt_client.fetch_order,
+                bounded_ccxt_cancel_method(self._ccxt_client, "fetch_order"),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
@@ -2737,27 +2754,22 @@ class KrakenExchangeClient(ExchangeClientBase):
                 egress_operation="fetch_order_after_cancel",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
-            canceled_order = self._convert_ccxt_order(order_data)
-            return canceled_order
-        except ValueError as e:
-            if not symbol or "Unknown native symbol" not in str(e):
-                raise
-            logger.info(f"Symbol {symbol} not supported by CCXT, using native Kraken API fallback")
-            try:
-                trade_client = self._get_trade_client()
-                await self._dispatch_routed_rest(
-                    operation="native_cancel_order",
-                    kind="private_mutation",
-                    target=spot_sdk_proxy_target(trade_client),
-                    sync_call=lambda: trade_client.cancel_order(txid=order_id),
-                )
-                return await self._get_order_native(order_id, symbol)
-            except Exception as fallback_error:
-                logger.error(f"Failed to cancel order with native Kraken API: {fallback_error}")
-                raise
-        except Exception as e:
-            logger.error(f"Failed to cancel order {order_id}: {e}")
-            raise
+            return self._convert_ccxt_order(order_data)
+
+    async def _cancel_order_native(self, order_id: str, symbol: str) -> ExchangeOrderSnapshot:
+        """Cancel a native-only instrument and verify its order on the native API."""
+        trade_client = self._get_trade_client()
+        with interpret_spot_cancel_send():
+            await self._dispatch_routed_rest(
+                operation="native_cancel_order",
+                kind="private_mutation",
+                target=spot_sdk_proxy_target(trade_client),
+                sync_call=lambda: run_bounded_spot_sdk_cancel(
+                    trade_client, lambda: trade_client.cancel_order(txid=order_id)
+                ),
+            )
+        with verify_spot_cancel_reply():
+            return await self._get_order_native(order_id, symbol)
 
     async def get_order(
         self,

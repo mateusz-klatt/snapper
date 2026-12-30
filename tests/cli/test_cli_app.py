@@ -1588,6 +1588,45 @@ class TestDatabaseCommands:
             assert result.exit_code == 1
             assert "nonexistent" in result.stdout
 
+    def test_db_seed_check_reads_the_profile_only(self, cli_runner: CliRunner) -> None:
+        """Test db-seed --check with the bundled development profile.
+
+        Given: The profile that comes with the package,
+        When: db-seed --check is invoked,
+        Then: The profile is loaded and nothing is written.
+        """
+        with patch("snapper.cli.app.run_seed") as mock_run:
+            result = cli_runner.invoke(app, ["db-seed", "--check"])
+        assert result.exit_code == 0
+        assert "Seed profile 'dev' is readable and valid" in result.stdout
+        mock_run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            FileNotFoundError("not found"),
+            PermissionError(13, "Permission denied", "data/seed/prod.toml"),
+            ValueError("wrong format"),
+        ],
+    )
+    def test_db_seed_check_fails_with_the_reason(
+        self, cli_runner: CliRunner, error: Exception
+    ) -> None:
+        """Test db-seed --check with a profile that can't be used.
+
+        Given: A profile that is missing, unreadable or invalid,
+        When: db-seed --check is invoked,
+        Then: The command fails, names the reason and writes nothing.
+        """
+        with (
+            patch("snapper.cli.app.load_seed_profile", side_effect=error),
+            patch("snapper.cli.app.run_seed") as mock_run,
+        ):
+            result = cli_runner.invoke(app, ["db-seed", "--profile", "prod", "--check"])
+        assert result.exit_code == 1
+        assert f"seed profile 'prod' can't be used: {error}" in result.stdout
+        mock_run.assert_not_called()
+
 
 class TestServiceCommands:
     """Tests for service-related CLI commands."""

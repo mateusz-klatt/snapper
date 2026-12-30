@@ -1211,6 +1211,10 @@ snapper db-seed [OPTIONS]
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `--profile` | string | `dev` | Seed profile name (e.g. dev, prod) |
+| `--check` | flag | off | Only read and validate the profile, without the database |
+
+`make docker-migrate-dev` and `make docker-migrate-prod` run `--check` before `db-init`. A profile
+that is missing, unreadable or invalid then stops them before the database changes.
 
 ## Users
 

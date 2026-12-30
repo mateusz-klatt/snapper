@@ -71,6 +71,9 @@ from snapper.application.trade.live_cap_exemption import read_reduction_cap_exem
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.margin_residual_close import (
+    persist_margin_residual_refusal_if_applicable,
+)
 from snapper.application.trade.order_resolution import GuardScope
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.application.trade.outbox import OutboxDispatcher
@@ -1248,6 +1251,7 @@ class TradingEngineService:
                 row, ownership=self._ownership, **_command_insert_options(admission)
             )
         except LiveSubmitRefusalError as exc:
+            await persist_margin_residual_refusal_if_applicable(repository, row, exc)
             raise CapsViolationError(exc.refusal_reason) from exc
         except OrderResolutionRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
