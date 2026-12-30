@@ -10,11 +10,13 @@ today's sparse plane, never toward a fabricated bar.
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -2098,7 +2100,14 @@ class _StreamRig:
         """
         publisher = self.publisher
         sweep = publisher._sweep_completed_minute
+        consume_item = publisher._consume_candle_stream_item
         client = self.client
+
+        async def _consume_then_flush(*args: Any) -> bool:
+            """Run one stream item and then simulate a concurrent wall-clock flush tick."""
+            keep_going = await consume_item(*args)
+            await self._wall_flush_tick()
+            return keep_going
 
         async def _sweep_then_stop(exchange: ExchangeEnum, timeframe: str) -> None:
             """Sweep as the loop does, optionally flush, and stop once drained.
@@ -2113,6 +2122,8 @@ class _StreamRig:
             if client._trade_built_candle_queue.empty() and client._trade_candle_overflow is None:
                 publisher.running = False
 
+        if wall_flush:
+            self._monkeypatch.setattr(publisher, "_consume_candle_stream_item", _consume_then_flush)
         self._monkeypatch.setattr(publisher, "_sweep_completed_minute", _sweep_then_stop)
         await asyncio.wait_for(publisher._candle_loop(["*"], "1m"), timeout=10.0)
 
@@ -2702,3 +2713,36 @@ class TestResetInWallMode:
         assert isinstance(refused, int)
         assert refused >= 1
         assert rig.publisher._completion_clock is CompletionClock.WALL
+
+    @pytest.mark.asyncio
+    async def test_finite_candle_stream_under_sweep_runs_final_sweep_while_running(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Natural stream completion triggers one final sweep when still running.
+
+        Given: A finite wall-mode stream whose consumer ends while ``running`` is True,
+        When: ``_run_candle_stream_with_sweep`` observes ``consume_task`` finish first,
+        Then: ``_sweep_completed_minute`` runs once on exit after stopping the periodic sweep.
+        """
+        m = _recent_minute()
+        rig = _StreamRig(monkeypatch, follows=False)
+        rig.witness(m - _MINUTE, m + 2 * _MINUTE)
+        swept = False
+        orig_sweep = rig.publisher._sweep_completed_minute
+
+        async def _count_sweep(exchange: ExchangeEnum, timeframe: str) -> None:
+            """Delegate to the real sweep and mark that a final sweep executed."""
+            nonlocal swept
+            await orig_sweep(exchange, timeframe)
+            swept = True
+
+        async def _one_bar_stream(
+            _symbols: list[str], _timeframe: str
+        ) -> AsyncIterator[CandleUpdate]:
+            """Yield one closed bar then exit naturally while running remains True."""
+            yield _bar("S1-EUR", m, 100.0)
+
+        monkeypatch.setattr(rig.publisher, "_sweep_completed_minute", _count_sweep)
+        monkeypatch.setattr(rig.publisher, "_subscribe_candle_stream", _one_bar_stream)
+        await asyncio.wait_for(rig.publisher._candle_loop(["*"], "1m"), timeout=5.0)
+        assert swept is True

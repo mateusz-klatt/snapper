@@ -35,6 +35,7 @@ from snapper.infrastructure.exchanges import kraken_rest_egress
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
+from snapper.infrastructure.exchanges._ws_queue import WS_QUEUE_WAKE
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -2161,14 +2162,16 @@ class TestKrakenExchangeClient:
         mock_ws_client.exception_occur = False
         catalog = ["BTC-USD", "ETH-USD", "XRP-USD"]
 
-        async def _spy_sleep(delay: float) -> None:
+        async def _stop_after_subscribe(**_kwargs: object) -> None:
             mock_ws_client.exception_occur = True
+            kraken_client._wake_public_ws_queues()
 
+        mock_ws_client.subscribe = AsyncMock(side_effect=_stop_after_subscribe)
         sink_id = logger.add(caplog.handler, format="{message}", level="INFO")
         try:
             with (
                 caplog.at_level("INFO"),
-                patch.object(kraken_client, "_ensure_ws_connected", new_callable=AsyncMock),
+                patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
                 patch(
                     "snapper.infrastructure.exchanges.implementations.kraken."
                     "get_available_kraken_symbols",
@@ -2178,10 +2181,6 @@ class TestKrakenExchangeClient:
                     "snapper.infrastructure.exchanges.implementations.kraken."
                     "native_to_kraken_websocket",
                     side_effect=lambda s: s.replace("-", "/"),
-                ),
-                patch(
-                    "snapper.infrastructure.exchanges.implementations.kraken.asyncio.sleep",
-                    new=_spy_sleep,
                 ),
             ):
                 kraken_client._ws_client = mock_ws_client
@@ -2228,22 +2227,20 @@ class TestKrakenExchangeClient:
         mock_ws_client.__aexit__ = AsyncMock(return_value=None)
         mock_ws_client.exception_occur = False
 
-        async def _spy_sleep(delay: float) -> None:
+        async def _stop_after_subscribe(**_kwargs: object) -> None:
             mock_ws_client.exception_occur = True
+            kraken_client._wake_public_ws_queues()
 
+        mock_ws_client.subscribe = AsyncMock(side_effect=_stop_after_subscribe)
         sink_id = logger.add(caplog.handler, format="{message}", level="INFO")
         try:
             with (
                 caplog.at_level("INFO"),
-                patch.object(kraken_client, "_ensure_ws_connected", new_callable=AsyncMock),
+                patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
                 patch(
                     "snapper.infrastructure.exchanges.implementations.kraken."
                     "native_to_kraken_websocket",
                     side_effect=lambda s: s.replace("-", "/"),
-                ),
-                patch(
-                    "snapper.infrastructure.exchanges.implementations.kraken.asyncio.sleep",
-                    new=_spy_sleep,
                 ),
             ):
                 kraken_client._ws_client = mock_ws_client
@@ -2282,22 +2279,20 @@ class TestKrakenExchangeClient:
         mock_ws_client.__aexit__ = AsyncMock(return_value=None)
         mock_ws_client.exception_occur = False
 
-        async def _spy_sleep(delay: float) -> None:
+        async def _stop_after_subscribe(**_kwargs: object) -> None:
             mock_ws_client.exception_occur = True
+            kraken_client._wake_public_ws_queues()
 
+        mock_ws_client.subscribe = AsyncMock(side_effect=_stop_after_subscribe)
         sink_id = logger.add(caplog.handler, format="{message}", level="INFO")
         try:
             with (
                 caplog.at_level("INFO"),
-                patch.object(kraken_client, "_ensure_ws_connected", new_callable=AsyncMock),
+                patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
                 patch(
                     "snapper.infrastructure.exchanges.implementations.kraken."
                     "native_to_kraken_websocket",
                     side_effect=lambda s: s.replace("-", "/"),
-                ),
-                patch(
-                    "snapper.infrastructure.exchanges.implementations.kraken.asyncio.sleep",
-                    new=_spy_sleep,
                 ),
             ):
                 kraken_client._ws_client = mock_ws_client
@@ -2332,22 +2327,20 @@ class TestKrakenExchangeClient:
         mock_ws_client.__aexit__ = AsyncMock(return_value=None)
         mock_ws_client.exception_occur = False
 
-        async def _spy_sleep(delay: float) -> None:
+        async def _stop_after_subscribe(**_kwargs: object) -> None:
             mock_ws_client.exception_occur = True
+            kraken_client._wake_public_ws_queues()
 
+        mock_ws_client.subscribe = AsyncMock(side_effect=_stop_after_subscribe)
         sink_id = logger.add(caplog.handler, format="{message}", level="INFO")
         try:
             with (
                 caplog.at_level("INFO"),
-                patch.object(kraken_client, "_ensure_ws_connected", new_callable=AsyncMock),
+                patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
                 patch(
                     "snapper.infrastructure.exchanges.implementations.kraken."
                     "native_to_kraken_websocket",
                     side_effect=lambda s: s.replace("-", "/"),
-                ),
-                patch(
-                    "snapper.infrastructure.exchanges.implementations.kraken.asyncio.sleep",
-                    new=_spy_sleep,
                 ),
             ):
                 kraken_client._ws_client = mock_ws_client
@@ -3629,7 +3622,7 @@ class TestWebsocketTimeoutPaths:
     async def test_subscribe_ticks_timeout_breaks_loop(
         self, kraken_client: KrakenExchangeClient
     ) -> None:
-        """Verify subscribe ticks timeout breaks loop."""
+        """Verify subscribe ticks wakes and exits cleanly on disconnect wake."""
         ws = MagicMock()
         ws.exception_occur = False
         ws.subscribe = AsyncMock()
@@ -3644,37 +3637,26 @@ class TestWebsocketTimeoutPaths:
         ws.__aexit__ = AsyncMock(side_effect=aexit)
         kraken_client._ws_client = ws
 
-        async def wait_for_stub(*args: object, **kwargs: object) -> None:
-            if args:
-                coro = cast(Coroutine[Any, Any, object], args[0])
-                task: asyncio.Task[object] = asyncio.create_task(coro)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        async def wake_and_fail() -> None:
+            await asyncio.sleep(0)
+            kraken_client._wake_public_ws_queues()
+            await asyncio.sleep(0)
             ws.exception_occur = True
-            raise TimeoutError
+            kraken_client._wake_public_ws_queues()
 
-        with (
-            patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken.asyncio.wait_for",
-                side_effect=wait_for_stub,
-            ),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken._retry_sleep",
-                new_callable=AsyncMock,
-            ),
-        ):
+        with patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()):
+            waker = asyncio.create_task(wake_and_fail())
             agen = kraken_client.subscribe_ticks(["BTC-USD"])
             with pytest.raises(StopAsyncIteration):
                 await agen.__anext__()
+            await waker
         ws.subscribe.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_subscribe_candles_timeout_breaks_loop(
         self, kraken_client: KrakenExchangeClient
     ) -> None:
-        """Verify subscribe candles timeout breaks loop."""
+        """Verify subscribe candles wakes and exits cleanly on disconnect wake."""
         ws = MagicMock()
         ws.exception_occur = False
         ws.subscribe = AsyncMock()
@@ -3689,37 +3671,26 @@ class TestWebsocketTimeoutPaths:
         ws.__aexit__ = AsyncMock(side_effect=aexit)
         kraken_client._ws_client = ws
 
-        async def wait_for_stub(*args: object, **kwargs: object) -> None:
-            if args:
-                coro = cast(Coroutine[Any, Any, object], args[0])
-                task: asyncio.Task[object] = asyncio.create_task(coro)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        async def wake_and_fail() -> None:
+            await asyncio.sleep(0)
+            kraken_client._wake_public_ws_queues()
+            await asyncio.sleep(0)
             ws.exception_occur = True
-            raise TimeoutError
+            kraken_client._wake_public_ws_queues()
 
-        with (
-            patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken.asyncio.wait_for",
-                side_effect=wait_for_stub,
-            ),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken._retry_sleep",
-                new_callable=AsyncMock,
-            ),
-        ):
+        with patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()):
+            waker = asyncio.create_task(wake_and_fail())
             agen = kraken_client.subscribe_candles(["BTC-USD"], timeframe="1m")
             with pytest.raises(StopAsyncIteration):
                 await agen.__anext__()
+            await waker
         ws.subscribe.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_subscribe_trades_timeout_breaks_loop(
         self, kraken_client: KrakenExchangeClient
     ) -> None:
-        """Verify subscribe trades timeout breaks loop."""
+        """Verify subscribe trades wakes and exits cleanly on disconnect wake."""
         ws = MagicMock()
         ws.exception_occur = False
         ws.subscribe = AsyncMock()
@@ -3734,30 +3705,19 @@ class TestWebsocketTimeoutPaths:
         ws.__aexit__ = AsyncMock(side_effect=aexit)
         kraken_client._ws_client = ws
 
-        async def wait_for_stub(*args: object, **kwargs: object) -> None:
-            if args:
-                coro = cast(Coroutine[Any, Any, object], args[0])
-                task: asyncio.Task[object] = asyncio.create_task(coro)
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        async def wake_and_fail() -> None:
+            await asyncio.sleep(0)
+            kraken_client._wake_public_ws_queues()
+            await asyncio.sleep(0)
             ws.exception_occur = True
-            raise TimeoutError
+            kraken_client._wake_public_ws_queues()
 
-        with (
-            patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken.asyncio.wait_for",
-                side_effect=wait_for_stub,
-            ),
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken._retry_sleep",
-                new_callable=AsyncMock,
-            ),
-        ):
+        with patch.object(kraken_client, "_ensure_ws_connected", AsyncMock()):
+            waker = asyncio.create_task(wake_and_fail())
             agen = kraken_client.subscribe_trades(["BTC-USD"])
             with pytest.raises(StopAsyncIteration):
                 await agen.__anext__()
+            await waker
         ws.subscribe.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -11595,3 +11555,76 @@ def test_only_trade_claims_with_a_known_symbol_forget_history(
     ):
         client._on_dark_recovery_claimed("trade", "NOPE/XYZ")
     forget.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_feed_break_wakes_active_trade_candle_stream_only_with_consumer() -> None:
+    """Feed breaks wake blocked candle stream consumers without polluting idle queues.
+
+    Given: A Kraken Spot client with observed builder state, first with no
+        active consumer and then with a waiting ``subscribe_trade_built_candles``
+        consumer,
+    When: ``_reset_trade_candle_epoch_for_feed_break`` runs,
+    Then: Idle queues remain empty while an active blocked consumer wakes and
+        yields ``TradeCandleBreak`` immediately.
+    """
+    client = _client()
+    base_minute = datetime(2026, 10, 28, 21, 0, tzinfo=UTC)
+    client._trade_built_candle_builder = TradeCandleBuilder(history_start=base_minute)
+    client._trade_built_candle_builder.update(
+        TradeUpdate("BTC-USD", "buy", 1.0, 100.0, "market", base_minute)
+    )
+    client._reset_trade_candle_epoch_for_feed_break()
+    assert client._trade_built_candle_queue.empty()
+    assert isinstance(client._take_pending_trade_candle_break(), TradeCandleBreak)
+
+    async def _idle_aggregator() -> None:
+        await asyncio.Event().wait()
+
+    with patch.object(client, "_trade_built_candle_aggregator", side_effect=_idle_aggregator):
+        stream = client.subscribe_trade_built_stream(["BTC-USD"])
+        pending = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(0)
+        client._trade_built_candle_builder = TradeCandleBuilder(history_start=base_minute)
+        client._trade_built_candle_builder.update(
+            TradeUpdate("BTC-USD", "buy", 1.0, 100.0, "market", base_minute)
+        )
+        client._reset_trade_candle_epoch_for_feed_break()
+        item = await asyncio.wait_for(pending, timeout=1.0)
+        assert isinstance(item, TradeCandleBreak)
+
+        candle = CandleUpdate(
+            symbol="BTC-USD",
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.5,
+            vwap=100.2,
+            trades=1,
+            volume=1.0,
+            interval_begin=base_minute,
+            interval=60,
+        )
+        pending_candle = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(0)
+        client._trade_built_candle_queue.put_nowait(candle)
+        client._trade_candle_pending_break = TradeCandleBreak(
+            reason=TradeCandleBreakReason.RESET,
+            generation=2,
+            lost_bars=0,
+            lost_from=None,
+            lost_through=None,
+            builder_kept=False,
+            arm_after=None,
+        )
+        first_item = await asyncio.wait_for(pending_candle, timeout=1.0)
+        assert isinstance(first_item, TradeCandleBreak)
+        second_item = await asyncio.wait_for(anext(stream), timeout=1.0)
+        assert second_item is candle
+
+        client._trade_built_candle_queue.put_nowait(WS_QUEUE_WAKE)
+        drained = client._take_trade_candle_break(
+            TradeCandleBreakReason.OVERFLOW, builder_kept=True
+        )
+        assert drained.lost_bars == 0
+        await stream.aclose()

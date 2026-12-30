@@ -4316,30 +4316,39 @@ class TestSubscribeCandles:
     async def test_timeout_loops_until_candle_arrives(
         self, client: KrakenFuturesExchangeClient
     ) -> None:
-        """The yield loop survives queue-empty timeouts without spinning out.
+        """Empty candle queues wait silently on ``Queue.get`` without polling timers.
 
-        Given: The candle queue raises ``TimeoutError`` immediately,
+        Given: The candle queue stays empty while no candle is emitted,
         When: subscribe_candles is awaited with a tight outer timeout,
-        Then: The retry sleep branch executes deterministically and the
-            outer ``wait_for`` is what finally bails.
+        Then: No internal ``asyncio.sleep`` or ``asyncio.wait_for`` polling fires and
+            only the outer timeout bounds the empty queue wait.
         """
-        real_sleep = asyncio.sleep
-        sleeps: list[float] = []
+        sleep_mock = AsyncMock()
+        wait_for_calls: list[object] = []
+        real_wait_for = asyncio.wait_for
 
-        async def fast_sleep(delay: float) -> None:
-            sleeps.append(delay)
-            await real_sleep(0)
+        async def spy_wait_for(coro: Any, timeout: float | None = None) -> Any:
+            """Record awaited objects passed to ``asyncio.wait_for``."""
+            wait_for_calls.append(coro)
+            return await real_wait_for(coro, timeout=timeout)
 
-        client._candle_queue.get = AsyncMock(side_effect=TimeoutError())
-        with patch(
-            "snapper.infrastructure.exchanges.implementations.kraken_futures.asyncio.sleep",
-            new=fast_sleep,
+        async def _idle_aggregator() -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(client, "_candle_aggregator", side_effect=_idle_aggregator),
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.asyncio.sleep",
+                new=sleep_mock,
+            ),
+            patch("asyncio.wait_for", side_effect=spy_wait_for),
         ):
             iterator = client.subscribe_candles(["BTC-USD-PERP"], "1m")
             first_candle_pull = iterator.__anext__()
             with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(first_candle_pull, timeout=0.2)
-        assert 0.01 in sleeps
+                await asyncio.wait_for(first_candle_pull, timeout=0.05)
+        sleep_mock.assert_not_awaited()
+        assert wait_for_calls == [first_candle_pull]
 
     @pytest.mark.asyncio
     async def test_emits_candle_built_from_trade_stream(
@@ -5227,18 +5236,11 @@ class TestSubscribeTicksImpl:
             change_pct=0.0,
         )
 
-        call_count = 0
-
-        async def fake_wait_for(coro: Any, timeout: float) -> Any:
-            """Yield the tick on first call, then raise to stop iteration."""
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                client._tick_queue.put_nowait(tick)
-                result: Any = await coro
-                return result
-            coro.close()
-            raise ConnectionError("stop")
+        async def feed_then_disconnect() -> None:
+            client._tick_queue.put_nowait(tick)
+            await asyncio.sleep(0)
+            mock_ws.exception_occur = True
+            client._wake_public_ws_queues()
 
         with (
             patch(
@@ -5249,14 +5251,15 @@ class TestSubscribeTicksImpl:
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
                 return_value="PF_XBTUSD",
             ),
-            patch("asyncio.wait_for", side_effect=fake_wait_for),
         ):
+            feeder = asyncio.create_task(feed_then_disconnect())
             results: list[TickerUpdate] = []
             try:
                 async for update in client.subscribe_ticks(["BTC-USD-PERP"]):
                     results.append(update)
             except ConnectionError:
                 pass
+            await feeder
         assert len(results) == 1
         assert results[0].symbol == "BTC-USD-PERP"
 
@@ -5290,6 +5293,80 @@ class TestSubscribeTicksImpl:
         assert client._ws_client is None
 
     @pytest.mark.asyncio
+    async def test_subscribe_ticks_and_trades_clean_close_vs_replaced_slot(
+        self, client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Consumer close handles both healthy sockets and replaced WS slots.
+
+        Given: Live ticker and trade subscriptions whose WS client either stays
+            healthy (``exception_occur=False``) or is cleared before iterator close,
+        When: Each stream ends cleanly via break or cleared slot,
+        Then: Healthy exit unsubscribes while keeping ``_ws_client`` intact, and
+            a cleared slot skips ``unsubscribe`` cleanly.
+        """
+        mock_ws = AsyncMock()
+        mock_ws.exception_occur = False
+        mock_ws.unsubscribe = AsyncMock()
+        tick = TickerUpdate(
+            symbol="BTC-USD-PERP",
+            bid=100.0,
+            bid_qty=50.0,
+            ask=101.0,
+            ask_qty=30.0,
+            last=100.5,
+            volume=1.0,
+            vwap=0.0,
+            high=102.0,
+            low=99.0,
+            change=0.0,
+            change_pct=0.0,
+        )
+        trade = TradeUpdate(
+            symbol="BTC-USD-PERP",
+            side="buy",
+            quantity=0.25,
+            price=100.5,
+            ord_type="fill",
+            timestamp=_dt.now(_UTC),
+            trade_id="t-clean-1",
+        )
+
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.FuturesWSClient",
+                return_value=mock_ws,
+            ),
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
+                return_value="PF_XBTUSD",
+            ),
+        ):
+            client._tick_queue.put_nowait(tick)
+            async for _ in client.subscribe_ticks(["BTC-USD-PERP"]):
+                break
+            assert client._ws_client is mock_ws
+
+            client._tick_queue.put_nowait(tick)
+            stream_ticks = client.subscribe_ticks(["BTC-USD-PERP"])
+            await anext(stream_ticks)
+            client._ws_client = None
+            await stream_ticks.aclose()
+
+            mock_ws.exception_occur = False
+            client._trade_queue.put_nowait(trade)
+            async for _ in client.subscribe_trades(["BTC-USD-PERP"]):
+                break
+            assert client._ws_client is mock_ws
+
+            client._trade_queue.put_nowait(trade)
+            stream_trades = client.subscribe_trades(["BTC-USD-PERP"])
+            await anext(stream_trades)
+            client._ws_client = None
+            await stream_trades.aclose()
+
+        assert mock_ws.unsubscribe.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_subscribe_ticks_unsubscribe_error_handled(
         self, client: KrakenFuturesExchangeClient
     ) -> None:
@@ -5303,14 +5380,10 @@ class TestSubscribeTicksImpl:
         mock_ws.exception_occur = False
         mock_ws.unsubscribe = AsyncMock(side_effect=RuntimeError("unsub failed"))
 
-        call_count = 0
-
-        async def fake_wait_for(coro: Any, timeout: float) -> Any:
-            """Raise on first call to break the loop."""
-            nonlocal call_count
-            call_count += 1
-            coro.close()
-            raise ConnectionError("stop")
+        async def wake_and_disconnect() -> None:
+            await asyncio.sleep(0)
+            mock_ws.exception_occur = True
+            client._wake_public_ws_queues()
 
         with (
             patch(
@@ -5321,11 +5394,14 @@ class TestSubscribeTicksImpl:
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
                 return_value="PF_XBTUSD",
             ),
-            patch("asyncio.wait_for", side_effect=fake_wait_for),
             pytest.raises(ConnectionError),
         ):
-            async for _ in client.subscribe_ticks(["BTC-USD-PERP"]):
-                pass
+            trigger = asyncio.create_task(wake_and_disconnect())
+            try:
+                async for _ in client.subscribe_ticks(["BTC-USD-PERP"]):
+                    pass
+            finally:
+                await trigger
 
     @pytest.mark.asyncio
     async def test_subscribe_ticks_timeout_continues(
@@ -5354,21 +5430,14 @@ class TestSubscribeTicksImpl:
             change_pct=0.0,
         )
 
-        call_count = 0
-
-        async def fake_wait_for(coro: Any, timeout: float) -> Any:
-            """Timeout first, yield second, then error to stop."""
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                coro.close()
-                raise TimeoutError
-            if call_count == 2:
-                client._tick_queue.put_nowait(tick)
-                result: Any = await coro
-                return result
-            coro.close()
-            raise ConnectionError("stop")
+        async def wake_then_deliver() -> None:
+            await asyncio.sleep(0)
+            client._wake_public_ws_queues()
+            await asyncio.sleep(0)
+            client._tick_queue.put_nowait(tick)
+            await asyncio.sleep(0)
+            mock_ws.exception_occur = True
+            client._wake_public_ws_queues()
 
         with (
             patch(
@@ -5379,14 +5448,15 @@ class TestSubscribeTicksImpl:
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
                 return_value="PF_XBTUSD",
             ),
-            patch("asyncio.wait_for", side_effect=fake_wait_for),
         ):
+            feeder = asyncio.create_task(wake_then_deliver())
             results: list[TickerUpdate] = []
             try:
                 async for update in client.subscribe_ticks(["BTC-USD-PERP"]):
                     results.append(update)
             except ConnectionError:
                 pass
+            await feeder
         assert len(results) == 1
 
 
@@ -5415,18 +5485,11 @@ class TestSubscribeTradesImpl:
             trade_id="abc-123",
         )
 
-        call_count = 0
-
-        async def fake_wait_for(coro: Any, timeout: float) -> Any:
-            """Yield trade on first call, then raise to stop."""
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                client._trade_queue.put_nowait(trade)
-                result: Any = await coro
-                return result
-            coro.close()
-            raise ConnectionError("stop")
+        async def feed_then_disconnect() -> None:
+            client._trade_queue.put_nowait(trade)
+            await asyncio.sleep(0)
+            mock_ws.exception_occur = True
+            client._wake_public_ws_queues()
 
         with (
             patch(
@@ -5437,14 +5500,15 @@ class TestSubscribeTradesImpl:
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
                 return_value="PF_XBTUSD",
             ),
-            patch("asyncio.wait_for", side_effect=fake_wait_for),
         ):
+            feeder = asyncio.create_task(feed_then_disconnect())
             results: list[TradeUpdate] = []
             try:
                 async for update in client.subscribe_trades(["BTC-USD-PERP"]):
                     results.append(update)
             except ConnectionError:
                 pass
+            await feeder
         assert len(results) == 1
         assert results[0].symbol == "BTC-USD-PERP"
 
@@ -5491,10 +5555,10 @@ class TestSubscribeTradesImpl:
         mock_ws.exception_occur = False
         mock_ws.unsubscribe = AsyncMock(side_effect=RuntimeError("unsub failed"))
 
-        async def fake_wait_for(coro: Any, timeout: float) -> Any:
-            """Raise on first call to break the loop."""
-            coro.close()
-            raise ConnectionError("stop")
+        async def wake_and_disconnect() -> None:
+            await asyncio.sleep(0)
+            mock_ws.exception_occur = True
+            client._wake_public_ws_queues()
 
         with (
             patch(
@@ -5505,11 +5569,14 @@ class TestSubscribeTradesImpl:
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
                 return_value="PF_XBTUSD",
             ),
-            patch("asyncio.wait_for", side_effect=fake_wait_for),
             pytest.raises(ConnectionError),
         ):
-            async for _ in client.subscribe_trades(["BTC-USD-PERP"]):
-                pass
+            trigger = asyncio.create_task(wake_and_disconnect())
+            try:
+                async for _ in client.subscribe_trades(["BTC-USD-PERP"]):
+                    pass
+            finally:
+                await trigger
 
 
 class TestSubscribeExecutionsImpl:
@@ -5814,21 +5881,14 @@ class TestSubscribeImplGuardPaths:
             trade_id="abc-123",
         )
 
-        call_count = 0
-
-        async def fake_wait_for(coro: Any, timeout: float) -> Any:
-            """Timeout first, yield second, then error to stop."""
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                coro.close()
-                raise TimeoutError
-            if call_count == 2:
-                client._trade_queue.put_nowait(trade)
-                result: Any = await coro
-                return result
-            coro.close()
-            raise ConnectionError("stop")
+        async def wake_then_deliver() -> None:
+            await asyncio.sleep(0)
+            client._wake_public_ws_queues()
+            await asyncio.sleep(0)
+            client._trade_queue.put_nowait(trade)
+            await asyncio.sleep(0)
+            mock_ws.exception_occur = True
+            client._wake_public_ws_queues()
 
         with (
             patch(
@@ -5839,14 +5899,15 @@ class TestSubscribeImplGuardPaths:
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.native_to_kraken_futures_ws",
                 return_value="PF_XBTUSD",
             ),
-            patch("asyncio.wait_for", side_effect=fake_wait_for),
         ):
+            feeder = asyncio.create_task(wake_then_deliver())
             results: list[TradeUpdate] = []
             try:
                 async for update in client.subscribe_trades(["BTC-USD-PERP"]):
                     results.append(update)
             except ConnectionError:
                 pass
+            await feeder
         assert len(results) == 1
 
     @pytest.mark.asyncio

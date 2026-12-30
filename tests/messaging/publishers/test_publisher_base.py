@@ -86,7 +86,6 @@ from snapper.messaging.publishers.base import VenueFeedHealth
 from snapper.messaging.publishers.base import _candle_writer_drop_counters
 from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.base import _CandleRepairResult
-from snapper.messaging.publishers.base import _cleanup_pending_future
 from snapper.messaging.publishers.base import _database_sqlstate
 from snapper.messaging.publishers.base import _enqueue_or_drop_oldest_candle_write
 from snapper.messaging.publishers.base import _enqueue_or_drop_oldest_tick_write
@@ -6197,62 +6196,6 @@ async def test_trade_loop_publishes_and_enqueues_for_writer(
     pub.msg_publisher.send.assert_awaited()
     pub.repository.upsert_trades.assert_not_awaited()
     assert pub._trade_write_queue.qsize() == 1
-
-
-def test_cleanup_pending_future_done_with_result() -> None:
-    """Verify _cleanup_pending_future consumes result from a done future.
-
-    Given: A future that completed with a result,
-    When: _cleanup_pending_future is called,
-    Then: The result is consumed without error.
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.set_result(42)
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
-def test_cleanup_pending_future_done_with_exception() -> None:
-    """Verify _cleanup_pending_future suppresses exception from a done future.
-
-    Given: A future that completed with an exception,
-    When: _cleanup_pending_future is called,
-    Then: The exception is suppressed.
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.set_exception(RuntimeError("boom"))
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
-def test_cleanup_pending_future_done_with_stop_async_iteration() -> None:
-    """Verify _cleanup_pending_future suppresses StopAsyncIteration from done future.
-
-    Given: A future that completed with StopAsyncIteration,
-    When: _cleanup_pending_future is called,
-    Then: The StopAsyncIteration is suppressed.
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.set_exception(StopAsyncIteration())
-    _cleanup_pending_future(fut)
-    loop.close()
-
-
-def test_cleanup_pending_future_done_with_cancelled_error() -> None:
-    """Verify _cleanup_pending_future suppresses CancelledError from done future.
-
-    Given: A future that completed with CancelledError,
-    When: _cleanup_pending_future is called,
-    Then: The CancelledError is suppressed (no propagation).
-    """
-    loop = asyncio.new_event_loop()
-    fut: asyncio.Future[int] = loop.create_future()
-    fut.cancel()
-    _cleanup_pending_future(fut)
-    loop.close()
 
 
 @pytest.mark.asyncio

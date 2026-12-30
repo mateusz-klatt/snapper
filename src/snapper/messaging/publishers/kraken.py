@@ -626,6 +626,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             return False
         return self.settings.spot_completion_follows_consumer
 
+    def _has_candle_producer_supervision(self) -> bool:
+        """Return whether trade-built candle producer supervision is enabled for 1m loops."""
+        return self.settings.spot_candle_source == "trade_built"
+
     def _supervise_candle_producer(self) -> None:
         """Restart a stopped trade-built producer and warn about a stalled one.
 

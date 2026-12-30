@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Container
+from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -121,7 +122,7 @@ from snapper.utils.logging import set_log_context
 
 _EXCHANGE_NOT_INIT_MSG = "Exchange client not initialized"
 _REPO_NOT_INIT_MSG = "Repository not initialized"
-_STREAM_END: Final = object()
+_CANDLE_SWEEP_INTERVAL_S: Final[float] = 1.0
 
 _TICK_WRITE_QUEUE_MAX = 20_000
 _TICK_WRITER_DROP_LOG_INTERVAL_S = 30.0
@@ -870,26 +871,6 @@ def _warn_if_trade_writer_queue_high_water(
     )
     counters[0] = 0.0
     counters[1] = now
-
-
-def _cleanup_pending_future(fut: asyncio.Future[Any] | None) -> None:
-    """Cancel or consume a pending anext() future to avoid leaked task warnings.
-
-    Must be called in the finally block of every producer loop so that
-    pending futures do not produce 'Task exception was never retrieved'
-    warnings when the exchange disconnects after shutdown.
-
-    Args:
-        fut: The persistent future from ensure_future(anext(iterator)),
-             or None if already consumed.
-    """
-    if fut is None:
-        return
-    if not fut.done():
-        fut.cancel()
-    else:
-        with contextlib.suppress(StopAsyncIteration, asyncio.CancelledError, Exception):
-            fut.result()
 
 
 class _TradeDedupState(Enum):
@@ -2920,6 +2901,16 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         A no-op in the base, which has no such producer.
         """
 
+    def _has_candle_producer_supervision(self) -> bool:
+        """Return whether the subclass enables 1m trade-built producer supervision."""
+        return False
+
+    def _needs_candle_sweep(self, timeframe: str) -> bool:
+        """Return whether ``_candle_loop`` for ``timeframe`` requires a 1 Hz sweep."""
+        return timeframe == "1m" and (
+            self._minute_emitter is not None or self._has_candle_producer_supervision()
+        )
+
     def _current_trade_candle_generation(self) -> int | None:
         """Return the generation of the venue's trade-built candle stream.
 
@@ -3565,31 +3556,101 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if not self._exchange_client:
             logger.error(_EXCHANGE_NOT_INIT_MSG)
             return
+        if not self.running:
+            return
         exchange = self._get_data_exchange()
         exchange_label = self._get_exchange_name()
-        iterator = self._subscribe_candle_stream(symbols, timeframe).__aiter__()
-        next_fut: asyncio.Future[CandleUpdate | object] | None = None
+        iterator = self._subscribe_candle_stream(symbols, timeframe)
         try:
-            while self.running:
-                next_fut = next_fut or asyncio.ensure_future(anext(iterator, _STREAM_END))
-                done, _ = await asyncio.wait({next_fut}, timeout=self._batch_max_age_s)
-                if not done:
-                    await self._sweep_completed_minute(exchange, timeframe)
-                    continue
-                next_fut = None
-                candle = done.pop().result()
-                should_continue = await self._consume_candle_stream_item(
-                    candle, exchange, exchange_label, timeframe
+            if not self._needs_candle_sweep(timeframe):
+                await self._drain_candle_stream(
+                    iterator, exchange, exchange_label, timeframe, sweep_lock=None
                 )
-                if not should_continue:
-                    break
-                await self._sweep_completed_minute(exchange, timeframe)
+            else:
+                await self._run_candle_stream_with_sweep(
+                    iterator, exchange, exchange_label, timeframe
+                )
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.error(f"Candle loop error for {symbols}: {e}")
+
+    async def _drain_candle_stream(
+        self,
+        iterator: AsyncIterator[CandleUpdate | TradeCandleMark | TradeCandleBreak],
+        exchange: MarketDataExchange,
+        exchange_label: str,
+        timeframe: str,
+        *,
+        sweep_lock: asyncio.Lock | None,
+    ) -> None:
+        """Consume candle stream items directly without per-message future/wait allocations."""
+        async for candle in iterator:
+            if not self.running:
+                break
+            if sweep_lock is None:
+                await self._consume_candle_stream_item(candle, exchange, exchange_label, timeframe)
+            else:
+                async with sweep_lock:
+                    await self._consume_candle_stream_item(
+                        candle, exchange, exchange_label, timeframe
+                    )
+
+    async def _periodic_candle_sweep(
+        self,
+        exchange: MarketDataExchange,
+        timeframe: str,
+        sweep_lock: asyncio.Lock,
+    ) -> None:
+        """Run completed-minute emitter and producer supervision checks at 1 Hz."""
+        await asyncio.sleep(0)
+        while self.running:
+            async with sweep_lock:
+                await self._sweep_completed_minute(exchange, timeframe)
+            if not self.running:
+                break
+            await asyncio.sleep(_CANDLE_SWEEP_INTERVAL_S)
+
+    async def _run_candle_stream_with_sweep(
+        self,
+        iterator: AsyncIterator[CandleUpdate | TradeCandleMark | TradeCandleBreak],
+        exchange: MarketDataExchange,
+        exchange_label: str,
+        timeframe: str,
+    ) -> None:
+        """Run ``_drain_candle_stream`` concurrently with 1 Hz sweep serialization."""
+        sweep_lock = asyncio.Lock()
+        consume_task = asyncio.create_task(
+            self._drain_candle_stream(
+                iterator, exchange, exchange_label, timeframe, sweep_lock=sweep_lock
+            )
+        )
+        sweep_task = asyncio.create_task(
+            self._periodic_candle_sweep(exchange, timeframe, sweep_lock)
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {consume_task, sweep_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            await self._stop_sibling_candle_tasks(pending)
+            for task in done:
+                task.result()
+            if consume_task in done and self.running:
+                await self._sweep_completed_minute(exchange, timeframe)
         finally:
-            _cleanup_pending_future(next_fut)
+            await self._stop_sibling_candle_tasks((consume_task, sweep_task))
+
+    @staticmethod
+    async def _stop_sibling_candle_tasks(
+        tasks: Iterable[asyncio.Task[None]],
+    ) -> None:
+        """Cancel and await unfinished candle loop tasks during teardown."""
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     async def _consume_candle_stream_item(
         self,
@@ -3663,8 +3724,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Raises:
             Exception: Propagates publish, process, or synthesis failures unchanged.
         """
-        if candle is _STREAM_END:
-            return False
         if isinstance(candle, TradeCandleMark):
             self._check_consumer_lag(candle.produced_at)
             await self._advance_completion(candle, exchange)
@@ -6400,22 +6459,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         trade_probe = get_trade_probe()
         exchange = self._get_data_exchange()
         exchange_label = self._get_exchange_name()
-        iterator = self._exchange_client.subscribe_trades(trade_symbols).__aiter__()
-        next_fut: asyncio.Future[TradeUpdate | object] | None = None
+        iterator = self._exchange_client.subscribe_trades(trade_symbols)
         try:
             t_iter_start = perf_counter_ns()
-            while self.running:
-                next_fut = next_fut or asyncio.ensure_future(anext(iterator, _STREAM_END))
-                done, _ = await asyncio.wait({next_fut}, timeout=self._batch_max_age_s)
-                if not done:
-                    continue
+            async for trade_update in iterator:
                 t_after_wait = perf_counter_ns()
                 trade_probe.record("iter_wait", t_after_wait - t_iter_start)
-                next_fut = None
-                trade = done.pop().result()
-                if trade is _STREAM_END:
+                if not self.running:
                     break
-                trade_update = cast(TradeUpdate, trade)
                 row = await self._process_trade(trade_update, exchange)
                 if row is not None and self._should_persist_row(
                     "trades", exchange, trade_update.symbol
@@ -6432,8 +6483,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             raise
         except Exception as e:
             logger.error(f"Trade loop error for {trade_symbols}: {e}")
-        finally:
-            _cleanup_pending_future(next_fut)
 
     async def _trade_writer_loop(self) -> None:
         """Drain :attr:`_trade_write_queue` and flush trades to the database.
