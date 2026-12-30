@@ -26,6 +26,8 @@
 
 :8000 {
 	@delegate_control_on_public remote_ip 172.30.10.0/29 172.30.11.0/29
+	@agent_usage_private path /api/ai-reviews/agent-usage /api/ai-reviews/agent-usage/*
+	log_skip @agent_usage_private
 	route {
 		respond @delegate_control_on_public 403
 		@openid_discovery path /.well-known/openid-configuration /.well-known/openid-configuration/* /api/mcp/.well-known/openid-configuration
@@ -112,6 +114,10 @@
 		method GET
 		path /api/ai-reviews/pending
 	}
+	@delegate_agent_usage {
+		method POST
+		path /api/ai-reviews/agent-usage
+	}
 	@delegate_websocket {
 		method GET
 		path /api/ws
@@ -126,6 +132,7 @@
 	route @delegate_control {
 		reverse_proxy @delegate_ws_token snapper:8000
 		reverse_proxy @delegate_pending_reviews snapper:8000
+		reverse_proxy @delegate_agent_usage snapper:8000
 		reverse_proxy @delegate_websocket snapper:8000
 		reverse_proxy @delegate_mcp snapper:8000
 		respond 403

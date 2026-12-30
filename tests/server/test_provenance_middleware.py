@@ -462,6 +462,7 @@ class TestClientProvenanceMiddleware:
         [
             ("/api/mcp/token", "RuntimeError"),
             ("/api/mcp-oauth/consent/approve", "RuntimeError"),
+            ("/api/ai-reviews/agent-usage", "RuntimeError"),
             ("/api/orders", "RuntimeError: SENTINEL_EXCEPTION"),
         ],
     )
@@ -503,6 +504,36 @@ class TestClientProvenanceMiddleware:
         row = mock_session.add.call_args[0][0]
         assert row.outcome == "exception"
         assert row.detail == expected_detail
+
+    def test_agent_usage_body_is_not_copied_into_control(self) -> None:
+        """Record the telemetry request outcome without copying its input into the audit log.
+
+        Given: A rejected subscription report containing a forbidden account identifier.
+        When: The provenance middleware forwards the body to the handler.
+        Then: The audit row records the rejection while omitting its payload.
+        """
+        path = "/api/ai-reviews/agent-usage"
+        mock_session = AsyncMock(add=MagicMock())
+        mock_repo = MagicMock()
+        mock_repo.session.return_value.__aenter__.return_value = mock_session
+
+        async def reject_report(request: Request) -> JSONResponse:
+            """Consume the report before returning its validation failure."""
+            assert (await request.json())["accountId"] == "private-account"
+            return JSONResponse({"error": "invalid report"}, status_code=422)
+
+        app = Starlette(routes=[Route(path, reject_report, methods=["POST"])])
+        app.add_middleware(ClientProvenanceMiddleware, db_url="sqlite+aiosqlite:///:memory:")
+        client = TestClient(app)
+        with patch("snapper.server.provenance_middleware.get_repository", return_value=mock_repo):
+            response = client.post(path, json={"accountId": "private-account"})
+
+        assert response.status_code == 422
+        mock_session.add.assert_called_once()
+        row = mock_session.add.call_args.args[0]
+        assert row.message_type == f"POST {path}"
+        assert row.outcome == "error"
+        assert row.payload is None
 
     @pytest.mark.asyncio
     async def test_scope_path_query_is_stripped_on_mutation_and_telemetry(self) -> None:

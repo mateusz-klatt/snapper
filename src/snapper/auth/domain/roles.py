@@ -5,6 +5,7 @@ and authorization system.
 """
 
 from enum import StrEnum
+from typing import Literal
 
 
 class UserRole(StrEnum):
@@ -42,3 +43,10 @@ AI_REVIEW_PRINCIPAL_ROLES: set[UserRole] = {
     UserRole.AI_DELEGATE,
 }
 """Roles backed by the shared AI delegate operational lifecycle."""
+
+AI_AGENT_USAGE_REPORT_ROLES: dict[UserRole, Literal["review", "research"]] = {
+    UserRole.AI_REVIEWER: "review",
+    UserRole.AI_DELEGATE: "review",
+    UserRole.AI_RESEARCHER: "research",
+}
+"""Identity labels for telemetry. The reporter still needs its effective capability."""
