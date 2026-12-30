@@ -319,6 +319,8 @@ def resolve_seed_path(profile: str) -> Path:
 
     Raises:
         FileNotFoundError: If no seed file found in any location.
+        OSError: If a candidate cannot be checked, for example because a parent
+            directory is not traversable.
     """
     cwd = Path.cwd()
     candidates = [
@@ -327,9 +329,12 @@ def resolve_seed_path(profile: str) -> Path:
         _package_dir() / f"{profile}.toml",
     ]
     for tier, path in enumerate(candidates, start=1):
-        if path.exists():
-            logger.info(f"Seed profile resolved: {path} (lookup tier {tier})")
-            return path
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        logger.info(f"Seed profile resolved: {path} (lookup tier {tier})")
+        return path
     searched = ", ".join(str(p) for p in candidates)
     raise FileNotFoundError(f"Seed profile '{profile}' not found. Searched: {searched}")
 

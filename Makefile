@@ -218,11 +218,11 @@ DOCKER_NETWORK_ARG = $(if $(DOCKER_NETWORK),$(if $(shell docker network inspect 
 DOCKER_BASE = docker run --env-file "$(CURDIR)/.env" -v "$(CURDIR)/data":/app/data $(DOCKER_NETWORK_ARG)
 DOCKER_RUN = $(DOCKER_BASE) --rm $(IMAGE_NAME):$(IMAGE_TAG)
 
-# The image contains no private files. If the checkout has private seed profiles, db-seed
-# gets them as a read-only mount at the path where the seed loader looks for them. Its
-# --check runs before db-init, so a profile that can't be used stops the migration.
+# Mount an existing private seed directory even if its contents cannot be listed.
+# db-seed --check checks access from the container before db-init changes the database.
 SEED_DIR := proprietary/data/seed
-DOCKER_SEED_ARG = $(if $(wildcard $(SEED_DIR)/*.toml),-v "$(CURDIR)/$(SEED_DIR)":/app/$(SEED_DIR):ro)
+DOCKER_SEED_MOUNT = --mount "type=bind,source=$(CURDIR)/$(SEED_DIR),target=/app/$(SEED_DIR),readonly"
+DOCKER_SEED_ARG = $(if $(wildcard $(SEED_DIR)),$(DOCKER_SEED_MOUNT))
 DOCKER_SEED = $(DOCKER_BASE) $(DOCKER_SEED_ARG) --rm $(IMAGE_NAME):$(IMAGE_TAG) db-seed
 GENSCRIPT := @$(VENV_PY) scripts/generate_types.py
 PNPM := @cd $(UI_DIR) && pnpm

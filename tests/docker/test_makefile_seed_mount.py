@@ -27,14 +27,14 @@ pytestmark = pytest.mark.skipif(
 
 
 def _migrate(
-    tmp_path: Path, profile: str, *, private_files: tuple[str, ...], usable: bool = True
+    tmp_path: Path, profile: str, *, private_files: tuple[str, ...] | None, usable: bool = True
 ) -> tuple[bool, list[str]]:
     """Run one migration target and return its container commands in order.
 
     Args:
         tmp_path: Empty directory for the checkout and the fake Docker CLI.
         profile: Seed profile that names the target, ``dev`` or ``prod``.
-        private_files: Files to create in the private seed folder of the checkout.
+        private_files: Files to create in the private seed folder, or None to omit the folder.
         usable: Whether the check of the profile succeeds.
 
     Returns:
@@ -43,10 +43,12 @@ def _migrate(
     checkout = tmp_path / "checkout"
     seeds = checkout / "proprietary" / "data" / "seed"
     binaries = tmp_path / "bin"
-    for directory in (seeds, binaries):
-        directory.mkdir(parents=True)
-    for name in private_files:
-        (seeds / name).touch()
+    checkout.mkdir()
+    binaries.mkdir()
+    if private_files is not None:
+        seeds.mkdir(parents=True)
+        for name in private_files:
+            (seeds / name).touch()
     shutil.copy(_REPO_ROOT / "Makefile", checkout / "Makefile")
     docker = binaries / "docker"
     docker.write_text(_FAKE_DOCKER)
@@ -66,6 +68,7 @@ def _migrate(
         capture_output=True,
         text=True,
     )
+    assert log.exists(), result.stderr
     commands = log.read_text().replace(str(checkout.resolve()), "ROOT").splitlines()
     return result.returncode == 0, commands
 
@@ -85,7 +88,10 @@ def test_only_the_seed_container_sees_the_private_profiles(tmp_path: Path, profi
     check, database, seed = commands
     assert database.endswith("klattm/snapper:latest db-init")
     assert "proprietary" not in database
-    assert "-v ROOT/proprietary/data/seed:/app/proprietary/data/seed:ro " in seed
+    assert (
+        "--mount type=bind,source=ROOT/proprietary/data/seed,"
+        "target=/app/proprietary/data/seed,readonly " in seed
+    )
     assert seed.endswith(f"klattm/snapper:latest db-seed --profile {profile}")
     assert check == f"{seed} --check"
 
@@ -96,30 +102,26 @@ def test_an_unusable_profile_stops_before_the_database_changes(
 ) -> None:
     """Spec — the profile is checked before the migration.
 
-    Given a profile that the container can't use,
+    Given a seed directory whose profile check fails,
     When running a Docker migration target,
     Then make fails after the check, and neither ``db-init`` nor ``db-seed`` runs.
     """
-    succeeded, commands = _migrate(
-        tmp_path, profile, private_files=(f"{profile}.toml",), usable=False
-    )
+    succeeded, commands = _migrate(tmp_path, profile, private_files=(), usable=False)
 
     assert not succeeded
     assert len(commands) == 1
+    assert "source=ROOT/proprietary/data/seed" in commands[0]
     assert commands[0].endswith(f"db-seed --profile {profile} --check")
 
 
-@pytest.mark.parametrize("private_files", [(), ("README.md",)])
-def test_checkout_without_private_profiles_mounts_nothing(
-    tmp_path: Path, private_files: tuple[str, ...]
-) -> None:
+def test_checkout_without_private_seed_directory_mounts_nothing(tmp_path: Path) -> None:
     """Spec — a public checkout still seeds the bundled profile.
 
-    Given a checkout whose private seed folder holds no profile,
+    Given a checkout without a private seed folder,
     When running the Docker migration for development,
     Then ``db-seed`` runs without the mount.
     """
-    succeeded, commands = _migrate(tmp_path, "dev", private_files=private_files)
+    succeeded, commands = _migrate(tmp_path, "dev", private_files=None)
 
     assert succeeded
     assert "proprietary" not in " ".join(commands)

@@ -456,8 +456,11 @@ bundled `dev.toml` seeds an open-source paper wallet with a paper
 credential; maintainers may have a proprietary override with live
 wallet credentials. The container image contains only the bundled
 `dev.toml`. `make docker-migrate-dev` and `make docker-migrate-prod`
-mount `proprietary/data/seed` read-only if the checkout has profiles
-there. On a fresh database, `db-seed` creates every declared
+mount an existing checkout directory `proprietary/data/seed` read-only
+for `db-seed`. Both targets validate the selected profile before `db-init`.
+The container user needs to traverse the profile's directories and read the
+file. If an override cannot be accessed, the check reports the error and
+stops. On a fresh database, `db-seed` creates every declared
 `[[operators]]` entry with its exact label and description, every
 `[[wallets]]` entry, nested `[[wallets.credentials]]` rows, each requested
 live reconciliation-method config, and exactly the user/operator
