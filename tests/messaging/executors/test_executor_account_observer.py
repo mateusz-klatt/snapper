@@ -2057,7 +2057,19 @@ class TestAccountObserverHandler:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "outcome",
-        ["clear", "blocked", "rotated", "mid_read", "database", "connection_refused", "driver"],
+        [
+            "clear",
+            "blocked",
+            "rotated",
+            "mid_read",
+            "missing_key",
+            "revoked",
+            "busy",
+            "new_order",
+            "database",
+            "connection_refused",
+            "driver",
+        ],
     )
     async def test_reservation_probe_stays_on_the_original_executor_scope(
         self, outcome: str
@@ -2078,7 +2090,7 @@ class TestAccountObserverHandler:
         not_interrupted = MagicMock(return_value=False)
         watch = MarginCashWatch(
             ex.exchange_client,
-            key,
+            None if outcome == "missing_key" else key,
             not_interrupted,
             MagicMock(return_value=not_interrupted),
             MagicMock(return_value=("session", 1)),
@@ -2088,29 +2100,44 @@ class TestAccountObserverHandler:
 
         async def read_reservations(*_args: object) -> bool:
             """Model the ready, pending, rotated, and unavailable database responses."""
-            if outcome == "database":
-                raise SQLAlchemyError("offline")
-            if outcome == "connection_refused":
-                raise ConnectionRefusedError("offline")
-            if outcome == "driver":
-                raise InterfaceError("offline")
+            error = {
+                "database": SQLAlchemyError,
+                "connection_refused": ConnectionRefusedError,
+                "driver": InterfaceError,
+            }.get(outcome)
+            if error is not None:
+                raise error("offline")
             if outcome == "mid_read":
                 ex.loaded_credential_revision.return_value = None
+            if outcome == "new_order":
+                ex._order_generation += 1
             return outcome != "blocked"
 
         with (
             patch.object(type(ex._spot_account_reread), "blocked_on_reservation") as arm,
+            patch.object(
+                base_module, "margin_cash_key_current", return_value=outcome != "revoked"
+            ) as current,
             patch.object(
                 base_module, "spot_reservation_clear_after_fill", side_effect=read_reservations
             ) as read,
         ):
             ex._arm_spot_account_reread(ex.repository, watch, blockers)
             proof = arm.call_args.args[0]
-            if outcome == "rotated":
+            if outcome in {"rotated", "missing_key"}:
                 ex.loaded_credential_revision.return_value = None
-            expected = {"clear": True, "blocked": False}.get(outcome)
+            if outcome == "busy":
+                ex._order_inflight_started = 1.0
+            expected = {
+                "clear": True,
+                "blocked": False,
+                "busy": False,
+                "new_order": False,
+            }.get(outcome)
             assert await proof() is expected
-            if outcome == "rotated":
+            if outcome in {"clear", "revoked"}:
+                current.assert_awaited_once_with(ex.repository, key)
+            if outcome in {"rotated", "busy", "missing_key"}:
                 read.assert_not_awaited()
             else:
                 read.assert_awaited_once_with(session, ex.wallet_public_id, blockers)

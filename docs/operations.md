@@ -690,6 +690,27 @@ The current window must cover the entire quiet band on its own and agree
 with the old window over their shared wire second. An unproven continuation
 leaves the completed frozen receipt and cursor available for the next poll.
 
+If a Kraken Spot closing verdict write times out or encounters an operational
+or integrity error, the executor first looks for the exact committed result.
+A committed result produces no second event. Otherwise the executor can retry
+the same evidence once if no order has intervened and the remaining validity
+covers a full attempt. Both writes and the replay checks share a three-second
+deadline. Each write has a one-second limit. The executor keeps the original
+evaluation identity, releases the wallet lock between attempts and rechecks
+the sources under the lock. Opening writes keep their original limit.
+
+The live Kraken Spot cash observer normally starts every 200 seconds,
+including the ledger settlement wait. After a temporary read or write failure,
+the same observer can start one fresh observation 10 seconds after the failed
+poll ends, if sooner than the next normal start. Consecutive transient failures
+then follow the normal cadence. An intervening order, changed credential or
+method, or a known ledger permission denial prevents the early start.
+
+`Kraken cash fallback not published` records a reason code when a weak
+observation did not replace the current result. The previous verdict expires
+300 seconds after its own balance reading. A newer balance alone cannot extend
+it, so `stale` can still appear while the next ledger check settles.
+
 For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
 opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
 An omitted field stays unknown. A reported zero alone cannot establish

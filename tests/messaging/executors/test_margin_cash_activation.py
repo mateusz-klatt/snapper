@@ -1,12 +1,15 @@
 """Keep Kraken account observations independent of order processing and settlement time."""
 
+import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock
+from unittest.mock import call
 from unittest.mock import patch
 
 import pytest
 
 from snapper.application.portfolio.margin_cash_poll import MarginCashPublication
+from snapper.application.portfolio.margin_cash_poll import MarginCashRefresh
 from snapper.messaging.executors import base
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _bare_kraken
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _executor
@@ -24,9 +27,9 @@ async def test_settlement_is_part_of_the_observation_interval(
     """
     service = _executor()
 
-    async def poll() -> bool:
+    async def poll() -> MarginCashPublication:
         service.running = False
-        return True
+        return MarginCashPublication(True)
 
     with (
         patch.object(service, "_observe_account_once", side_effect=poll),
@@ -113,10 +116,96 @@ async def test_only_a_different_method_can_invoke_the_generic_dispatcher(event: 
             run.side_effect = TimeoutError("private response text")
         else:
             run.return_value = None if event == "other_method" else MarginCashPublication(False)
-        assert await service._observe_account_once() is (event != "other_method")
+        result = await service._observe_account_once()
+        assert result == (None if event == "other_method" else MarginCashPublication(False))
     assert dispatch.call_count == ledger.await_count == int(event == "other_method")
     assert notify.call_count == 1 and notify.call_args.kwargs["kind"] == "snapshot"
     drift.assert_not_called()
     assert service._portfolio_reconciliation_failure_count == int(event == "unknown_commit")
     if event == "unknown_commit":
         assert service._last_portfolio_reconciliation_error == "TimeoutError"
+
+
+async def test_one_refresh_per_streak_with_normal_cadence_after_recovery() -> None:
+    """Keep long outages and slow polls from producing repeated fast attempts.
+
+    Given: A run of failures, a second brief outage and a slow inconclusive poll.
+    When: Each call finishes and only the observer controls the next start.
+    Then: The first miss in each run shortens the wait and overruns keep the minimum pause.
+    """
+    service = _executor()
+    refresh = AsyncMock(spec=MarginCashRefresh, repository=service.repository)
+    refresh.allowed.return_value = True
+    missed = MarginCashPublication(False, refresh=refresh)
+    healthy = MarginCashPublication(True)
+    results = [missed, missed, missed, healthy, missed, healthy, missed]
+    elapsed = iter([83, 83, 83, 83, 83, 83, 199])
+    now = 0.0
+    starts: list[float] = []
+
+    async def poll() -> MarginCashPublication:
+        nonlocal now
+        starts.append(now)
+        now += next(elapsed)
+        return results.pop(0)
+
+    async def pause(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        service.running = bool(results)
+
+    with (
+        patch.object(service, "_observe_account_once", side_effect=poll),
+        patch.object(base, "time") as clock,
+        patch.object(base.asyncio, "sleep", side_effect=pause),
+    ):
+        clock.monotonic.side_effect = lambda: now
+        await service._account_observer_handler()
+    assert starts == [0, 93, 293, 493, 693, 786, 986]
+    assert now == 1190
+    assert refresh.allowed.await_count == 2
+    assert service._task_last_pass["account_observer"] == 1185
+
+
+@pytest.mark.parametrize("event", ["order", "timeout", "cancellation"])
+async def test_veto_preserves_normal_start_and_cancellation_propagates(event: str) -> None:
+    """Leave no second scheduler when an early observation is no longer safe.
+
+    Given: An observer that completed a transiently failed cycle in 83 seconds.
+    When: Its guard vetoes a refresh, times out or is cancelled.
+    Then: Only the remaining interval is slept on veto and cancellation exits immediately.
+    """
+    service = _executor()
+    refresh = AsyncMock(spec=MarginCashRefresh, repository=service.repository)
+    refresh.allowed.return_value = False
+    if event == "timeout":
+        refresh.allowed.side_effect = TimeoutError("private response")
+    elif event == "cancellation":
+        refresh.allowed.side_effect = asyncio.CancelledError
+
+    async def pause(seconds: float) -> None:
+        if seconds > 10:
+            service.running = False
+
+    with (
+        patch.object(
+            service,
+            "_observe_account_once",
+            return_value=MarginCashPublication(False, refresh=refresh),
+        ) as poll,
+        patch.object(base, "time") as clock,
+        patch.object(base.asyncio, "sleep", side_effect=pause) as sleep,
+        patch.object(base, "logger") as log,
+    ):
+        clock.monotonic.side_effect = [1000, 1083, 1095]
+        if event == "cancellation":
+            with pytest.raises(asyncio.CancelledError):
+                await service._account_observer_handler()
+            sleep.assert_awaited_once_with(10)
+        else:
+            await service._account_observer_handler()
+            assert sleep.await_args_list == [call(10), call(105)]
+    poll.assert_awaited_once_with()
+    assert service._account_observer_failure_count == 0
+    if event == "timeout":
+        log.warning.assert_called_once_with("Kraken cash refresh check failed ({})", "TimeoutError")
