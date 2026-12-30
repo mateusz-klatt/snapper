@@ -35,8 +35,8 @@ at that time.
 
 An opening fill may accrue ``rollover`` charges while it still has quantity after earlier
 FIFO closes. A charge at the consuming close's timestamp is checked before that close.
-A close that consumes only part of a group of simultaneous openings leaves FIFO order
-unproven. Each charge must have zero amount and a positive fee in euros or EURC. Conversions
+A charge on a simultaneous opening requires positive quantity in every FIFO order.
+Each charge must have zero amount and a positive fee in euros or EURC. Conversions
 follow the fill rules, with up to 10% deviation from the opening price for the traded coin.
 Charge ``k`` must occur at least ``k * 4 hours`` after the opening fill and stay at or below
 0.04% of that fill's original cost plus one posting unit. Kraken documents the value
@@ -51,8 +51,8 @@ Other shapes or failed bounds are refused under their own name:
   closings fails the result sum or opening-price bounds.
 - ``margin_position_open``: a position remains open at the end of the interval in any other
   residual shape (for example, an unclosed opening or multiple fills leaving a residual).
-- ``margin_fill_order_unproven``: FIFO attribution in a rollover interval requires ordering
-  simultaneous openings, or fills of one market at the same time mix purchases and
+- ``margin_fill_order_unproven``: a charged opening could have been consumed in an order
+  of simultaneous openings, or fills of one market at the same time mix purchases and
   sales, end a position while another fill of that market has the same time, or exceed the
   open position without proving within ``_SUBSET_STEP_LIMIT`` that no subset ended it.
 - ``margin_rollover_unproven``: a rollover charge violates the grouping, asset, timing,
@@ -225,29 +225,52 @@ class _ClosingBatch:
 
 
 @dataclass
-class _FifoOpenings:
-    """Keep the remaining sizes of each opening in chronological batches."""
+class _FifoOpeningBatch:
+    """Track cumulative consumption of one group of simultaneous openings."""
 
-    batches: deque[tuple[str, ...]] = field(default_factory=deque)
-    remaining: dict[str, Decimal] = field(default_factory=dict)
+    refids: tuple[str, ...]
+    size: Fraction
+    consumed: Fraction = Fraction(0)
+
+
+@dataclass
+class _FifoOpenings:
+    """Track opening batches in FIFO order and index the live batches by trade reference."""
+
+    batches: deque[_FifoOpeningBatch] = field(default_factory=deque)
+    by_refid: dict[str, _FifoOpeningBatch] = field(default_factory=dict)
 
     def add(self, batch: Sequence[_Event]) -> None:
         """Keep same-time openings together because their individual order is unknown."""
-        self.batches.append(tuple(event.trade.refid for event in batch))
-        self.remaining.update((event.trade.refid, event.trade.size) for event in batch)
+        opening = _FifoOpeningBatch(
+            tuple(event.trade.refid for event in batch),
+            sum((Fraction(event.trade.size) for event in batch), Fraction(0)),
+        )
+        self.batches.append(opening)
+        self.by_refid.update(dict.fromkeys(opening.refids, opening))
 
-    def consume(self, size: Decimal) -> None:
+    def consume(self, closes: Sequence[_Event]) -> None:
         """Apply one closing batch without guessing an order among simultaneous openings."""
+        size = sum((Fraction(event.trade.size) for event in closes), Fraction(0))
         while size > 0:
+            _require(bool(self.batches), "margin_partial_close_unproven")
             batch = self.batches[0]
-            available = sum((self.remaining[refid] for refid in batch), Decimal(0))
+            available = batch.size - batch.consumed
             if size < available:
-                _require(len(batch) == 1, "margin_fill_order_unproven")
-                self.remaining[batch[0]] = available - size
+                batch.consumed += size
                 return
-            for refid in self.batches.popleft():
-                del self.remaining[refid]
+            for refid in self.batches.popleft().refids:
+                del self.by_refid[refid]
             size -= available
+
+    def opening_refusal(self, trade: LeveragedTrade) -> str | None:
+        """Check survival even when the charged opening was first in its own batch."""
+        batch = self.by_refid.get(trade.refid)
+        if batch is None:
+            return "margin_rollover_unproven"
+        if batch.consumed >= Fraction(trade.size):
+            return "margin_fill_order_unproven"
+        return None
 
 
 @dataclass
@@ -271,12 +294,12 @@ class _Position:
 
 @dataclass(frozen=True)
 class _ScheduledRollover:
-    """One rollover check recording whether the opening survives before same-time closes."""
+    """One rollover check with its opening proof captured before same-time closes."""
 
     owner: _Event
     index: int
     rollover: _Rollover
-    opening_is_open: bool
+    opening_refusal: str | None
 
 
 @dataclass(frozen=True)
@@ -1040,7 +1063,7 @@ def _apply_closing_batch(
                 raise _RefusedError("margin_fill_order_unproven", upfront=False)
         raise _RefusedError("margin_partial_close_unproven")
     if position.fifo is not None:
-        position.fifo.consume(batch_size)
+        position.fifo.consume(batch)
     assert position.min_open_price is not None and position.max_open_price is not None
     prior_fills = len(position.openings) + position.closing_count
     position.closing_batches.append(
@@ -1190,7 +1213,8 @@ def _settle_rollover_step(
     owner, index, rollover = scheduled.owner, scheduled.index, scheduled.rollover
     if rollover.error is not None:
         raise _RefusedError(rollover.error)
-    _require(scheduled.opening_is_open, "margin_rollover_unproven")
+    if scheduled.opening_refusal is not None:
+        raise _RefusedError(scheduled.opening_refusal)
     _require(
         rollover.charge.asset in _CHARGED_IN.get(owner.trade.quote, ()),
         "margin_rollover_unproven",
@@ -1225,7 +1249,7 @@ def _queue_timed_rollovers(
             owner,
             index,
             rollover,
-            fifo is not None and owner.trade.refid in fifo.remaining,
+            fifo.opening_refusal(owner.trade) if fifo is not None else "margin_rollover_unproven",
         )
         sort_key: _StepKey = (
             0,

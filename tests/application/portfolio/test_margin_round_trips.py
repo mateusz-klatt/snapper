@@ -2431,13 +2431,99 @@ def test_rollover_fifo_handles_repeated_partial_closes_and_spanning_close(
         assert evaluate_round_trips(request) == expected
 
 
-@pytest.mark.parametrize("first_close", [1, 2])
-def test_rollover_fifo_refuses_a_close_that_splits_same_time_openings(first_close: int) -> None:
-    """Require FIFO evidence only where simultaneous openings are split by a close.
+@pytest.mark.parametrize(
+    ("fills", "charge", "second_market"),
+    [
+        pytest.param(
+            (("0", 1), ("0", 1), ("14400", -1), ("14400.000001", -1)),
+            (0, "14400"),
+            (),
+            id="charge-before-split",
+        ),
+        pytest.param(
+            (("0", 2), ("0", 1), ("14400", -1), ("14400.000001", -2)),
+            (0, "14400.000001"),
+            (),
+            id="charged-opening-survives-split",
+        ),
+        pytest.param(
+            (("0", 1), ("0", 1), ("0.000001", 1), ("0.000002", -1), ("14400.000001", -2)),
+            (2, "14400.000001"),
+            (),
+            id="later-opening-in-same-episode",
+        ),
+        pytest.param(
+            (
+                ("0", 1),
+                ("0", 1),
+                ("0.000001", -1),
+                ("0.000002", -1),
+                ("0.000003", 1),
+                ("14400.000003", -1),
+            ),
+            (4, "14400.000003"),
+            (),
+            id="later-same-market-episode",
+        ),
+        pytest.param(
+            (("0", 1), ("0", 1), ("0.000001", -1), ("0.000002", -1), ("0", 1), ("14400", -1)),
+            (4, "14400"),
+            (4, 5),
+            id="independent-market",
+        ),
+    ],
+)
+def test_rollover_fifo_accepts_universally_supported_openings(
+    fills: tuple[tuple[str, int], ...],
+    charge: tuple[int, str],
+    second_market: tuple[int, ...],
+) -> None:
+    """Settle a charge whenever its named opening survives in every FIFO order.
+
+    Given: Five minimal witnesses with a partial close of simultaneous openings.
+    When: Charges arrive before the split, on a larger opening that survives it, on a
+        later opening in the same position, or in a separate episode or market.
+    Then: Every charge settles with the exact fee in either storage order.
+    """
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        (
+            time,
+            "buy" if size > 0 else "sell",
+            Decimal(abs(size)),
+            Decimal(100 * abs(size)),
+            Decimal(0),
+            "ZEUR",
+        )
+        for time, size in fills
+    ]
+    base = _build_multi_request(steps, {})
+    trades = tuple(
+        replace(trade, base="XXRP") if index in second_market else trade
+        for index, trade in enumerate(base.trades)
+    )
+    index, time = charge
+    rollover = _posting(f"f-{index}", time, "rollover", "ZEUR", ("0.0000", "0.0001"))
+    postings = (*base.postings, rollover)
+    expected = RoundTripResult(None, True, {"ZEUR": Decimal("-0.0001")})
+    assert evaluate_round_trips(replace(base, trades=trades, postings=postings)) == expected
+    assert (
+        evaluate_round_trips(replace(base, trades=trades[::-1], postings=postings[::-1]))
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("first_close", "reason"),
+    [(1, "margin_fill_order_unproven"), (2, "margin_rollover_unproven")],
+)
+def test_rollover_fifo_refuses_an_ambiguous_or_consumed_opening(
+    first_close: int, reason: str
+) -> None:
+    """Require positive quantity on the charged opening in every FIFO order.
 
     Given: Two simultaneous openings followed by a newer opening in the same market.
-    When: The first close consumes only one simultaneous opening or both of them.
-    Then: Splitting them is ambiguous, while consuming both leaves the newer opening proven.
+    When: A charge names one of the simultaneous openings after a close consumes one or both.
+    Then: Refuse the charge as ambiguous after a split and consumed after the group is exhausted.
     """
     final_close = 3 - first_close
     steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
@@ -2448,18 +2534,39 @@ def test_rollover_fifo_refuses_a_close_that_splits_same_time_openings(first_clos
         ("30000", "sell", Decimal(final_close), Decimal(100 * final_close), Decimal(0), "ZEUR"),
     ]
     base = _build_multi_request(steps, {})
-    rollover = _posting("f-2", "14402", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    rollover = _posting("f-0", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
     postings = (*base.postings, rollover)
-    expected = (
-        RoundTripResult("margin_fill_order_unproven", False, {})
-        if first_close == 1
-        else RoundTripResult(None, True, {"ZEUR": Decimal("-0.0200")})
-    )
+    expected = RoundTripResult(reason, False, {})
     assert evaluate_round_trips(replace(base, postings=postings)) == expected
     assert (
         evaluate_round_trips(replace(base, trades=base.trades[::-1], postings=postings[::-1]))
         == expected
     )
+
+
+def test_rollover_fifo_counts_cumulative_fractional_closes() -> None:
+    """Check survival before and after cumulative consumption reaches the opening size.
+
+    Given: Simultaneous one-unit openings and successive closes of 0.3 and 0.7 units.
+    When: A fee names the first opening at the second close or a microsecond later.
+    Then: The opening is still proven at the close and may be exhausted a microsecond later.
+    """
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("0", "buy", Decimal(1), Decimal(100), Decimal(0), "ZEUR"),
+        ("0", "buy", Decimal(1), Decimal(100), Decimal(0), "ZEUR"),
+        ("2", "sell", Decimal("0.3"), Decimal(30), Decimal(0), "ZEUR"),
+        ("14400", "sell", Decimal("0.7"), Decimal(70), Decimal(0), "ZEUR"),
+        ("14400.000002", "sell", Decimal(1), Decimal(100), Decimal(0), "ZEUR"),
+    ]
+    base = _build_multi_request(steps, {})
+    charge = _posting("f-0", "14400", "rollover", "ZEUR", ("0.0000", "0.0001"))
+    assert evaluate_round_trips(
+        replace(base, postings=(*base.postings, charge))
+    ) == RoundTripResult(None, True, {"ZEUR": Decimal("-0.0001")})
+    later_charge = replace(charge, ledger_time_text="14400.000001")
+    assert evaluate_round_trips(
+        replace(base, postings=(*base.postings, later_charge))
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
 
 
 def test_rollover_priority_over_overclose_cross_market_and_misplaced_conversion() -> None:

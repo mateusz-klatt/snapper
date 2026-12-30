@@ -704,7 +704,8 @@ interrupts comparison. Lasting refusals can require a new opening:
     purchases and sales, ended a position while another fill of that market
     shared the same time, or exceeded the open position without proving within
     the search limit that no subset ended it. For rollover proof, this also
-    covers a close that consumes only part of a group of simultaneous openings.
+    covers a charged opening that earlier closes could have fully consumed
+    in some order of its simultaneous openings.
 - `margin_rollover_unproven`: the charge did not identify an opening with
     quantity left after earlier FIFO closes, arrived before its four-hour
     billing boundary, exceeded 0.04% of the original fill's cost plus one
