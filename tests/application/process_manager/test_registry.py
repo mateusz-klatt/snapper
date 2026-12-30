@@ -1,5 +1,8 @@
 """Tests for process registration and discovery system."""
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from snapper.api.schemas.base import StrictBody
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import RegisterableProcess
@@ -226,14 +229,24 @@ class TestGetRegisteredProcesses:
 class TestDiscoverProcesses:
     """Test cases for automatic process discovery."""
 
-    def test_discover_processes_runs_without_error(self) -> None:
-        """Verify discover_processes executes without exceptions.
+    def test_discover_processes_reports_no_mounted_packages(self) -> None:
+        """Report that only bundled strategies are available when no mount is configured.
 
-        Given: Application with registered process modules,
+        Given: An application with no configured extra packages,
         When: discover_processes is called,
-        Then: No exceptions are raised.
+        Then: Discovery completes and logs that bundled strategies are available.
         """
-        discover_processes()
+        with (
+            patch(
+                "snapper.application.process_manager.registry.get_bootstrap_settings",
+                return_value=SimpleNamespace(strategy_extra_packages=" , "),
+            ),
+            patch("snapper.application.process_manager.registry.logger.info") as info,
+        ):
+            discover_processes()
+        info.assert_any_call(
+            "No mounted strategy packages configured. Bundled strategies are available."
+        )
 
     def test_discover_processes_finds_real_processes(self) -> None:
         """Verify discover_processes finds processes in application.

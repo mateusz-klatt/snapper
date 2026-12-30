@@ -60,11 +60,15 @@ value = '''
 ```
 
 For production, `make migrate-prod` and `make docker-migrate-prod` run
-`db-init` followed by `db-seed --profile prod`. The first existing seed profile
-wins. The loader checks `data/seed/prod.toml`, then `proprietary/data/seed/prod.toml`,
-then the packaged profile. A host override must contain the entire intended
-profile. Docker mounts the deployment's `data` directory at `/app/data` during
-the migration.
+`db-init` followed by `db-seed --profile prod`. The Docker target validates the
+profile before the migration. The loader checks `data/seed/prod.toml`, then
+`proprietary/data/seed/prod.toml`, then the bundled profile location. The image
+ships only the public `dev` profile. A host override must contain the entire
+intended profile. Docker mounts the deployment's `data` directory at `/app/data`
+during the migration. `make docker-migrate-prod` also mounts an existing
+`proprietary/data/seed` directory read-only for profile validation and seeding.
+The container user (UID 888) must be able to traverse the directories and read
+the profile.
 
 Treat the seed as a secret. Database encryption only protects the stored row.
 Keep the source profile, its backups, build contexts and any images containing
@@ -115,6 +119,14 @@ To rotate a key, change public options or recover from a broken sender:
 
 ```sh
 snapper android-push-apply --profile prod --expected-setting-id 123
+```
+
+In Docker, run it in a one-shot container that can see the profile:
+
+```sh
+docker compose run --rm --no-deps \
+    -v "$PWD/proprietary/data/seed:/app/proprietary/data/seed:ro" \
+    snapper android-push-apply --profile prod --expected-setting-id 123
 ```
 
 The command checks the row ID and configuration revision, encrypts the

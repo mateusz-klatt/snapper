@@ -8,6 +8,7 @@ and can be discovered and launched by the ProcessLauncherService.
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
+from importlib import import_module
 from typing import Any
 
 from loguru import logger
@@ -175,11 +176,16 @@ def discover_processes() -> None:
     """
     import_all_under("snapper")
     extra = get_bootstrap_settings().strategy_extra_packages
-    for package in (part.strip() for part in extra.split(",")):
-        if not package:
-            continue
+    packages = [package for package in map(str.strip, extra.split(",")) if package]
+    if not packages:
+        logger.info("No mounted strategy packages configured. Bundled strategies are available.")
+    for package in packages:
         try:
+            import_module(package)
             imported = import_all_under(package)
             logger.info(f"Discovered {imported} extra process modules under '{package}'")
         except Exception as exc:
-            logger.warning(f"Extra process package '{package}' not imported: {exc}")
+            logger.warning(
+                f"Extra process package '{package}' not imported: {exc}. "
+                "Check the strategy mount and PYTHONPATH."
+            )
