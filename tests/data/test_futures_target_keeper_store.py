@@ -15,14 +15,20 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from unittest.mock import Mock
 from uuid import uuid7
 from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import delete
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
@@ -94,6 +100,50 @@ def _sent(scope: KeeperScope) -> KeeperRecord:
         reason="because of a test",
         ends_at=_OPENED + timedelta(hours=6),
     )
+
+
+@pytest.mark.parametrize(
+    ("schema", "table"),
+    [
+        (None, "futures_keeper_records"),
+        ('Keeper"Tenant', '"Keeper""Tenant".futures_keeper_records'),
+    ],
+)
+async def test_postgresql_journal_write_takes_nowait_lock_before_insert(
+    schema: str | None, table: str
+) -> None:
+    """Exercise the ordinary PostgreSQL journal write without opening a connection.
+
+    Given: A PostgreSQL session with a default or explicitly quoted schema.
+    When: An ordinary keeper record is stored.
+    Then: The row-exclusive lock precedes the insert and the commit follows both.
+    """
+    session = AsyncMock(spec=AsyncSession)
+    dialect = postgresql.dialect()
+    session.get_bind.return_value.dialect = dialect
+    connection = Mock(spec=Connection, dialect=dialect)
+    connection.schema_for_object.return_value = schema
+    session.connection.return_value.sync_connection = connection
+    session.scalars.return_value = Mock(all=Mock(return_value=[SENT]))
+    repository = Mock(spec=SQLAlchemyRepository, session=MagicMock())
+    repository.session.return_value.__aenter__.return_value = session
+    record = _sent(KeeperScope(str(uuid7()), "live", "ETH-USD-PERP"))
+
+    assert await store_records(repository, [record]) == 1
+
+    calls = [call for call in session.method_calls if call[0] in {"execute", "scalars", "commit"}]
+    assert [call[0] for call in calls] == ["execute", "scalars", "commit"]
+    lock, insert, commit = calls
+    assert str(lock.args[0]) == f"LOCK TABLE {table} IN ROW EXCLUSIVE MODE NOWAIT"
+    connection.schema_for_object.assert_called_once_with(FuturesKeeperRecord.__table__)
+    compiled = insert.args[0].compile(dialect=dialect)
+    assert str(compiled).startswith("INSERT INTO futures_keeper_records ")
+    assert str(compiled).endswith(
+        "ON CONFLICT (client_order_id, event) DO NOTHING RETURNING futures_keeper_records.event"
+    )
+    assert compiled.params["client_order_id_m0"] == record.order.client_order_id
+    assert compiled.params["event_m0"] == SENT
+    assert commit.args == ()
 
 
 async def test_records_come_back_unchanged(database: _Database) -> None:

@@ -57,7 +57,9 @@ wallet_clock = wallet_admission_tests.wallet_clock
 
 _REJECTED_TOPIC = "orders.events.kraken.BTC-EUR.rejected"
 _NEVER_SENT = "command was never sent to Kraken"
-_UNSENT_EXIT = f"{_NEVER_SENT}. The position may still be open; please close it again"
+_UNSENT_EXIT = (
+    f"{_NEVER_SENT}. Check whether the position is still open before submitting another close"
+)
 
 type FenceWitness = Callable[[WalletCase, pytest.MonkeyPatch], Awaitable[None]]
 
@@ -711,14 +713,14 @@ async def test_held_exit_ends_when_its_frame_expires(
     case.venue.create_order.assert_not_awaited()
 
 
-async def test_stale_untracked_exit_rejection_tells_owner_to_close_again(
+async def test_stale_untracked_exit_rejection_prompts_a_position_check(
     outage: _Outage,
 ) -> None:
-    """An unsent exit rejected before tracking still advises the owner to close again.
+    """An unsent exit rejected before tracking still prompts a position check.
 
     Given: A covered sell whose frame arrives 40 seconds after creation with no pending entry.
     When: ``_reject_if_stale`` rejects the unsent frame while Kraken answers nothing.
-    Then: Both the published event and durable rejection include the close-again guidance.
+    Then: The published event and durable rejection ask the owner to check the position.
     """
     case = outage.case
     case.venue.failing.clear()
@@ -741,7 +743,7 @@ async def test_stale_untracked_exit_rejection_tells_owner_to_close_again(
             [LIVE_WALLET_EXPOSURE_UNVERIFIABLE],
             (
                 "Snapper could not verify the account (live_wallet_exposure_unverifiable)."
-                " The position may still be open; please close it again"
+                " Check whether the position is still open before submitting another close"
             ),
         ),
         (
@@ -755,7 +757,7 @@ async def test_stale_untracked_exit_rejection_tells_owner_to_close_again(
             [LIVE_WALLET_EXIT_CONTESTED, LIVE_HALT_STATE_UNAVAILABLE],
             (
                 f"{LIVE_HALT_STATE_UNAVAILABLE}."
-                " The position may still be open; please close it again"
+                " Check whether the position is still open before submitting another close"
             ),
         ),
     ],

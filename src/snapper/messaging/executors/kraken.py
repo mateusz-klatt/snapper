@@ -67,7 +67,7 @@ A held wallet fence can use up a pass. The orders behind it wait for the next on
 """
 
 _NEVER_SENT_ERROR = "command was never sent to Kraken"
-_UNSENT_EXIT_GUIDANCE = "The position may still be open; please close it again"
+_UNSENT_EXIT_GUIDANCE = "Check whether the position is still open before submitting another close"
 _NOT_SENT_BECAUSE = {
     LIVE_WALLET_EXIT_CONTESTED: (
         "an earlier order for this quantity is not settled yet."
@@ -144,7 +144,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 repository,
                 client,
                 revision,
-                lambda: self._margin_ledger_reads_paused(client),
+                lambda: self._order_inflight_started is not None or client.private_rest_busy(),
             )
             tasks.append(
                 asyncio.create_task(

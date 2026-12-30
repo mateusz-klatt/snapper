@@ -912,6 +912,57 @@ class TestAssembleMinuteSample:
         assert plan.sample.valuation_status == "incomplete"
         assert json.loads(plan.sample.audit_json)["reason_codes"] == ["position_book_unproven"]
 
+    def test_null_mark_keeps_margin_pnl_while_null_funding_demotes_minute(self) -> None:
+        """Value reported margin P&L only when funding is known.
+
+        Given: A position with a reported unrealized profit and no mark price,
+        When: The planner values the minute with zero funding and again with null funding,
+        Then: Zero funding preserves the profit and null funding makes the sample incomplete.
+        """
+        base_position: dict[str, object] = {
+            "symbol": "ETH-USD",
+            "side": "sell",
+            "size": 0.001,
+            "entry_price": 1536.1,
+            "mark_price": None,
+            "mark_source": None,
+            "unrealized_pnl": 2.5,
+            "unrealized_funding": 0.0,
+            "timestamp": _M1.isoformat(),
+        }
+        attempt_ok = _attempt(minute=_M1)
+        attempt_ok["position_status"] = "observed"
+        attempt_ok["position_observed_at"] = _M1
+        attempt_ok["open_positions_json"] = json.dumps([base_position])
+        plan_ok = assemble_minute_sample(
+            MinuteInputs(_complete_point(_M1), {"kraken": attempt_ok}, _crypto_evidence()),
+            frozenset({"kraken"}),
+            (),
+            None,
+        )
+        assert plan_ok.sample is not None
+        assert plan_ok.sample.valuation_status == "complete"
+        assert plan_ok.sample.unrealized_pnl == 5.0
+        assert plan_ok.sample.position_value_usd == 2.5
+        assert plan_ok.peak == 1002.5
+
+        null_funding_pos = dict(base_position, unrealized_funding=None)
+        attempt_demoted = _attempt(minute=_M1)
+        attempt_demoted["position_status"] = "observed"
+        attempt_demoted["position_observed_at"] = _M1
+        attempt_demoted["open_positions_json"] = json.dumps([null_funding_pos])
+        plan_demoted = assemble_minute_sample(
+            MinuteInputs(_complete_point(_M1), {"kraken": attempt_demoted}, _crypto_evidence()),
+            frozenset({"kraken"}),
+            (),
+            None,
+        )
+        assert plan_demoted.sample is not None
+        assert plan_demoted.sample.valuation_status == "incomplete"
+        assert json.loads(plan_demoted.sample.audit_json)["reason_codes"] == [
+            "position_book_unproven"
+        ]
+
     @pytest.mark.parametrize("status", ["not_applicable", "unsupported"])
     def test_absent_position_authority_keeps_legacy_economics(self, status: str) -> None:
         """Structural position absence changes no legacy monetary output."""

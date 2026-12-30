@@ -897,17 +897,47 @@ class TestCreateBacktest:
             bt.create_run.assert_not_called()
             client.close()
 
+    @pytest.mark.parametrize("recorded", ["running", "failed", "completed", "cancelled"])
+    def test_create_returns_fast_runner_status(self, recorded: str) -> None:
+        """Preserve the runner's status even when it finishes during launch.
+
+        Given: A run that has already advanced past pending.
+        When: The launcher observes the exception during its startup grace period.
+        Then: The client receives the runner's own status and any original diagnostic.
+        """
+        bt = AsyncMock()
+        bt.create_run.return_value = (1, "run-empty")
+        row = _make_run_row(public_id="run-empty", status=recorded)
+        row["error"] = (
+            "No candles in the requested backtest period." if recorded == "failed" else None
+        )
+        bt.record_launch_failure.return_value = row
+        with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
+            client = _create_client(wallet="wallet-1", launch_error=ValueError("launcher error"))
+            response = client.post("/api/backtests", json=_create_body())
+            client.close()
+
+        assert response.status_code == 200
+        assert response.json()["payload"]["status"] == recorded
+        assert response.json()["payload"]["error"] == row["error"]
+        bt.update_run_status.assert_not_awaited()
+
     def test_create_launch_failure_500(self) -> None:
-        """Process launch failure returns 500 and marks run failed."""
+        """Keep genuine launch failures distinct from completed work.
+
+        Given: A pending or unavailable run with no recorded failure.
+        When: The process launcher cannot start a thread.
+        Then: The API reports a server error and records the launch failure.
+        """
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-fail"))
-        bt.update_run_status = AsyncMock(return_value=1)
+        bt.record_launch_failure.return_value = None
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1", launch_error=RuntimeError("no thread"))
             response = client.post("/api/backtests", json=_create_body())
             assert response.status_code == 500
-            bt.update_run_status.assert_called_once()
-            assert bt.update_run_status.call_args.kwargs["new_status"] == "failed"
+            bt.record_launch_failure.assert_awaited_once()
+            assert bt.record_launch_failure.call_args.kwargs["error"] == "Launch failed: no thread"
             client.close()
 
     def test_create_with_cross_asset_target_exchange(self) -> None:

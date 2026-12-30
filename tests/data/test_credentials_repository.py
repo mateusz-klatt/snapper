@@ -258,6 +258,47 @@ class TestRotateWalletCredential:
 
         assert new_row["label"] == "main key"
 
+    @pytest.mark.asyncio
+    async def test_rotation_stamps_post_lock_time_not_stale_request_time(
+        self, repo: SQLAlchemyRepository
+    ) -> None:
+        """Stamp the new revision and retired boundary with wall clock after locking.
+
+        Given: An active credential older than a stale rotation request timestamp.
+        When: ``rotate_wallet_credential`` runs later with that earlier request timestamp.
+        Then: The closed revision's ``known_to`` and the new revision's ``timestamp`` match
+            the post-lock wall clock rather than the earlier request timestamp.
+        """
+        wallet_id = await _seed_wallet(repo)
+        base_ts = datetime.now(UTC) - timedelta(minutes=2)
+        request_ts = base_ts + timedelta(seconds=10)
+        old = await repo.create_wallet_credential(
+            wallet_public_id=wallet_id,
+            exchange="kraken",
+            credential_type="api_key_secret",
+            encrypted_payload="gAAAAABold",
+            label="main key",
+            session_id="test-session",
+            sequence_id=10,
+            timestamp=base_ts,
+            reconciliation_method="unclassified",
+        )
+        before_rotate = datetime.now(UTC)
+        new_row = await repo.rotate_wallet_credential(
+            credential_public_id=old["public_id"],
+            encrypted_payload="gAAAAABnew",
+            label=None,
+            session_id="test-session",
+            sequence_id=11,
+            timestamp=request_ts,
+        )
+        assert new_row["timestamp"] >= before_rotate
+        assert new_row["timestamp"] > request_ts
+        still_old = await repo.get_active_credential("kraken", wallet_id, request_ts)
+        assert still_old is not None and still_old["public_id"] == old["public_id"]
+        rotated = await repo.get_active_credential("kraken", wallet_id, new_row["timestamp"])
+        assert rotated is not None and rotated["public_id"] == new_row["public_id"]
+
 
 class TestGetActiveCredentialById:
     """Behaviour of ``get_active_credential_by_id``."""

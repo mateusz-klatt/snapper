@@ -71,7 +71,7 @@ async def _create_pending_run(
     """Insert a pending backtest run and return its public_id."""
     _, public_id = await bt_repo.create_run(
         row={
-            "wallet_public_id": "w-1",
+            "wallet_public_id": "01948f94-0001-7a00-8000-00000000bbbb",
             "strategy_name": "sma_cross",
             "strategy_params": {"fast": 10},
             "instrument_public_id": "BTC-USD",
@@ -96,8 +96,13 @@ class TestBacktestE2ELifecycle:
     """Integration tests for full backtest lifecycle."""
 
     @pytest.mark.asyncio
-    async def test_runner_completes_with_empty_candles(self, tmp_path: Path) -> None:
-        """Runner with no candle data completes with 0 trades."""
+    async def test_runner_rejects_empty_candles(self, tmp_path: Path) -> None:
+        """Persist a missing-data failure without manufacturing a result.
+
+        Given: A pending run on a fresh SQLite database.
+        When: The runner finds no candles in the requested period.
+        Then: The stored run and events report the failure and no result exists.
+        """
         repo, bt_repo = await _setup_db(tmp_path)
         public_id = await _create_pending_run(bt_repo)
         db_url = f"sqlite+aiosqlite:///{tmp_path / 'bt_e2e.db'}"
@@ -109,20 +114,20 @@ class TestBacktestE2ELifecycle:
             {"sma_cross": MagicMock()},
         ):
             runner = BacktestRunnerProcess(run_public_id=public_id, db_url=db_url)
-            await runner.start()
+            with pytest.raises(ValueError, match="No candles in the requested backtest period"):
+                await runner.start()
 
         now = datetime.now(UTC)
         run = await bt_repo.get_run(public_id, as_of=now)
         assert run is not None
-        assert run["status"] == "completed"
+        assert run["status"] == "failed"
+        assert "No candles in the requested backtest period" in (run["error"] or "")
 
         result = await bt_repo.get_result(public_id, as_of=now)
-        assert result is not None
-        assert result["total_trades"] == 0
+        assert result is None
 
         events = await bt_repo.get_events(public_id, as_of=now)
-        assert len(events) >= 1
-        assert events[0]["event_type"] == "run_started"
+        assert [event["event_type"] for event in events] == ["run_started", "run_failed"]
 
     @pytest.mark.asyncio
     async def test_runner_failure_records_error(self, tmp_path: Path) -> None:

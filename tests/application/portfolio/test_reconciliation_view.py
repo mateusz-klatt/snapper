@@ -1,9 +1,11 @@
 """Tests for the fail-closed portfolio reconciliation read projection."""
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import cast
 
 import pytest
@@ -14,6 +16,11 @@ from snapper.application.portfolio.reconciliation_view import (
 )
 from snapper.application.portfolio.reconciliation_view import PORTFOLIO_RECONCILIATION_STALE_AFTER
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data.margin_cash_lineage_types import MarginCashCertificateLineage
+from snapper.data.margin_cash_lineage_types import MarginCashCredentialRevision
+from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
+from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
+from snapper.data.margin_cash_lineage_types import MarginCashTerminalReceipt
 from snapper.data.repository_types import PortfolioDriftEpisodeRow
 from snapper.data.repository_types import PortfolioReconciliationLineageObservationRow
 from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
@@ -355,6 +362,77 @@ def _margin_error_context(reason: str) -> PortfolioReconciliationReadContextRow:
     return context
 
 
+def _margin_matched_context() -> PortfolioReconciliationReadContextRow:
+    """Build a margin verdict with its exact immutable evidence and live authority."""
+    context = _matched_context()
+    state = _required_state(context)
+    observation = _current_observation(context)
+    config = _method_config("margin_ledger_replay")
+    config["exchange"] = "kraken"
+    context["config"] = config
+    context["account_state"]["exchange"] = "kraken"
+    state["exchange"] = "kraken"
+    state["method"] = "margin_ledger_replay"
+    state["anchor_public_id"] = _ANCHOR_ID
+    state["source_chain_tip"] = "c" * 64
+    observation["exchange"] = "kraken"
+    observation["method"] = "margin_ledger_replay"
+    observation["anchor_public_id"] = _ANCHOR_ID
+    observation["source_chain_tip"] = "c" * 64
+    observation["margin_certificate_public_id"] = "cash-certificate"
+    opening_second = int(_NOW.timestamp()) - 90
+    closing_second = int(_NOW.timestamp()) - 5
+    terminal = MarginCashTerminalReceipt(
+        "opening-receipt", _WALLET_ID, "kraken", "live", opening_second - 60, opening_second, None
+    )
+    opening = MarginCashCutLineage(
+        public_id=_ANCHOR_ID,
+        wallet_public_id=_WALLET_ID,
+        account_scope="native-account",
+        opening_generation_public_id="generation",
+        method_config_revision_id=19,
+        credential=MarginCashCredentialRevision(
+            "credential", _WALLET_ID, "kraken", "api_key_secret", _NOW - timedelta(days=1)
+        ),
+        venue_account_state_public_id=_ACCOUNT_STATE_ID,
+        venue_account_observation_id=40,
+        terminal_receipt_id=terminal.observation_id,
+        terminal_receipt=terminal,
+        cutoff=Decimal(opening_second),
+        source_watermark=9000,
+        source_chain_tip="b" * 64,
+    )
+    closing = replace(
+        opening,
+        public_id="closing-cut",
+        venue_account_observation_id=41,
+        terminal_receipt_id="closing-receipt",
+        terminal_receipt=replace(
+            terminal, observation_id="closing-receipt", window_end=closing_second
+        ),
+        cutoff=Decimal(closing_second),
+        source_watermark=9001,
+        source_chain_tip="c" * 64,
+    )
+    context["margin_authority"] = MarginCashReadAuthority(
+        lineage=MarginCashCertificateLineage(
+            public_id="cash-certificate",
+            method_config_public_id=config["public_id"],
+            opening=opening,
+            closing=closing,
+            native_manifest_ref="ledger-manifest",
+            evaluation_status="matched",
+            authoritative_until=_NOW + timedelta(seconds=60),
+        ),
+        active_config_public_id=config["public_id"],
+        active_config_revision_id=19,
+        opening_is_current=True,
+        credential_is_current=True,
+        source_is_current=True,
+    )
+    return context
+
+
 def _assert_corrupt(view: PortfolioReconciliationView) -> None:
     """Assert the evidence-free corruption boundary."""
     assert view.effective_status == "corrupt"
@@ -589,6 +667,147 @@ def test_missing_margin_check_can_still_be_stale(read_at: datetime, expected: st
     """
     context = _margin_error_context("margin_ledger_replay_not_implemented")
     assert build_portfolio_reconciliation_view(context, read_at).effective_status == expected
+
+
+def test_margin_uses_the_current_observations_original_authority_deadline() -> None:
+    """A margin verdict expires at the earlier observation deadline.
+
+    Given: An accepted observation whose authority expires before its certificate.
+    When: The view is built at the observation deadline and just after it.
+    Then: The first view is matched and the next is stale with its evidence cleared.
+    """
+    context = _margin_matched_context()
+    at_deadline = build_portfolio_reconciliation_view(context, _NOW + timedelta(seconds=30))
+    after_deadline = build_portfolio_reconciliation_view(context, _NOW + timedelta(seconds=31))
+
+    assert at_deadline.effective_status == "matched"
+    assert at_deadline.is_authoritative
+    assert at_deadline.expected is not None
+    assert after_deadline.effective_status == "stale"
+    assert after_deadline.evaluation_status == "incomplete"
+    assert not after_deadline.is_authoritative
+    assert after_deadline.expected is None
+    assert after_deadline.last_full_outcome is None
+    assert after_deadline.authoritative_until is None
+
+
+@pytest.mark.parametrize("case", ["missing", "unresolved", "public_id", "revision"])
+def test_margin_requires_resolved_certificate_and_exact_method_config(case: str) -> None:
+    """Require resolved certificate lineage and the exact active method revision.
+
+    Given: A stored full verdict with missing proof or a different configuration.
+    When: The view attempts to validate the verdict.
+    Then: It is corrupt and exposes no evidence.
+    """
+    context = _margin_matched_context()
+    authority = context["margin_authority"]
+    assert authority is not None
+    context["margin_authority"] = {
+        "missing": None,
+        "unresolved": replace(authority, lineage=None),
+        "public_id": replace(authority, active_config_public_id="other-config"),
+        "revision": replace(authority, active_config_revision_id=21),
+    }[case]
+    _assert_corrupt(build_portfolio_reconciliation_view(context, _NOW))
+
+
+@pytest.mark.parametrize(
+    "field", ["opening_is_current", "credential_is_current", "source_is_current"]
+)
+def test_margin_does_not_authorize_revoked_evidence(field: str) -> None:
+    """Require the authority of an otherwise valid certificate to still be current.
+
+    Given: A resolved certificate with a superseded opening, credential, or source.
+    When: The view is built for the original verdict.
+    Then: It is incomplete and exposes no retained evidence.
+    """
+    context = _margin_matched_context()
+    authority = context["margin_authority"]
+    assert authority is not None
+    context["margin_authority"] = replace(authority, **{field: False})
+
+    view = build_portfolio_reconciliation_view(context, _NOW)
+
+    assert view.effective_status == "incomplete"
+    assert view.evaluation_status == "incomplete"
+    assert view.error == "margin_cash_authority_unavailable"
+    assert not view.is_authoritative
+    assert view.last_full_outcome is None
+    assert view.expected is None
+    assert view.anchor_public_id is None
+
+
+@pytest.mark.parametrize(
+    ("certificate_id", "chain_tip"), [("cash-certificate", "d" * 64), ("different", "c" * 64)]
+)
+def test_margin_verdict_must_name_its_exact_certificate_and_chain_tip(
+    certificate_id: str, chain_tip: str
+) -> None:
+    """Bind the current observation to its certified execution prefix.
+
+    Given: A stored full verdict with a different certificate ID or execution tip.
+    When: The view compares the observation with the resolved certificate.
+    Then: It is corrupt and exposes no evidence.
+    """
+    context = _margin_matched_context()
+    _current_observation(context)["margin_certificate_public_id"] = certificate_id
+    _required_state(context)["source_chain_tip"] = chain_tip
+    _current_observation(context)["source_chain_tip"] = chain_tip
+    _assert_corrupt(build_portfolio_reconciliation_view(context, _NOW))
+
+
+def test_margin_suppresses_a_future_verdict() -> None:
+    """Suppress a certified verdict with a future clock.
+
+    Given: A valid certificate and an observation timestamp beyond the future tolerance.
+    When: The view is built before the observation.
+    Then: It is a clock error and exposes no evidence.
+    """
+    context = _margin_matched_context()
+    view = build_portfolio_reconciliation_view(
+        context, _NOW - PORTFOLIO_RECONCILIATION_FUTURE_TOLERANCE - timedelta(seconds=1)
+    )
+
+    assert view.effective_status == "clock_error"
+    assert view.evaluation_status == "incomplete"
+    assert not view.is_authoritative
+    assert view.expected is None
+
+
+def test_weak_margin_observation_does_not_promote_retained_matched_evidence() -> None:
+    """Keep the weak observation visible without showing a prior full result.
+
+    Given: An incomplete current observation and retained matched evidence.
+    When: The view is built for the margin account.
+    Then: It is incomplete and returns the current reason without the prior evidence.
+    """
+    context = _margin_matched_context()
+    weak = _incomplete_context()
+    current = _current_observation(weak)
+    current["exchange"] = "kraken"
+    current["method"] = "margin_ledger_replay"
+    current["error"] = "cut_not_quiescent"
+    context["observations"].append(current)
+    context["margin_authority"] = None
+    context["latest_ordered_observation_id"] = 8
+    context["latest_appended_observation_id"] = 8
+    state = _required_state(context)
+    state["current_evaluation_status"] = "incomplete"
+    state["current_observation_id"] = 8
+    state["session_id"] = current["session_id"]
+    state["sequence_id"] = current["sequence_id"]
+    state["error"] = "cut_not_quiescent"
+
+    view = build_portfolio_reconciliation_view(context, _NOW)
+
+    assert view.effective_status == "incomplete"
+    assert view.error == "cut_not_quiescent"
+    assert view.current_observation_id == 8
+    assert not view.is_authoritative
+    assert view.last_full_outcome is None
+    assert view.last_full_observation_id is None
+    assert view.expected is None
+    assert view.authoritative_until is None
 
 
 def test_no_state_is_well_defined_incomplete_truth() -> None:

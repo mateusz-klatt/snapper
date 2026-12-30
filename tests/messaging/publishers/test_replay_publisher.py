@@ -145,7 +145,7 @@ class TestReplayPublisher:
             harness = asyncio.create_task(
                 _strategy_harness(
                     broker,
-                    topics=["market.kraken.BTC-USD.candles.1h"],
+                    topics=["market.paper.kraken.BTC-USD.candles.1h"],
                     drain=drain,
                     subscriber_ready=ready,
                     expected_real_candles=2,
@@ -182,7 +182,7 @@ class TestReplayPublisher:
             harness = asyncio.create_task(
                 _strategy_harness(
                     broker,
-                    topics=["market.kraken.BTC-USD.candles.1h"],
+                    topics=["market.paper.kraken.BTC-USD.candles.1h"],
                     drain=drain,
                     subscriber_ready=ready,
                     expected_real_candles=1,
@@ -221,7 +221,7 @@ class TestReplayPublisher:
             harness = asyncio.create_task(
                 _strategy_harness(
                     broker,
-                    topics=["market.kraken.BTC-USD.candles.1h"],
+                    topics=["market.paper.kraken.BTC-USD.candles.1h"],
                     drain=drain,
                     subscriber_ready=ready,
                     expected_real_candles=1,
@@ -232,7 +232,7 @@ class TestReplayPublisher:
             with pytest.raises(BacktestReadinessTimeoutError) as exc_info:
                 await asyncio.wait_for(handshake_attempt, timeout=10.0)
             assert "5 retries" in str(exc_info.value)
-            assert "market.kraken.BTC-USD.candles.1h" in str(exc_info.value)
+            assert "market.paper.kraken.BTC-USD.candles.1h" in str(exc_info.value)
             harness.cancel()
             with pytest.raises((asyncio.CancelledError, TimeoutError, BaseException)):
                 await asyncio.wait_for(harness, timeout=2.0)
@@ -268,7 +268,7 @@ class TestReplayPublisher:
                 harness = asyncio.create_task(
                     _strategy_harness(
                         broker,
-                        topics=["market.kraken.BTC-USD.candles.1h"],
+                        topics=["market.paper.kraken.BTC-USD.candles.1h"],
                         drain=drain,
                         subscriber_ready=ready,
                         expected_real_candles=2,
@@ -356,19 +356,27 @@ class TestReplayPublisher:
         mock_ctx.term.assert_called_once()
 
     @pytest.mark.timeout(15)
-    async def test_published_candle_carries_topic_field(self) -> None:
-        """Real (non-warmup) candle payloads carry ``topic`` matching the wire topic.
+    @pytest.mark.parametrize(
+        ("exchange", "expected_topic"),
+        [
+            ("kraken", "market.paper.kraken.BTC-USD.candles.1h"),
+            ("polygon", "market.paper.polygon.BTC-USD.candles.1h"),
+        ],
+    )
+    async def test_published_candle_carries_topic_field(
+        self, exchange: str, expected_topic: str
+    ) -> None:
+        """Check source identity for both historical and live-capable feeds.
 
-        Chokepoint contract: the replay publisher routes every
-        ``StrictDataSchema``-derived send through ``publish_to(topic)``,
-        so consumers see the routing key on the payload itself instead
-        of having to read the ZMQ frame header.
+        Given: A subscription to a live-capable or historical candle feed.
+        When: The publisher sends a warmup and a real candle through the broker.
+        Then: Both preserve the exchange and the real payload carries the wire topic.
         """
         broker, endpoints = await allocate_replay_endpoints()
         try:
             repo = AsyncMock()
             repo.get_candles = AsyncMock(return_value=[_candle_row(NOW, 100)])
-            config = _make_config()
+            config = _make_config({exchange: ["BTC-USD"]})
             drain = DrainCoordinator()
             ready = asyncio.Event()
             publisher = ReplayPublisher(
@@ -379,7 +387,6 @@ class TestReplayPublisher:
                 drain=drain,
                 subscriber_ready=ready,
             )
-            expected_topic = "market.kraken.BTC-USD.candles.1h"
             ctx = zmq.asyncio.Context()
             sub = ctx.socket(zmq.SUB)
             sub.connect(broker.xpub_endpoint)
@@ -394,6 +401,8 @@ class TestReplayPublisher:
                         topic_bytes, payload = await sub.recv_multipart()
                         topic_str = topic_bytes.decode()
                         data = json.loads(payload.decode())
+                        assert topic_str == expected_topic
+                        assert data["exchange"] == exchange
                         if data["public_id"] == WARMUP_PUBLIC_ID:
                             ready.set()
                             drain.mark_done_publishing()

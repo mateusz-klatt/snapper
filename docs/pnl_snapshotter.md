@@ -98,7 +98,18 @@ cannot be mistaken for first creation. A restart reads the checkpoint instead
 of inferring progress from the last sample or its calculation version.
 
 Before planning a chunk, the bounded evidence reader returns its complete
-active sample set and scalar prior peak. The set includes rows from other
+active sample set and scalar prior peak. Generation startup instead derives
+its initial `prior_peak` once inside the `invalidate_portfolio_pnl_correction`
+sample writer fence, avoiding an unlocked duplicate peak scan before taking
+the lock. Migration `0093` adds the PostgreSQL partial B-tree index
+`ix_portfolio_pnl_points_active_peak` on active, complete sample rows with
+non-null `cash_usd` and `position_value_usd`, ordered by descending total
+equity and descending `point_time` so generic prepared top-1 causal peak
+lookups avoid full table scans. Plain `CREATE INDEX` blocks concurrent writes
+to `portfolio_pnl_points` while the index builds; stopped-service releases
+already stop P&L writers beforehand, whereas running `make docker-migrate-prod`
+against a live stack delays P&L sample writes for the duration of the build.
+The evidence set includes rows from other
 epochs or calculation versions occupying the same wallet/mode/currency
 minutes. Each observation retains the original internal row ID and payload:
 SCD2 replacements reuse public IDs, so neither a public ID nor identical

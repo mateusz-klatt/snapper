@@ -23,6 +23,7 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import OrderExchange
+from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
 
 TradeIntegrityMonitor = Literal["m1", "m2"]
 FxConversionScopeKind = Literal["shared_pair", "instrument_owned"]
@@ -197,15 +198,15 @@ class TradeIntegrityRunResult:
     Attributes:
         monitor: Monitor that ran.
         findings: Violating identities, capped by the repository.
-        sweep_rows: Recent-window trade rows examined.
+        sweep_rows: Swept trade rows examined.
         worklog_rows: Outstanding restore identities examined.
-        cursor_timestamp: Durable page cursor after the pass.
-        cursor_id: Durable ID tie-breaker after the pass.
+        cursor_timestamp: Certified bus time on PostgreSQL or current SQLite page time.
+        cursor_id: Scanned id on PostgreSQL or SQLite page tie-breaker.
         covered_through: Monotone bus-time watermark covered by committed clean
             sweep pages and completed passes.
         lag_seconds: Distance from the settled horizon to completed coverage.
-        lagged: Whether lag breached half of the fixed overlap.
-        pass_completed: Whether this pass reached its fixed scan end.
+        lagged: Whether lag breached its threshold or ids wait for a second reading.
+        pass_completed: Whether a clean scan reached its certified end.
     """
 
     monitor: TradeIntegrityMonitor
@@ -2183,6 +2184,8 @@ class PortfolioReconciliationLineageObservationRow(TypedDict):
     account_authoritative_until: datetime | None
     source_watermark_kind: str | None
     source_watermark: int | None
+    source_chain_tip: NotRequired[str | None]
+    margin_certificate_public_id: NotRequired[str | None]
     anchor_public_id: str | None
     expected_json: str | None
     actual_json: str | None
@@ -2229,6 +2232,7 @@ class PortfolioReconciliationStateRow(TypedDict):
     venue_account_observation_id: int | None
     source_watermark_kind: str | None
     source_watermark: int | None
+    source_chain_tip: NotRequired[str | None]
     expected_json: str | None
     actual_json: str | None
     difference_json: str | None
@@ -2293,6 +2297,7 @@ class PortfolioReconciliationReadContextRow(TypedDict):
     latest_appended_observation_id: int | None
     open_drift_episode: PortfolioDriftEpisodeRow | None
     spot_anchor: SpotReconciliationAnchorRow | None
+    margin_authority: NotRequired[MarginCashReadAuthority | None]
 
 
 class SettingRow(TypedDict):

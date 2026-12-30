@@ -865,6 +865,8 @@ independent project likewise suppresses no owned sources or findings.
 equivalent workflow, command-line, and inline overrides. Every project workflow
 waits for the pin-versioned SonarCloud Quality Gate after its scan, so a failed gate
 fails CI instead of leaving the GitHub check green.
+The parent scanner waits up to 300 seconds for each web-service response to accommodate
+large reports.
 
 The private `proprietary/` submodule is not initialized by the public CI workflow,
 so it is not present in the current SonarCloud analysis. Covering it requires either

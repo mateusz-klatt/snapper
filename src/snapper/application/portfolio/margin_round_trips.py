@@ -1,0 +1,1005 @@
+"""Settle closed trades with leverage against what Kraken posted for them.
+
+Kraken lends the money or the coins for a trade with leverage, so they never pass through
+the account. Its ledger only shows what the trade costs or brings:
+
+- ``margin``: one row for each fill, with its fee and, if it closes a position, its result.
+- ``collateralconversion``: the assets that Kraken took to pay for a ``margin`` row in EURC,
+  and the EURC that it got for them. They have the time and the trade ID of that row.
+- ``rollover``: a charge for a position that is open for hours.
+
+For a pair against the euro, Kraken can lend the stablecoin EURC and exchange it one to one.
+The ``margin`` row can therefore be in EURC instead of euros.
+
+Only closed positions that start flat and end flat are accepted. T7 to T14 in
+``tests/fixtures/margin_ledger_slice1.json`` show how the amounts of a single-open,
+single-close trade fit together:
+
+- The posted fee is the reported fee, rounded half up to the decimals of the posted asset.
+- The posted result is the cost of the sale minus the cost of the purchase, rounded in the
+  same way. A fill that opens a position has none.
+- A row in EURC comes with a conversion that brings exactly the fee minus the result. Kraken
+  takes euros, the traded coin or both for it.
+- Euros were taken one to one, rounded to their last decimal. So half a unit of the euro is
+  allowed, and one unit of EURC because the fee and the result are rounded as well.
+- The coin was taken at the price of the trade, give or take 0.03%. The limit is 1%, less
+  than the smallest fee that Kraken names for a conversion (1.5%).
+
+A position may also open or close in several fills. For such a position, the sum of its
+posted results (counting euros and EURC one to one) must match sales minus purchases within
+half a posting unit per closing row, and each closing row's result must lie between the
+result against the cheapest and the dearest opening before it (allowing half a posting unit
+plus ``_REPORT_UNIT`` per fill so far). Fills of one market at the same time are accepted
+when all of them share one side and no subset ends the position while another fill remains
+at that time.
+
+Other shapes or failed bounds are refused under their own name:
+
+- ``margin_split_opening_unproven``: a position with several openings and one closing fails
+  the result sum or opening-price bounds.
+- ``margin_partial_close_unproven``: a closing fill exceeds the open position, a single
+  opening and single closing fill leave a residual open position, or a position with several
+  closings fails the result sum or opening-price bounds.
+- ``margin_position_open``: a position remains open at the end of the interval in any other
+  residual shape (for example, an unclosed opening or multiple fills leaving a residual).
+- ``margin_fill_order_unproven``: fills of one market at the same time mix purchases and
+  sales, end a position while another fill of that market has the same time, or exceed the
+  open position without proving within ``_SUBSET_STEP_LIMIT`` that no subset ended it.
+- ``margin_rollover_unproven``: there is a charge for an open position.
+- ``margin_conversion_unproven``: a row in EURC has no conversion or one with another amount,
+  or there is a conversion for a row in euros.
+- ``margin_conversion_rate_unproven``: Kraken took more or less than the limits allow.
+- ``margin_third_asset_conversion_unproven``: Kraken took an asset from outside of the pair.
+  That can cost up to 5%, and nothing here proves its price.
+
+The ledger shows neither the size nor the cost of a trade with leverage, only the difference
+between the costs of its two fills. An error that is the same in both fills stays hidden.
+
+Sources:
+    https://support.kraken.com/articles/margin-conversion-eea
+    https://support.kraken.com/articles/202966956-settling-or-closing-a-spot-position-on-margin
+"""
+
+import math
+from collections import Counter
+from collections.abc import Mapping
+from collections.abc import Sequence
+from dataclasses import dataclass
+from dataclasses import field
+from decimal import ROUND_HALF_UP
+from decimal import Context
+from decimal import Decimal
+from decimal import localcontext
+from fractions import Fraction
+from typing import Final
+from typing import Literal
+
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+
+LEVERAGE_TYPES: Final = frozenset({"margin", "collateralconversion", "rollover"})
+"""Types of the rows that a trade with leverage leaves in the ledger."""
+_CHARGED_IN: Final[Mapping[str, frozenset[str]]] = {"ZEUR": frozenset({"ZEUR", "EURC"})}
+"""Assets in which Kraken books the fee and the result, by the second asset of the pair."""
+_REPORT_UNIT: Final = Decimal("0.00001")
+"""Kraken reports a cost or a fee with five decimals or more, and may have rounded it."""
+_PRICE_LIMIT: Final = Decimal("0.01")
+"""How far the price in a conversion may be from the price of the trade."""
+_BITSET_TARGET_LIMIT: Final = 65_536
+"""Maximum reduced integer target evaluated via bitset DP before iterative pruned search."""
+_SUBSET_MEMO_LIMIT: Final = 65_536
+"""Maximum failed ``(group_index, remaining)`` states retained during subset search."""
+_SUBSET_STEP_LIMIT: Final = 200_000
+"""Maximum iterative subset-search steps before failing closed with ambiguity."""
+_MITM_HALF_LIMIT: Final = 65_536
+"""Maximum distinct subset sums per meet-in-the-middle half before bounded DFS fallback."""
+_MODULAR_PRECHECKS: Final = (64, 9, 25)
+"""Prime-power moduli checked before exact search to prune modular obstructions."""
+_MAX_MOD_RESIDUES: Final = 4_096
+"""Maximum distinct residues tracked per modulus during modular subset-sum prechecks."""
+
+type _SubsetStatus = Literal["found", "absent", "exhausted"]
+type _StepKey = tuple[int, Decimal, int, int, str, str, str]
+
+
+@dataclass(frozen=True)
+class LeveragedTrade:
+    """One local fill with Kraken's asset codes and the exact amounts that it reported."""
+
+    refid: str
+    base: str
+    quote: str
+    side: Literal["buy", "sell"]
+    size: Decimal
+    cost: Decimal
+    fee: Decimal
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoundTripRequest:
+    """All fills with leverage between two flat cuts, and all rows that belong to them.
+
+    The order doesn't matter, because the ledger has the time of every fill. ``postings``
+    holds the rows of ``LEVERAGE_TYPES`` only. ``decimals`` says how finely Kraken posts each
+    asset.
+    """
+
+    trades: Sequence[LeveragedTrade]
+    postings: Sequence[VenueLedgerEntryRecord]
+    decimals: Mapping[str, int]
+
+
+@dataclass(frozen=True)
+class RoundTripResult:
+    """What the fills and their conversions should have moved, or a reason for a refusal.
+
+    ``agrees`` is False if a fee or a result is clearly different from its fill. The
+    movements then show what the fills say, so that the difference stays visible. After a
+    refusal it is False as well, and there are no movements.
+    """
+
+    reason: str | None
+    agrees: bool
+    movements: Mapping[str, Decimal]
+
+
+@dataclass(frozen=True)
+class _Event:
+    """One fill with its ``margin`` row and the conversion that paid for it."""
+
+    time: Decimal
+    trade: LeveragedTrade
+    charge: VenueLedgerEntryRecord
+    conversion: tuple[VenueLedgerEntryRecord, ...]
+    input_index: int = 0
+
+
+@dataclass(frozen=True)
+class _ClosingBatch:
+    """One same-time closing batch with prior opening price range and prior fill count."""
+
+    events: tuple[_Event, ...]
+    min_open_price: Fraction
+    max_open_price: Fraction
+    prior_fills: int
+
+
+@dataclass
+class _Position:
+    """One margin position tracked from its first opening fill until flat."""
+
+    side: Literal["buy", "sell"]
+    open_size: Decimal = Decimal(0)
+    openings: list[_Event] = field(default_factory=list)
+    closing_batches: list[_ClosingBatch] = field(default_factory=list)
+    closing_count: int = 0
+    min_open_price: Fraction | None = None
+    max_open_price: Fraction | None = None
+
+    @property
+    def closings(self) -> tuple[_Event, ...]:
+        """Return all closing events across batches in chronological canonical order."""
+        return tuple(event for batch in self.closing_batches for event in batch.events)
+
+
+@dataclass(frozen=True)
+class _TimelineStep:
+    """One chronological settlement step, multi-fill position, or deferred refusal."""
+
+    sort_key: _StepKey
+    event: _Event | None = None
+    reported: Decimal = Decimal(0)
+    doubt: Decimal = Decimal(0)
+    refusal: str | None = None
+    check_event: _Event | None = None
+    position: _Position | None = None
+
+
+@dataclass
+class _Collection:
+    """Collected closed positions alongside chronological singleton steps and refusals."""
+
+    closed: list[_Position] = field(default_factory=list)
+    steps: list[_TimelineStep] = field(default_factory=list)
+
+
+@dataclass
+class _Comparison:
+    """Collect expected movements and findings that may affect the verdict."""
+
+    movements: dict[str, Decimal] = field(default_factory=dict)
+    findings: set[Literal["open", "different"]] = field(default_factory=set)
+
+    def move(self, asset: str, amount: Decimal) -> None:
+        """Accumulate the expected change for a raw asset code."""
+        self.movements[asset] = self.movements.get(asset, Decimal(0)) + amount
+
+    def rounded(self, reported: Decimal, posted: Decimal, unit: Decimal, doubt: Decimal) -> Decimal:
+        """Round a reported amount like Kraken, and note whether the posted one is the same.
+
+        The reported amount may be off by the doubt. If that explains the difference, the
+        question stays open.
+        """
+        expected = reported.quantize(unit, rounding=ROUND_HALF_UP)
+        if posted != expected:
+            low = (reported - doubt).quantize(unit, rounding=ROUND_HALF_UP)
+            high = (reported + doubt).quantize(unit, rounding=ROUND_HALF_UP)
+            self.findings.add("open" if low <= posted <= high else "different")
+        return expected
+
+
+class _RefusedError(Exception):
+    """A missing or unclear fact prevents comparing the round trips."""
+
+    def __init__(self, reason: str, *, upfront: bool = False) -> None:
+        """Store the refusal reason and whether it precedes chronological settlement."""
+        super().__init__(reason)
+        self.upfront = upfront
+
+
+def _require(proven: bool, reason: str) -> None:
+    """Refuse the comparison with a stable reason."""
+    if not proven:
+        raise _RefusedError(reason)
+
+
+def _unit(asset: str, request: RoundTripRequest) -> Decimal:
+    """Find the smallest posting unit of a raw asset."""
+    _require(asset in request.decimals, "missing_posting_rule")
+    return Decimal(1).scaleb(-request.decimals[asset])
+
+
+def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord], input_index: int) -> _Event:
+    """Find the one ``margin`` row of a fill. All of its rows have to have the same time."""
+    charges = [row for row in rows if row.ledger_type == "margin"]
+    others = tuple(row for row in rows if row.ledger_type != "margin")
+    times = {Decimal(row.ledger_time_text) for row in rows}
+    _require(len(charges) <= 1, "ambiguous_trade_legs")
+    _require(
+        len(charges) == len(times) == 1
+        and all(row.ledger_type == "collateralconversion" for row in others)
+        and not any(row.subtype for row in rows),
+        "unsupported_posting",
+    )
+    return _Event(times.pop(), trade, charges[0], others, input_index)
+
+
+def _event_group_key(
+    trade: LeveragedTrade, trade_rows: Sequence[VenueLedgerEntryRecord]
+) -> tuple[Decimal, str, str] | None:
+    """Return ``(time, base, quote)`` when a trade's rows identify one ledger timestamp."""
+    margin_times = {
+        Decimal(row.ledger_time_text) for row in trade_rows if row.ledger_type == "margin"
+    }
+    times = margin_times or {Decimal(row.ledger_time_text) for row in trade_rows}
+    if len(times) != 1:
+        return None
+    return (next(iter(times)), trade.base, trade.quote)
+
+
+def _ordered_trades_for_events(
+    request: RoundTripRequest, rows: Mapping[str, list[VenueLedgerEntryRecord]]
+) -> list[tuple[int, LeveragedTrade]]:
+    """Order singletons in request order, then multi-fill groups canonically."""
+    buckets: dict[tuple[Decimal, str, str], list[tuple[int, LeveragedTrade]]] = {}
+    singletons: list[tuple[int, LeveragedTrade]] = []
+    for idx, trade in enumerate(request.trades):
+        key = _event_group_key(trade, rows[trade.refid])
+        if key is None:
+            singletons.append((idx, trade))
+        else:
+            buckets.setdefault(key, []).append((idx, trade))
+    multi_groups: list[tuple[tuple[Decimal, str, str], list[tuple[int, LeveragedTrade]]]] = []
+    for key, items in buckets.items():
+        if len(items) == 1:
+            singletons.append(items[0])
+        else:
+            multi_groups.append((key, sorted(items, key=lambda item: item[1].refid)))
+    singletons.sort(key=lambda item: item[0])
+    multi_groups.sort(key=lambda item: item[0])
+    ordered = list(singletons)
+    for _, items in multi_groups:
+        ordered.extend(items)
+    return ordered
+
+
+def _events(request: RoundTripRequest) -> list[_Event]:
+    """Put every fill beside its rows, canonicalizing known same-time market batches."""
+    _require(
+        all(row.ledger_type != "rollover" for row in request.postings), "margin_rollover_unproven"
+    )
+    rows: dict[str, list[VenueLedgerEntryRecord]] = {}
+    for row in request.postings:
+        rows.setdefault(row.refid, []).append(row)
+    trades = {trade.refid: trade for trade in request.trades}
+    _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
+    _require(trades.keys() == rows.keys(), "unattributed_trade_legs")
+    return [
+        _event(trade, rows[trade.refid], idx)
+        for idx, trade in _ordered_trades_for_events(request, rows)
+    ]
+
+
+def _decimal_scale(value: Decimal) -> int:
+    """Return the non-negative decimal digit count needed to scale ``value`` to an integer."""
+    exponent = value.as_tuple().exponent
+    assert isinstance(exponent, int)
+    return max(0, -exponent)
+
+
+def _order_group_pairs(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Place GCD-breaking ``(value, multiplicity)`` groups first, then largest first."""
+    base = sorted(pairs, reverse=True)
+    count = len(base)
+    prefix = [0] * (count + 1)
+    for idx, (value, _) in enumerate(base):
+        prefix[idx + 1] = math.gcd(prefix[idx], value)
+    suffix = [0] * (count + 1)
+    for idx in range(count - 1, -1, -1):
+        suffix[idx] = math.gcd(suffix[idx + 1], base[idx][0])
+    ranked = [
+        (-math.gcd(prefix[idx], suffix[idx + 1]), -value, value, mult)
+        for idx, (value, mult) in enumerate(base)
+    ]
+    ranked.sort()
+    return [(value, mult) for _, _, value, mult in ranked]
+
+
+def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
+    """Group equal integer sizes and place GCD-breaking values first, then largest first."""
+    return _order_group_pairs(list(Counter(values).items()))
+
+
+def _count_bounds(groups: Sequence[tuple[int, int]], target: int) -> tuple[int, int]:
+    """Return ``(min_count, max_count)`` of elements that could possibly sum to ``target``."""
+    descending = sorted(groups, reverse=True)
+    min_count, remaining = 0, target
+    for value, mult in descending:
+        if remaining > 0:
+            take = min(mult, (remaining + value - 1) // value)
+            min_count += take
+            remaining -= take * value
+    max_count, remaining = 0, target
+    for value, mult in reversed(descending):
+        take = min(mult, remaining // value)
+        max_count += take
+        remaining -= take * value
+    return min_count, max_count
+
+
+def _reachable_mod(
+    groups: Sequence[tuple[int, int]],
+    target: int,
+    mod: int,
+    count_bounds: tuple[int, int] | None = None,
+) -> bool:
+    """Return True if ``target`` may be reachable modulo ``mod`` (affine-shifted residues)."""
+    counts: dict[int, int] = {}
+    for value, mult in groups:
+        rem = value % mod
+        counts[rem] = counts.get(rem, 0) + mult
+    base = max(counts, key=counts.__getitem__)
+    low, high = (0, sum(mult for _, mult in groups)) if count_bounds is None else count_bounds
+    goals = {(target - count * base) % mod for count in range(low, high + 1)}
+    if 0 in goals:
+        return True
+    residues = {0}
+    for value, mult in groups:
+        shift = (value - base) % mod
+        if shift == 0:
+            continue
+        for _ in range(min(mult, mod - 1)):
+            updated = residues | {(item + shift) % mod for item in residues}
+            if updated & goals:
+                return True
+            if len(updated) == len(residues):
+                break
+            if len(updated) > _MAX_MOD_RESIDUES:
+                return True
+            residues = updated
+    return False
+
+
+def _subset_suffixes(groups: Sequence[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    """Compute suffix sums and suffix GCDs for ordered ``(value, count)`` groups."""
+    count = len(groups)
+    suffix_sum = [0] * (count + 1)
+    suffix_gcd = [0] * (count + 1)
+    for idx in range(count - 1, -1, -1):
+        value, mult = groups[idx]
+        suffix_sum[idx] = suffix_sum[idx + 1] + value * mult
+        suffix_gcd[idx] = math.gcd(suffix_gcd[idx + 1], value)
+    return suffix_sum, suffix_gcd
+
+
+def _dynamic_moduli(groups: Sequence[tuple[int, int]]) -> tuple[int, ...]:
+    """Collect fixed prime-power moduli plus adjacent value and difference GCD moduli."""
+    moduli: list[int] = list(_MODULAR_PRECHECKS)
+    seen = set(moduli)
+    ordered = sorted((value for value, _ in groups), reverse=True)
+    diffs = [ordered[idx] - ordered[idx + 1] for idx in range(len(ordered) - 1)]
+    candidates = [
+        *[math.gcd(ordered[idx], ordered[idx + 1]) for idx in range(len(ordered) - 1)],
+        *diffs,
+        *[math.gcd(diffs[idx], diffs[idx + 1]) for idx in range(len(diffs) - 1)],
+    ]
+    for divisor in candidates:
+        if divisor > 1 and divisor not in seen:
+            seen.add(divisor)
+            moduli.append(divisor)
+    return tuple(moduli)
+
+
+def _passes_modular_checks(
+    groups: Sequence[tuple[int, int]], target: int, bounds: tuple[int, int]
+) -> bool:
+    """Return True iff ``target`` passes cardinality and fixed/dynamic modular checks."""
+    if bounds[0] > bounds[1]:
+        return False
+    return all(_reachable_mod(groups, target, mod, bounds) for mod in _dynamic_moduli(groups))
+
+
+def _affine_reduce(
+    groups: Sequence[tuple[int, int]], target: int, bounds: tuple[int, int]
+) -> _SubsetStatus | tuple[list[tuple[int, int]], int] | None:
+    """Reduce fixed-cardinality affine-shifted groups by subtracting the minimum value."""
+    if bounds[0] != bounds[1]:
+        return None
+    count = bounds[0]
+    base, base_mult = min(groups)
+    shifted_target = target - count * base
+    if shifted_target == 0:
+        return "found"
+    positive = [
+        (value - base, mult) for value, mult in groups if 0 < value - base <= shifted_target
+    ]
+    if not positive or sum(value * mult for value, mult in positive) < shifted_target:
+        return "absent"
+    if base_mult >= count and _count_bounds(positive, shifted_target)[1] <= count:
+        divisor = math.gcd(*(value for value, _ in positive))
+        if shifted_target % divisor != 0:
+            return "absent"
+        return [(value // divisor, mult) for value, mult in positive], shifted_target // divisor
+    return None
+
+
+def _split_mitm_groups(
+    groups: Sequence[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Partition grouped sizes into two balanced halves by state-space multiplicity."""
+    left: list[tuple[int, int]] = []
+    right: list[tuple[int, int]] = []
+    left_cost, right_cost = 1, 1
+    for value, mult in sorted(groups, key=lambda item: (-item[1], -item[0])):
+        if left_cost <= right_cost:
+            left.append((value, mult))
+            left_cost *= mult + 1
+        else:
+            right.append((value, mult))
+            right_cost *= mult + 1
+    return left, right
+
+
+def _expand_half_sums(
+    groups: Sequence[tuple[int, int]], target: int, limit: int, work_limit: int
+) -> tuple[set[int], int] | None:
+    """Enumerate reachable subset sums ``<= target`` within sum and candidate-work budgets."""
+    sums = {0}
+    work = 0
+    for value, mult in groups:
+        if value > target:
+            continue
+        next_sums = set(sums)
+        for take in range(1, mult + 1):
+            delta = value * take
+            if delta > target:
+                break
+            for base in sums:
+                work += 1
+                if work > work_limit:
+                    return None
+                total = base + delta
+                if total <= target:
+                    next_sums.add(total)
+                    if len(next_sums) > limit:
+                        return None
+        sums = next_sums
+    return sums, work
+
+
+def _meet_in_the_middle(
+    groups: Sequence[tuple[int, int]], target: int, half_limit: int, work_limit: int
+) -> _SubsetStatus | None:
+    """Decide grouped subset sum via meet-in-the-middle within sum and work budgets."""
+    left, right = _split_mitm_groups(groups)
+    left_res = _expand_half_sums(left, target, half_limit, work_limit)
+    if left_res is None:
+        return None
+    left_sums, used = left_res
+    right_res = _expand_half_sums(right, target, half_limit, work_limit - used)
+    if right_res is None:
+        return None
+    right_sums, right_used = right_res
+    probe_sums, lookup_sums = (
+        (left_sums, right_sums) if len(left_sums) <= len(right_sums) else (right_sums, left_sums)
+    )
+    remaining = work_limit - used - right_used
+    for item in probe_sums:
+        remaining -= 1
+        if remaining < 0:
+            return None
+        if (target - item) in lookup_sums:
+            return "found"
+    return "absent"
+
+
+def _next_subset_frame(
+    idx: int,
+    remaining: int,
+    groups: Sequence[tuple[int, int]],
+    suffixes: tuple[list[int], list[int]],
+) -> tuple[int, int, int, int] | None:
+    """Build the iterative search frame for ``(idx, remaining)`` if still feasible."""
+    suffix_sum, suffix_gcd = suffixes
+    if remaining > suffix_sum[idx] or remaining % suffix_gcd[idx] != 0:
+        return None
+    value, mult = groups[idx]
+    low = max(0, (remaining - suffix_sum[idx + 1] + value - 1) // value)
+    high = min(mult, remaining // value)
+    return (idx, remaining, high, low)
+
+
+def _dfs_subset_search(
+    groups: Sequence[tuple[int, int]],
+    target: int,
+    *,
+    memo_limit: int,
+    step_limit: int,
+) -> _SubsetStatus:
+    """Run bounded iterative pruned DFS after modular, affine, and MITM checks."""
+    suffixes = _subset_suffixes(groups)
+    dead: set[tuple[int, int]] = set()
+    initial = _next_subset_frame(0, target, groups, suffixes)
+    assert initial is not None
+    stack = [initial]
+    steps = 0
+    while stack:
+        steps += 1
+        if steps > step_limit:
+            return "exhausted"
+        idx, remaining, take, low = stack[-1]
+        if take < low:
+            stack.pop()
+            if len(dead) < memo_limit:
+                dead.add((idx, remaining))
+            continue
+        stack[-1] = (idx, remaining, take - 1, low)
+        next_rem = remaining - take * groups[idx][0]
+        if next_rem == 0:
+            return "found"
+        if (idx + 1, next_rem) in dead:
+            continue
+        frame = _next_subset_frame(idx + 1, next_rem, groups, suffixes)
+        if frame is not None:
+            stack.append(frame)
+    return "absent"
+
+
+def _subset_search(
+    values: Sequence[int],
+    target: int,
+    *,
+    memo_limit: int = _SUBSET_MEMO_LIMIT,
+    step_limit: int = _SUBSET_STEP_LIMIT,
+    mitm_limit: int = _MITM_HALF_LIMIT,
+) -> _SubsetStatus:
+    """Classify whether a subset sums to ``target`` (distinguishing step-cap exhaustion)."""
+    groups = _order_subset_groups(values)
+    bounds = _count_bounds(groups, target)
+    if not _passes_modular_checks(groups, target, bounds):
+        return "absent"
+    reduced = _affine_reduce(groups, target, bounds)
+    if isinstance(reduced, str):
+        return reduced
+    if reduced is not None:
+        groups, target = _order_group_pairs(reduced[0]), reduced[1]
+    mitm = _meet_in_the_middle(groups, target, mitm_limit, step_limit)
+    if mitm is not None:
+        return mitm
+    return _dfs_subset_search(groups, target, memo_limit=memo_limit, step_limit=step_limit)
+
+
+def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> _SubsetStatus:
+    """Classify whether some non-empty subset of ``sizes`` sums exactly to ``target``."""
+    relevant = [size for size in sizes if size <= target]
+    if not relevant or sum(relevant, Decimal(0)) < target:
+        return "absent"
+    scale = max(_decimal_scale(value) for value in (*relevant, target))
+    scaled = [int(value.scaleb(scale)) for value in relevant]
+    scaled_target = int(target.scaleb(scale))
+    divisor = math.gcd(*scaled)
+    if scaled_target % divisor != 0:
+        return "absent"
+    reduced = [value // divisor for value in scaled]
+    reduced_target = scaled_target // divisor
+    if reduced_target <= _BITSET_TARGET_LIMIT:
+        bits = 1
+        mask = (1 << (reduced_target + 1)) - 1
+        for value in reduced:
+            bits |= (bits << value) & mask
+        return "found" if (bits >> reduced_target) & 1 else "absent"
+    return _subset_search(
+        reduced,
+        reduced_target,
+        step_limit=_SUBSET_STEP_LIMIT,
+        mitm_limit=_MITM_HALF_LIMIT,
+    )
+
+
+def _apply_opening_batch(
+    position: _Position | None, side: Literal["buy", "sell"], batch: Sequence[_Event]
+) -> _Position:
+    """Add same-side opening fills to a new or open position regardless of storage order."""
+    current = _Position(side=side) if position is None else position
+    for event in batch:
+        price = Fraction(event.trade.cost) / Fraction(event.trade.size)
+        current.open_size += event.trade.size
+        current.openings.append(event)
+        if current.min_open_price is None or price < current.min_open_price:
+            current.min_open_price = price
+        if current.max_open_price is None or price > current.max_open_price:
+            current.max_open_price = price
+    return current
+
+
+def _apply_closing_batch(
+    position: _Position, batch: Sequence[_Event], closed: list[_Position]
+) -> _Position | None:
+    """Apply same-time closing fills to an open position, refusing over-close or ambiguity."""
+    batch_size = sum((event.trade.size for event in batch), Decimal(0))
+    if batch_size > position.open_size:
+        if len(batch) > 1:
+            status = _subset_reaches_target(
+                [event.trade.size for event in batch], position.open_size
+            )
+            if status == "found":
+                raise _RefusedError("margin_fill_order_unproven", upfront=True)
+            if status == "exhausted":
+                raise _RefusedError("margin_fill_order_unproven", upfront=False)
+        raise _RefusedError("margin_partial_close_unproven")
+    assert position.min_open_price is not None and position.max_open_price is not None
+    prior_fills = len(position.openings) + position.closing_count
+    position.closing_batches.append(
+        _ClosingBatch(tuple(batch), position.min_open_price, position.max_open_price, prior_fills)
+    )
+    position.closing_count += len(batch)
+    position.open_size -= batch_size
+    if position.open_size == 0:
+        closed.append(position)
+        return None
+    return position
+
+
+def _singleton_key(event: _Event) -> _StepKey:
+    """Return the legacy chronological sort key for one singleton event."""
+    return (0, event.time, 0, event.input_index, "", "", "")
+
+
+def _batch_refusal_key(batch: Sequence[_Event]) -> _StepKey:
+    """Return a storage-order-independent sort key for a multi-fill batch refusal."""
+    lead = batch[0]
+    return (0, lead.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
+
+
+def _event_canonical_key(event: _Event) -> _StepKey:
+    """Return a storage-order-independent sort key for one multi-fill event."""
+    return (0, event.time, 1, 0, event.trade.base, event.trade.quote, event.trade.refid)
+
+
+def _multi_position_key(position: _Position) -> _StepKey:
+    """Return a storage-order-independent completion key for one closed multi-fill position."""
+    last_close = position.closing_batches[-1].events[0]
+    lead = position.openings[0]
+    return (0, last_close.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
+
+
+def _record_prior_events(
+    position: _Position, steps: list[_TimelineStep], *, include_closings: bool
+) -> None:
+    """Enqueue prior opening/closing checks so earlier settlement precedes a later refusal."""
+    if len(position.openings) == 1 and position.closing_count <= 1:
+        opening = position.openings[0]
+        steps.append(_TimelineStep(_singleton_key(opening), opening))
+        if include_closings:
+            for closing in position.closings:
+                steps.append(_TimelineStep(_event_canonical_key(closing), check_event=closing))
+        return
+    for event in (*position.openings, *position.closings):
+        steps.append(_TimelineStep(_event_canonical_key(event), check_event=event))
+
+
+def _record_batch_refusal(
+    result: _Collection, position: _Position, batch: Sequence[_Event], reason: str
+) -> None:
+    """Record a chronological batch refusal after any prior events preceding it."""
+    _record_prior_events(position, result.steps, include_closings=True)
+    singleton_close = (
+        batch[0]
+        if len(position.openings) == 1 and not position.closing_batches and len(batch) == 1
+        else None
+    )
+    sort_key = (
+        _singleton_key(singleton_close)
+        if singleton_close is not None
+        else _batch_refusal_key(batch)
+    )
+    result.steps.append(_TimelineStep(sort_key, singleton_close, refusal=reason))
+
+
+def _collect_market_positions(
+    timed_batches: Mapping[Decimal, list[_Event]], result: _Collection
+) -> None:
+    """Walk one market's timed batches, recording closed positions and deferred refusals."""
+    position: _Position | None = None
+    for _, raw_batch in sorted(timed_batches.items()):
+        batch = sorted(raw_batch, key=lambda event: event.trade.refid)
+        side = batch[0].trade.side
+        if position is None or side == position.side:
+            position = _apply_opening_batch(position, side, batch)
+            continue
+        active = position
+        try:
+            position = _apply_closing_batch(active, batch, result.closed)
+        except _RefusedError as exc:
+            if exc.upfront:
+                raise
+            _record_batch_refusal(result, active, batch, str(exc))
+            return
+    if position is not None:
+        if len(position.openings) == 1 and position.closing_count == 1:
+            _record_prior_events(position, result.steps, include_closings=False)
+            closing = position.closing_batches[0].events[0]
+            result.steps.append(
+                _TimelineStep(
+                    _singleton_key(closing),
+                    closing,
+                    refusal="margin_partial_close_unproven",
+                )
+            )
+        else:
+            _record_prior_events(position, result.steps, include_closings=True)
+            result.steps.append(
+                _TimelineStep((1, Decimal(0), 0, 0, "", "", ""), refusal="margin_position_open")
+            )
+
+
+def _collect_positions(events: Sequence[_Event]) -> _Collection:
+    """Group events by market and ledger time into closed positions and deferred refusals."""
+    by_market: dict[tuple[str, str], dict[Decimal, list[_Event]]] = {}
+    for event in events:
+        market = (event.trade.base, event.trade.quote)
+        by_market.setdefault(market, {}).setdefault(event.time, []).append(event)
+    for _, timed_batches in sorted(by_market.items()):
+        for _, raw_batch in sorted(timed_batches.items()):
+            _require(
+                len({event.trade.side for event in raw_batch}) == 1,
+                "margin_fill_order_unproven",
+            )
+    result = _Collection()
+    for _, timed_batches in sorted(by_market.items()):
+        _collect_market_positions(timed_batches, result)
+    result.closed.sort(
+        key=lambda item: (
+            item.openings[0].time,
+            item.openings[0].trade.base,
+            item.openings[0].trade.quote,
+            item.openings[0].trade.refid,
+        )
+    )
+    return result
+
+
+def _single_result(opening: LeveragedTrade, closing: LeveragedTrade) -> Decimal:
+    """Take the cost of the purchase from the cost of the sale."""
+    if closing.side == "sell":
+        return closing.cost - opening.cost
+    return opening.cost - closing.cost
+
+
+def _require_result_asset(event: _Event) -> None:
+    """Verify the margin row is booked in an asset proven for its quote currency."""
+    _require(
+        event.charge.asset in _CHARGED_IN.get(event.trade.quote, ()),
+        "unsupported_result_asset",
+    )
+
+
+def _check_fee_and_convert(
+    event: _Event,
+    request: RoundTripRequest,
+    comparison: _Comparison,
+    *,
+    canonical_order: bool = False,
+) -> None:
+    """Check one fill's posted fee, record its movement, and validate its conversion."""
+    trade, charge = event.trade, event.charge
+    expected_fee = comparison.rounded(
+        trade.fee, Decimal(charge.fee_text), _unit(charge.asset, request), _REPORT_UNIT
+    )
+    comparison.move(charge.asset, -expected_fee)
+    _convert(event, request, comparison, canonical_order=canonical_order)
+
+
+def _settle_single_event(
+    event: _Event,
+    reported: Decimal,
+    doubt: Decimal,
+    request: RoundTripRequest,
+    comparison: _Comparison,
+) -> None:
+    """Apply exact #1290 per-event validation and movement booking."""
+    _require_result_asset(event)
+    charge = event.charge
+    expected = comparison.rounded(
+        reported, Decimal(charge.amount_text), _unit(charge.asset, request), doubt
+    )
+    comparison.move(charge.asset, expected)
+    _check_fee_and_convert(event, request, comparison)
+
+
+def _check_closing_bounds(position: _Position, request: RoundTripRequest, reason: str) -> None:
+    """Check sum and exact per-fill rational opening-price bounds for a multi-fill position."""
+    closings = position.closings
+    open_cost = sum((event.trade.cost for event in position.openings), Decimal(0))
+    close_cost = sum((event.trade.cost for event in closings), Decimal(0))
+    total_expected = close_cost - open_cost if position.side == "buy" else open_cost - close_cost
+    total_posted = sum(
+        (Decimal(event.charge.amount_text) for event in (*position.openings, *closings)),
+        Decimal(0),
+    )
+    sum_allowance = sum((_unit(event.charge.asset, request) / 2 for event in closings), Decimal(0))
+    _require(abs(total_posted - total_expected) <= sum_allowance, reason)
+    _require(all(Decimal(event.charge.amount_text) == 0 for event in position.openings), reason)
+    for batch in position.closing_batches:
+        excesses: list[Fraction] = []
+        for event in batch.events:
+            trade, charge = event.trade, event.charge
+            trade_cost, trade_size = Fraction(trade.cost), Fraction(trade.size)
+            if position.side == "buy":
+                low = trade_cost - batch.max_open_price * trade_size
+                high = trade_cost - batch.min_open_price * trade_size
+            else:
+                low = batch.min_open_price * trade_size - trade_cost
+                high = batch.max_open_price * trade_size - trade_cost
+            half_unit = Fraction(_unit(charge.asset, request)) / 2
+            posted = Fraction(Decimal(charge.amount_text))
+            excesses.append(
+                max(Fraction(0), (low - half_unit) - posted, posted - (high + half_unit))
+            )
+        excesses.sort()
+        for offset, excess in enumerate(excesses, start=1):
+            _require(excess <= Fraction(_REPORT_UNIT) * (batch.prior_fills + offset), reason)
+
+
+def _settle_multi_position(
+    position: _Position, request: RoundTripRequest, comparison: _Comparison
+) -> None:
+    """Check asset support, result bounds, fees, and conversions for a multi-fill position."""
+    closings = position.closings
+    all_events = sorted(
+        (*position.openings, *closings),
+        key=lambda event: (event.time, event.trade.refid),
+    )
+    for event in all_events:
+        _require_result_asset(event)
+    reason = (
+        "margin_partial_close_unproven" if len(closings) > 1 else "margin_split_opening_unproven"
+    )
+    _check_closing_bounds(position, request, reason)
+    for opening in position.openings:
+        comparison.move(opening.charge.asset, Decimal(0))
+        _check_fee_and_convert(opening, request, comparison, canonical_order=True)
+    for event in closings:
+        comparison.move(event.charge.asset, Decimal(event.charge.amount_text))
+        _check_fee_and_convert(event, request, comparison, canonical_order=True)
+
+
+def _taken(event: _Event, due: Decimal) -> list[VenueLedgerEntryRecord]:
+    """Find the assets that Kraken took, if the conversion brings exactly what was due."""
+    came = [row for row in event.conversion if row.asset == event.charge.asset]
+    taken = [row for row in event.conversion if row.asset != event.charge.asset]
+    _require(
+        [Decimal(row.amount_text) for row in came] == [due]
+        and due > 0
+        and all(Decimal(row.fee_text) == 0 for row in event.conversion)
+        and all(Decimal(row.amount_text) < 0 for row in taken)
+        and len({row.asset for row in taken}) == len(taken) > 0,
+        "margin_conversion_unproven",
+    )
+    return taken
+
+
+def _convert(
+    event: _Event,
+    request: RoundTripRequest,
+    comparison: _Comparison,
+    *,
+    canonical_order: bool = False,
+) -> None:
+    """Check what Kraken took to pay for a row in EURC, and take it over from the ledger."""
+    trade, charge = event.trade, event.charge
+    if charge.asset == trade.quote:
+        _require(not event.conversion, "margin_conversion_unproven")
+        return
+    due = Decimal(charge.fee_text) - Decimal(charge.amount_text)
+    price = trade.cost / trade.size
+    value, allowance = Decimal(0), Decimal(0)
+    taken = _taken(event, due)
+    if canonical_order:
+        taken.sort(key=lambda row: (row.asset, row.venue_ledger_id, row.amount_text, row.fee_text))
+    for row in taken:
+        _require(row.asset in (trade.quote, trade.base), "margin_third_asset_conversion_unproven")
+        amount = -Decimal(row.amount_text)
+        if row.asset == trade.quote:
+            value += amount
+            allowance += _unit(row.asset, request) / 2 + _unit(charge.asset, request)
+        else:
+            value += amount * price
+            allowance += amount * price * _PRICE_LIMIT
+        comparison.move(row.asset, -amount)
+    _require(abs(value - due) <= allowance, "margin_conversion_rate_unproven")
+    comparison.move(charge.asset, due)
+
+
+def _evaluate(request: RoundTripRequest) -> RoundTripResult:
+    """Follow the position of each market. A clear difference wins over an open rounding."""
+    comparison = _Comparison()
+    collected = _collect_positions(_events(request))
+    timeline = list(collected.steps)
+    for position in collected.closed:
+        if len(position.openings) == 1 and position.closing_count == 1:
+            opening = position.openings[0]
+            closing = position.closing_batches[0].events[0]
+            timeline.append(_TimelineStep(_singleton_key(opening), opening))
+            timeline.append(
+                _TimelineStep(
+                    _singleton_key(closing),
+                    closing,
+                    _single_result(opening.trade, closing.trade),
+                    2 * _REPORT_UNIT,
+                )
+            )
+        else:
+            timeline.append(_TimelineStep(_multi_position_key(position), position=position))
+    for step in sorted(timeline, key=lambda item: item.sort_key):
+        if step.refusal is not None:
+            if step.event is not None:
+                _require_result_asset(step.event)
+            raise _RefusedError(step.refusal)
+        if step.position is not None:
+            _settle_multi_position(step.position, request, comparison)
+        elif step.check_event is not None:
+            _require_result_asset(step.check_event)
+            _check_fee_and_convert(step.check_event, request, comparison, canonical_order=True)
+        else:
+            assert step.event is not None
+            _settle_single_event(step.event, step.reported, step.doubt, request, comparison)
+    agrees = "different" not in comparison.findings
+    _require(not agrees or "open" not in comparison.findings, "rounding_unproven")
+    return RoundTripResult(None, agrees, comparison.movements)
+
+
+def evaluate_round_trips(request: RoundTripRequest) -> RoundTripResult:
+    """Compare every closed trade with leverage with its rows in Kraken's ledger.
+
+    Args:
+        request: The fills, their rows and the decimals of each asset.
+
+    Returns:
+        What the account should have gained and lost, and whether the rows agree with
+        the fills, or the first reason for a refusal.
+    """
+    try:
+        with localcontext(Context(prec=160)):
+            return _evaluate(request)
+    except _RefusedError as exc:
+        return RoundTripResult(str(exc), False, {})
