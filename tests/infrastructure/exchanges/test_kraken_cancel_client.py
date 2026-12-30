@@ -1,6 +1,7 @@
 """Unit tests for Kraken Spot 5-second cancel timeout scoping and error classification."""
 
 import base64
+import json
 import socket
 import threading
 import time
@@ -13,6 +14,12 @@ from unittest.mock import patch
 import ccxt
 import pytest
 import requests
+from kraken.exceptions import KrakenApiLimitExceededError
+from kraken.exceptions import KrakenInvalidNonceError
+from kraken.exceptions import KrakenPermissionDeniedError
+from kraken.exceptions import KrakenRateLimitExceededError
+from kraken.exceptions import KrakenTemporaryLockoutError
+from kraken.exceptions import KrakenUnknownOrderError
 from kraken.spot import Trade
 
 from snapper.infrastructure.exchanges import kraken_cancel_client
@@ -152,15 +159,15 @@ def test_run_bounded_spot_sdk_cancel_overrides_and_restores_spot_client_timeout(
         return {"count": 1}
 
     def raise_bad_sdk_call() -> dict[str, int]:
-        """Raise ValueError to verify timeout restoration on failure."""
-        raise ValueError("bad")
+        """Raise a connect timeout to verify restoration after a pre-send failure."""
+        raise requests.exceptions.ConnectTimeout("connection not opened")
 
     answer = run_bounded_spot_sdk_cancel(trade, capture_sdk_timeout)
     assert answer == {"count": 1}
     assert seen == [KRAKEN_CANCEL_TIMEOUT_S]
     assert trade.TIMEOUT == 10
 
-    with pytest.raises(ValueError, match="bad"):
+    with pytest.raises(requests.exceptions.ConnectTimeout, match="connection not opened"):
         run_bounded_spot_sdk_cancel(trade, raise_bad_sdk_call)
     assert trade.TIMEOUT == 10
 
@@ -180,12 +187,10 @@ def test_run_bounded_spot_sdk_cancel_overrides_and_restores_spot_client_timeout(
         (ccxt.ExchangeNotAvailable("502 gateway"), True),
         (requests.exceptions.ReadTimeout("native cancel timeout"), True),
         (requests.exceptions.ConnectTimeout("connection never opened"), False),
-        (requests.exceptions.HTTPError("HTTP refusal"), False),
+        (requests.exceptions.HTTPError("unproven HTTP response"), True),
         (RestPoolDispatchError("kraken", "cancel_order", "pool full"), True),
-        (ccxt.RateLimitExceeded("EAPI:Rate limit exceeded"), False),
-        (ccxt.OrderNotFound("EOrder:Unknown order"), False),
-        (ccxt.InvalidOrder("EOrder:Cancel pending"), False),
-        (ccxt.ExchangeError("EGeneral:Invalid arguments"), False),
+        (ccxt.RateLimitExceeded("unproven HTTP rate limit"), True),
+        (ccxt.ChecksumError("checksum failure"), True),
         (RuntimeError("EOrder:Unknown order"), False),
     ],
 )
@@ -202,6 +207,229 @@ def test_spot_cancel_send_distinguishes_lost_replies_from_refusals(
     with pytest.raises(error_type) as raised, interpret_spot_cancel_send():
         raise error
     assert (raised.value.__cause__ if expected else raised.value) is error
+
+
+@pytest.mark.parametrize(
+    ("codes", "sdk_error", "refused"),
+    [
+        (["EAPI:Rate limit exceeded"], ccxt.DDoSProtection, True),
+        (["EOrder:Rate limit exceeded"], ccxt.DDoSProtection, True),
+        (["EGeneral:Too many requests"], ccxt.DDoSProtection, True),
+        (["EGeneral:Temporary lockout"], ccxt.DDoSProtection, True),
+        (["EAPI:Invalid nonce"], ccxt.InvalidNonce, True),
+        (["EAPI:Invalid nonce:unrecognized"], ccxt.InvalidNonce, False),
+        (["EAPI:Rate limit exceeded:unrecognized"], ccxt.RateLimitExceeded, False),
+        (["EService:Unavailable"], ccxt.ExchangeNotAvailable, False),
+        (["EService:Busy"], ccxt.ExchangeNotAvailable, False),
+        (["EDatabase:Internal error"], ccxt.ExchangeNotAvailable, False),
+        (["EGeneral:Internal error"], ccxt.ExchangeNotAvailable, False),
+        (["EService:Market in cancel_only mode"], ccxt.OnMaintenance, False),
+        (["EService:Market in post_only mode"], ccxt.OnMaintenance, False),
+        (["EOrder:Unknown order"], ccxt.InvalidOrder, True),
+        (["EGeneral:Permission denied"], ccxt.PermissionDenied, True),
+        (["EAPI:Invalid signature"], ccxt.ExchangeError, True),
+        (["EGeneral:Invalid arguments"], ccxt.BadRequest, True),
+        (["EQuery:Invalid asset pair"], ccxt.BadSymbol, True),
+        (["ETrade:User Locked"], ccxt.AccountSuspended, True),
+        (["EOrder:Cancel pending"], ccxt.CancelPending, False),
+        (["EAPI:Rate limit exceeded", "EService:Busy"], ccxt.DDoSProtection, False),
+    ],
+)
+def test_ccxt_kraken_decodes_cancel_refusals_and_uncertain_replies(
+    codes: list[str], sdk_error: type[Exception], refused: bool
+) -> None:
+    """Classify the full Kraken reply carried by the real CCXT error decoder.
+
+    Given: A Kraken error envelope with explicit refusal codes or an uncertain outcome.
+    When: Kraken's CCXT handle_errors raises the SDK exception.
+    Then: Only proven refusals keep the original exception.
+    """
+    client = ccxt.kraken()
+    payload = {"error": codes}
+    try:
+        with pytest.raises(sdk_error) as decoded:
+            client.handle_errors(200, "OK", "", "POST", {}, json.dumps(payload), payload, {}, None)
+        expected = sdk_error if refused else AmbiguousOrderCancelError
+        with pytest.raises(expected) as observed, interpret_spot_cancel_send():
+            raise decoded.value
+        assert (observed.value if refused else observed.value.__cause__) is decoded.value
+    finally:
+        client.session.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "error_type"),
+    [
+        (200, b'{"error":["EAPI:Rate limit exceeded"]}', KrakenApiLimitExceededError),
+        (200, b'{"error":["EOrder:Rate limit exceeded"]}', KrakenRateLimitExceededError),
+        (200, b'{"error":["EAPI:Invalid nonce"]}', KrakenInvalidNonceError),
+        (200, b'{"error":["EGeneral:Temporary lockout"]}', KrakenTemporaryLockoutError),
+        (200, b'{"error":["EGeneral:Too many requests"]}', RuntimeError),
+        (200, b'{"error":["EGeneral:Permission denied"]}', KrakenPermissionDeniedError),
+        (200, b'{"error":["EOrder:Unknown order"]}', KrakenUnknownOrderError),
+        (200, b'{"error":["EService:Unavailable"]}', AmbiguousOrderCancelError),
+        (200, b'{"error":["EService:Busy"]}', AmbiguousOrderCancelError),
+        (200, b'{"error":["EGeneral:Internal error"]}', AmbiguousOrderCancelError),
+        (
+            200,
+            b'{"error":["EGeneral:Permission denied","EService:Busy"]}',
+            AmbiguousOrderCancelError,
+        ),
+        (200, b'{"error":["EAPI:Invalid nonce"],"result":{"count":1}}', AmbiguousOrderCancelError),
+        (200, b'{"error":["EAPI:Invalid nonce:unrecognized"]}', AmbiguousOrderCancelError),
+        (200, b'{"error":["EService:Busy"],"count":1}', AmbiguousOrderCancelError),
+        (200, b'["unexpected reply"]', AmbiguousOrderCancelError),
+        (200, b'{"error":[],"result":', AmbiguousOrderCancelError),
+        (200, b'{"error":[],"result":{"count":1}}', None),
+        (502, b"gateway response", AmbiguousOrderCancelError),
+    ],
+)
+def test_native_trade_decodes_cancel_responses(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes, error_type: type[Exception] | None
+) -> None:
+    """Exercise the real native Trade request and response decoder with offline replies.
+
+    Given: A synthetic HTTP reply attached to the native SDK transport.
+    When: Trade.cancel_order makes one request.
+    Then: Success and proven refusals survive, and uncertain replies raise a bounded error.
+    """
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    request = MagicMock(return_value=response)
+    monkeypatch.setattr(requests.Session, "request", request)
+    trade = Trade(key="key", secret=base64.b64encode(b"secret").decode())
+    if error_type is None:
+        assert run_bounded_spot_sdk_cancel(trade, lambda: trade.cancel_order(txid="O-1")) == {
+            "count": 1
+        }
+    else:
+        with pytest.raises(error_type) as observed:
+            run_bounded_spot_sdk_cancel(trade, lambda: trade.cancel_order(txid="O-1"))
+        assert type(observed.value) is error_type
+        if error_type is AmbiguousOrderCancelError:
+            assert str(observed.value) == "Kraken CancelOrder outcome unknown"
+    request.assert_called_once()
+    assert request.call_args.kwargs["timeout"] == KRAKEN_CANCEL_TIMEOUT_S
+    assert trade.TIMEOUT == 10
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        KrakenUnknownOrderError("x" * 4097),
+        KrakenUnknownOrderError("unparseable details"),
+        KrakenUnknownOrderError({"error": ["EAPI:Invalid nonce"]}),
+        KrakenUnknownOrderError({"error": []}),
+        KrakenUnknownOrderError({"error": [{}]}),
+    ],
+)
+def test_native_exception_class_alone_does_not_prove_refusal(error: Exception) -> None:
+    """Keep uncertainty if the SDK exception fails the complete-response check.
+
+    Given: A typed SDK exception with unusable details or details that disagree with its type.
+    When: The native cancellation wrapper interprets the exception.
+    Then: The exception is treated as an unknown outcome.
+    """
+    trade = Trade(key="key", secret=base64.b64encode(b"secret").decode())
+    with pytest.raises(AmbiguousOrderCancelError) as observed:
+        run_bounded_spot_sdk_cancel(trade, MagicMock(side_effect=error))
+    assert observed.value.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, b'{"error":[],"result":'),
+        (200, b'{"error":[],"result":[]}'),
+        (200, b'{"error":[],"result":{"count":"unknown"}}'),
+        (200, b'{"error":["EOrder:Unknown order"],"result":{"count":1}}'),
+        (429, b"gateway throttle"),
+        (418, b"gateway protection"),
+        (520, b'{"error":["EAPI:Rate limit exceeded"]}'),
+    ],
+)
+async def test_real_ccxt_cancel_does_not_retry_an_ambiguous_http_response(
+    monkeypatch: pytest.MonkeyPatch, status: int, body: bytes
+) -> None:
+    """Keep the original attempt unresolved for malformed or unproven HTTP responses.
+
+    Given: The real CCXT Kraken client receives a synthetic HTTP reply.
+    When: Snapper sends CancelOrder.
+    Then: The mutation is attempted once and its uncertain response is not read back inline.
+    """
+    response = requests.Response()
+    response.status_code = status
+    response.reason = "synthetic reply"
+    response._content = body
+    request = MagicMock(return_value=response)
+    monkeypatch.setattr(requests.Session, "request", request)
+    client = KrakenExchangeClient(
+        api_key="key", api_secret=base64.b64encode(b"secret").decode(), enable_rate_limit=False
+    )
+    sdk = client.get_ccxt_client()
+    monkeypatch.setattr(sdk, "load_markets", MagicMock(return_value={}))
+    try:
+        with pytest.raises(AmbiguousOrderCancelError, match="outcome unknown"):
+            await client.cancel_order("O-1")
+        request.assert_called_once()
+    finally:
+        await client.disconnect()
+
+
+def test_redirected_native_cancel_connect_timeout_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a connect failure after the original request distinct from a pre-send failure.
+
+    Given: The original request gets a redirect and the new connection times out.
+    When: The requests redirect path propagates the transport failure to the SDK.
+    Then: The native cancel stays unknown.
+    """
+    response = requests.Response()
+    response.status_code = 307
+    response.headers["Location"] = "/redirected"
+    response.url = "https://example.invalid/original"
+    response.request = requests.Request("POST", response.url).prepare()
+    response._content = b""
+    response._content_consumed = True
+    send = MagicMock(
+        side_effect=[response, requests.exceptions.ConnectTimeout("redirect connection timed out")]
+    )
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    trade = Trade(key="key", secret=base64.b64encode(b"secret").decode())
+    with pytest.raises(AmbiguousOrderCancelError) as observed:
+        run_bounded_spot_sdk_cancel(trade, lambda: trade.cancel_order(txid="O-1"))
+    assert isinstance(observed.value.__cause__, requests.exceptions.ConnectTimeout)
+    assert send.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (UnicodeError("malformed transport response"), AmbiguousOrderCancelError),
+        (
+            requests.exceptions.ConnectTimeout("connection not opened"),
+            requests.exceptions.ConnectTimeout,
+        ),
+    ],
+)
+def test_ccxt_cancel_checks_failures_outside_its_error_hierarchy(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, expected: type[Exception]
+) -> None:
+    """Keep arbitrary SDK failures unknown unless connection setup is proven to have failed.
+
+    Given: The CCXT call raises an exception outside CCXT's own hierarchy.
+    When: Snapper invokes the bounded cancel method.
+    Then: The connection failure is preserved and the unproven failure is kept unknown.
+    """
+    client = ccxt.kraken()
+    monkeypatch.setattr(client, "cancel_order", MagicMock(side_effect=failure))
+    try:
+        with pytest.raises(expected):
+            bounded_ccxt_cancel_method(client, "cancel_order")("O-1", None)
+    finally:
+        client.session.close()
 
 
 async def test_kraken_cancel_order_uses_short_ccxt_and_native_timeouts(

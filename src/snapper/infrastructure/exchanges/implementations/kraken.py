@@ -2731,6 +2731,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
+                retry_rate_limit_errors=False,
                 egress_kind="private_mutation",
                 egress_operation="cancel_order",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
