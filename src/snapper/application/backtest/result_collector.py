@@ -73,13 +73,25 @@ class ResultCollector:
         return {key: count for key, count in counters.items() if count > 0}
 
     def finish(self, run_public_id: str, end_date: datetime, portfolio: PortfolioTracker) -> None:
-        """Reconcile terminal funding and count orders left without eligible candles.
+        """Validate the run, settle funding and count unfilled orders.
+
+        Each in-period batch records equity even when no signals fire.
+        Warmup batches can update closing prices without recording equity.
 
         Args:
             run_public_id: Run identifier for terminal diagnostics.
             end_date: Upper bound on the funding observation window.
             portfolio: Final simulated portfolio.
+
+        Raises:
+            ValueError: If no candle was processed in the requested period.
         """
+        if not self.equity_points:
+            raise ValueError(
+                "No candles in the requested backtest period. "
+                "Check the exchange, instrument, timeframe and date range, "
+                "then import any missing candles."
+            )
         self.finish_funding(end_date, portfolio)
         pending = sum(len(orders) for orders in self.pending_fills.values())
         if pending:

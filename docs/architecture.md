@@ -422,6 +422,13 @@ digest.
 The executor logs the scan verdict and any refusal reasons in `opening
 history scan result`. The scan is read-only. Recording the opening balance
 remains a separate step that requires execution and balance witnesses.
+For history attribution refusals, both passes log counts grouped by window
+scope, recognised operation type, UTC day and the reasons that appeared
+together. Tip-only records have no operation day in this diagnostic. The
+summary also gives distinct and missing transaction, order and submission
+counts across those rows. The groups contain no row identifiers or amounts.
+Before-window groups describe individual timestamps. A per-currency opening
+cut also needs the complete transaction and balance history at that boundary.
 
 Once an anchor exists, spot execution replay is live: the dispatch
 feeds the evaluator a transactionally consistent bundle — the anchor, the
@@ -1339,10 +1346,15 @@ Other methods retain the usual 240-second delay after each poll.
 Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and
-budget for at most two `Ledgers` pages. The shared per-key limiter charges
-actual calls and applies the configured Kraken account tier. Observation
-gives order submissions and busy private REST work priority. An open resting
-order alone does not pause collection.
+budget for at most two `Ledgers` calls. A timed-out page can be retried once
+with the same bounds and token if the capture remains current, enough time
+remains, and there is a second call within that budget. The timed-out read
+uses its reserved points. If the retry loses its remaining time while waiting
+for private REST, the observer skips it before sending and charges no additional
+points. The shared per-key limiter charges actual calls and applies the
+configured Kraken account tier. Observation gives order
+submissions and busy private REST work priority. An open resting order
+alone does not pause collection.
 
 Postings append to `venue_ledger_entries` with uniqueness on
 `(wallet_public_id, exchange, mode, venue_ledger_id)`. A confirmed

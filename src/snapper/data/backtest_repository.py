@@ -27,6 +27,7 @@ from snapper.data.models import BacktestSignal
 from snapper.data.models import BacktestTrade
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
+from snapper.data.models import where_current_revision
 from snapper.data.repository import where_active
 from snapper.data.repository_types import BacktestComparisonInsertRow
 from snapper.data.repository_types import BacktestComparisonRow
@@ -42,6 +43,52 @@ from snapper.data.repository_types import BacktestSignalInsertRow
 from snapper.data.repository_types import BacktestSignalRow
 from snapper.data.repository_types import BacktestTradeInsertRow
 from snapper.data.repository_types import BacktestTradeRow
+
+
+def _run_revision(
+    existing: BacktestRun, new_status: str, bus_time: datetime, session_id: str, sequence_id: int
+) -> BacktestRun:
+    """Carry the entire run configuration through a status transition.
+
+    Args:
+        existing: Run revision being closed.
+        new_status: Status of the new revision.
+        bus_time: Start of the new revision.
+        session_id: Producing session.
+        sequence_id: Producer sequence number.
+
+    Returns:
+        Unpersisted revision retaining the existing lifecycle details.
+    """
+    return BacktestRun(
+        public_id=existing.public_id,
+        wallet_public_id=existing.wallet_public_id,
+        operator_public_id=existing.operator_public_id,
+        strategy_name=existing.strategy_name,
+        strategy_params=existing.strategy_params,
+        instrument_public_id=existing.instrument_public_id,
+        exchange=existing.exchange,
+        mode=existing.mode,
+        timeframe=existing.timeframe,
+        start_date=existing.start_date,
+        end_date=existing.end_date,
+        initial_cash=existing.initial_cash,
+        status=new_status,
+        execution_mode=existing.execution_mode,
+        fill_model=existing.fill_model,
+        slippage_bps=existing.slippage_bps,
+        commission_bps=existing.commission_bps,
+        config_hash=existing.config_hash,
+        target_execution_exchange=existing.target_execution_exchange,
+        created_by_user_id=existing.created_by_user_id,
+        started_at=existing.started_at,
+        completed_at=existing.completed_at,
+        error=existing.error,
+        process_name=existing.process_name,
+        session_id=session_id,
+        sequence_id=sequence_id,
+        timestamp=bus_time,
+    )
 
 
 def _run_to_dict(row: BacktestRun, native_symbol: str | None = None) -> BacktestRunRow:
@@ -359,6 +406,48 @@ class BacktestRepository:
             )
             return [_run_to_dict(run, native_symbol=sym) for run, sym in result.all()]
 
+    async def record_launch_failure(
+        self, public_id: str, bus_time: datetime, session_id: str, sequence_id: int, error: str
+    ) -> BacktestRunRow | None:
+        """Fail a pending launch or return the revision already owned by the runner.
+
+        A fast runner can commit its outcome during the launcher's grace period.
+        Claim only the still-open pending revision in the write itself. A clock
+        adjustment must never make a historical pending revision writable again.
+
+        Args:
+            public_id: Run identifier.
+            bus_time: Failure time, at least the creation time.
+            session_id: Launcher's session.
+            sequence_id: Launcher's sequence number.
+            error: Launch diagnostic.
+
+        Returns:
+            The runner's revision if it has already taken over. Returns None
+            for a launch failure or a missing run.
+        """
+        current = (
+            BacktestRun.public_id == public_id,
+            where_current_revision(BacktestRun.known_to),
+        )
+        async with self.session() as s:
+            pending = await s.scalar(
+                update(BacktestRun)
+                .where(*current, BacktestRun.status == "pending")
+                .values(known_to=bus_time)
+                .returning(BacktestRun)
+            )
+            if pending is not None:
+                failed = _run_revision(pending, "failed", bus_time, session_id, sequence_id)
+                failed.error = error
+                s.add(failed)
+                await s.commit()
+                return None
+            timestamp = await s.scalar(select(BacktestRun.timestamp).where(*current))
+        if timestamp is None:
+            return None
+        return await self.get_run(public_id, as_of=timestamp)
+
     async def update_run_status(
         self,
         public_id: str,
@@ -405,34 +494,10 @@ class BacktestRepository:
             await s.execute(
                 update(BacktestRun).where(BacktestRun.id == existing.id).values(known_to=bus_time)
             )
-            new_row = BacktestRun(
-                public_id=existing.public_id,
-                wallet_public_id=existing.wallet_public_id,
-                operator_public_id=existing.operator_public_id,
-                strategy_name=existing.strategy_name,
-                strategy_params=existing.strategy_params,
-                instrument_public_id=existing.instrument_public_id,
-                exchange=existing.exchange,
-                mode=existing.mode,
-                timeframe=existing.timeframe,
-                start_date=existing.start_date,
-                end_date=existing.end_date,
-                initial_cash=existing.initial_cash,
-                status=new_status,
-                execution_mode=existing.execution_mode,
-                fill_model=existing.fill_model,
-                slippage_bps=existing.slippage_bps,
-                commission_bps=existing.commission_bps,
-                config_hash=existing.config_hash,
-                created_by_user_id=existing.created_by_user_id,
-                started_at=started_at or existing.started_at,
-                completed_at=completed_at or existing.completed_at,
-                error=error if error is not None else existing.error,
-                process_name=existing.process_name,
-                session_id=session_id,
-                sequence_id=sequence_id,
-                timestamp=bus_time,
-            )
+            new_row = _run_revision(existing, new_status, bus_time, session_id, sequence_id)
+            new_row.started_at = started_at or existing.started_at
+            new_row.completed_at = completed_at or existing.completed_at
+            new_row.error = error if error is not None else existing.error
             s.add(new_row)
             await s.commit()
             await s.refresh(new_row)

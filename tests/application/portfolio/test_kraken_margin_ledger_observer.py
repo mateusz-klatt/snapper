@@ -12,11 +12,13 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 from unittest.mock import patch
 
 import pytest
 from ccxt import BadRequest
 from ccxt import NetworkError
+from ccxt import RequestTimeout
 
 from snapper.application.portfolio import reconciliation_dispatch
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
@@ -1360,6 +1362,43 @@ async def test_timed_out_ledger_request_spends_budget_and_stops_the_pass(error: 
     assert stored.api_points_used == 4
     assert _receipt(stored).next_token is None
     assert _receipt(stored).pages == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_request_timeout", [True, False])
+async def test_observer_retries_only_typed_venue_timeouts(is_request_timeout: bool) -> None:
+    """Keep the difference between venue timeouts and broader network failures.
+
+    Given a margin observation with time and budget to retry a Ledgers page,
+    When the client reports a timeout or a generic network failure,
+    Then only the timeout can retrieve a page again, using the same venue query.
+    """
+    repo = _Repo("margin_ledger_replay")
+    reader = _Reader()
+    permission = AsyncMock(return_value=True)
+    request = replace(_request(repo, reader), retry_timeout=permission)
+    error = RequestTimeout("venue timeout") if is_request_timeout else NetworkError("network")
+    page_read = AsyncMock(side_effect=[error, _page(_entry("L1", _END))])
+
+    with patch.object(reader, "read_venue_ledger_cursor_page", page_read):
+        stored = await _observe(repo, reader, request=request)
+
+    assert stored is not None
+    query = call(_START - 1, _END, None)
+    if is_request_timeout:
+        assert page_read.await_args_list == [query, query]
+        permission.assert_awaited_once_with()
+        assert stored.api_points_used == 6
+        assert stored.evidence_status is None
+        assert len(_receipt(stored).pages) == 1
+        assert [row["venue_ledger_id"] for row in repo.commits[0][0]] == ["L1"]
+    else:
+        assert page_read.await_args_list == [query]
+        permission.assert_not_awaited()
+        assert stored.api_points_used == 4
+        assert stored.evidence_status == "ledger_backlog"
+        assert _receipt(stored).pages == ()
+        assert repo.commits[0][0] == ()
 
 
 @pytest.mark.asyncio

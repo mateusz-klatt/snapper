@@ -30,16 +30,18 @@ from snapper.data.backtest_repository import BacktestRepository
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
+from tests.helpers.sqlite_migration_template import build_revision_template
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-async def _setup_db(tmp_path: Path) -> tuple[Any, BacktestRepository, str]:
-    """Create a fresh tmp_path-scoped SQLite DB with all tables."""
-    db_path = tmp_path / "hardening.db"
+async def _setup_db(
+    tmp_path: Path,
+) -> tuple[repo_module.SQLAlchemyRepository, BacktestRepository, str]:
+    """Apply the migrations that install the single-running index."""
+    db_path = await asyncio.to_thread(build_revision_template, tmp_path, "head")
     db_url = f"sqlite+aiosqlite:///{db_path}"
     repo = repo_module.SQLAlchemyRepository(db_url)
-    await repo.create_all()
     bt_repo = BacktestRepository(repo.session_factory)
     return repo, bt_repo, db_url
 
@@ -48,7 +50,7 @@ async def _create_pending_run(bt_repo: BacktestRepository, status: str = "pendin
     """Insert a pending backtest_runs row and return its public_id."""
     _, public_id = await bt_repo.create_run(
         row={
-            "wallet_public_id": "w-1",
+            "wallet_public_id": "01948f94-0001-7a00-8000-00000000bbbb",
             "strategy_name": "stub",
             "strategy_params": {},
             "instrument_public_id": "BTC-USD",
@@ -138,10 +140,22 @@ class TestHardeningIntegration:
 
     @pytest.mark.timeout(15)
     async def test_concurrent_second_run_rejected_at_db_layer(self, tmp_path: Path) -> None:
-        """Two runners racing into 'running' — one wins, the other transitions to failed."""
+        """Check the database constraint while the first run processes a candle.
+
+        Given: Two pending runs on a shared database.
+        When: The second starts inside the first strategy's candle callback.
+        Then: The first completes with no trades and the second reports a conflict.
+        """
         repo, bt_repo, db_url = await _setup_db(tmp_path)
         first = await _create_pending_run(bt_repo)
         second = await _create_pending_run(bt_repo)
+        runner_b = BacktestRunnerProcess(second, db_url, progress_publish=AsyncMock())
+
+        async def start_second_run(instrument: str, payload: str) -> list[StrategySignal]:
+            with patch.object(_StubStrategy, "_handle_candle_data", return_value=[]):
+                await runner_b.start()
+            return []
+
         with (
             patch(
                 "snapper.application.backtest.runner.get_repository",
@@ -149,22 +163,25 @@ class TestHardeningIntegration:
             ),
             patch.dict(
                 "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
-                {"stub": MagicMock()},
+                {"stub": _StubStrategy},
             ),
+            patch.object(repo, "get_candles", return_value=[_candle_row(NOW, 100.0)]),
+            patch.object(_StubStrategy, "_handle_candle_data", side_effect=start_second_run),
         ):
-            runner_a = BacktestRunnerProcess(run_public_id=first, db_url=db_url)
-            runner_b = BacktestRunnerProcess(run_public_id=second, db_url=db_url)
+            runner_a = BacktestRunnerProcess(first, db_url, progress_publish=AsyncMock())
             await runner_a.start()
-            await runner_b.start()
 
-        first_run = await bt_repo.get_run(first, as_of=datetime.now(UTC))
-        second_run = await bt_repo.get_run(second, as_of=datetime.now(UTC))
+        now = datetime.now(UTC)
+        first_run = await bt_repo.get_run(first, as_of=now)
+        second_run = await bt_repo.get_run(second, as_of=now)
         assert first_run is not None
         assert second_run is not None
-        statuses = {first_run["status"], second_run["status"]}
-        assert "completed" in statuses or "failed" in statuses
-        if second_run["status"] == "failed":
-            assert "another backtest" in (second_run.get("error") or "").lower()
+        assert first_run["status"] == "completed"
+        result = await bt_repo.get_result(first, as_of=now)
+        assert result is not None
+        assert result["total_trades"] == 0
+        assert second_run["status"] == "failed"
+        assert "another backtest" in (second_run.get("error") or "").lower()
 
     @pytest.mark.timeout(30)
     async def test_warmup_gating_parity_between_engines(self) -> None:

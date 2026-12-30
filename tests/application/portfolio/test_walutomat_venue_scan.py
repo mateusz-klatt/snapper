@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
@@ -479,6 +480,215 @@ def test_clean_scan_calibrates_all_four_filled_orders_and_records_external_fx_ti
     assert "wallet-test-1" not in rendered
     assert "ext-web-1" not in rendered
     assert "139.80" not in rendered
+
+
+def test_history_attribution_diagnostic_counts_shared_direct_fx_row_once() -> None:
+    """Report both attribution refusals for one row seen in both history walks.
+
+    Given: Both history walks contain one DIRECT_FX row with an unrecognised API submission,
+    When: The scan is evaluated and its two-pass summary is rendered,
+    Then: The shared row is counted once with both refusals and no private values.
+    """
+    scan_input = _clean_four_order_scan_input()
+    assert scan_input.history is not None
+    rows = tuple(
+        (
+            replace(
+                row,
+                item=replace(
+                    row.item,
+                    operation_type="DIRECT_FX",
+                    ordered_by="API/private-test-key",
+                    submit_id="sub-filled-1",
+                ),
+            )
+            if row.item.item_id == 430
+            else row
+        )
+        for row in scan_input.history.unfiltered_rows
+    )
+    history = _window(rows)
+    assert any(row.item.item_id == 430 for row in history.date_from_rows)
+
+    refused = evaluate_walutomat_venue_scan(replace(scan_input, history=history))
+    verified = verify_two_walutomat_venue_scans(refused, refused)
+    refusals = ["api_attributed_unknown_order_id", "foreign_or_unknown_submit_id_on_venue"]
+    expected = [
+        {
+            "scope": "in_window",
+            "operation_type": "DIRECT_FX",
+            "utc_day": "2026-07-20",
+            "refusals": refusals,
+            "row_count": 1,
+        }
+    ]
+
+    assert refused.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert refused.refusals == tuple(refusals)
+    assert refused.external_rows_with_submit_id_count == 1
+    assert verified.both_passes_complete is True
+    assert verified.verified_clean is False
+    first_summary = refused.to_public_log_summary()
+    assert first_summary["history_attribution_refusal_counts"] == expected
+    assert first_summary["history_attribution_identifier_counts"] == {
+        "distinct_transaction_ids": 1,
+        "distinct_order_ids": 0,
+        "distinct_submit_ids": 1,
+        "missing_transaction_ids": 0,
+        "missing_order_ids": 1,
+        "missing_submit_ids": 0,
+    }
+    summary = verified.to_public_log_summary()
+    assert summary["first_scan"] == first_summary
+    assert summary["second_history_attribution_refusal_counts"] == expected
+    for private_value in ("private-test-key", "sub-filled-1", "tx-430", "40.00", "wallet-test-1"):
+        assert private_value not in repr(summary)
+
+
+@pytest.mark.parametrize(
+    ("offset_hours", "scope", "utc_day"),
+    [(2, "before_window", "2026-07-18"), (None, "unknown_time", None)],
+)
+def test_history_attribution_diagnostic_uses_utc_day_and_redacts_unknown_operation(
+    offset_hours: int | None, scope: str, utc_day: str | None
+) -> None:
+    """Use UTC days and redact unknown operation names in the diagnostic.
+
+    Given: A retained API row with an unknown operation and an offset or naive timestamp,
+    When: The scan is evaluated and the diagnostic is rendered,
+    Then: The report redacts private values and includes a UTC day only for the offset timestamp.
+    """
+    scan_input = _clean_four_order_scan_input()
+    assert scan_input.history is not None
+    *other_rows, retained = scan_input.history.unfiltered_rows
+    local_time = (
+        retained.occurred_at.replace(tzinfo=None)
+        if offset_hours is None
+        else retained.occurred_at.astimezone(timezone(timedelta(hours=offset_hours)))
+    )
+    amended = replace(
+        retained,
+        occurred_at=local_time,
+        item=replace(
+            retained.item,
+            occurred_at=local_time,
+            operation_type="private-operation-marker",
+            ordered_by="API/private-test-key",
+            transaction_id=None if offset_hours is None else retained.item.transaction_id,
+            submit_id="" if offset_hours is None else "private-submit-marker",
+        ),
+    )
+    clean = evaluate_walutomat_venue_scan(scan_input)
+    refused = evaluate_walutomat_venue_scan(
+        replace(scan_input, history=_window((*other_rows, amended)))
+    )
+
+    refused_summary = refused.to_public_log_summary()
+    count = refused_summary["history_attribution_refusal_counts"]
+    refusals = ["api_attributed_unknown_order_id"]
+    if offset_hours is not None:
+        refusals.append("foreign_or_unknown_submit_id_on_venue")
+    assert count == [
+        {
+            "scope": scope,
+            "operation_type": "UNKNOWN",
+            "utc_day": utc_day,
+            "refusals": refusals,
+            "row_count": 1,
+        }
+    ]
+    assert "unsupported_operation_type" in refused.refusals
+    summary = verify_two_walutomat_venue_scans(clean, refused).to_public_log_summary()
+    assert clean.to_public_log_summary()["history_attribution_refusal_counts"] == []
+    assert summary["second_history_attribution_refusal_counts"] == count
+    assert refused_summary["history_attribution_identifier_counts"] == {
+        "distinct_transaction_ids": int(offset_hours is not None),
+        "distinct_order_ids": 0,
+        "distinct_submit_ids": int(offset_hours is not None),
+        "missing_transaction_ids": int(offset_hours is None),
+        "missing_order_ids": 1,
+        "missing_submit_ids": int(offset_hours is None),
+    }
+    assert "private-operation-marker" not in repr(summary)
+    assert "private-submit-marker" not in repr(summary)
+
+
+def test_history_attribution_identifier_counts_distinguish_retained_trade_groups() -> None:
+    """Count distinct identifiers when the grouped refusal counts agree.
+
+    Given: Two scans of three retained rows with identical refusal groups but different IDs,
+    When: Both scans are evaluated and the diagnostic summaries are rendered,
+    Then: The distinct counts separate the scans without revealing identifiers or amounts.
+    """
+    scan_input = _clean_four_order_scan_input()
+    assert scan_input.history is not None
+    *unmodified, payin, pln_edge, eur_edge = scan_input.history.unfiltered_rows
+    pre_window = pln_edge.occurred_at
+    one_trade = ("private-transaction-one", "private-order-one", "private-submit-one")
+    another_trade = ("private-transaction-two", "private-order-two", "private-submit-two")
+    fee = _with_item(
+        _fx_entry(431, pre_window, ("-0.10", "90.00"), one_trade[1], one_trade[2]),
+        operation_type="COMMISSION",
+    )
+    fee = replace(fee, item=replace(fee.item, transaction_id=one_trade[0]))
+    payin = replace(
+        payin,
+        item=replace(payin.item, operation_amount=Decimal("40.10"), balance_after=Decimal("90.10")),
+    )
+    eur_leg = _fx_entry(
+        eur_edge.item.item_id, pre_window, ("50.00", "50.00"), one_trade[1], one_trade[2]
+    )
+    eur_leg = replace(eur_leg, item=replace(eur_leg.item, transaction_id=one_trade[0]))
+
+    def history_with_pln_leg(attribution: tuple[str, str, str]) -> WalutomatHistoryWindowRead:
+        """Keep the PLN leg at the retained edge, where the counter leg may be absent."""
+        pln_leg = _pln_fx_leg(pln_edge.item.item_id, pre_window, ("-43.00", "215.00"), attribution)
+        return _window((*unmodified, fee, payin, pln_leg, eur_leg))
+
+    first = evaluate_walutomat_venue_scan(
+        replace(scan_input, history=history_with_pln_leg(one_trade))
+    )
+    second = evaluate_walutomat_venue_scan(
+        replace(scan_input, history=history_with_pln_leg(another_trade))
+    )
+    first_summary = first.to_public_log_summary()
+    second_summary = second.to_public_log_summary()
+    refusals = ("api_attributed_unknown_order_id", "foreign_or_unknown_submit_id_on_venue")
+    assert first.refusals == second.refusals == refusals
+    assert first.reads_complete and second.reads_complete
+    assert (
+        first_summary["history_attribution_refusal_counts"]
+        == second_summary["history_attribution_refusal_counts"]
+        == [
+            {
+                "scope": "before_window",
+                "operation_type": operation,
+                "utc_day": "2026-07-18",
+                "refusals": list(refusals),
+                "row_count": count,
+            }
+            for operation, count in (("COMMISSION", 1), ("MARKET_FX", 2))
+        ]
+    )
+    for pass_summary, distinct_count in ((first_summary, 1), (second_summary, 2)):
+        assert pass_summary["history_attribution_identifier_counts"] == {
+            "distinct_transaction_ids": distinct_count,
+            "distinct_order_ids": distinct_count,
+            "distinct_submit_ids": distinct_count,
+            "missing_transaction_ids": 0,
+            "missing_order_ids": 0,
+            "missing_submit_ids": 0,
+        }
+    verified = verify_two_walutomat_venue_scans(first, second)
+    assert verified.verified_clean is False
+    summary = verified.to_public_log_summary()
+    assert summary["first_scan"] == first_summary
+    assert (
+        summary["second_history_attribution_identifier_counts"]
+        == second_summary["history_attribution_identifier_counts"]
+    )
+    for private_value in (*one_trade, *another_trade, "-0.10", "40.10"):
+        assert private_value not in repr(summary)
 
 
 def test_date_from_and_unfiltered_row_content_mismatch_is_refused() -> None:
@@ -1206,6 +1416,18 @@ def test_pinned_end_behind_tip_refuses_clean_and_detects_refused_submit_id_in_ne
         )
     )
     assert "refused_or_unsettled_submit_id_on_venue" in late_refused_report.refusals
+    assert late_refused_report.to_public_log_summary()["history_attribution_refusal_counts"] == [
+        {
+            "scope": "newer_than_tip",
+            "operation_type": "MARKET_FX",
+            "utc_day": "2026-11-10",
+            "refusals": [
+                "api_attributed_unknown_order_id",
+                "foreign_or_unknown_submit_id_on_venue",
+            ],
+            "row_count": 1,
+        }
+    ]
 
     broken_newer = evaluate_walutomat_venue_scan(
         replace(behind_tip, venue_balances={"EUR": _bal("999.00")})
@@ -1703,6 +1925,15 @@ def test_bracketing_tip_payload_mismatches_and_extra_records_refuse() -> None:
     assert verified.repeat_digest_matched is False
     assert verified.both_passes_complete is False
     assert verified.verified_clean is False
+    assert tampered_second.to_public_log_summary()["history_attribution_refusal_counts"] == [
+        {
+            "scope": "tip_only",
+            "operation_type": "COMMISSION",
+            "utc_day": None,
+            "refusals": ["foreign_or_unknown_submit_id_on_venue"],
+            "row_count": 2,
+        }
+    ]
 
     genesis_mismatch = evaluate_walutomat_venue_scan(
         replace(base_input, tip_before=_tip(head_item, reached_genesis=True))

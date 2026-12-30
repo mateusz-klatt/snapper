@@ -146,6 +146,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
@@ -254,6 +255,9 @@ _CCXT_LEDGERS_COST: Final[int] = 6
 _OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
     "kraken_observer_order_guard", default=None
 )
+_LEDGER_RETRY_CAN_SEND: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
+    "kraken_ledger_retry_can_send", default=None
+)
 _BACKGROUND_READ: Final[ContextVar[bool]] = ContextVar(
     "kraken_background_read",
     default=False,
@@ -335,6 +339,23 @@ def background_ledger_reads(order_changed: Callable[[], bool]) -> Iterator[None]
         _OBSERVER_GUARD.reset(token)
 
 
+@contextlib.contextmanager
+def ledger_retry_dispatch(can_send: Callable[[], bool]) -> Iterator[None]:
+    """Apply the observation's synchronous dispatch guard to its single retry.
+
+    Args:
+        can_send: Check capture and pass time without performing I/O.
+
+    Yields:
+        Nothing.
+    """
+    token = _LEDGER_RETRY_CAN_SEND.set(can_send)
+    try:
+        yield
+    finally:
+        _LEDGER_RETRY_CAN_SEND.reset(token)
+
+
 class PrivateRestBusyError(RuntimeError):
     """A budgeted private read skipped rather than queue for the nonce lock."""
 
@@ -344,6 +365,12 @@ def _check_observer_order() -> None:
     guard = _OBSERVER_GUARD.get()
     if guard is not None and guard():
         raise PrivateRestBusyError("Order interrupted Kraken ledger observation")
+
+
+def _check_ledger_retry_window(can_send: Callable[[], bool]) -> None:
+    """Skip a retry whose capture or pass can no longer admit a request."""
+    if not can_send():
+        raise PrivateRestBusyError("Kraken ledger retry dispatch cutoff reached")
 
 
 def _equity_balance(payload: object) -> KrakenTradeBalance:
@@ -3256,6 +3283,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             RuntimeError: When API credentials are missing.
             KrakenLedgerPermissionMissingError: When the key cannot query ledgers.
+            KrakenLedgerRequestTimeoutError: When a bounded observer page times out.
             ValueError: When the request token or response envelope is malformed.
         """
         params: dict[str, object] = {"start": start, "end": end, "with_cursor": "true"}
@@ -3263,7 +3291,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         if token is not None:
             params["cursor"] = token
         if _OBSERVER_GUARD.get() is not None:
-            return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            try:
+                return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            except TimeoutError as exc:
+                if isinstance(exc.__cause__, ccxt.RequestTimeout):
+                    raise KrakenLedgerRequestTimeoutError(str(exc)) from exc
+                raise
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostLedgers,
             params,
@@ -3538,6 +3571,23 @@ class KrakenExchangeClient(ExchangeClientBase):
         async def send(params: dict[str, object]) -> object:
             """Start the deadline at lock acquisition, including the first scheduling delay."""
             _check_observer_order()
+            can_send = _LEDGER_RETRY_CAN_SEND.get()
+            if endpoint == "Ledgers" and can_send is not None:
+                _check_ledger_retry_window(can_send)
+
+                def admit_retry() -> None:
+                    """Check the latest cutoff before charging for the HTTP request."""
+                    _check_observer_order()
+                    _check_ledger_retry_window(can_send)
+                    self._call_counter.add(self._call_counter.limit.points("privatePostLedgers"))
+
+                return await read_cut_payload(
+                    self._get_ledger_ccxt_client(),
+                    endpoint,
+                    params,
+                    started_at=self._private_rest_started,
+                    before_send=admit_retry,
+                )
             return await read_cut_payload(
                 self._get_ledger_ccxt_client(),
                 endpoint,
@@ -5850,9 +5900,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
         observer = _OBSERVER_GUARD.get() is not None
+        retry_guard = (
+            _LEDGER_RETRY_CAN_SEND.get() if turn.operation == "privatePostLedgers" else None
+        )
         queued_seconds = 0.0
         while True:
             _check_observer_order()
+            if retry_guard is not None:
+                _check_ledger_retry_window(retry_guard)
             if observer and self._observer_should_yield():
                 await _turn_sleep(0.25)
                 continue
@@ -5863,9 +5918,16 @@ class KrakenExchangeClient(ExchangeClientBase):
                 continue
             queued_seconds += await self._acquire_turn_lock(observer=observer)
             if not self._seconds_until_turn(turn):
-                self._call_counter.add(turn.points)
-                if turn.loss is not None:
-                    turn.loss.remaining = max(0, turn.loss.remaining - 1)
+                if retry_guard is not None:
+                    try:
+                        _check_ledger_retry_window(retry_guard)
+                    except BaseException:
+                        self._private_rest_lock.release()
+                        raise
+                else:
+                    self._call_counter.add(turn.points)
+                    if turn.loss is not None:
+                        turn.loss.remaining = max(0, turn.loss.remaining - 1)
                 return queued_seconds
             self._private_rest_lock.release()
 

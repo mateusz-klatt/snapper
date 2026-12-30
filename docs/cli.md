@@ -2852,6 +2852,9 @@ helper before printing.
 
 Run a backtest synchronously. Creates a DB record, executes the engine
 in-process, and persists results (signals, trades, equity, metrics).
+For a fresh database, start with the [offline example](backtesting.md#first-backtest-in-a-disposable-container).
+The following command requires an active Kraken instrument and imported
+hourly candles for the selected dates.
 
 ```bash
 snapper backtest-run \
@@ -2888,10 +2891,11 @@ exchange: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and `PAPER_FEE_BPS`
 for every other one. `--commission-bps 0` runs without fees. The command
 prints the commission and stores it with the run.
 
-`--execution-mode` is persisted on the run, but the CLI computes the
-pairing config hash with execution mode excluded and currently
-instantiates `DirectDbEngine` directly. Use `POST /api/backtests` for
-a run that actually executes through `zmq_replay`.
+`--execution-mode` selects the engine for this run. A rerun uses the
+stored mode. Direct DB and ZMQ replay share a comparison hash when all
+other inputs match. A period containing only warmup data or no candles
+ends with a failed run and exit code 1. A strategy may process candles
+and complete with zero trades.
 
 ### `backtest-list`
 
