@@ -141,6 +141,7 @@ class TestLoadDefaultRegistry:
         reg = load_default_registry()
 
         assert set(reg.all_subscribe_prefixes()) == {
+            "bus.kraken_spot_new_listing",
             "bus.strategy_close_refused",
             "bus.strategy_late_candle_entry",
             "orders.events.",
