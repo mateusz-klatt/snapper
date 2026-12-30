@@ -1911,6 +1911,8 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `result_unknown` | The round is over, but the records don't say what it traded. |
 | `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two breaching reads within two minutes latch the guard. |
 | `loss_result_unreadable` | The combined risk has been unknown for five minutes. The owner gets an alert, and unknown risk blocks new openings from the first unreadable observation. |
+| `loss_guard_failed` | Loss accounting failed unexpectedly. The pass blocks openings and the loop retries on the next pass. |
+| `loss_guard_timeout` | Loss accounting exceeded the shared five-second budget for both modes. Openings wait for fresh evidence. |
 | `loss_account_mismatch` | The selected Kraken account or environment differs from the one bound to the loss guard. The owner gets an alert and openings stay blocked. |
 | `loss_fx_fallback` | A held position uses the USD fallback for the loss ceiling because a fresh EUR/USD rate is unavailable. |
 | `clocks_differ` | Our clock and Kraken's clock are too far apart. |
@@ -1945,6 +1947,23 @@ stay blocked until the operator explicitly accepts that round or its result
 is reconciled. A reset targets the exact active trip and audits the operator,
 reason and settled baseline. The selected mode must be disabled and stays
 disabled after the reset.
+
+Before switching the keeper on after an upgrade, run
+`snapper futures-keeper status` with the switch off. Check
+`loss_scopes[].unknown_rounds` for finished round IDs with missing P&L,
+including rounds recorded by an earlier image. If the keeper has no recorded
+open loss for one of those rounds, it blocks openings. Reconcile the missing
+fills or, after checking the venue history, use
+`snapper futures-keeper reset-loss --wallet WALLET_ID --mode MODE --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"`.
+Repeat `--accept-round` for each round you accept. Include
+`--expected-trip TRIPPED_AT` from status when a trip is active.
+
+The latest loss episode still binds the wallet and mode to its Kraken
+account and environment after a reset. Replacing that account or environment
+under the same wallet leaves openings blocked and pages the owner.
+`reset-loss` clears an active trip or accepts named missing rounds. Rebinding
+that loss history to a different account requires a separate operation that
+this release does not provide.
 
 Before rolling back to the image that predates migration 0098, set
 `futures_keeper_switch` to `off` and compare the keeper's recorded positions

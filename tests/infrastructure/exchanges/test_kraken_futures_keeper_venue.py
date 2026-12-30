@@ -2052,14 +2052,40 @@ async def test_the_real_system_and_the_real_clock_are_the_default() -> None:
     venue.close()
 
 
-async def test_position_reports_other_contracts_without_changing_held_size(scene: _Scene) -> None:
-    """Expose unattributable account exposure to the guard without changing a close look.
+@pytest.mark.parametrize(
+    ("foreign_row", "unknown_contract"),
+    [
+        (_position(symbol="PF_SOLUSD"), True),
+        ({"symbol": "PF_SOLUSD", "size": "bad", "side": 3}, True),
+        ({"symbol": "PF_XBTUSD", "size": "bad"}, False),
+    ],
+)
+async def test_position_reports_other_contracts_without_changing_held_size(
+    scene: _Scene, foreign_row: JsonValue, unknown_contract: bool
+) -> None:
+    """Preserve master’s position lookup for foreign rows with a readable symbol.
 
-    Given: An ETH position and a venue row for an unsupported contract.
+    Given: A valid ETH position and an unsupported or malformed foreign position.
     When: The keeper reads ETH from the ordinary positions endpoint.
-    Then: ETH keeps its exact observed size and open-risk evidence flags the extra exposure.
+    Then: ETH keeps its exact observed size and unsupported exposure flags aggregate risk.
     """
-    scene.reply("openpositions", _ok(openPositions=[_position(), _position(symbol="PF_SOLUSD")]))
+    scene.reply("openpositions", _ok(openPositions=[_position(), foreign_row]))
     position = await scene.venue.read_position(_ETH)
     assert position.size == Decimal("0.018")
-    assert position.other_contract_present
+    assert position.other_contract_present is unknown_contract
+
+
+async def test_public_mark_rejects_ticker_for_another_contract(scene: _Scene) -> None:
+    """Refuse a response that prices a different contract.
+
+    Given: An ETH mark request with a BTC ticker response.
+    When: The guard reads the mark using that response.
+    Then: The venue rejects the proof for ETH.
+    """
+    scene.reply(_TICKER, _ok(ticker={"symbol": "PF_XBTUSD", "markPrice": "50000"}))
+    with (
+        _as_executor(),
+        pytest.raises(KeeperVenueError, match="the price belongs to another contract"),
+    ):
+        await scene.venue.read_mark(_ETH)
+    assert scene.kraken.paths == [_TICKER]

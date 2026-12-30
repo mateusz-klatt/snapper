@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import CreateSchema
@@ -533,9 +534,11 @@ async def postgres_repository() -> AsyncIterator[SQLAlchemyRepository]:
                     for model in (
                         Control,
                         FuturesKeeperRecord,
+                        FuturesKeeperLossRound,
                         FuturesKeeperLossTrip,
                         FuturesKeeperLossUnknown,
                         LiveHaltLatch,
+                        Setting,
                     )
                 ],
             )
@@ -1191,6 +1194,8 @@ async def test_unknown_finished_round_requires_explicit_audited_acceptance(
         wallet, "live", ACCOUNT_DIGEST, at("09:07"), {}, (round_id,)
     )
     assert await tables.record_loss_rounds(observation) == {}
+    different_account = replace(observation, account_digest="2" * 64)
+    assert await tables.record_loss_rounds(different_account) == {}
     request = KeeperLossResetRequest(str(uuid4()), "verified flat at venue", None, (round_id,))
     wrong_round = replace(request, accept_unknown_rounds=(str(uuid4()),))
     with pytest.raises(KeeperLossResetError, match="no longer has unknown"):
@@ -1206,4 +1211,51 @@ async def test_unknown_finished_round_requires_explicit_audited_acceptance(
             at("09:08"),
             request.operator_public_id,
             request.reason,
+        )
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_postgres_loss_store_reset_and_switch_use_the_same_episode(
+    postgres_repository: SQLAlchemyRepository, settings: FakeSettings
+) -> None:
+    """Exercise native PostgreSQL trip, notice, switch and reset transactions.
+
+    Given: A committed trip, unknown interval, settled result and a switch selecting rehearsal.
+    When: The keeper attempts a switch change and an operator resets the exact trip.
+    Then: Rehearsal is preserved, the matching live switch disables, and reset clears unknown risk.
+    """
+    tables = KeeperTables(postgres_repository, settings)
+    trip = await tables.trip_loss(_loss_trip())
+    await tables.save(_previous_settled_round())
+    await tables.set_loss_unknown(trip.wallet_public_id, trip.mode, at("09:05"))
+    assert {
+        notice.kind for notice in await list_keeper_loss_notices(postgres_repository, at("09:10"))
+    } == {"trip", "unknown"}
+    await _store_keeper_switch(postgres_repository, "dry_run")
+    assert not await tables.turn_off_for_loss(trip)
+    await _store_keeper_switch(postgres_repository, "on")
+    assert await tables.turn_off_for_loss(trip)
+    reset = await tables.reset_loss(
+        trip.wallet_public_id,
+        trip.mode,
+        KeeperLossResetRequest(str(uuid4()), "verified ledger", trip.tripped_at),
+        now=at("09:11"),
+    )
+    state = await tables.read_loss_state(trip.wallet_public_id, trip.mode)
+    assert (state.trip, state.unknown_since, state.baseline_usd) == (
+        None,
+        None,
+        Decimal("-1.52325"),
+    )
+    assert reset.tripped_at == trip.tripped_at
+    assert await list_keeper_loss_notices(postgres_repository, at("09:11")) == ()
+    async with postgres_repository.session() as session:
+        assert (
+            await session.scalar(
+                select(Setting.value)
+                .where(Setting.key == FUTURES_KEEPER_SWITCH)
+                .order_by(Setting.id.desc())
+                .limit(1)
+            )
+            == "off"
         )

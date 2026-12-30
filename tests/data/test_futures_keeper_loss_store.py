@@ -258,3 +258,14 @@ def test_migration_leaves_the_previous_keeper_journal_writable(
             assert conn.execute(sa.select(journal.c.purpose)).scalars().all() == ["open", "close"]
     finally:
         engine.dispose()
+
+
+def test_trip_rejects_a_raw_account_identifier() -> None:
+    """Require the privacy-preserving account digest on a trip.
+
+    Given: A UUID in place of the verified account digest.
+    When: The store constructs the trip evidence.
+    Then: The unsupported account identifier is refused before persistence.
+    """
+    with pytest.raises(ValueError, match="verified account digest"):
+        replace(_TRIP, account_digest=_WALLET)

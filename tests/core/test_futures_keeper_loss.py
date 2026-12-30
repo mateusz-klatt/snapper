@@ -13,6 +13,7 @@ import pytest
 from snapper.core.futures_keeper_loss import KeeperLossLeg
 from snapper.core.futures_keeper_loss import marked_keeper_result
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import MAX_LOOK_AGE
@@ -278,3 +279,25 @@ def test_untracked_contract_makes_wallet_loss_unknown() -> None:
     """
     position = replace(_position("0"), other_contract_present=True)
     assert marked_keeper_result([KeeperLossLeg((), position)], _NOW) is None
+
+
+@pytest.mark.parametrize("filled", ["0.01", "0.004", "0"])
+def test_historical_round_with_all_executions_accounted_for_has_known_result(filled: str) -> None:
+    """Keep fully accounted historical rounds usable without a retained open loss.
+
+    Given: An old opening that filled fully, filled partly, or expired without leaving.
+    When: Every executed unit has been closed and the wallet position is flat.
+    Then: The settled loss is known without an audited acceptance or a prior mark.
+    """
+    sent, accepted = _opened(size=filled if filled != "0" else "0.01")
+    sent = replace(sent, size=Decimal("0.01"))
+    if filled == "0":
+        records = (sent, replace(sent, event=EXPIRED, size=_ZERO, ends_at=None))
+    else:
+        records = _closed((sent, accepted), size=filled, finished_at=_CLOSE_SENT)
+    [round_] = read_rounds(records)
+    assert round_.is_over
+    assert not round_.has_unknown_result
+    assert (
+        marked_keeper_result([KeeperLossLeg((round_,), _position("0"))], _NOW) == round_.result_usd
+    )

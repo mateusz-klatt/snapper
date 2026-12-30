@@ -831,15 +831,23 @@ async def test_other_wallet_loss_cannot_veto_a_healthy_active_rehearsal(
     assert office.tables.instructions.rehearsal == answer.document
 
 
-async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(office: Office) -> None:
+@pytest.mark.parametrize("unreadable", [True, False])
+async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(
+    office: Office, unreadable: bool
+) -> None:
     """Keep an unverified active wallet from passing the preliminary gate.
 
-    Given: The only active wallet's durable loss state cannot be read.
+    Given: The only active wallet has unavailable or unresolved durable loss evidence.
     When: An administrator asks for a test.
     Then: The desk refuses it and keeps the mode request empty.
     """
-    office.tables.failures.add("read_loss_state")
-    with pytest.raises(KeeperRequestError, match="the wallet's loss guard could not be read"):
+    if unreadable:
+        office.tables.failures.add("read_loss_state")
+        reason = "the wallet's loss guard could not be read"
+    else:
+        await office.tables.set_loss_unknown(WALLET, "live", office.clock())
+        reason = "the wallet's loss result is unknown"
+    with pytest.raises(KeeperRequestError, match=reason):
         await office.desk.start_test(office.request())
     assert office.tables.instructions.request is None
 
@@ -866,3 +874,33 @@ async def test_test_precheck_uses_the_strictest_contract_and_owner_limits(
     with pytest.raises(KeeperRequestError, match="the loss limit is reached"):
         await office.desk.hand_in_test(office.request(mode="dry_run"))
     assert office.tables.instructions.rehearsal is None
+
+
+async def test_status_names_old_unknown_round_before_enabling_keeper(office: Office) -> None:
+    """Expose the exact historical round the operator may accept while the mode is off.
+
+    Given: A disabled mode and an old journal entry marked finished without a closing fill.
+    When: The operator reads the keeper's loss scopes before enabling it.
+    Then: The scope names the round ID and leaves the active trip empty.
+    """
+    office.tables.instructions = replace(office.tables.instructions, switch="off")
+    office.book("09:10")
+    opening = office.tables.records[0]
+    office.tables.records.append(
+        replace(
+            opening,
+            event=FINISHED,
+            size=Decimal(0),
+            happened_at=at("15:00"),
+            ends_at=None,
+        )
+    )
+    office.clock.now = at("16:00")
+    state = await office.desk.read()
+    assert {
+        "wallet_public_id": WALLET,
+        "mode": "live",
+        "active_trip_at": None,
+        "account_mismatch": False,
+        "unknown_rounds": [opening.order.client_order_id],
+    } in await office.desk.loss_status(state)
