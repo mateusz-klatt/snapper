@@ -1313,6 +1313,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         self._ws_client: FuturesWSClient | None = None
         self._private_ws_client: FuturesWSClient | None = None
         self._tick_queue: asyncio.Queue[TickerUpdate] = asyncio.Queue(maxsize=_TICK_QUEUE_MAX_SIZE)
+        self._quote_funding_capture_enabled = False
         self._trade_queue: asyncio.Queue[TradeUpdate] = asyncio.Queue(maxsize=_QUEUE_MAX_SIZE)
         self._candle_queue: asyncio.Queue[CandleUpdate] = asyncio.Queue(
             maxsize=_TICK_QUEUE_MAX_SIZE
@@ -1606,12 +1607,22 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         """
         try:
             product_id = self._product_id_from_message(message)
-            tick = parse_kraken_futures_ticker(self._ticker_parse_payload(message, product_id))
+            payload = self._ticker_parse_payload(message, product_id)
+            if self._quote_funding_capture_enabled and product_id in ("PF_XBTUSD", "PF_ETHUSD"):
+                received_at = datetime.now(UTC)
+                tick = parse_kraken_futures_ticker(payload, capture_quote=True)
+                tick.quote_received_at = received_at
+            else:
+                tick = parse_kraken_futures_ticker(payload)
             if product_id:
                 self._health_tracker.mark_data_seen("ticker", product_id)
             _enqueue_or_drop_oldest(self._tick_queue, tick, "Tick")
         except (ValueError, KeyError) as exc:
             logger.debug(f"Skipping unparseable ticker WS message: {exc}")
+
+    def enable_quote_funding_capture(self) -> None:
+        """Record quote metadata for the selected perpetuals on the existing ticker stream."""
+        self._quote_funding_capture_enabled = True
 
     @staticmethod
     def _product_id_from_message(message: dict[str, Any]) -> str:

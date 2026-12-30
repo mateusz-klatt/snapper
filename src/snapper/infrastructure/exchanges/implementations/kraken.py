@@ -1234,6 +1234,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
     _last_trade_retry_id = _TRADE_RETRY_ID_BASE
     _trade_candle_stream_owner: object | None = None
+    _quote_funding_capture_enabled: bool = False
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     """Observe unambiguous Kraken margin positions and fail closed otherwise."""
@@ -5375,7 +5376,16 @@ class KrakenExchangeClient(ExchangeClientBase):
             for ticker_data in ticker_list:
                 if ticker_data.venue_timestamp is None:
                     ticker_data.venue_timestamp = stamp
+                if self._quote_funding_capture_enabled and ticker_data.symbol in (
+                    "BTC-USD",
+                    "ETH-USD",
+                ):
+                    ticker_data.quote_received_at = datetime.now(UTC)
                 _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
+
+    def enable_quote_funding_capture(self) -> None:
+        """Record quote receipt for the selected spot pairs on the existing ticker stream."""
+        self._quote_funding_capture_enabled = True
 
     @staticmethod
     def _capture_raw_ticker_frames(data: list[Any], capture: dict[str, dict[str, Any]]) -> None:

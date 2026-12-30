@@ -495,6 +495,12 @@ class TickerUpdate:
     ``is_extended_hours`` indicates the tick occurred during extended trading
     hours where applicable (TradFi equities overnight session); ``None``
     means the feed does not distinguish extended-hours ticks.
+
+    ``quote_venue_timestamp``, ``predicted_relative_funding`` and
+    ``next_funding_at`` preserve quote sampling metadata from the venue.
+    The relative prediction is a signed fraction for the next funding cycle.
+    ``quote_received_at`` marks local receipt before queueing. A false
+    ``quote_book_present`` marks an update without any book fields.
     """
 
     symbol: str
@@ -512,6 +518,11 @@ class TickerUpdate:
     is_delayed: bool = False
     is_extended_hours: bool | None = None
     venue_timestamp: datetime | None = None
+    quote_venue_timestamp: datetime | None = None
+    predicted_relative_funding: float | None = None
+    next_funding_at: datetime | None = None
+    quote_received_at: datetime | None = None
+    quote_book_present: bool | None = None
 
 
 @dataclass

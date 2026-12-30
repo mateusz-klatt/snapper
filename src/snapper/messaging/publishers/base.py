@@ -56,6 +56,7 @@ from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.degraded_codes import DEGRADED_TICK_PERSISTENCE_LOSS
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import FrameOrigin
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import MarketDataExchange
@@ -107,6 +108,7 @@ from snapper.messaging.publishers.minute_completion import MinuteCompletionEmitt
 from snapper.messaging.publishers.native_candle_finalizer import NativeCandleFinalizer
 from snapper.messaging.publishers.native_candle_finalizer import is_complete_historical_minute
 from snapper.messaging.publishers.native_candle_finalizer import window_seconds
+from snapper.messaging.publishers.quote_funding_capture import KrakenQuoteFundingCapture
 from snapper.messaging.publishers.startup import connect_publisher_exchange
 from snapper.messaging.publishers.tick_writer_telemetry import TickWriterTelemetry
 from snapper.messaging.schemas.data import CandleData
@@ -1022,7 +1024,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._egress_snapshot_publisher: EgressSnapshotPublisher | None = None
 
     def _initialize_tick_pipeline_state(self) -> None:
-        """Initialize tick writer session, in-flight batch reference, and telemetry."""
+        """Initialize tick writer state, optional sampling, and telemetry."""
+        self._quote_funding_capture: KrakenQuoteFundingCapture | None = None
         self._tick_writer_session: AsyncSession | None = None
         self._tick_writer_pending_batch: list[TickUpsertRow] = []
         self._tick_writer_backoff_s: float = _WRITER_RECONNECT_INITIAL_BACKOFF_S
@@ -1700,6 +1703,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._extra_background_tasks = await self._start_extra_background_tasks(
             symbols_to_subscribe
         )
+        self._start_quote_funding_capture(self._extra_background_tasks)
         tasks.extend(self._extra_background_tasks)
         try:
             await asyncio.gather(*tasks)
@@ -1942,12 +1946,31 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         completed.set_result([])
         return await completed
 
+    def _start_quote_funding_capture(self, tasks: list[asyncio.Task[None]]) -> None:
+        """Enable passive quote sampling on the two live Kraken publishers only."""
+        exchange = self._get_exchange_name()
+        if exchange not in (ExchangeEnum.KRAKEN, ExchangeEnum.KRAKEN_FUTURES):
+            return
+        if self.settings.kraken_quote_funding_capture_enabled is not True:
+            return
+        capture = KrakenQuoteFundingCapture(
+            self._require_repository(), is_perpetual=exchange == ExchangeEnum.KRAKEN_FUTURES
+        )
+        self._quote_funding_capture = capture
+        tasks.append(asyncio.create_task(capture.run(), name="kraken-quote-funding-capture"))
+
+    def _reset_quote_funding_capture(self) -> None:
+        """Fence the sampler from observations that predate a detected feed break."""
+        if self._quote_funding_capture is not None:
+            self._quote_funding_capture.reset(datetime.now(UTC))
+
     async def _stop_extra_background_tasks(self) -> None:
         """Cancel and await subclass-owned background tasks.
 
         Returns:
             None.
         """
+        self._quote_funding_capture = None
         for task in self._extra_background_tasks:
             task.cancel()
         await self._await_shutdown_tasks(self._extra_background_tasks)
@@ -2849,6 +2872,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Returns:
             None.
         """
+        self._reset_quote_funding_capture()
         emitter = self._minute_emitter
         if emitter is not None:
             emitter.mark_feed_break()
@@ -6141,6 +6165,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             raise
         except Exception as e:
             logger.error(f"Tick loop error for {symbols}: {e}")
+        finally:
+            self._reset_quote_funding_capture()
 
     def _resolve_tick_instrument_label(self, instrument_public_id: str) -> str:
         """Resolve an instrument public ID to its native symbol when cached."""
@@ -6319,6 +6345,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         t_start = perf_counter_ns()
         native_symbol = message.symbol
         received_at = datetime.now(UTC)
+        if self._quote_funding_capture is not None and message.quote_received_at is not None:
+            self._quote_funding_capture.observe(message, message.quote_received_at)
         self._last_data_timestamps[native_symbol] = received_at.timestamp() * 1000
         payload_key: tuple[TickPayloadValue, ...] = (
             message.bid,

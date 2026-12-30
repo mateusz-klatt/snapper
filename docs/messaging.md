@@ -1060,6 +1060,27 @@ async def run_feed() -> None:
     await publisher.start()
 ```
 
+### Kraken quote and funding snapshots
+
+Set `KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED=true` before restarting the existing
+Kraken Spot and Futures publishers to record minute snapshots for BTC/USD and
+ETH/USD. The default is off. Apply database migrations first. The recorder
+uses the public ticker messages the publishers already receive.
+
+`market_quote_funding_samples` stores at most one paired row per asset and UTC
+minute. Each publisher writes its own side, using the last observation received
+within the minute. The row preserves each side's receipt time, venue time when
+available, best bid and ask, and their displayed sizes in native units. The
+Futures side also records the venue's predicted relative funding rate and next
+funding time when supplied, with separate timestamps for the forecast.
+Stamped quotes must originate within the sampled minute and forecasts must
+refer to a later settlement. Missing observations or fields stay absent.
+Database writes have a short deadline and a failed sample is dropped.
+
+At full coverage the table receives at most 2,880 paired rows per day, roughly
+0.4 MB of fixed-width fields in PostgreSQL before row and index overhead. While
+enabled, the recorder prunes rows older than 90 days in bounded batches.
+
 ### Candle Identity Cache
 
 On startup the publisher loads the latest candle `public_id` per

@@ -30,6 +30,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TimeInForceEnum
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenExecutionFeeSchema
 
 
@@ -70,6 +71,56 @@ def test_parse_kraken_ticker_valid() -> None:
     assert result.bid == pytest.approx(45000.0)
     assert result.ask == pytest.approx(45100.0)
     assert result.last == pytest.approx(45050.0)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "symbol", "sampled"),
+    [(False, "BTC/USD", False), (True, "BTC/USD", True), (True, "SOL/USD", False)],
+)
+@pytest.mark.asyncio
+async def test_spot_ticker_queue_receives_native_sampling_time(
+    enabled: bool, symbol: str, sampled: bool
+) -> None:
+    """Only selected opt-in Spot updates record a separate native receipt time.
+
+    Given: A Spot client and a ticker for a USD or other pair,
+    When: The client queues the native ticker with capture enabled or disabled,
+    Then: Only an opted-in target pair carries the extra receipt timestamp.
+    """
+    with patch("snapper.infrastructure.exchanges.implementations.kraken.ccxt"):
+        client = KrakenExchangeClient()
+    if enabled:
+        client.enable_quote_funding_capture()
+    receipt_floor = datetime.now(UTC)
+    await client._on_message(
+        {
+            "channel": "ticker",
+            "type": "update",
+            "data": [
+                {
+                    "symbol": symbol,
+                    "timestamp": "2024-03-10T07:00:00Z",
+                    "bid": 45000,
+                    "ask": 45010,
+                    "bid_qty": 1,
+                    "ask_qty": 2,
+                }
+            ],
+        }
+    )
+
+    update = client._tick_queue.get_nowait()
+    assert update.symbol == symbol.replace("/", "-")
+    assert (update.bid, update.bid_qty, update.ask, update.ask_qty) == (45000.0, 1.0, 45010.0, 2.0)
+    assert update.venue_timestamp == datetime(2024, 3, 10, 7, tzinfo=UTC)
+    assert update.quote_venue_timestamp is None
+    assert update.predicted_relative_funding is None
+    assert update.next_funding_at is None
+    if sampled:
+        assert update.quote_received_at is not None
+        assert receipt_floor <= update.quote_received_at <= datetime.now(UTC)
+    else:
+        assert update.quote_received_at is None
 
 
 def test_parse_kraken_ticker_list_valid() -> None:

@@ -17,7 +17,9 @@ Each ``_list`` function catches per-item errors so that a single
 unparseable item does not discard the entire batch.
 """
 
+import math
 from collections.abc import Callable
+from datetime import datetime
 from decimal import Decimal
 from sys import float_info
 from typing import Any
@@ -42,17 +44,42 @@ from snapper.infrastructure.exchanges.schemas.kraken_futures import KrakenFuture
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 
 
-def parse_kraken_futures_ticker(data: dict[str, Any]) -> TickerUpdate:
+def _finite_ticker_number(value: object) -> float | None:
+    """Keep a finite number from an optional WebSocket ticker field."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _optional_ticker_timestamp(value: object) -> datetime | None:
+    """Decode an optional positive integer Unix millisecond value from Kraken Futures."""
+    number = _finite_ticker_number(value)
+    if number is None or number <= 0.0 or not number.is_integer():
+        return None
+    try:
+        return normalize_kraken_timestamp(int(number))
+    except OverflowError:
+        return None
+
+
+def parse_kraken_futures_ticker(
+    data: dict[str, Any], *, capture_quote: bool = False
+) -> TickerUpdate:
     """Parse a Kraken Futures ticker message into TickerUpdate.
 
     Args:
         data: Raw ticker data dictionary from Kraken Futures REST or WS.
+        capture_quote: Preserve optional quote and forecast fields for sampling.
 
     Returns:
         TickerUpdate with normalized symbol and price data.
     """
     schema = KrakenFuturesTickerSchema.model_validate(data)
-    return TickerUpdate(
+    update = TickerUpdate(
         symbol=kraken_futures_ws_to_native(schema.symbol),
         bid=schema.bid if schema.bid is not None else 0.0,
         bid_qty=schema.bid_size if schema.bid_size is not None else 0.0,
@@ -66,6 +93,16 @@ def parse_kraken_futures_ticker(data: dict[str, Any]) -> TickerUpdate:
         change=schema.change24h if schema.change24h is not None else 0.0,
         change_pct=0.0,
     )
+    if capture_quote and data.get("feed") in ("ticker", "ticker_lite"):
+        update.quote_venue_timestamp = _optional_ticker_timestamp(data.get("time"))
+        update.predicted_relative_funding = _finite_ticker_number(
+            data.get("relative_funding_rate_prediction")
+        )
+        update.next_funding_at = _optional_ticker_timestamp(data.get("next_funding_rate_time"))
+        update.quote_book_present = any(
+            key in data for key in ("bid", "ask", "bid_size", "ask_size")
+        )
+    return update
 
 
 def parse_kraken_futures_ticker_list(data: list[dict[str, Any]]) -> list[TickerUpdate]:
