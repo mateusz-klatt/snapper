@@ -50533,28 +50533,67 @@ class AndroidDeviceStore:
     async def delivery_target(self, row: AlertDeliveryRow) -> NotificationDevice | None:
         """Admit only the exact active registration/configuration captured by the outbox."""
         async with self.repo.session() as session:
-            return await session.scalar(
-                select(NotificationDevice)
-                .join(
-                    AndroidPushConfigurationState,
-                    AndroidPushConfigurationState.configuration_id
-                    == NotificationDevice.configuration_id,
-                )
-                .join(User, User.public_id == NotificationDevice.user_public_id)
+            return await session.scalar(self._bound_delivery_target(row))
+
+    async def preview_allowed(self, row: AlertDeliveryRow, target_version: int) -> bool | None:
+        """Read preview permission with the bound registration and charged attempt.
+
+        Args:
+            row: The durable delivery snapshot retaining the original binding.
+            target_version: The registration version captured for this send.
+
+        Returns:
+            True for a private preview, False for a generic hint, or None when
+            no send is allowed for the captured registration and attempt.
+        """
+        preview_permission_roles = [
+            role.value
+            for role, permissions in ROLE_PERMISSIONS.items()
+            if Permission.READ_NOTIFICATIONS in permissions
+        ]
+        statement = (
+            self._bound_delivery_target(row)
+            .with_only_columns(User.role.in_(preview_permission_roles), maintain_column_froms=True)
+            .where(
+                NotificationDevice.id == target_version,
+                select(AlertDelivery.id)
                 .where(
-                    User.is_active.is_(True),
-                    *where_active_now(User),
-                    NotificationDevice.public_id == row["device_public_id"],
-                    NotificationDevice.user_public_id == row["user_public_id"],
-                    NotificationDevice.configuration_id == row.get("configuration_id"),
-                    NotificationDevice.binding_id == row.get("binding_id"),
-                    NotificationDevice.provider == "fcm",
-                    NotificationDevice.token_status == "active",
-                    NotificationDevice.known_to == KNOWN_TO_MAX,
-                    AndroidPushConfigurationState.state == "active",
-                    AndroidPushConfigurationState.known_to == KNOWN_TO_MAX,
+                    AlertDelivery.public_id == row["public_id"],
+                    AlertDelivery.known_to == KNOWN_TO_MAX,
+                    AlertDelivery.status == "queued",
+                    AlertDelivery.attempt_count == row["attempt_count"],
                 )
+                .exists(),
             )
+        )
+        async with self.repo.session() as session:
+            return await session.scalar(statement)
+
+    @staticmethod
+    def _bound_delivery_target(row: AlertDeliveryRow) -> Select[NotificationDevice]:
+        """Select the active registration and current owner for an immutable delivery."""
+        return (
+            select(NotificationDevice)
+            .join(
+                AndroidPushConfigurationState,
+                AndroidPushConfigurationState.configuration_id
+                == NotificationDevice.configuration_id,
+            )
+            .join(User, User.public_id == NotificationDevice.user_public_id)
+            .where(
+                User.is_active.is_(True),
+                *where_active_now(User),
+                NotificationDevice.public_id == row["device_public_id"],
+                NotificationDevice.user_public_id == row["user_public_id"],
+                NotificationDevice.configuration_id == row.get("configuration_id"),
+                NotificationDevice.binding_id == row.get("binding_id"),
+                NotificationDevice.provider == "fcm",
+                NotificationDevice.token_status == "active",
+                NotificationDevice.known_to == KNOWN_TO_MAX,
+                AndroidPushConfigurationState.state == "active",
+                AndroidPushConfigurationState.known_to == KNOWN_TO_MAX,
+            )
+        )
 
     async def register(
         self,

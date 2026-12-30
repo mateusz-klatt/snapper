@@ -16,10 +16,10 @@ from snapper.application.notify.retry_schedule import RetryScheduleUpdate
 from snapper.application.notify.retry_schedule import persist_retry_schedule
 from snapper.application.notify.routing import allows_device_alert
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
-from snapper.auth.domain.permissions import Permission
 from snapper.data.android_devices import AndroidDeliveryResult
 from snapper.data.android_devices import RegistrationWrite
 from snapper.data.database_outage import database_outage_boundary
+from snapper.data.models import NotificationDevice
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
 from snapper.data.repository import Repository
@@ -191,27 +191,32 @@ class FcmDeliveryService:
                     or not await self._admitted(current, fresh_event)
                 ):
                     return None
-                preview = await self._render_preview(
-                    target.android_preview_key_encrypted, fresh_event
-                )
-                return FcmAdmission(preview)
+                return await self._admit_preview(row, target, fresh_event)
 
         result = await self.sender.send(target.firebase_installation_id, hint, admit)
         with database_outage_boundary():
             await self._apply(row, count, result, self.clock())
 
-    async def _render_preview(
-        self, encrypted_key: str | None, event: AlertEventRow
-    ) -> FcmPreview | None:
-        """Render the admitted event using the same strings and locale as APNs."""
+    async def _admit_preview(
+        self, row: AlertDeliveryRow, target: NotificationDevice, event: AlertEventRow
+    ) -> FcmAdmission | None:
+        """Authorize prepared text only while its recipient and attempt remain current."""
+        encrypted_key = target.android_preview_key_encrypted
+        if encrypted_key is None:
+            return FcmAdmission()
+        preview = await self._render_preview(encrypted_key, event)
+        allowed = await AndroidDeviceStore(self.repo).preview_allowed(row, target.id)
+        if allowed is None:
+            return None
+        return FcmAdmission(preview if allowed else None)
+
+    async def _render_preview(self, encrypted_key: str, event: AlertEventRow) -> FcmPreview | None:
+        """Prepare private text with the same strings and locale as APNs."""
         key = decrypt_preview_key(encrypted_key)
         if key is None:
             return None
         recipient = event["user_public_id"]
         languages = await self.repo.get_default_languages_for_users([recipient])
-        users = await self.repo.list_users_with_permission(Permission.READ_NOTIFICATIONS.value)
-        if recipient not in users:
-            return None
         title, body = catalog.resolve_alert_strings(
             payload=event.get("payload"),
             fallback_title=event["title"],

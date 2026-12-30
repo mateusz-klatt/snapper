@@ -21,12 +21,15 @@ from snapper.api.schemas.android_devices import RegisterAndroidDeviceBody
 from snapper.application.notify.fcm_client import FcmAdmission
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
+from snapper.application.notify.fcm_client import FcmPreview
 from snapper.application.notify.fcm_client import FcmSendResult
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.notify.sidecar import _build_apns_payload
+from snapper.auth.domain.roles import UserRole
+from snapper.auth.user_service import UserService
 from snapper.core.json_types import JsonObject
 from snapper.data.android_devices import AndroidDeliveryResult
 from snapper.data.android_devices import RegistrationWrite
@@ -263,6 +266,49 @@ async def test_unreadable_preview_key_falls_back_to_generic_delivery(
 
 
 @pytest.mark.asyncio
+async def test_role_replacement_after_preview_keeps_only_the_generic_hint(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authorize private text against the active role at final send admission.
+
+    Given: A viewer with an opted-in device and a rendered private preview.
+    When: An admin replaces the role immediately before final admission.
+    Then: The same active registration receives only the generic hint.
+    """
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    devices = AndroidDeviceStore(repo)
+    original = await devices.list_owned(_OWNER)
+    assert len(original) == 1
+    users = object.__new__(UserService)
+    users.repository = repo
+    users._tracker = service.tracker
+    render_preview = service._render_preview
+
+    async def render_then_replace_role(
+        encrypted_key: str, event: AlertEventRow
+    ) -> FcmPreview | None:
+        """Commit a same-account role replacement after the private text is ready."""
+        preview = await render_preview(encrypted_key, event)
+        assert preview is not None
+        updated = await users.update_user("synthetic", role=UserRole.AI_RESEARCHER)
+        assert updated is not None and updated.public_id == _OWNER and updated.is_active
+        assert await devices.list_owned(_OWNER) == original
+        return preview
+
+    async def send_generic(
+        _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
+    ) -> FcmSendResult:
+        """Accept only the opaque hint after notification access is removed."""
+        assert await admit() == FcmAdmission()
+        return FcmSendResult("accepted", "accepted", receipt="receipt")
+
+    monkeypatch.setattr(service, "_render_preview", render_then_replace_role)
+    sender.send.side_effect = send_generic
+    await service.fanout(await _event(repo), _NOW, None)
+    assert (await _delivery(repo)).status == "sent"
+
+
+@pytest.mark.asyncio
 async def test_rotation_during_oauth_prevents_fid_send_and_cancels_outbox(
     repo: SQLAlchemyRepository,
 ) -> None:
@@ -295,6 +341,69 @@ async def test_rotation_during_oauth_prevents_fid_send_and_cancels_outbox(
     await service.fanout(event, _NOW, None)
     assert (await _delivery(repo)).status == "cancelled_scope"
     assert await AndroidDeviceStore(repo).list_owned(_OWNER) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["rotation", "newer_attempt", "terminal"])
+async def test_changes_during_preview_preparation_prevent_fid_send(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, transition: str
+) -> None:
+    """Refuse the send if the registration or charged attempt is no longer current.
+
+    Given: A private preview preparing its text for a previously admitted attempt.
+    When: The locale read commits a registration or outbox transition.
+    Then: The sender receives no admission and the newer outbox state is preserved.
+    """
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    read_languages = repo.get_default_languages_for_users
+    at = _NOW + timedelta(seconds=1)
+
+    async def read_after_transition(recipients: list[str]) -> dict[str, str | None]:
+        """Commit the transition while the opted-in delivery is resolving its text."""
+        row = await _delivery(repo)
+        if transition == "rotation":
+            store = AndroidConfigurationStore(repo)
+            replacement = service.sender.configuration.model_copy(
+                update={"configuration_id": str(uuid4())}
+            )
+            await store.activate(
+                replacement,
+                (await store.revision()).revision,
+                RegistrationWrite(_OWNER, str(uuid4()), 2, at),
+            )
+        elif transition == "newer_attempt":
+            assert (
+                await repo.begin_delivery_attempt(
+                    row.public_id, transition_at=at, session_id=str(uuid4()), sequence_id=1
+                )
+                == 2
+            )
+        else:
+            assert await repo.finish_android_delivery(
+                row.public_id,
+                AndroidDeliveryResult("sent", 1, receipt="earlier-receipt"),
+                RegistrationWrite(_OWNER, str(uuid4()), 1, at),
+            )
+        return await read_languages(recipients)
+
+    async def send_if_admitted(
+        _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
+    ) -> FcmSendResult:
+        """Require cancellation before a provider message can be constructed."""
+        assert await admit() is None
+        return FcmSendResult("cancelled", "binding_or_scope_changed")
+
+    monkeypatch.setattr(repo, "get_default_languages_for_users", read_after_transition)
+    sender.send.side_effect = send_if_admitted
+    await service.fanout(await _event(repo), _NOW, None)
+    row = await _delivery(repo)
+    if transition == "rotation":
+        assert row.status == "cancelled_scope"
+        assert await AndroidDeviceStore(repo).list_owned(_OWNER) == []
+    elif transition == "newer_attempt":
+        assert row.status == "queued" and row.attempt_count == 2
+    else:
+        assert row.status == "sent" and row.provider_receipt == "earlier-receipt"
 
 
 @pytest.mark.asyncio
