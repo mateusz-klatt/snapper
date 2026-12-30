@@ -2081,7 +2081,8 @@ async def test_spot_voided_5m_overlapping_commits_charge_zero_attempts_and_publi
     When: Live 1m commits arrive during reads outside the window (none, every 4th read,
         every read) or inside the window before T+560s.
     Then: Zero repair attempts are charged in every overlap mode, the repair stays alive
-        until T+560s, and the recovered candle is published live at T+560s.
+        until T+560s, and the recovered candle is published live at T+560s (or within 15s when
+        in-window bumps shift the 15s recovery rhythm).
     """
     t0 = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
     clock = [301.0]
@@ -2129,7 +2130,11 @@ async def test_spot_voided_5m_overlapping_commits_charge_zero_attempts_and_publi
                 max_attempts = max(max_attempts, pending.attempts)
 
         assert max_attempts == 0
-        assert published_sec == 560
+        assert published_sec is not None
+        if overlap == "in window":
+            assert 560 <= published_sec <= 575
+        else:
+            assert published_sec == 560
         assert len(published) == 1
         assert key not in pub._pending_candle_repairs
     finally:

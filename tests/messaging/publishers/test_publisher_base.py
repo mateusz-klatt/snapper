@@ -81,6 +81,7 @@ from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
 from snapper.messaging.publishers.base import _PARKED_REPAIR_MAX_AGE_S
 from snapper.messaging.publishers.base import _PARKED_REPAIR_SLOW_RETRY_S
+from snapper.messaging.publishers.base import _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
 from snapper.messaging.publishers.base import _SWEEP_YIELD_EVERY
 from snapper.messaging.publishers.base import _TRADE_ID_LRU_MAX_PER_SYMBOL
 from snapper.messaging.publishers.base import CompletionClock
@@ -15400,8 +15401,9 @@ async def test_parked_slow_retry_with_in_window_commit_overlap_does_not_charge_o
 ) -> None:
     """In-window commits arriving during a due slow retry never burn an attempt or abandon.
 
-    Given: A non-voided parked repair that already used ``_CANDLE_REPAIR_MAX_ATTEMPTS - 1``
-        attempts and whose due slow retry starts while minute 2 is missing.
+    Given: A non-voided parked repair that already used
+        ``_SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS - 1`` attempts and whose due slow retry starts
+        while minute 2 is missing.
     When: Minute 2 commits inside the window while the slow retry DB read is awaiting, causing
         ``_resume_parked_candle_repair`` to clear ``waiting_for_source`` mid-flight before the
         stale read returns incomplete inputs,
@@ -15410,6 +15412,7 @@ async def test_parked_slow_retry_with_in_window_commit_overlap_does_not_charge_o
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     window = _candle_minute(10, 0)
+    expected_minutes = frozenset(_candle_minute(10, i) for i in range(5))
     now_mono = [1000.0]
     monkeypatch.setattr(base_module, "monotonic", lambda: now_mono[0])
     pub._candle_aggregator = CandleAggregator(["5m"], live_epoch=window - timedelta(minutes=5))
@@ -15419,7 +15422,8 @@ async def test_parked_slow_retry_with_in_window_commit_overlap_does_not_charge_o
     key = _CandleRepairKey("BTC-USD", "5m", window)
     pending = _PendingCandleRepair(
         expected_minute_count=5,
-        attempts=_CANDLE_REPAIR_MAX_ATTEMPTS - 1,
+        expected_source_minutes=expected_minutes,
+        attempts=_SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS - 1,
         waiting_for_source=True,
         recovery_retry_at=1000.0,
         first_missing_source_at=100.0,
@@ -15429,7 +15433,7 @@ async def test_parked_slow_retry_with_in_window_commit_overlap_does_not_charge_o
 
     read_calls = 0
 
-    async def get_candles(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+    async def get_candles(*_args: object, **_kwargs: object) -> list[CandleRow]:
         """Commit minute 2 during the first stale slow read, then return all 5 minutes."""
         nonlocal read_calls
         read_calls += 1
@@ -15460,7 +15464,7 @@ async def test_parked_slow_retry_with_in_window_commit_overlap_does_not_charge_o
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert read_calls == 1
     assert key in pub._pending_candle_repairs
-    assert pub._pending_candle_repairs[key].attempts == _CANDLE_REPAIR_MAX_ATTEMPTS - 1
+    assert pub._pending_candle_repairs[key].attempts == _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS - 1
     assert pub._candle_repair_event.is_set()
 
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
@@ -15493,14 +15497,27 @@ async def test_unrelated_live_1m_commits_do_not_wake_or_abandon_parked_repair_ov
 
     key = _CandleRepairKey("BTC-USD", "5m", window)
     sibling = _CandleRepairKey("BTC-USD", "5m", later_window)
-    pub._set_pending_candle_repair(key, _PendingCandleRepair(expected_minute_count=5))
+    expected_minutes = frozenset(_candle_minute(10, i) for i in range(5))
+    sibling_minutes = frozenset(_candle_minute(10, 5 + i) for i in range(5))
     pub._set_pending_candle_repair(
-        sibling, _PendingCandleRepair(expected_minute_count=5, retry_at=99999.0)
+        key,
+        _PendingCandleRepair(
+            expected_minute_count=5,
+            expected_source_minutes=expected_minutes,
+        ),
+    )
+    pub._set_pending_candle_repair(
+        sibling,
+        _PendingCandleRepair(
+            expected_minute_count=5,
+            expected_source_minutes=sibling_minutes,
+            retry_at=99999.0,
+        ),
     )
 
     read_calls = 0
 
-    async def get_candles(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+    async def get_candles(*_args: object, **_kwargs: object) -> list[CandleRow]:
         """Commit an unrelated later live 1m bar during every missing-source read."""
         nonlocal read_calls
         read_calls += 1
