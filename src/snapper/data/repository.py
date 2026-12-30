@@ -247,6 +247,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.market_snapshot_freshness import MAX_REFRESH_TARGETS
+from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
@@ -6860,6 +6861,29 @@ class Repository(ABC):
         """Stream market snapshots in time order without materialising.
 
         Research replay over long windows. Implementations yield in timestamp order.
+        """
+        ...
+
+    @abstractmethod
+    async def get_latest_fresh_tick_marks(
+        self,
+        instruments: Sequence[str],
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Return latest usable ``(price, tick_timestamp)`` per instrument in window.
+
+        Args:
+            instruments: Canonical native symbols (e.g. ``ETH-USD-PERP``).
+            exchange: Venue exchange identifier (e.g. ``kraken_futures``).
+            as_of: Upper timezone-aware timestamp bound for tick freshness.
+            max_age: Maximum age window relative to ``as_of``.
+
+        Returns:
+            Mapping from native symbol to ``(price, tick_timestamp)`` using
+            positive finite ``last`` or ``(bid + ask) / 2`` midpoint from the
+            newest active tick per instrument.
         """
         ...
 
@@ -17942,6 +17966,93 @@ class SQLAlchemyRepository(Repository):
             )
         )
         return q_inst.scalars().first()
+
+    @staticmethod
+    def _tick_row_mark_price(
+        last: float | None, bid: float | None, ask: float | None
+    ) -> float | None:
+        """Prefer a positive finite last price and fall back to a two-sided midpoint."""
+        if is_positive_finite(last):
+            return float(last)
+        if is_positive_finite(bid) and is_positive_finite(ask):
+            midpoint = (float(bid) + float(ask)) / 2.0
+            if is_positive_finite(midpoint):
+                return midpoint
+        return None
+
+    @staticmethod
+    def _tick_mark_timestamp(value: datetime) -> datetime:
+        """Normalize a tick timestamp to timezone-aware UTC."""
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+    async def get_latest_fresh_tick_marks(
+        self,
+        instruments: Sequence[str],
+        exchange: AllExchange,
+        as_of: datetime,
+        max_age: timedelta,
+    ) -> dict[str, tuple[float, datetime]]:
+        """Return latest usable ``(price, tick_timestamp)`` per instrument in window.
+
+        Args:
+            instruments: Canonical native symbols (e.g. ``ETH-USD-PERP``).
+            exchange: Venue exchange identifier (e.g. ``kraken_futures``).
+            as_of: Upper timezone-aware timestamp bound for tick freshness.
+            max_age: Maximum age window relative to ``as_of``.
+
+        Returns:
+            Mapping from native symbol to ``(price, tick_timestamp)`` using
+            positive finite ``last`` or ``(bid + ask) / 2`` midpoint from the
+            newest active tick per instrument.
+        """
+        unique_instruments = sorted(set(instruments))
+        if not unique_instruments:
+            return {}
+        upper = self._aware_missing_candle_time(as_of)
+        lower = upper - max_age
+        ranked = (
+            select(
+                Symbol.native_symbol.label("native_symbol"),
+                Tick.last.label("last"),
+                Tick.bid.label("bid"),
+                Tick.ask.label("ask"),
+                Tick.timestamp.label("timestamp"),
+                func.row_number()
+                .over(
+                    partition_by=Symbol.native_symbol,
+                    order_by=(Tick.timestamp.desc(), Tick.id.desc()),
+                )
+                .label("row_rank"),
+            )
+            .select_from(Instrument)
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .join(Tick, Tick.instrument_public_id == Instrument.public_id)
+            .where(
+                Symbol.native_symbol.in_(unique_instruments),
+                *where_active(Symbol, upper),
+                Instrument.exchange == exchange,
+                *where_active(Instrument, upper),
+                Tick.timestamp >= lower,
+                Tick.timestamp <= upper,
+                *where_active(Tick, upper),
+            )
+            .subquery("ranked_fresh_ticks")
+        )
+        stmt = select(
+            ranked.c.native_symbol,
+            ranked.c.last,
+            ranked.c.bid,
+            ranked.c.ask,
+            ranked.c.timestamp,
+        ).where(ranked.c.row_rank == 1)
+        async with self.session() as session:
+            rows = (await session.execute(stmt)).all()
+        marks: dict[str, tuple[float, datetime]] = {}
+        for row in rows:
+            price = self._tick_row_mark_price(row.last, row.bid, row.ask)
+            if price is not None:
+                marks[row.native_symbol] = (price, self._tick_mark_timestamp(row.timestamp))
+        return marks
 
     async def get_candles(
         self,
