@@ -1044,6 +1044,87 @@ def test_off_grid_and_malformed_rollover_conversion_and_leading_zero_fill_only()
     )
 
 
+@pytest.mark.parametrize(
+    ("first", "last", "reason"),
+    [
+        (("0.000000", "0.010000", "0.010000"), ("0.000000", "0.010000"), None),
+        (
+            ("0.0000001", "0.010000", "0.0099999"),
+            ("-0.0000001", "0.0100001"),
+            "posting_scale_mismatch",
+        ),
+        (
+            ("0.000000", "0.0100001", "0.0100001"),
+            ("0.000000", "0.010000"),
+            "margin_conversion_unproven",
+        ),
+    ],
+)
+def test_direct_rollover_replay_requires_on_grid_closing_results_and_credits(
+    first: tuple[str, str, str],
+    last: tuple[str, str],
+    reason: str | None,
+) -> None:
+    """Require the closing results and EURC credits to sit on the certified grid.
+
+    Given: Two partial closes with offsetting results and a rollover between them.
+    When: Direct cash replay checks balanced native postings with six-decimal EURC rules.
+    Then: The on-grid replay matches and off-grid results or credits withhold comparison.
+    """
+    eurc = CashAsset("spot", "currency", "EURC")
+    buy, sell = _MARGIN_TRIP.fills
+    balances = (*_ANCHOR.balances, CashBalance(eurc, "0"))
+    first_result, first_fee, first_credit = first
+    last_result, last_credit = last
+    rows = (
+        (
+            _posting("c1", "sell", "120", eurc, (first_credit, "0", first_credit)),
+            "collateralconversion",
+        ),
+        (_posting("d1", "sell", "120", _EUR, ("-0.0100", "0", "99.9700")), "collateralconversion"),
+        (_posting("m2", "sell", "120", eurc, (first_result, first_fee, "0")), "margin"),
+        (_posting("rr", "buy", "14510.125", _EUR, ("0", "0.0200", "99.9500")), "rollover"),
+        (
+            _posting("c2", "last", "14511", eurc, (last_credit, "0", last_credit)),
+            "collateralconversion",
+        ),
+        (
+            _posting("d2", "last", "14511", _EUR, ("-0.0100", "0", "99.9400")),
+            "collateralconversion",
+        ),
+        (_posting("m3", "last", "14511", eurc, (last_result, "0.010000", "0")), "margin"),
+    )
+    postings = (_MARGIN_TRIP.postings[0],) + tuple(
+        replace(posting, entry=replace(posting.entry, ledger_type=kind, subtype=""))
+        for posting, kind in rows
+    )
+    replay = replace(
+        _MARGIN_TRIP,
+        anchor=replace(_ANCHOR, balances=balances),
+        current=replace(
+            _CURRENT,
+            time_text="15000",
+            source_watermark=10,
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "99.9400"), CashBalance(eurc, "0")),
+        ),
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=(*_INTERVAL.posting_rules, CashHalfUpPolicy(eurc, 6, 6)),
+            venue_ledger_ids=tuple(posting.entry.venue_ledger_id for posting in postings),
+        ),
+        postings=postings,
+        fills=(
+            replace(buy, size_text="2", counter_amount_text="200"),
+            replace(sell, counter_amount_text="100", fee_text="0.01"),
+            replace(
+                sell, scope_sequence=10, refid="last", counter_amount_text="100", fee_text="0.01"
+            ),
+        ),
+    )
+    result = evaluate_cash_replay(replay)
+    assert (result.status, result.reason) == ("matched" if reason is None else "incomplete", reason)
+
+
 def test_round5_fill_conv_grid_known_neg_fee_shifted_conv_and_fill_only_sign() -> None:
     """Enforce fill conversion grid, defer known negative fees, keep shifted rollover reason, and preserve fill-only sign parity.
 

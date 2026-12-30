@@ -1383,9 +1383,10 @@ def _check_fee_and_convert(
 ) -> None:
     """Check one fill's posted fee, record its movement, and validate its conversion."""
     trade, charge = event.trade, event.charge
-    expected_fee = comparison.rounded(
-        trade.fee, Decimal(charge.fee_text), _unit(charge.asset, request), _REPORT_UNIT
-    )
+    unit = _unit(charge.asset, request)
+    if enforce_grid:
+        _require(Decimal(charge.amount_text) % unit == 0, "posting_scale_mismatch")
+    expected_fee = comparison.rounded(trade.fee, Decimal(charge.fee_text), unit, _REPORT_UNIT)
     comparison.move(charge.asset, -expected_fee)
     _convert(
         event,
@@ -1567,6 +1568,8 @@ def _convert(
     price = trade.cost / trade.size
     value, allowance = Decimal(0), Decimal(0)
     taken = _taken(event, due)
+    if enforce_grid:
+        _require(due % _unit(charge.asset, request) == 0, "margin_conversion_unproven")
     if canonical_order:
         taken.sort(key=lambda row: (row.asset, row.venue_ledger_id, row.amount_text, row.fee_text))
     for row in taken:
