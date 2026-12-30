@@ -47,6 +47,17 @@ Kraken's [current xStocks availability rules](https://support.kraken.com/article
 separate EEA buy/sell/convert access from Pro/API order-book access. Account
 eligibility requires independent venue evidence.
 
+## Kraken Spot cancel outcomes
+
+For a dispatched Kraken Spot cancel command, the executor publishes an unknown
+outcome when the reply is missing or unusable, or when the subsequent order
+lookup fails. The executor leaves the command dispatched for reconciliation.
+A confirmed Kraken refusal, including a rate limit, invalid nonce or temporary
+lockout, follows the normal refusal path.
+If the target still works, the STOP sweep can retry the failed attempt. The
+cancel request and its CCXT lookup use five-second socket timeouts. Queueing,
+read retries and the native order lookup can add to the elapsed time.
+
 ## Walutomat request validation
 
 Walutomat limit orders require an explicit positive finite price. The adapter
