@@ -1,5 +1,6 @@
 """Prepare and publish at most one cash cut from a retained Kraken Spot receipt."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -60,6 +61,7 @@ from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
 from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
+from snapper.data import repository as repository_module
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_execution_source import load_margin_cash_execution_source
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
@@ -1156,6 +1158,46 @@ def _reason(reason: str, *, step: str, error_type: str) -> str:
     return "cash_receipt_processing_failed"
 
 
+async def _write_cash_verdict(
+    request: _Processing, prepared: _PreparedVerdict
+) -> MarginCashProcessingResult:
+    """Resolve an ambiguous timeout before retrying the same closing evidence once.
+
+    The first writer has already released its wallet fence. Look up the exact
+    durable receipt in a new transaction before attempting another write. A
+    retry retains the evaluation identity, rechecks all sources under the fence
+    and gets no extension of the original account's authority.
+    """
+    repository = request.repository
+    retried = False
+    while True:
+        try:
+            state_id = await repository.record_certified_margin_cash_verdict(
+                prepared.evaluation, prepared.evidence
+            )
+            break
+        except TimeoutError:
+            budget = repository_module.MARGIN_CASH_WRITE_TIMEOUT_S
+            async with asyncio.timeout(budget):
+                replay = await _committed_replay(
+                    repository, request.wallet, request.receipt, request.options
+                )
+            if replay is not None:
+                return replay
+            _require_uninterrupted(request)
+            remaining = prepared.evidence.certificate["authoritative_until"] - datetime.now(UTC)
+            if retried or remaining.total_seconds() <= budget:
+                raise
+            retried = True
+            logger.warning("Kraken cash verdict timed out before confirmation, retrying once")
+    return MarginCashProcessingResult(
+        prepared.evidence.certificate["evaluation_status"],
+        prepared.reason,
+        state_id,
+        prepared.evaluation,
+    )
+
+
 async def process_margin_cash_receipt(
     repository: SQLAlchemyRepository,
     wallet_public_id: str,
@@ -1207,15 +1249,7 @@ async def process_margin_cash_receipt(
                 raise
             return MarginCashProcessingResult("opening_recorded")
         step = "write_verdict"
-        state_id = await repository.record_certified_margin_cash_verdict(
-            prepared.evaluation, prepared.evidence
-        )
-        return MarginCashProcessingResult(
-            prepared.evidence.certificate["evaluation_status"],
-            prepared.reason,
-            state_id,
-            prepared.evaluation,
-        )
+        return await _write_cash_verdict(request, prepared)
     except TimeoutError as exc:
         logger.warning(
             "Kraken cash receipt processing timed out at {} ({})",

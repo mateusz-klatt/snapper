@@ -141,6 +141,7 @@ async def test_missing_credential_does_not_read_a_private_account(item: _Cycle) 
     watch = replace(_watch(item), credential=None, on_reservation_blocked=blocked)
     result = await _run(item, watch=watch)
     assert result is not None and result.changed and result.evaluation is not None
+    assert result.refresh is None
     assert result.evaluation["error"] == "capture_unavailable"
     assert not item.passes
     item.client.read_cut_account_id.assert_not_awaited()
@@ -286,6 +287,7 @@ async def test_failed_first_capture_can_still_start_a_settled_window(
         result = await _run(item)
     assert result is not None and result.evaluation is not None
     assert result.evaluation["error"] == "order_interrupted_capture"
+    assert result.refresh is None
     assert item.passes == [item.at]
     assert bool(item.sleeps) is cold
     assert not cold or item.at == NOW + timedelta(seconds=61, milliseconds=50)
@@ -461,3 +463,169 @@ async def test_poll_sleep_cushion_tolerates_uvloop_truncation_but_rejects_one_se
     decision = await _decision(item)
     expected_reason = "native_cash_asset_catalog_missing" if settled else "settlement_interrupted"
     assert (decision.status, decision.reason) == ("refused", expected_reason)
+
+
+@pytest.mark.parametrize(
+    ("reason", "retry"),
+    [
+        ("ledger_backlog", True),
+        ("missing_ledger_receipt", True),
+        ("cash_write_timed_out", True),
+        ("time_limit_reached", True),
+        ("ledger_permission_missing", False),
+        ("operator_review_required", False),
+        ("account_reads_paused", False),
+        ("account_capture_checks_failed", False),
+        ("private response", False),
+    ],
+)
+async def test_suppressed_fallback_exposes_only_recognized_reasons(
+    item: _Cycle, reason: str, retry: bool
+) -> None:
+    """Keep unknown failures private and permanent failures on the usual schedule.
+
+    Given: The current verdict suppresses a weak observation.
+    When: The executor asks whether to refresh the account early.
+    Then: Only temporary failures qualify and the diagnostic contains an allowlisted code.
+    """
+    outcome = poll.MarginCashProcessingResult("incomplete", reason)
+    with (
+        patch.object(poll, "_run_cycle", return_value=outcome),
+        patch.object(
+            poll, "record_margin_cash_fallback", return_value=poll.PreservedMarginCashVerdict(1)
+        ),
+        patch.object(poll, "logger") as log,
+    ):
+        result = await _run(item)
+    assert result is not None and not result.changed and result.evaluation is None
+    assert (result.refresh is not None) is retry
+    safe = "unknown" if reason == "private response" else reason
+    log.info.assert_called_once_with("Kraken cash fallback not published ({})", safe)
+
+
+async def test_failed_balance_read_can_request_a_fresh_scoped_observation(item: _Cycle) -> None:
+    """Retain a stale-visible balance until a new snapshot succeeds.
+
+    Given: A bound failed balance read with no usable capture.
+    When: An incomplete result is written.
+    Then: An early observation is requested but order, permission and scope guards still apply.
+    """
+    attempt = _attempt(6)
+    attempt.update(
+        {
+            "balance_status": "error",
+            "balances_json": None,
+            "balance_observed_at": None,
+            "authoritative_until": None,
+        }
+    )
+    state_id = await item.repo.record_venue_account_snapshot(attempt)
+    result = await run_margin_cash_poll(item.repo, _watch(item), attempt, state_id, None)
+    assert result is not None and result.changed and result.refresh is not None
+    refresh = result.refresh
+    item.interrupted = True
+    assert not await refresh.allowed()
+    item.interrupted = False
+    with patch.object(item.repo, "get_venue_ledger_cursor") as cursor:
+        cursor.return_value = SimpleNamespace(evidence_status="ledger_permission_missing")
+        assert not await refresh.allowed()
+        cursor.return_value = None
+        with patch.object(poll, "current_margin_cash_method", return_value=None):
+            assert not await refresh.allowed()
+        with patch.object(poll, "margin_cash_key_current", return_value=False):
+            assert not await refresh.allowed()
+        assert await refresh.allowed()
+        interrupted = replace(refresh.watch, order_changed=Mock(side_effect=[False, True]))
+        assert not await replace(refresh, watch=interrupted).allowed()
+    cursor.assert_awaited_with(WALLET, "kraken", "live")
+
+
+async def test_refresh_requires_the_original_active_account_state(item: _Cycle) -> None:
+    """Keep the request bound to the exact poll across the refresh delay.
+
+    Given: A transient failure whose fallback was suppressed.
+    When: Another wallet, exchange or mode reports a state and the original poll is superseded.
+    Then: Only the original state id qualifies, and only while it remains active.
+    """
+    outcome = poll.MarginCashProcessingResult("incomplete", "ledger_backlog")
+    with (
+        patch.object(poll, "_run_cycle", return_value=outcome),
+        patch.object(
+            poll, "record_margin_cash_fallback", return_value=poll.PreservedMarginCashVerdict(1)
+        ),
+    ):
+        result = await _run(item)
+    assert result is not None and result.refresh is not None
+    refresh = result.refresh
+    assert refresh.state_id == item.request.identity.state_id
+    other_wallet = _attempt(6)
+    other_wallet["wallet_public_id"] = SESSION
+    other_exchange = _attempt(7)
+    other_exchange["exchange"] = "kraken_futures"
+    other_mode = _attempt(8)
+    other_mode["mode"] = "paper"
+    for attempt in (other_wallet, other_exchange, other_mode):
+        state_id = await item.repo.record_venue_account_snapshot(attempt)
+        assert not await replace(refresh, state_id=state_id).allowed()
+    assert await refresh.allowed()
+    await item.repo.record_venue_account_snapshot(_attempt(9))
+    assert not await refresh.allowed()
+
+
+async def test_transient_fallback_timeout_keeps_refresh_without_publication(item: _Cycle) -> None:
+    """Preserve the early read without announcing an unconfirmed fallback.
+
+    Given: A timeout while writing a cash verdict.
+    When: The subsequent fallback write also times out.
+    Then: The original poll can request a new observation and only a safe reason is logged.
+    """
+    outcome = poll.MarginCashProcessingResult("incomplete", "cash_write_timed_out")
+    with (
+        patch.object(poll, "_run_cycle", return_value=outcome),
+        patch.object(
+            poll, "record_margin_cash_fallback", side_effect=TimeoutError("private response")
+        ) as fallback,
+        patch.object(poll, "logger") as log,
+    ):
+        result = await _run(item)
+    fallback.assert_awaited_once()
+    assert result is not None and not result.changed and result.evaluation is None
+    assert result.refresh is not None and await result.refresh.allowed()
+    log.warning.assert_called_once_with("Kraken cash fallback timed out ({})", outcome.reason)
+    log.info.assert_not_called()
+
+
+async def test_nontransient_fallback_timeout_reaches_executor(item: _Cycle) -> None:
+    """Preserve executor failure accounting on the ordinary timeout path.
+
+    Given: A permanent ledger permission refusal.
+    When: The fallback write times out.
+    Then: The original exception reaches the executor without a refresh or a second diagnostic.
+    """
+    outcome = poll.MarginCashProcessingResult("incomplete", "ledger_permission_missing")
+    failure = TimeoutError("private response")
+    with (
+        patch.object(poll, "_run_cycle", return_value=outcome),
+        patch.object(poll, "record_margin_cash_fallback", side_effect=failure),
+        patch.object(poll, "logger") as log,
+        pytest.raises(TimeoutError) as raised,
+    ):
+        await _run(item)
+    assert raised.value is failure
+    log.warning.assert_not_called()
+    log.info.assert_not_called()
+
+
+async def test_discarded_transient_poll_does_not_schedule_a_refresh(item: _Cycle) -> None:
+    """Drop a stale poll before the observer can arm a fresh read.
+
+    Given: The transient failure belongs to an old poll.
+    When: The fallback discards it without preserving a current verdict.
+    Then: The scheduler has no early refresh request.
+    """
+    outcome = poll.MarginCashProcessingResult("incomplete", "ledger_backlog")
+    with (
+        patch.object(poll, "_run_cycle", return_value=outcome),
+        patch.object(poll, "record_margin_cash_fallback", return_value=None),
+    ):
+        assert await _run(item) == poll.MarginCashPublication(False)

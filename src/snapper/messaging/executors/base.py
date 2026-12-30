@@ -60,6 +60,7 @@ from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMar
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
 from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
+from snapper.application.portfolio.margin_cash_poll import MarginCashPublication
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.application.portfolio.reconciliation_dispatch import dispatch_portfolio_reconciliation
@@ -888,6 +889,8 @@ Account state changes slowly; ~4 min keeps every state comfortably inside its
 pressure. Independent of the 60s order-reconciliation cycle."""
 _MARGIN_CASH_INTERVAL_S = 200.0
 """Start-to-start Kraken cash cadence including the mandatory settlement wait."""
+_MARGIN_CASH_REFRESH_DELAY_S = 10.0
+"""Leave the key idle after an inconclusive poll before one fresh observation."""
 _ACCOUNT_FRESHNESS_CEILING_S = ACCOUNT_FRESHNESS_CEILING_S
 """Authority window stamped on a freshly observed account balance. Past this
 the read layer demotes an ``observed`` row to ``stale`` rather than serving it
@@ -8844,10 +8847,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         attempt: VenueAccountAttemptRow,
         state_id: int,
         boundary: SpotReplayBoundaryCapture | None,
-    ) -> bool:
+    ) -> MarginCashPublication | None:
         """Avoid competing for the same evaluation identity after a cash decision."""
         if watch is None:
-            return False
+            return None
         scoped_watch = replace(
             watch, on_reservation_blocked=partial(self._arm_spot_account_reread, repository, watch)
         )
@@ -8857,7 +8860,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     repository, scoped_watch, attempt, state_id, boundary
                 )
             if publication is None:
-                return False
+                return None
             if publication.evaluation is not None:
                 self._schedule_portfolio_drift_notification(publication.evaluation)
             if publication.changed:
@@ -8867,10 +8870,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     mode=ExecutionModeEnum.LIVE,
                     kind="reconciliation",
                 )
+            return publication
         except Exception as exc:
             self._record_portfolio_reconciliation_failure(RuntimeError(type(exc).__name__))
             logger.warning("Kraken cash reconciliation failed ({})", type(exc).__name__)
-        return True
+            return MarginCashPublication(False)
+
+    async def _wait_for_margin_cash(
+        self, publication: MarginCashPublication, started: float, refreshed: bool
+    ) -> bool:
+        """Allow one early observation per run of transient failures on this executor."""
+        due = started + _MARGIN_CASH_INTERVAL_S
+        delay = max(5.0, due - self._task_last_pass["account_observer"])
+        refresh = publication.refresh
+        if refresh is None or refreshed or delay <= _MARGIN_CASH_REFRESH_DELAY_S:
+            await self._spot_account_reread.wait(delay)
+            return refreshed and refresh is not None
+        await asyncio.sleep(_MARGIN_CASH_REFRESH_DELAY_S)
+        try:
+            if refresh.repository is self.repository and await refresh.allowed():
+                return True
+        except Exception as exc:
+            logger.warning("Kraken cash refresh check failed ({})", type(exc).__name__)
+        await asyncio.sleep(max(0.0, due - time.monotonic()))
+        return False
 
     async def _account_observer_handler(self) -> None:
         """Supervised loop that observes and persists venue account truth (Phase 3).
@@ -8886,22 +8909,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         than vanishing).
         """
         exchange_name = self._get_exchange_name()
+        refreshed = False
         while self.running:
             self._spot_account_reread.begin_poll()
             started = time.monotonic()
-            delay = _ACCOUNT_OBSERVE_INTERVAL_S
             try:
                 cash = await self._observe_account_once()
                 self._task_last_pass["account_observer"] = time.monotonic()
-                if cash:
-                    elapsed = self._task_last_pass["account_observer"] - started
-                    delay = max(5.0, _MARGIN_CASH_INTERVAL_S - elapsed)
+                if cash is not None:
+                    refreshed = await self._wait_for_margin_cash(cash, started, refreshed)
+                    continue
             except Exception as exc:
                 self._account_observer_failure_count += 1
                 logger.exception(f"[{exchange_name}] account observation cycle failed: {exc}")
-            await self._spot_account_reread.wait(delay)
+            refreshed = False
+            await self._spot_account_reread.wait(_ACCOUNT_OBSERVE_INTERVAL_S)
 
-    async def _observe_account_once(self) -> bool:
+    async def _observe_account_once(self) -> MarginCashPublication | None:
         """Observe balances + positions once and persist the account snapshot.
 
         Balance and positions are SEPARATE venue reads with independent
@@ -8931,12 +8955,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         failure degrades to absent evidence, never a failed observation.
 
         Returns:
-            Whether the Kraken cash settlement interval applies to this poll.
+            The Kraken cash publication and any refresh request, or None for ordinary polling.
         """
         client = self.exchange_client
         repository = self.repository
         if client is None or not isinstance(repository, SQLAlchemyRepository):
-            return False
+            return None
         now = datetime.now(UTC)
         exchange_name = self._get_exchange_name()
         mode = self._account_mode()
@@ -9021,8 +9045,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             mode=cast(ExecutionMode, attempt["mode"]),
             kind="snapshot",
         )
-        if await self._reconcile_margin_cash(repository, watch, attempt, state_id, boundary):
-            return True
+        cash = await self._reconcile_margin_cash(repository, watch, attempt, state_id, boundary)
+        if cash is not None:
+            return cash
         history_capture: SpotHistoryRangeCapture | None = None
         if history_tip is not None and boundary is not None:
             history_capture = await self._capture_spot_history_range(
@@ -9043,7 +9068,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             history_capture=history_capture,
         )
         await self._observe_kraken_margin_ledger(repository, client, boundary, now)
-        return False
+        return None
 
     async def _observe_kraken_margin_ledger(
         self,
