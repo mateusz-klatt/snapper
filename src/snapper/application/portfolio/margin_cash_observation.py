@@ -8,10 +8,12 @@ the opening liability basis and the execution prefix before publishing a verdict
 import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from uuid import uuid7
 
 from loguru import logger
@@ -19,19 +21,31 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerContinuation
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.kraken_margin_ledger import (
+    continue_kraken_margin_ledger_observation,
+)
 from snapper.application.portfolio.kraken_margin_ledger import earliest_margin_ledger_pass
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
+from snapper.application.portfolio.margin_cash_writer import settle_pending_margin_cash_capture
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_cut_capture import MarginCutRequest
 from snapper.application.portfolio.margin_cut_capture import capture_margin_cut
+from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
+from snapper.config.settings import get_bootstrap_settings
 from snapper.data.margin_capture_binding import MarginCaptureBinding
 from snapper.data.margin_capture_binding import MarginCaptureIdentity
 from snapper.data.margin_capture_binding import load_margin_capture_binding
 from snapper.data.margin_capture_binding import margin_execution_tip
+from snapper.data.margin_cash_pending import load_margin_cash_pending
+from snapper.data.margin_cash_verdict_store import require_margin_cash_bound_account_snapshot
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.venue_ledger_store import VenueLedgerCursorWrite
+from snapper.data.venue_ledger_store import VenueLedgerInsertRow
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
+from snapper.data.venue_ledger_store import write_ledger_pass
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 from snapper.infrastructure.exchanges.implementations.kraken import ledger_retry_dispatch
@@ -41,6 +55,7 @@ _SETTLE_SLEEP_MARGIN_S = 0.05
 _LEDGER_PASS_TIMEOUT_S = 30
 _LEDGER_RETRY_RESERVE_S = 3
 _LEDGER_RETRY_VALIDATION_TIMEOUT_S = 1
+_SETTLE_MARGIN = Decimal(60)
 
 
 def _now() -> datetime:
@@ -180,6 +195,17 @@ async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> N
         raise _RefusedError("capture_superseded")
 
 
+async def _capture_still_current(
+    session: AsyncSession, request: MarginCashObservation, pending: PendingMarginRead
+) -> bool:
+    """Revalidate the exact bound account revision and execution prefix."""
+    binding = await load_margin_capture_binding(session, request.identity, request.clock())
+    if binding != pending.binding:
+        return False
+    tip = await margin_execution_tip(session, request.identity.wallet_public_id)
+    return tip == pending.capture.watermark_after
+
+
 async def _ledger(
     request: MarginCashObservation, pending: PendingMarginRead | None
 ) -> MarginLedgerPass | None:
@@ -191,6 +217,9 @@ async def _ledger(
         return None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _LEDGER_PASS_TIMEOUT_S
+    continuation = (
+        pending if get_bootstrap_settings().kraken_spot_ledger_continuation_enabled else None
+    )
     latest_start = (
         None
         if pending is None
@@ -214,16 +243,10 @@ async def _ledger(
         try:
             async with asyncio.timeout(_LEDGER_RETRY_VALIDATION_TIMEOUT_S):
                 async with request.repository.session() as session:
-                    binding = await load_margin_capture_binding(
-                        session, request.identity, request.clock()
-                    )
-                    if binding != pending.binding:
-                        return False
-                    tip = await margin_execution_tip(session, request.identity.wallet_public_id)
+                    return await _capture_still_current(session, request, pending) and retry_fits()
         except (SQLAlchemyError, TimeoutError, ValueError) as exc:
             logger.warning("Kraken ledger retry authorization unavailable ({})", type(exc).__name__)
             return False
-        return tip == pending.capture.watermark_after and retry_fits()
 
     ledger = MarginLedgerObservationRequest(
         repository=request.repository,
@@ -238,11 +261,102 @@ async def _ledger(
         credential_revision=request.identity.credential,
         retry_timeout=retry_timeout,
         retry_scope=lambda: ledger_retry_dispatch(retry_fits),
+        clock=request.clock if continuation is not None else None,
     )
     with background_ledger_reads(interrupted):
         async with asyncio.timeout_at(deadline):
             receipt = await run_kraken_margin_ledger_observation(ledger)
-    return None if interrupted() else receipt
+        if interrupted() or receipt is None:
+            return None
+        if continuation is not None:
+            return await _bounded_advance(
+                _advance(request, ledger, continuation, receipt, retry_fits), receipt, deadline
+            )
+    return receipt
+
+
+async def _bounded_advance(
+    advance: Awaitable[MarginLedgerPass], first: MarginLedgerPass, deadline: float
+) -> MarginLedgerPass:
+    """Keep the original receipt when optional work fails within the original deadline."""
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await advance
+    except (SQLAlchemyError, TimeoutError, ValueError, RuntimeError) as exc:
+        logger.warning("Kraken ledger continuation refused ({})", type(exc).__name__)
+        return first
+
+
+async def _advance(
+    request: MarginCashObservation,
+    ledger: MarginLedgerObservationRequest,
+    pending: PendingMarginRead,
+    first: MarginLedgerPass,
+    dispatch_fits: Callable[[], bool],
+) -> MarginLedgerPass:
+    """Offer one further window only for an otherwise stale terminal receipt."""
+    completed = pending.capture.completed_at
+    key = request.identity.credential
+    scope = VenueLedgerNativeScope(pending.capture.scope.account_id, key.public_id, key.timestamp)
+    if (
+        first.evidence_status is not None
+        or first.scope != scope
+        or datetime.fromtimestamp(first.window_end_second, UTC) >= completed
+    ):
+        return first
+
+    def can_start() -> bool:
+        """Stop when an order or another private caller needs the client's turn."""
+        return dispatch_fits() and not request.client.private_rest_busy()
+
+    revalidate = ledger.retry_timeout
+    assert revalidate is not None
+    if not can_start() or not await revalidate():
+        return first
+    async with request.repository.session() as session, session.begin():
+        stored = await load_margin_cash_pending(session, pending.public_id)
+        if stored is None:
+            return first
+        account = await require_margin_cash_bound_account_snapshot(session, stored)
+
+    async def commit(
+        entries: Sequence[VenueLedgerInsertRow],
+        write: VenueLedgerCursorWrite,
+        last: MarginLedgerPass,
+    ) -> bool:
+        """Prove the provisional receipt before publishing it with the cursor."""
+        async with request.repository.session() as session:
+            await write_ledger_pass(session, request.repository.dialect_name, entries, write)
+            proof = await load_margin_receipt_proof(
+                session, write.wallet_public_id, last, settle_margin_seconds=_SETTLE_MARGIN
+            )
+            settled = settle_pending_margin_cash_capture(
+                stored,
+                proof,
+                now=request.clock(),
+                settle_margin_seconds=_SETTLE_MARGIN,
+                account_quiet_since=account.observed_at,
+            )
+            if settled.settled is None:
+                return False
+            history = await load_margin_receipt_proof(
+                session,
+                write.wallet_public_id,
+                last,
+                settle_margin_seconds=_SETTLE_MARGIN,
+                cash_since=datetime.fromtimestamp(first.window_end_second, UTC),
+            )
+            if not history.certified or not can_start():
+                return False
+            if not await _capture_still_current(session, request, pending):
+                return False
+            if not can_start():
+                return False
+            await session.commit()
+            return True
+
+    next_window = MarginLedgerContinuation(completed, account.observed_at, can_start, commit)
+    return await continue_kraken_margin_ledger_observation(ledger, first, next_window) or first
 
 
 def _refusal(
