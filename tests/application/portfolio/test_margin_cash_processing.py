@@ -1,25 +1,34 @@
 """Exercise Kraken cash processor refusals with durable or deliberately damaged evidence."""
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import uuid7
 
 import pytest
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio import margin_cash_processing
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.margin_cash_cut_verification import VerifiedMarginCashCut
+from snapper.application.portfolio.margin_cash_cut_verification import (
+    verify_persisted_margin_cash_cut,
+)
 from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.margin_cash_processing import process_margin_cash_receipt
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.data import repository as repository_module
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
+from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.margin_cash_pending import append_margin_cash_pending
 from snapper.data.models import PortfolioMarginCashCut
@@ -27,7 +36,6 @@ from snapper.data.models import PortfolioReconciliationState
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from tests.application.portfolio.test_margin_cash_processing_integration import _CATALOG
-from tests.application.portfolio.test_margin_cash_processing_integration import _baseline
 from tests.application.portfolio.test_margin_cash_processing_integration import _Cycle
 from tests.application.portfolio.test_margin_cash_processing_integration import _Posting
 from tests.application.portfolio.test_margin_cash_processing_integration import _process
@@ -287,8 +295,6 @@ async def test_valid_cut_cannot_publish_without_complete_comparison(
         run, first.receipt, first.pending.public_id, 1
     ) == MarginCashProcessingResult("opening_recorded")
     if defect == "leading_gap":
-        async with run.repository.session() as session, session.begin():
-            await _baseline(session, run.scope, run.origin + timedelta(seconds=110))
         cycle = _Cycle(2, 180, 110, 195)
     else:
         cycle = _Cycle(2, 180, 105, 195, posting=_Posting(110, "10.9900", "margin", ""))
@@ -381,3 +387,87 @@ def test_unproven_native_history_cannot_receive_a_manifest_digest() -> None:
     history = NativeWindowProof(False, None, str(uuid7()), "kraken", "live")
     with pytest.raises(RuntimeError, match="cash_native_history_unproven"):
         margin_cash_processing._manifest(history)
+
+
+async def test_opening_write_timeout_holds_second_check_and_succeeds_after_release(
+    run: _Run, first: _RecordedCycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding the writer's pinned recheck past the limit returns cash_write_timed_out cleanly.
+
+    Given: ``MARGIN_CASH_WRITE_TIMEOUT_S`` set to 50 ms and the writer's second
+        check (``pin=True``) held on an event.
+    When: Processing attempts to write the opening, times out, and then retries
+        once the event is released.
+    Then: The first attempt returns ``cash_write_timed_out`` with one warning
+        naming ``write_opening`` and ``TimeoutError`` and leaves no opening,
+        and the retry records ``opening_recorded``.
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_verify(
+        session: AsyncSession,
+        pending: MarginCashPendingCapture,
+        receipt: MarginLedgerPass,
+        *,
+        now: datetime,
+        pin: bool = False,
+    ) -> VerifiedMarginCashCut:
+        if pin and not release.is_set():
+            entered.set()
+            await release.wait()
+        return await verify_persisted_margin_cash_cut(session, pending, receipt, now=now, pin=pin)
+
+    monkeypatch.setattr(margin_cash_processing, "verify_persisted_margin_cash_cut", gated_verify)
+    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 0.05)
+    warnings: list[str] = []
+    sink_id = logger.add(warnings.append, level="WARNING", format="{message}")
+    try:
+        timed_out = await _process(run, first.receipt, first.pending.public_id, 1)
+    finally:
+        logger.remove(sink_id)
+
+    assert entered.is_set()
+    assert timed_out == MarginCashProcessingResult("incomplete", "cash_write_timed_out")
+    assert [entry.strip() for entry in warnings] == [
+        "Kraken cash receipt processing timed out at write_opening (TimeoutError)"
+    ]
+    await _assert_unpublished(run, first.pending.public_id)
+
+    release.set()
+    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
+    retried = await _process(run, first.receipt, first.pending.public_id, 2)
+    assert retried == MarginCashProcessingResult("opening_recorded")
+    async with run.repository.session() as session, session.begin():
+        head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+        assert head is not None and head.opening_cut_public_id == first.pending.public_id
+
+
+async def test_hidden_exception_logs_type_and_step_without_exception_text(
+    run: _Run, first: _RecordedCycle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unclassified writer failure logs only the step and exception type, never its text.
+
+    Given: An opening write that raises ``RuntimeError`` with sensitive exception text.
+    When: ``process_margin_cash_receipt`` handles the failure.
+    Then: It returns ``cash_receipt_processing_failed`` and logs one warning
+        naming ``write_opening`` and ``RuntimeError`` without the exception text.
+    """
+    monkeypatch.setattr(
+        run.repository,
+        "record_certified_margin_cash_opening",
+        AsyncMock(side_effect=RuntimeError("sensitive internal detail 98765")),
+    )
+    warnings: list[str] = []
+    sink_id = logger.add(warnings.append, level="WARNING", format="{message}")
+    try:
+        result = await _process(run, first.receipt, first.pending.public_id, 1)
+    finally:
+        logger.remove(sink_id)
+
+    assert result == MarginCashProcessingResult("incomplete", "cash_receipt_processing_failed")
+    assert [entry.strip() for entry in warnings] == [
+        "Kraken cash receipt processing failed at write_opening (RuntimeError)"
+    ]
+    assert all("sensitive" not in entry and "98765" not in entry for entry in warnings)
+    await _assert_unpublished(run, first.pending.public_id)

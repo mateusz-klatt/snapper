@@ -4,6 +4,7 @@ Defines common data structures for orders, executions, and market data
 shared across all exchange implementations.
 """
 
+import math
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
@@ -500,6 +501,16 @@ class TickerUpdate:
     ``is_extended_hours`` indicates the tick occurred during extended trading
     hours where applicable (TradFi equities overnight session); ``None``
     means the feed does not distinguish extended-hours ticks.
+
+    ``quote_venue_timestamp``, ``predicted_relative_funding`` and
+    ``next_funding_at`` preserve quote sampling metadata from the venue.
+    The relative prediction is a signed fraction for the next funding cycle.
+    ``quote_received_at`` marks local receipt before queueing. A false
+    ``quote_book_present`` marks an update without any book fields.
+    ``quote_bid_size`` and ``quote_ask_size`` preserve reported zero sizes
+    and absent sizes separately. ``quote_invalid_funding_time`` marks a
+    reported settlement timestamp that cannot be used. The analogous
+    ``quote_invalid_venue_time`` flag applies to the quote's source clock.
     """
 
     symbol: str
@@ -517,6 +528,20 @@ class TickerUpdate:
     is_delayed: bool = False
     is_extended_hours: bool | None = None
     venue_timestamp: datetime | None = None
+    quote_venue_timestamp: datetime | None = None
+    predicted_relative_funding: float | None = None
+    next_funding_at: datetime | None = None
+    quote_received_at: datetime | None = None
+    quote_book_present: bool | None = None
+    quote_bid_size: float | None = None
+    quote_ask_size: float | None = None
+    quote_invalid_funding_time: bool = False
+    quote_invalid_venue_time: bool = False
+
+
+def observed_quote_size(size: float | None) -> float | None:
+    """Return a reported finite nonnegative book size, including a real zero."""
+    return size if size is not None and math.isfinite(size) and size >= 0.0 else None
 
 
 @dataclass
@@ -655,6 +680,7 @@ class VenueAccountHistoryItem:
     (from ``operationDetails``) and is absent on non-order rows. ``submit_id``
     is the caller-supplied placement identity echoed by Walutomat history.
     ``ordered_by`` attributes the event (an ``API/`` prefix marks our own key).
+    ``occurred_at`` carries the UTC event timestamp when parsed from ``ts``.
     """
 
     item_id: int
@@ -667,6 +693,7 @@ class VenueAccountHistoryItem:
     order_id: str | None
     submit_id: str | None = None
     correcting_entry: bool = False
+    occurred_at: datetime | None = None
 
 
 @dataclass(frozen=True)

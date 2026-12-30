@@ -59,7 +59,6 @@ from snapper.core.types import MarketDataExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
 from snapper.core.types import ProcessRoleEnum
-from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import RepairSourceVersion
 from snapper.data.repository_types import ShadowCandleUpsertRow
@@ -93,14 +92,10 @@ from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupDeferredError
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
-from snapper.messaging.publishers.kraken_candle_catchup import CatchupRepairWindow
 from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
-from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
-from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
 from snapper.messaging.publishers.minute_completion import live_from_minute
-from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.topics.builders import parse_market_topic
 
 apply_kraken_retry_after_honoring()
@@ -123,8 +118,6 @@ the kraken-sdk patches.
 """
 
 _FORCE_WS_RESTART_BACKOFF_S: Final[float] = 5.0
-_CATCHUP_REPAIR_SOURCE_ROW_LIMIT: Final[int] = 2880
-"""Bound a 120-minute reconciliation expanded to complete enclosing UTC days."""
 _STRATEGY_SYMBOL_REFRESH_S: Final = 60.0
 _STRATEGY_SYMBOL_FAILURE_RETRY_S: Final = 10.0
 _STRATEGY_SYMBOL_READ_TIMEOUT_S: Final = 5.0
@@ -315,6 +308,8 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         """
         client = KrakenExchangeClient()
         client.settings = self.settings
+        if self.settings.kraken_quote_funding_capture_enabled is True:
+            client.enable_quote_funding_capture()
         return client
 
     def _get_exchange_name(self) -> MarketDataExchange:
@@ -625,6 +620,10 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
         if self.settings.spot_candle_source != "trade_built":
             return False
         return self.settings.spot_completion_follows_consumer
+
+    def _has_candle_producer_supervision(self) -> bool:
+        """Return whether trade-built candle producer supervision is enabled for 1m loops."""
+        return self.settings.spot_candle_source == "trade_built"
 
     def _supervise_candle_producer(self) -> None:
         """Restart a stopped trade-built producer and warn about a stalled one.
@@ -1226,6 +1225,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 self._require_repository().insert_missing_candles(prepared)
             )
             self._release_committed_candle_identities(inserted)
+            self._note_committed_1m_rows(inserted)
             await self._retire_acknowledged_candle_identities(prepared)
             return inserted
 
@@ -1255,6 +1255,7 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
                 repository.correct_false_zero_candles(rows)
             )
             self._release_committed_candle_identities(corrected)
+            self._note_committed_1m_rows(corrected)
             return corrected
 
     @staticmethod
@@ -1581,164 +1582,6 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             if ("*" in subscribed or symbol in subscribed)
             and policy.should_persist(ExchangeEnum.KRAKEN, "candles", symbol)
             and has_kraken_candle_history_identity(symbol)
-        )
-
-    async def _reconcile_catchup_repairs(
-        self, symbol: str, start: datetime, end: datetime, changed: frozenset[datetime]
-    ) -> None:
-        """Queue historical-only repairs for windows with a complete set of committed minutes.
-
-        Args:
-            symbol: Canonical symbol whose bounded acquisition completed.
-            start: Inclusive UTC start of the reconciled window, narrowed to
-                the interrupted hour when it takes priority.
-            end: Exclusive horizon of that window's closed minutes.
-            changed: Minutes inserted or corrected by this reconciliation whose
-                commits were acknowledged. Each complete window containing one
-                of these minutes receives a new pending repair object that an
-                earlier attempt cannot clear.
-        """
-        if self._candle_aggregator is None:
-            return
-        timeframes = [tf for tf in self.settings.timeframes if tf in SUPPORTED_SYNTHESIS_TIMEFRAMES]
-        if not timeframes:
-            return
-        now = datetime.now(UTC)
-        rows = await self._require_repository().get_candles(
-            symbol,
-            "1m",
-            repair_read_start(start, timeframes),
-            end - timedelta(microseconds=1),
-            ExchangeEnum.KRAKEN,
-            now,
-            limit=_CATCHUP_REPAIR_SOURCE_ROW_LIMIT,
-            order="asc",
-        )
-        windows = complete_repair_windows(rows, start, end, timeframes)
-        revised_windows = [window for window in windows if not window.minutes.isdisjoint(changed)]
-        unchanged_windows = [window for window in windows if window.minutes.isdisjoint(changed)]
-        for window in revised_windows:
-            self._schedule_seeded_incomplete_candle_repair_key(
-                _CandleRepairKey(symbol, window.timeframe, window.begin),
-                window.minutes,
-                historical_only=True,
-                revised=True,
-            )
-        existing = await self._existing_higher_tf_windows(symbol, unchanged_windows, rows)
-        for window in unchanged_windows:
-            if (window.timeframe, window.begin) in existing:
-                continue
-            self._schedule_seeded_incomplete_candle_repair_key(
-                _CandleRepairKey(symbol, window.timeframe, window.begin),
-                window.minutes,
-                historical_only=True,
-                revised=False,
-            )
-
-    async def _existing_higher_tf_windows(
-        self,
-        symbol: str,
-        windows: list[CatchupRepairWindow],
-        source_rows: list[CandleRow],
-    ) -> set[tuple[str, datetime]]:
-        """Read which unchanged higher-timeframe windows already match their 1m sources.
-
-        Uses ``as_of=None`` so PostgreSQL and SQLite read current active rows through
-        the partial unique index ``uq_candle_itf_open``. Only complete rows that either
-        hold non-synthesized authority or match the OHLCV/vwap/trades derived from
-        ``source_rows`` are skipped, so stale synthesized bars after restarts or
-        evictions are still repaired.
-
-        Args:
-            symbol: Canonical symbol whose higher-timeframe rows are checked.
-            windows: Complete closed windows with no changed source minute.
-            source_rows: Committed 1m rows already loaded for ``symbol``.
-
-        Returns:
-            ``(timeframe, open_at)`` pairs whose persisted higher-timeframe row is
-            already complete and consistent with ``source_rows``.
-        """
-        if not windows:
-            return set()
-        by_timeframe: dict[str, dict[datetime, CatchupRepairWindow]] = {}
-        for window in windows:
-            by_timeframe.setdefault(window.timeframe, {})[window.begin] = window
-        source_by_minute = {row["open_at"]: row for row in source_rows if row["complete"]}
-        repository = self._require_repository()
-        existing: set[tuple[str, datetime]] = set()
-        for timeframe, window_by_begin in by_timeframe.items():
-            persisted = await repository.get_candles(
-                symbol,
-                timeframe,
-                min(window_by_begin),
-                max(window_by_begin),
-                ExchangeEnum.KRAKEN,
-                None,
-                complete=True,
-                order="asc",
-            )
-            for row in persisted:
-                matched = window_by_begin.get(row["open_at"])
-                if (
-                    matched is not None
-                    and row["timeframe"] == timeframe
-                    and row["complete"]
-                    and self._persisted_higher_tf_matches_sources(
-                        symbol, matched, row, source_by_minute
-                    )
-                ):
-                    existing.add((timeframe, row["open_at"]))
-        return existing
-
-    def _persisted_higher_tf_matches_sources(
-        self,
-        symbol: str,
-        window: CatchupRepairWindow,
-        persisted: CandleRow,
-        source_by_minute: dict[datetime, CandleRow],
-    ) -> bool:
-        """Return whether a persisted higher-timeframe row already equals its 1m sources.
-
-        Args:
-            symbol: Canonical symbol owning the window.
-            window: Complete closed higher-timeframe window being checked.
-            persisted: Active complete higher-timeframe row read from storage.
-            source_by_minute: Committed 1m rows indexed by ``open_at``.
-
-        Returns:
-            True when repairing the window would be a no-op against storage.
-        """
-        if persisted["source"] != "synthesized":
-            return True
-        window_end = window.begin + timedelta(seconds=window_seconds(window.timeframe))
-        repair_aggregator = CandleAggregator(
-            [window.timeframe], live_epoch=window.begin, forward_fill=True
-        )
-        for minute in sorted(window.minutes):
-            repair_aggregator.fold(self._candle_update_from_row(source_by_minute[minute], symbol))
-        persisted_values: tuple[object, ...] = (
-            persisted["open"],
-            persisted["high"],
-            persisted["low"],
-            persisted["close"],
-            persisted["volume"],
-            persisted["vwap"],
-            persisted["trades"],
-        )
-        return any(
-            timeframe == window.timeframe
-            and candidate.interval_begin == window.begin
-            and persisted_values
-            == (
-                candidate.open,
-                candidate.high,
-                candidate.low,
-                candidate.close,
-                candidate.volume,
-                candidate.vwap,
-                candidate.trades,
-            )
-            for timeframe, candidate in repair_aggregator.flush(window_end)
         )
 
     async def _start_extra_background_tasks(

@@ -5,11 +5,16 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Literal
 from unittest.mock import AsyncMock
+from unittest.mock import patch
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.execution_chain import execution_chain_genesis
+from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
+from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import _certificate_row
 from snapper.data.margin_cash_verdict_store import append_margin_cash_opening_evidence
@@ -21,15 +26,67 @@ from snapper.data.margin_cash_verdict_store import require_margin_cash_bound_acc
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
+from snapper.data.models import PortfolioReconciliationState
 from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueLedgerWindowObservation
 from tests.data.test_margin_cash_verdict_store import _assert_verdict_rolled_back
 from tests.data.test_margin_cash_verdict_store import _PreparedVerdict
 from tests.data.test_margin_cash_verdict_store import _receipt
+from tests.data.test_margin_cash_verdict_store import _replacement_opening_write
+from tests.data.test_margin_cash_verdict_store import _seed_loan_baseline
+from tests.data.test_margin_cash_verdict_store import _seed_stored_refusal
 from tests.data.test_margin_cash_verdict_store import verdict as _verdict_fixture
 
 verdict = _verdict_fixture
+
+
+@pytest.mark.parametrize(
+    ("opening", "check_sources", "expected_start"),
+    [(True, True, 0), (False, True, 17), (False, False, 17)],
+)
+async def test_execution_prefix_keeps_continuations_incremental(
+    verdict: _PreparedVerdict, opening: bool, check_sources: bool, expected_start: int
+) -> None:
+    """Keep the execution prefix independent of the batched ancestry check.
+
+    Given: A wallet whose promoted predecessor already covers seventeen executions.
+    When: A writer checks a fresh opening, a direct continuation or a fenced verdict.
+    Then: Only a new opening starts at genesis and only the direct continuation reads ancestry.
+    """
+    repo = verdict.repository
+    cut = verdict.evidence.closing.copy()
+    cut["is_opening"] = opening
+    cut["source_watermark"] = 19
+    wallet = cut["wallet_public_id"]
+    prior = PortfolioMarginCashCut(
+        public_id=str(uuid7()),
+        wallet_public_id=wallet,
+        is_opening=False,
+        source_watermark=17,
+        source_chain_tip="prior-tip",
+    )
+    session = AsyncMock(spec=AsyncSession)
+    session.scalar.return_value = 19
+    session.get.return_value = prior
+    with (
+        patch.object(
+            repo, "_fold_execution_chain_tip", return_value=cut["source_chain_tip"]
+        ) as fold,
+        patch(
+            "snapper.data.repository.margin_cash_checkpoint_sources_are_current",
+            return_value=not opening,
+        ) as sources,
+    ):
+        await repo._require_margin_cash_execution_prefix(
+            session, cut, prior.public_id, check_checkpoint_sources=check_sources
+        )
+    tip = execution_chain_genesis(wallet, "kraken", "live") if opening else prior.source_chain_tip
+    fold.assert_awaited_once_with(session, wallet, "kraken", "live", expected_start, tip, 19)
+    if check_sources and not opening:
+        sources.assert_awaited_once_with(session, prior)
+    else:
+        sources.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -202,7 +259,7 @@ async def test_opening_replay_refuses_a_different_previous_generation(
     When: A retry claims that the same opening had no predecessor.
     Then: The store rejects the contradictory replay and still accepts the exact replay.
     """
-    write = _opening_write(verdict)
+    write = await _replacement_opening_write(verdict)
     assert (
         await verdict.repository.record_certified_margin_cash_opening(write)
         == write.opening["public_id"]
@@ -214,6 +271,113 @@ async def test_opening_replay_refuses_a_different_previous_generation(
         await verdict.repository.record_certified_margin_cash_opening(write)
         == write.opening["public_id"]
     )
+
+
+async def _assert_replacement_rolled_back(verdict: _PreparedVerdict) -> None:
+    """Confirm a refused replacement left cuts, transitions, and pending disposition untouched."""
+    async with verdict.repository.session() as session:
+        cuts = (await session.scalars(select(PortfolioMarginCashCut))).all()
+        assert [row.public_id for row in cuts] == [verdict.opening["public_id"]]
+        head = await get_margin_cash_opening_head(session, verdict.pending.scope.wallet_public_id)
+        assert head is not None and head.opening_cut_public_id == verdict.opening["public_id"]
+        assert (
+            await session.get(PortfolioMarginCashPendingDisposition, verdict.pending.public_id)
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [
+        ("same-id", "cash_reopen_requires_newer_loan_baseline"),
+        ("same-time", "cash_reopen_requires_newer_loan_baseline"),
+        ("missing-baseline", "cash_loan_baseline_missing"),
+    ],
+)
+async def test_replacement_writer_requires_a_distinct_later_baseline(
+    verdict: _PreparedVerdict, defect: str, reason: str
+) -> None:
+    """Recheck the original and proposed witnesses in the writer transaction.
+
+    Given:
+        A replacement proposed with a reused, contemporaneous or missing baseline.
+    When:
+        The wallet-fenced writer reads the supplied loan evidence.
+    Then:
+        The exact predecessor remains and no part of the replacement commits.
+    """
+    await _seed_stored_refusal(verdict)
+    write = _opening_write(verdict)
+    if defect == "same-time":
+        async with verdict.repository.session() as session, session.begin():
+            baseline_id = await _seed_loan_baseline(
+                session, verdict.pending.scope, verdict.evaluation["bus_time"]
+            )
+        write = replace(
+            write, loan_evidence=replace(write.loan_evidence, baseline_public_id=baseline_id)
+        )
+    elif defect == "missing-baseline":
+        write = replace(
+            write, loan_evidence=replace(write.loan_evidence, baseline_public_id=str(uuid7()))
+        )
+    with pytest.raises(RuntimeError, match=reason):
+        await verdict.repository.record_certified_margin_cash_opening(write)
+    await _assert_replacement_rolled_back(verdict)
+
+
+async def test_replacement_writer_requires_earlier_opening_loan_evidence(
+    verdict: _PreparedVerdict,
+) -> None:
+    """Fail closed if the writer cannot read the predecessor's loan link.
+
+    Given:
+        A prepared replacement and a predecessor missing its earlier loan evidence.
+    When:
+        The wallet-fenced writer compares the dates of the two baselines.
+    Then:
+        It refuses the replacement and leaves the candidate unconsumed.
+    """
+    write = await _replacement_opening_write(verdict)
+    with (
+        patch("snapper.data.repository.get_margin_cash_cut_loan_evidence", return_value=None),
+        pytest.raises(RuntimeError, match="^cash_opening_evidence_missing$"),
+    ):
+        await verdict.repository.record_certified_margin_cash_opening(write)
+    await _assert_replacement_rolled_back(verdict)
+
+
+@pytest.mark.parametrize("case", ["absent", "passing", "stale", "missing-previous"])
+async def test_replacement_writer_requires_stored_lasting_refusal(
+    verdict: _PreparedVerdict, case: str
+) -> None:
+    """Refuse a replacement opening unless a lasting refusal is already stored after the opening.
+
+    Given:
+        A replacement opening write with a valid newer loan baseline.
+    When:
+        No reconciliation state exists, the newest state is a passing refusal, the stored
+        refusal predates the current opening, or the predecessor cut is missing.
+    Then:
+        The wallet-fenced writer refuses publication and leaves no partial state.
+    """
+    write = await _replacement_opening_write(verdict, store_refusal=False)
+    if case == "passing":
+        await _seed_stored_refusal(verdict, reason="ledger_backlog")
+    elif case == "stale":
+        await _seed_stored_refusal(verdict, reason="unsupported_posting")
+        async with verdict.repository.session() as session, session.begin():
+            row = (await session.scalars(select(PortfolioReconciliationState))).one()
+            row.timestamp = verdict.evaluation["bus_time"] - timedelta(minutes=5)
+    elif case == "missing-previous":
+        async with verdict.repository.session() as session:
+            with pytest.raises(RuntimeError, match="^cash_opening_evidence_missing$"):
+                await verdict.repository.require_margin_cash_reopen_refusal_stored(
+                    session, verdict.pending.scope.wallet_public_id, str(uuid7())
+                )
+        return
+    with pytest.raises(RuntimeError, match="^cash_reopen_requires_stored_refusal$"):
+        await verdict.repository.record_certified_margin_cash_opening(write)
+    await _assert_replacement_rolled_back(verdict)
 
 
 def test_certificate_projection_refuses_an_invalid_outcome(verdict: _PreparedVerdict) -> None:

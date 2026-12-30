@@ -73,6 +73,16 @@ def test_fallback_only_declassifies_known_reason_codes() -> None:
         "ledger_cursor_gap",
         "order_interrupted_capture",
         "missing_ledger_receipt",
+        "cash_checkpoint_conflict",
+        "cash_checkpoint_source_revoked",
+        "cash_history_gap",
+        "cash_opening_scope_changed",
+        "operator_review_required",
+        "receipt_history_limit_exceeded",
+        "receipt_posting_limit_exceeded",
+        "stored_posting_limit_exceeded",
+        "window_chain_gap",
+        "witness_outside_window",
     ):
         assert _incomplete(replace(request, reason=reason), now)["error"] == reason
     unsafe = replace(request, reason="ledger_cursor_gap: private upstream payload")
@@ -319,14 +329,36 @@ async def test_fallback_rechecks_the_current_certificate_source(
     assert not view.is_authoritative and view.difference is None
 
 
-@pytest.mark.parametrize("reason", ["unattributed_trade_legs", "margin_rollover_unproven"])
-async def test_an_unknown_trade_with_leverage_ends_a_verdict_that_is_still_valid(
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "account_capture_credit_not_excluded",
+        "account_capture_open_orders_not_excluded",
+        "account_capture_position_not_flat",
+        "balance_scale_mismatch",
+        "cash_checkpoint_source_revoked",
+        "cash_loan_baseline_scope_mismatch",
+        "credit_line_unsupported",
+        "duplicate_balance",
+        "inventory_coverage",
+        "margin_rollover_unproven",
+        "posting_scale_mismatch",
+        "receipt_posting_not_stored",
+        "source_version_conflict",
+        "stored_posting_missing",
+        "unattributed_trade_legs",
+        "unknown_asset",
+        "unsupported_asset_class",
+        "window_chain_overlap_mismatch",
+    ],
+)
+async def test_contradictory_evidence_ends_a_verdict_that_is_still_valid(
     cash_verdict: fixtures._PreparedVerdict, reason: str
 ) -> None:
-    """A row without its fill contradicts the verdict, although no local source has moved.
+    """Revoke a prior verdict when its supporting evidence becomes unreliable.
 
     Given: A full verdict before its deadline.
-    When: Kraken's ledger shows a trade or a charge that Snapper has no fill for.
+    When: The next poll contradicts the verified account, ledger or checkpoint evidence.
     Then: The page shows this reason at once and no longer the old verdict.
     """
     repo = cash_verdict.repository
@@ -378,6 +410,7 @@ async def test_stalled_fallback_releases_wallet_and_abandons_uncommitted_work(
     request = await _request(cash_verdict)
     now = cash_verdict.evaluation["bus_time"]
     with (
+        patch("snapper.data.repository.MARGIN_CASH_WRITE_TIMEOUT_S", 1.0),
         patch.object(AsyncSession, "commit", side_effect=asyncio.Event().wait) as commit,
         pytest.raises(TimeoutError),
     ):

@@ -11,9 +11,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
@@ -32,6 +34,13 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
+from snapper.infrastructure.exchanges.implementations.kraken import ledger_retry_dispatch
+
+_PENDING_WRITE_TIMEOUT_S = 1
+_SETTLE_SLEEP_MARGIN_S = 0.05
+_LEDGER_PASS_TIMEOUT_S = 30
+_LEDGER_RETRY_RESERVE_S = 3
+_LEDGER_RETRY_VALIDATION_TIMEOUT_S = 1
 
 
 def _now() -> datetime:
@@ -115,7 +124,7 @@ def _check_capture(
 
 async def _retain(request: MarginCashObservation, pending: PendingMarginRead) -> None:
     """Pin current authority for a short database-only write."""
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(_PENDING_WRITE_TIMEOUT_S):
         async with request.repository.live_wallet_writer(
             request.identity.wallet_public_id
         ) as session:
@@ -164,20 +173,58 @@ async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> N
     due = earliest_margin_ledger_pass(pending.capture.completed_at)
     delay = (due - request.clock()).total_seconds()
     if delay > 0:
-        await request.sleep(delay)
+        await request.sleep(delay + _SETTLE_SLEEP_MARGIN_S)
     if request.order_changed() or not due <= request.clock() < pending.binding.authoritative_until:
         raise _RefusedError("settlement_interrupted")
     if await _binding(request) != pending.binding:
         raise _RefusedError("capture_superseded")
 
 
-async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
+async def _ledger(
+    request: MarginCashObservation, pending: PendingMarginRead | None
+) -> MarginLedgerPass | None:
     """Start a separate order watch for the one ordinary ingestion attempt."""
     if request.prepare_ledger is not None and not await request.prepare_ledger():
         return None
     interrupted = request.new_ledger_guard()
     if interrupted():
         return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _LEDGER_PASS_TIMEOUT_S
+    latest_start = (
+        None
+        if pending is None
+        else pending.binding.authoritative_until - timedelta(seconds=_LEDGER_RETRY_RESERVE_S)
+    )
+
+    def retry_fits() -> bool:
+        """Keep enough time for a complete read and leave order priority intact."""
+        return (
+            latest_start is not None
+            and loop.time() < deadline - _LEDGER_RETRY_RESERVE_S
+            and request.clock() < latest_start
+            and not request.order_changed()
+            and not interrupted()
+        )
+
+    async def retry_timeout() -> bool:
+        """Revalidate the original captured balance before another page read."""
+        if pending is None or not retry_fits():
+            return False
+        try:
+            async with asyncio.timeout(_LEDGER_RETRY_VALIDATION_TIMEOUT_S):
+                async with request.repository.session() as session:
+                    binding = await load_margin_capture_binding(
+                        session, request.identity, request.clock()
+                    )
+                    if binding != pending.binding:
+                        return False
+                    tip = await margin_execution_tip(session, request.identity.wallet_public_id)
+        except (SQLAlchemyError, TimeoutError, ValueError) as exc:
+            logger.warning("Kraken ledger retry authorization unavailable ({})", type(exc).__name__)
+            return False
+        return tip == pending.capture.watermark_after and retry_fits()
+
     ledger = MarginLedgerObservationRequest(
         repository=request.repository,
         client=request.client,
@@ -189,9 +236,11 @@ async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
         paused=False,
         pause_check=interrupted,
         credential_revision=request.identity.credential,
+        retry_timeout=retry_timeout,
+        retry_scope=lambda: ledger_retry_dispatch(retry_fits),
     )
     with background_ledger_reads(interrupted):
-        async with asyncio.timeout(30):
+        async with asyncio.timeout_at(deadline):
             receipt = await run_kraken_margin_ledger_observation(ledger)
     return None if interrupted() else receipt
 
@@ -252,7 +301,7 @@ async def run_margin_cash_observation(
         logger.warning("Kraken cash capture failed ({})", type(exc).__name__)
         reason = "observation_failed"
     try:
-        receipt = await _ledger(request)
+        receipt = await _ledger(request, pending if reason is None else None)
         if pending is not None and reason is None:
             reason = _refusal(request, pending, receipt)
         return MarginCashObservationResult(pending, receipt, reason)

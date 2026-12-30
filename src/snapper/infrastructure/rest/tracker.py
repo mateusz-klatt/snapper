@@ -35,6 +35,7 @@ from it, but no outgoing request is blocked by this module.
 """
 
 import asyncio
+import math
 import threading
 import time
 from collections import deque
@@ -189,39 +190,43 @@ class RestCallTracker:
             self._warned.clear()
             self._async_locks.clear()
 
-    async def acquire(self, exchange: str) -> None:
+    async def acquire(self, exchange: str, *, min_free: int = 1) -> None:
         """Pre-emptively throttle to stay under the published limit.
 
-        Token-bucket-style wait: if the 1 s window already holds
-        ``limit`` or more recorded calls for this exchange, sleep until
-        the oldest entry falls out of the window, then record the call
-        atomically. Exchanges without a published limit pass through
-        unchanged (record immediately) — for those we have no ground
-        truth to pre-empt against and the existing
-        ``_with_retry`` / ccxt handlers remain the authoritative 429
-        response.
-
-        Serialisation per exchange: an ``asyncio.Lock`` guarantees
-        that concurrent callers do not all pass the capacity check in
-        the same microsecond and then all commit over the limit. The
-        lock is cheap — we serialise only the check-and-record slice,
-        not the actual outgoing REST I/O.
+        Token-bucket-style wait: if the 1 s window does not leave at least
+        ``min_free`` request slots free before this call (or at least one
+        slot when ``min_free`` exceeds ``limit`` and the window is empty),
+        sleep outside the per-exchange async lock until enough oldest entries
+        fall out of the window, then re-check and record the call atomically.
+        Releasing the async lock across ``asyncio.sleep`` ensures foreground
+        order requests (``min_free=1``) proceed immediately while background
+        scan reads (``min_free=5``) wait for headroom. Exchanges without a
+        published limit pass through unchanged (record immediately).
 
         Args:
             exchange: Exchange identifier (``ExchangeEnum`` value).
+            min_free: Minimum free request slots required in the 1 s window
+                before dispatching this call (must be ``>= 1``).
+
+        Raises:
+            ValueError: If ``min_free < 1``.
         """
+        if min_free < 1:
+            raise ValueError(f"min_free must be >= 1; got {min_free}")
         limit = self._limits.get(exchange)
         if limit is None or limit <= 0:
             self.record_call(exchange)
             return
+        allowed_before_call = limit if min_free == 1 else max(0.0, limit - min_free + 1)
         lock = self._async_locks.get(exchange)
         if lock is None:
             lock = asyncio.Lock()
             self._async_locks[exchange] = lock
-        async with lock:
-            while True:
+        while True:
+            async with lock:
                 now = time.monotonic()
                 cutoff = now - _WINDOW_S_1
+                release_at: float | None = None
                 with self._lock:
                     events = self._events.get(exchange)
                     if events is None:
@@ -230,19 +235,23 @@ class RestCallTracker:
                     while events and events[0] < cutoff:
                         events.popleft()
                     count = len(events)
-                    oldest = events[0] if events else now
-                if count < limit:
-                    break
-                sleep_for = max(0.005, oldest + _WINDOW_S_1 - now)
-                logger.debug(
-                    "REST pre-emptive backoff: exchange={} count={} limit={:.2f} sleep={:.3f}s",
-                    exchange,
-                    count,
-                    limit,
-                    sleep_for,
-                )
-                await asyncio.sleep(sleep_for)
-            self.record_call(exchange)
+                    if count > 0 and count >= allowed_before_call:
+                        keep = max(0, math.ceil(allowed_before_call) - 1)
+                        target_idx = min(count - 1, count - keep - 1)
+                        release_at = events[target_idx] + _WINDOW_S_1
+                if release_at is None:
+                    self.record_call(exchange)
+                    return
+                sleep_for = max(0.005, release_at - now)
+            logger.debug(
+                "REST pre-emptive backoff: exchange={} count={} limit={:.2f} min_free={} sleep={:.3f}s",
+                exchange,
+                count,
+                limit,
+                min_free,
+                sleep_for,
+            )
+            await asyncio.sleep(sleep_for)
 
     def _maybe_warn(self, exchange: str, utilization: float) -> None:
         """Emit a warning log when utilization crosses a threshold.

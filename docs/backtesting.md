@@ -4,6 +4,69 @@ Snapper ships two backtest execution engines, both producing the same
 artifacts (signals, trades, equity points) so a strategy author can pick
 either path with confidence.
 
+## First backtest in a disposable container
+
+Use a local Snapper image. Set `SNAPPER_IMAGE` to its tag if it differs
+from `klattm/snapper:latest`. This example runs offline with an empty
+SQLite database. Docker discards the database and CSV files on exit.
+No keys, private files or external services are required.
+
+Database initialization supplies the symbol catalogue. The development
+seed adds local accounts and settings. The import creates
+the Polygon instrument and loads 336 synthetic hourly candles in the
+Polygon cache format. The first three days are available for indicator
+warmup. The prices only exercise the software.
+
+```bash
+docker run --pull=never --rm -i --network none --no-healthcheck \
+    -e DB_URL=sqlite+aiosqlite:////tmp/backtest.db \
+    --entrypoint sh "${SNAPPER_IMAGE:-klattm/snapper:latest}" -es <<'SNAPPER'
+snapper db-init
+snapper db-seed --profile dev
+cd /tmp
+python - <<'PY'
+import csv
+import math
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+cache = Path("data/polygon/cache/hour/BTC-USD/2026")
+cache.mkdir(parents=True)
+prices = [round(50000 + 3200 * math.sin(i / 8), 2) for i in range(337)]
+for day in range(14):
+    start = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=day)
+    with (cache / f"{start.date()}.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow("timestamp open high low close volume vwap transactions".split())
+        for hour in range(24):
+            i = day * 24 + hour
+            a, b = prices[i], prices[i + 1]
+            stamp = (start + timedelta(hours=hour)).isoformat()
+            writer.writerow([stamp, a, max(a, b) + 1, min(a, b) - 1, b, 50, (a + b) / 2, 150])
+PY
+snapper polygon-load-csv --symbol BTC-USD --timespan hour \
+    --since 2026-01-01 --until 2026-01-14
+snapper backtest-run --strategy MACDCrossover --instrument BTC-USD \
+    --exchange polygon --timeframe 1h --execution-mode direct_db \
+    --start 2026-01-04 --end 2026-01-14 --initial-cash 10000 \
+    --params '{"fast":12,"slow":26,"signal_period":9}'
+SNAPPER
+```
+
+Look for `Backtest completed`. With these inputs the engine records 241
+equity points and nine fills. The CLI summary counts four closed trades.
+The end date includes the candle opening at midnight UTC on January 14.
+
+For your own data, check that the import loaded candles for the requested
+exchange, symbol, interval and dates. Both engines fail a run with no
+candles in the requested period, even if they read earlier warmup bars.
+A run with candles can complete with zero trades.
+
+The create API returns the run and its status even if the runner recorded
+a failure before the launch call returned. Check `payload.status` and
+`payload.error` for the outcome. A failure to launch the runner itself
+returns HTTP 500.
+
 ## Authorization
 
 Authorization uses the token's effective permissions from Snapper's
@@ -36,9 +99,11 @@ runner instantiates:
   overhead; recommended for fast iteration.
 - `zmq_replay` — `ZmqReplayEngine` spins up a private XPUB/XSUB broker
   on OS-assigned local ports, attaches the strategy as a SUB, and
-  publishes candles via a `ReplayPublisher`. Exercises the full live
-  candle publication/subscription path on the private broker. It does not
-  exercise production order dispatch, venue execution, or deployment wiring.
+  publishes candles via a `ReplayPublisher`. The handshake and candle stream
+  use `market.paper.<source>` topics for every feed, so Polygon and Kraken
+  can share a replay. Each payload retains its original source. This mode
+  does not exercise production order dispatch, venue execution, or
+  deployment wiring.
 
 Both engines call the same `process_time_batch` helper for fill
 simulation, signal recording, and equity sampling, so artifact parity

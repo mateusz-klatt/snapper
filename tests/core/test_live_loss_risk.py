@@ -20,6 +20,7 @@ from snapper.core.live_loss_risk import effective_loss_limit
 from snapper.core.live_loss_risk import halt_reason
 from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.core.live_loss_risk import is_funding
 from snapper.core.live_loss_risk import ledger_cut
 from snapper.core.live_loss_risk import loss_eur
@@ -290,6 +291,17 @@ def test_ledger_types() -> None:
     )
     assert not any(map(is_funding, results))
     assert all(map(is_funding, reviewable))
+    for kind in (
+        "derivativesfuturestrade",
+        "derivativesfundingratechange",
+        "derivativesflexconversion",
+    ):
+        assert is_derivatives_ledger_result(kind, "", "currency")
+        assert not is_derivatives_ledger_result(kind, "spotfromfutures", "currency")
+        assert not is_derivatives_ledger_result(kind, "", "tokenized_asset")
+    assert not is_derivatives_ledger_result("derivativescrossexchangetransfer", "", "currency")
+    assert not is_derivatives_ledger_result("transfer", "", "currency")
+    assert not is_derivatives_ledger_result("trade", "tradespot", "currency")
 
 
 def _claim(
