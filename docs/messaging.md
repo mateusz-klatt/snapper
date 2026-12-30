@@ -1064,7 +1064,7 @@ async def run_feed() -> None:
 
 Set `KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED=true` before restarting the existing
 Kraken Spot and Futures publishers to record minute snapshots for BTC/USD and
-ETH/USD. The default is off. Apply database migrations first. The recorder
+ETH/USD. The default is off. Apply database migration `0099` first. The recorder
 uses the public ticker messages the publishers already receive.
 
 `market_quote_funding_samples` stores at most one paired row per asset and UTC
@@ -1078,8 +1078,9 @@ reported zero size is retained and a missing size stays null.
 The Futures side records the signed fractional funding forecast and its own
 observation times. Next funding time must be recognizable as UTC epoch
 milliseconds. A forecast may settle at the minute cutoff. The sampler counts
-invalid supplied funding times and dropped database writes. Writes run outside
-ordinary publication and have a short deadline. [Kraken Futures ticker format](https://docs.kraken.com/exchange/api-reference/futures-websocket/ticker)
+invalid supplied funding times and dropped database writes. Writes run in a
+background task with a 250 ms deadline and a dedicated PostgreSQL connection
+pool. [Kraken Futures ticker format](https://docs.kraken.com/exchange/api-reference/futures-websocket/ticker)
 
 At full coverage the table receives at most 2,880 paired rows per day, roughly
 0.4 MB of fixed-width fields in PostgreSQL before row and index overhead. While

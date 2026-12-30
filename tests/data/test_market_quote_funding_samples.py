@@ -387,7 +387,7 @@ def test_migration_creates_and_drops_the_model_table(monkeypatch: pytest.MonkeyP
     When upgrading and downgrading the quote migration,
     Then its columns, constraints and key match the model and downgrade drops it.
     """
-    migration = import_module("snapper.data.migrations.versions.0098_market_quote_funding_samples")
+    migration = import_module("snapper.data.migrations.versions.0099_market_quote_funding_samples")
     engine = create_engine("sqlite://")
     try:
         with engine.begin() as connection:

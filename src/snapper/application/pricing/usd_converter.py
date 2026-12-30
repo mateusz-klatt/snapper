@@ -34,8 +34,10 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from decimal import ROUND_FLOOR
 from decimal import Decimal
 from decimal import DecimalException
+from decimal import localcontext
 
 from snapper.application.portfolio.pnl_timeline_service import _fx_plane_tiebreak
 from snapper.core import candle_price
@@ -229,6 +231,25 @@ def _select_fx_rate(
         PriceUnavailableError: If no usable rate exists or every plane at the
             newest usable timestamp carries disagreeing rates.
     """
+    fresh = _fresh_fx_rates(rows, now, instrument_public_id, currency)
+    newest = max(rate.timestamp for rate in fresh)
+    agreeing = _drop_conflicting_planes([rate for rate in fresh if rate.timestamp == newest])
+    if not agreeing:
+        raise PriceUnavailableError("fx_plane_conflict", instrument_public_id)
+    return min(
+        agreeing,
+        key=lambda rate: (
+            _fx_plane_tiebreak(_plane(rate), "USD", prefer_walutomat=currency == "PLN"),
+            rate.candidate["instrument_public_id"],
+            rate.candidate["candle_public_id"],
+        ),
+    )
+
+
+def _fresh_fx_rates(
+    rows: list[UsdFxCandleCandidateRow], now: datetime, instrument_public_id: str, currency: str
+) -> list[_FxRate]:
+    """Normalize and validate active candidates without choosing one venue plane."""
     if not rows:
         raise PriceUnavailableError(
             "fx_snapshot_missing", instrument_public_id, f"quote={currency}"
@@ -245,18 +266,59 @@ def _select_fx_rate(
         fresh.append(rate)
     if not fresh:
         raise PriceUnavailableError("fx_price_stale", instrument_public_id)
-    newest = max(rate.timestamp for rate in fresh)
-    agreeing = _drop_conflicting_planes([rate for rate in fresh if rate.timestamp == newest])
-    if not agreeing:
-        raise PriceUnavailableError("fx_plane_conflict", instrument_public_id)
-    return min(
-        agreeing,
-        key=lambda rate: (
-            _fx_plane_tiebreak(_plane(rate), "USD", prefer_walutomat=currency == "PLN"),
-            rate.candidate["instrument_public_id"],
-            rate.candidate["candle_public_id"],
-        ),
+    return fresh
+
+
+async def stored_usd_fx_rate(repo: Repository, currency: str, now: datetime) -> Decimal:
+    """Return a conservative USD-per-currency rate for a loss ceiling.
+
+    The lowest fresh rate across agreeing venue planes makes the USD ceiling
+    no larger than the requested currency amount at any qualifying plane.
+    Each plane contributes only its newest usable observation. Future-opened
+    candles are ineligible, and normalized inverses round towards the lower
+    bound only at Decimal precision.
+
+    Args:
+        repo: Repository that owns the existing FX candle query.
+        currency: Currency to convert, such as EUR.
+        now: Time against which the stored evidence is checked.
+
+    Returns:
+        Fresh USD per unit of the requested currency.
+
+    Raises:
+        PriceUnavailableError: Currency or usable stored FX evidence is missing.
+    """
+    normalized = currency.strip().upper()
+    if normalized == "USD":
+        return Decimal(1)
+    if not normalized:
+        raise PriceUnavailableError("fx_snapshot_missing", "currency")
+    identity = f"{normalized}/USD"
+    if now.utcoffset() is None:
+        raise PriceUnavailableError("fx_price_stale", identity, "invalid evaluation timestamp")
+    pairs = {(normalized, "USD"), ("USD", normalized)}
+    rows = [
+        row
+        for row in await repo.get_active_usd_fx_candle_candidates(normalized)
+        if (row["base"], row["quote"]) in pairs
+    ]
+    with localcontext() as context:
+        context.rounding = ROUND_FLOOR
+        fresh = _fresh_fx_rates(rows, now, identity, normalized)
+    current = [rate for rate in fresh if rate.timestamp <= now]
+    if not current:
+        raise PriceUnavailableError("fx_price_stale", identity)
+    newest: dict[tuple[str, str, str], datetime] = {}
+    for rate in current:
+        plane = _plane(rate)
+        newest[plane] = max(rate.timestamp, newest.get(plane, rate.timestamp))
+    agreeing = _drop_conflicting_planes(
+        [rate for rate in current if rate.timestamp == newest[_plane(rate)]]
     )
+    if not agreeing:
+        raise PriceUnavailableError("fx_plane_conflict", identity)
+    return min(rate.rate for rate in agreeing)
 
 
 def _plane(rate: _FxRate) -> tuple[str, str, str]:

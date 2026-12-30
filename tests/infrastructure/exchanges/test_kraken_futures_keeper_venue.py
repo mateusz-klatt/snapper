@@ -348,20 +348,20 @@ async def _read_error(scene: _Scene, path: str) -> str:
 
 
 @pytest.mark.parametrize(
-    ("instrument", "rows", "size"),
+    ("instrument", "rows", "size", "has_mark"),
     [
-        (_ETH, [_position()], "0.018"),
-        (_ETH, [_position(side="short")], "-0.018"),
-        (_ETH, [_position(symbol="pf_ethusd")], "0.018"),
-        (_ETH, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.018"),
-        (_BTC, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.0004"),
-        (_ETH, [_position(symbol="PF_XBTUSD", side="flat", size="?")], "0"),
-        (_ETH, [_position(size=0)], "0"),
-        (_ETH, [], "0"),
+        (_ETH, [_position()], "0.018", True),
+        (_ETH, [_position(side="short")], "-0.018", True),
+        (_ETH, [_position(symbol="pf_ethusd")], "0.018", True),
+        (_ETH, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.018", True),
+        (_BTC, [_position(symbol="PF_XBTUSD", size=0.0004), _position()], "0.0004", True),
+        (_ETH, [_position(symbol="PF_XBTUSD", side="flat", size="?")], "0", False),
+        (_ETH, [_position(size=0)], "0", True),
+        (_ETH, [], "0", False),
     ],
 )
 async def test_reads_the_position_of_one_contract(
-    scene: _Scene, instrument: str, rows: list[JsonValue], size: str
+    scene: _Scene, instrument: str, rows: list[JsonValue], size: str, has_mark: bool
 ) -> None:
     """The one row of the contract is the position, whatever else the account holds.
 
@@ -373,7 +373,22 @@ async def test_reads_the_position_of_one_contract(
 
     position = await scene.venue.read_position(instrument)
 
-    assert position == KeeperPosition(Decimal(size), _NOW, _SERVER_TIME, repeats=1)
+    assert position == KeeperPosition(
+        Decimal(size),
+        _NOW,
+        _SERVER_TIME,
+        repeats=1,
+        mark_price=Decimal("3001.5") if has_mark else None,
+        mark_at=_NOW if has_mark else None,
+    )
+
+
+_INVALID_POSITION_SNAPSHOT_ROWS: list[JsonValue] = [
+    None,
+    [_position(), {"size": 1}],
+    [_position(symbol=" ")],
+    ["bad"],
+]
 
 
 @pytest.mark.parametrize("extra", [{}, {"greeks": {"delta": 1}, "maxFixedLeverage": None}])
@@ -387,7 +402,71 @@ async def test_a_position_needs_only_three_fields(scene: _Scene, extra: JsonObje
     row: JsonObject = {"symbol": "PF_ETHUSD", "side": "short", "size": 0.007, **extra}
     scene.reply("openpositions", _ok(openPositions=[row], news=[1, None], **extra))
 
-    assert (await scene.venue.read_position(_ETH)).size == Decimal("-0.007")
+    position = await scene.venue.read_position(_ETH)
+    assert position.size == Decimal("-0.007")
+    assert position.mark_price is None
+    assert position.mark_at is None
+
+
+@pytest.mark.parametrize("mark", [None, False, 0, -1, "3001.5", "NaN", {}])
+async def test_bad_optional_mark_does_not_invalidate_required_evidence(
+    scene: _Scene, mark: JsonValue
+) -> None:
+    """Keep required trading evidence when the optional native mark is malformed.
+
+    Given: A valid position and ticker with unusable optional marks,
+    When: Both replies are read,
+    Then: The position size and sizing price remain available without marks.
+    """
+    scene.reply("openpositions", _ok(openPositions=[_position(markPrice=mark, side="short")]))
+    scene.reply(_TICKER, _ok(ticker=_ticker(markPrice=mark)))
+
+    with _as_executor():
+        position = await scene.venue.read_position(_ETH)
+        account = await scene.venue.read_account(_ETH)
+
+    assert position.size == Decimal("-0.018")
+    assert account.last_price == Decimal("3000.5")
+    assert position.mark_price is None
+    assert position.mark_at is None
+
+
+@pytest.mark.parametrize("mark", [Decimal("Infinity"), Decimal("NaN")])
+def test_nonfinite_decimal_is_not_mark_evidence(mark: Decimal) -> None:
+    """Reject nonfinite decimals before doing any ordering comparison.
+
+    Given: A nonfinite decimal in the optional mark field,
+    When: The mark is validated,
+    Then: Neither a mark nor its timestamp is returned.
+    """
+    row = module._Part("openpositions", {"markPrice": mark})
+
+    assert module._mark_observation(row, _NOW, _SERVER_TIME) is None
+
+
+@pytest.mark.parametrize("seconds", [-6, 6])
+async def test_mark_needs_a_response_clock_close_to_its_own_request(
+    scene: _Scene, seconds: int
+) -> None:
+    """Use optional marks only when their response clock agrees with the request clock.
+
+    Given: A position and ticker whose server clocks are outside the allowed gap,
+    When: Both replies are read,
+    Then: The old fields survive and no mark timestamp is emitted.
+    """
+    moment = _NOW + timedelta(seconds=seconds)
+    scene.reply("openpositions", _ok(openPositions=[_position()], serverTime=moment.isoformat()))
+    scene.reply(_TICKER, _ok(ticker=_ticker(), serverTime=moment.isoformat()))
+
+    with _as_executor():
+        position = await scene.venue.read_position(_ETH)
+        account = await scene.venue.read_account(_ETH)
+
+    assert position.server_time == moment
+    assert position.size == Decimal("0.018")
+    assert account.last_price == Decimal("3000.5")
+    assert position.mark_price is None
+    assert position.mark_at is None
 
 
 @pytest.mark.parametrize(
@@ -559,6 +638,68 @@ async def test_reads_what_an_opening_order_has_to_know(scene: _Scene) -> None:
         price_at=datetime(2026, 1, 5, 8, 29, 58, 125000, tzinfo=UTC),
     )
     assert scene.kraken.paths == ["openorders", "accounts", _TICKER]
+
+
+@pytest.mark.parametrize("server_offset", [-1, 1])
+async def test_mark_needs_only_one_public_ticker(scene: _Scene, server_offset: int) -> None:
+    """Use a contract mark without private account data or a last trade.
+
+    Given: A public ticker with a native mark but no last price or trade time.
+    When: Only the mark is requested, while the response makes the clock advance.
+    Then: The mark uses the earlier of the request and server clocks, with one public call.
+    """
+    server_time = _NOW + timedelta(seconds=server_offset)
+    ticker = {"symbol": "pf_ethusd", "markPrice": 3001.5}
+    scene.kraken.on_request = lambda: scene.clock.advance(3)
+    scene.reply(_TICKER, _ok(ticker=ticker, serverTime=server_time.isoformat()))
+
+    with _as_executor():
+        mark = await scene.venue.read_mark(_ETH)
+
+    assert mark == (Decimal("3001.5"), min(_NOW, server_time))
+    assert scene.kraken.paths == [_TICKER]
+    [request] = scene.kraken.requests
+    assert "Authent" not in request.headers
+    assert "APIKey" not in request.headers
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"markPrice": None}, {"markPrice": 0}, {"markPrice": -1}, {"markPrice": "3001.5"}],
+)
+async def test_public_ticker_requires_a_native_mark(scene: _Scene, fields: JsonObject) -> None:
+    """Keep absent and invalid marks unavailable even when the last trade has a price.
+
+    Given: A public ticker with a last price and no usable mark.
+    When: Only the mark is requested.
+    Then: No price or observation timestamp is returned from one public call.
+    """
+    ticker = _ticker()
+    ticker.pop("markPrice")
+    scene.reply(_TICKER, _ok(ticker=ticker | fields))
+
+    with _as_executor():
+        mark = await scene.venue.read_mark(_ETH)
+
+    assert mark is None
+    assert scene.kraken.paths == [_TICKER]
+
+
+async def test_public_ticker_rejects_stale_mark_clock(scene: _Scene) -> None:
+    """Use the response clock to check that a mark observation is fresh.
+
+    Given: A public ticker with a native mark and a stale server clock.
+    When: Only the mark is requested.
+    Then: The native mark is unavailable after one public call.
+    """
+    server_time = _NOW - timedelta(seconds=6)
+    scene.reply(_TICKER, _ok(ticker=_ticker(), serverTime=server_time.isoformat()))
+
+    with _as_executor():
+        mark = await scene.venue.read_mark(_ETH)
+
+    assert mark is None
+    assert scene.kraken.paths == [_TICKER]
 
 
 @pytest.mark.parametrize("value", [0, -12.5])
@@ -1909,3 +2050,42 @@ async def test_the_real_system_and_the_real_clock_are_the_default() -> None:
     assert venue._client.url == "https://futures.kraken.com"
     assert before <= venue._clock() <= datetime.now(UTC)
     venue.close()
+
+
+@pytest.mark.parametrize(
+    ("foreign_row", "unknown_contract"),
+    [
+        (_position(symbol="PF_SOLUSD"), True),
+        ({"symbol": "PF_SOLUSD", "size": "bad", "side": 3}, True),
+        ({"symbol": "PF_XBTUSD", "size": "bad"}, False),
+    ],
+)
+async def test_position_reports_other_contracts_without_changing_held_size(
+    scene: _Scene, foreign_row: JsonValue, unknown_contract: bool
+) -> None:
+    """Preserve master’s position lookup for foreign rows with a readable symbol.
+
+    Given: A valid ETH position and an unsupported or malformed foreign position.
+    When: The keeper reads ETH from the ordinary positions endpoint.
+    Then: ETH keeps its exact observed size and unsupported exposure flags aggregate risk.
+    """
+    scene.reply("openpositions", _ok(openPositions=[_position(), foreign_row]))
+    position = await scene.venue.read_position(_ETH)
+    assert position.size == Decimal("0.018")
+    assert position.other_contract_present is unknown_contract
+
+
+async def test_public_mark_rejects_ticker_for_another_contract(scene: _Scene) -> None:
+    """Refuse a response that prices a different contract.
+
+    Given: An ETH mark request with a BTC ticker response.
+    When: The guard reads the mark using that response.
+    Then: The venue rejects the proof for ETH.
+    """
+    scene.reply(_TICKER, _ok(ticker={"symbol": "PF_XBTUSD", "markPrice": "50000"}))
+    with (
+        _as_executor(),
+        pytest.raises(KeeperVenueError, match="the price belongs to another contract"),
+    ):
+        await scene.venue.read_mark(_ETH)
+    assert scene.kraken.paths == [_TICKER]

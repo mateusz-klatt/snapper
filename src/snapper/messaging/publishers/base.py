@@ -10,12 +10,15 @@ import contextlib
 import heapq
 import math
 import random
+import zlib
 from abc import ABC
 from abc import abstractmethod
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Container
+from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -103,6 +106,9 @@ from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_T
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.candle_aggregator import LateCandleDrop
 from snapper.messaging.publishers.candle_aggregator import SeededIncompleteWindow
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupRepairWindow
+from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
+from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import MinuteCompletionEmitter
 from snapper.messaging.publishers.native_candle_finalizer import NativeCandleFinalizer
@@ -123,7 +129,7 @@ from snapper.utils.logging import set_log_context
 
 _EXCHANGE_NOT_INIT_MSG = "Exchange client not initialized"
 _REPO_NOT_INIT_MSG = "Repository not initialized"
-_STREAM_END: Final = object()
+_CANDLE_SWEEP_INTERVAL_S: Final[float] = 1.0
 
 _TICK_WRITE_QUEUE_MAX = 20_000
 _TICK_WRITER_DROP_LOG_INTERVAL_S = 30.0
@@ -348,6 +354,21 @@ _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS: Final = 60
 
 _HISTORICAL_REPAIR_MAX_ATTEMPTS: Final = _CANDLE_REPAIR_MAX_ATTEMPTS
 """Maximum attempts for unrevised historical-only repairs with missing 1m sources."""
+
+_CATCHUP_REPAIR_SOURCE_ROW_LIMIT: Final[int] = 2880
+"""Bound a reconciliation expanded to complete enclosing UTC days."""
+
+_PARKED_REPAIR_SLOW_RETRY_S: Final = 600.0
+"""Slow fallback cadence for parked missing-source repairs (external/missed wakes)."""
+
+_PARKED_REPAIR_SLOW_SPREAD_S: Final = 120.0
+"""Deterministic per-symbol spread added to slow repair/catchup recheck delays."""
+
+_PARKED_REPAIR_MAX_AGE_S: Final = 21600.0
+"""Maximum age of a parked missing-source repair before warning and abandoning."""
+
+_CATCHUP_CLEAN_WINDOW_TTL_S: Final = 600.0
+"""TTL after which verified clean catchup windows expire for slow verification."""
 
 _PERSIST_SKIPPED_LOG_INTERVAL_S = 60.0
 """Cadence for the rate-limited ``persist_skipped_total`` log line.
@@ -593,7 +614,10 @@ class _PendingCandleRepair:
     lock_deferrals: int = 0
     retry_at: float = -math.inf
     recovery_retry_at: float = -math.inf
+    waiting_for_source: bool = False
+    first_missing_source_at: float | None = None
     last_repair_round: int = -1
+    source_version: int = 0
     historical_grid_ready: bool | None = None
     historical_window_end: datetime | None = None
     historical_checked_minutes: frozenset[datetime] | None = None
@@ -620,6 +644,8 @@ class _CandleRepairResult:
     expected_source_minutes: frozenset[datetime] | None = None
     lock_sqlstate: str | None = None
     missing_sources: bool = False
+    source_version: int = 0
+    slow_retry_fired: bool = False
 
 
 class _RepairMissingSources:
@@ -874,26 +900,6 @@ def _warn_if_trade_writer_queue_high_water(
     counters[1] = now
 
 
-def _cleanup_pending_future(fut: asyncio.Future[Any] | None) -> None:
-    """Cancel or consume a pending anext() future to avoid leaked task warnings.
-
-    Must be called in the finally block of every producer loop so that
-    pending futures do not produce 'Task exception was never retrieved'
-    warnings when the exchange disconnects after shutdown.
-
-    Args:
-        fut: The persistent future from ensure_future(anext(iterator)),
-             or None if already consumed.
-    """
-    if fut is None:
-        return
-    if not fut.done():
-        fut.cancel()
-    else:
-        with contextlib.suppress(StopAsyncIteration, asyncio.CancelledError, Exception):
-            fut.result()
-
-
 class _TradeDedupState(Enum):
     """Track which delivery obligations a trade id has reached."""
 
@@ -1044,6 +1050,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_write_sequence_references: dict[int, int] = {}
         self._candle_repair_keys_by_sequence: dict[int, set[_CandleRepairKey]] = {}
         self._candle_repair_output_keys: dict[int, _CandleRepairKey] = {}
+        self._candle_source_version_by_symbol: dict[str, int] = {}
+        self._pending_candle_repairs_by_symbol: dict[str, set[_CandleRepairKey]] = {}
+        self._waiting_candle_repairs_by_symbol: dict[str, set[_CandleRepairKey]] = {}
+        self._catchup_clean_windows: dict[str, dict[tuple[str, datetime], float]] = {}
+        self._catchup_clean_timeframes: dict[str, set[str]] = {}
         self._next_candle_repair_at: float = math.inf
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
@@ -2944,6 +2955,16 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         A no-op in the base, which has no such producer.
         """
 
+    def _has_candle_producer_supervision(self) -> bool:
+        """Return whether the subclass enables 1m trade-built producer supervision."""
+        return False
+
+    def _needs_candle_sweep(self, timeframe: str) -> bool:
+        """Return whether ``_candle_loop`` for ``timeframe`` requires a 1 Hz sweep."""
+        return timeframe == "1m" and (
+            self._minute_emitter is not None or self._has_candle_producer_supervision()
+        )
+
     def _current_trade_candle_generation(self) -> int | None:
         """Return the generation of the venue's trade-built candle stream.
 
@@ -3589,31 +3610,116 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if not self._exchange_client:
             logger.error(_EXCHANGE_NOT_INIT_MSG)
             return
+        if not self.running:
+            return
         exchange = self._get_data_exchange()
         exchange_label = self._get_exchange_name()
-        iterator = self._subscribe_candle_stream(symbols, timeframe).__aiter__()
-        next_fut: asyncio.Future[CandleUpdate | object] | None = None
+        iterator = self._subscribe_candle_stream(symbols, timeframe)
         try:
-            while self.running:
-                next_fut = next_fut or asyncio.ensure_future(anext(iterator, _STREAM_END))
-                done, _ = await asyncio.wait({next_fut}, timeout=self._batch_max_age_s)
-                if not done:
-                    await self._sweep_completed_minute(exchange, timeframe)
-                    continue
-                next_fut = None
-                candle = done.pop().result()
-                should_continue = await self._consume_candle_stream_item(
-                    candle, exchange, exchange_label, timeframe
+            if not self._needs_candle_sweep(timeframe):
+                await self._drain_candle_stream(
+                    iterator, exchange, exchange_label, timeframe, sweep_lock=None
                 )
-                if not should_continue:
-                    break
-                await self._sweep_completed_minute(exchange, timeframe)
+            else:
+                await self._run_candle_stream_with_sweep(
+                    iterator, exchange, exchange_label, timeframe
+                )
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.error(f"Candle loop error for {symbols}: {e}")
+
+    async def _drain_candle_stream(
+        self,
+        iterator: AsyncIterator[CandleUpdate | TradeCandleMark | TradeCandleBreak],
+        exchange: MarketDataExchange,
+        exchange_label: str,
+        timeframe: str,
+        *,
+        sweep_lock: asyncio.Lock | None,
+    ) -> None:
+        """Consume candle stream items directly without per-message future/wait allocations."""
+        async for candle in iterator:
+            if not self.running:
+                break
+            if sweep_lock is None:
+                await self._consume_candle_stream_item(candle, exchange, exchange_label, timeframe)
+            else:
+                async with sweep_lock:
+                    await self._consume_candle_stream_item(
+                        candle, exchange, exchange_label, timeframe
+                    )
+
+    async def _periodic_candle_sweep(
+        self,
+        exchange: MarketDataExchange,
+        timeframe: str,
+        sweep_lock: asyncio.Lock,
+        stop_requested: Callable[[], bool],
+    ) -> None:
+        """Run completed-minute emitter and producer supervision checks at 1 Hz."""
+        await asyncio.sleep(0)
+        while self.running:
+            async with sweep_lock:
+                await self._sweep_completed_minute(exchange, timeframe)
+            if not self.running or stop_requested():
+                break
+            await asyncio.sleep(_CANDLE_SWEEP_INTERVAL_S)
+
+    async def _run_candle_stream_with_sweep(
+        self,
+        iterator: AsyncIterator[CandleUpdate | TradeCandleMark | TradeCandleBreak],
+        exchange: MarketDataExchange,
+        exchange_label: str,
+        timeframe: str,
+    ) -> None:
+        """Run ``_drain_candle_stream`` concurrently with 1 Hz sweep serialization."""
+        sweep_lock = asyncio.Lock()
+        stop_sweep = False
+        consume_task = asyncio.create_task(
+            self._drain_candle_stream(
+                iterator, exchange, exchange_label, timeframe, sweep_lock=sweep_lock
+            )
+        )
+        sweep_task = asyncio.create_task(
+            self._periodic_candle_sweep(exchange, timeframe, sweep_lock, lambda: stop_sweep)
+        )
+        try:
+            done, pending = await asyncio.wait(
+                {consume_task, sweep_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            stop_sweep = True
+            should_finish_active_sweep = (
+                consume_task in done
+                and sweep_task in pending
+                and self.running
+                and not consume_task.cancelled()
+                and consume_task.exception() is None
+                and sweep_lock.locked()
+            )
+            if should_finish_active_sweep:
+                await sweep_task
+            else:
+                await self._stop_sibling_candle_tasks(pending)
+            outcomes = await asyncio.gather(consume_task, sweep_task, return_exceptions=True)
+            for task, outcome in zip((consume_task, sweep_task), outcomes, strict=True):
+                if task in done and isinstance(outcome, BaseException):
+                    raise outcome
+            if consume_task in done and self.running:
+                await self._sweep_completed_minute(exchange, timeframe)
         finally:
-            _cleanup_pending_future(next_fut)
+            await self._stop_sibling_candle_tasks((consume_task, sweep_task))
+
+    @staticmethod
+    async def _stop_sibling_candle_tasks(
+        tasks: Iterable[asyncio.Task[None]],
+    ) -> None:
+        """Cancel pending siblings and join outcomes while preserving caller cancellation."""
+        task_list = list(tasks)
+        for task in task_list:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*task_list, return_exceptions=True)
 
     async def _consume_candle_stream_item(
         self,
@@ -3687,8 +3793,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Raises:
             Exception: Propagates publish, process, or synthesis failures unchanged.
         """
-        if candle is _STREAM_END:
-            return False
         if isinstance(candle, TradeCandleMark):
             self._check_consumer_lag(candle.produced_at)
             await self._advance_completion(candle, exchange)
@@ -3832,8 +3936,183 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             pending = self._pending_candle_repairs.get(key)
             if pending is not None and pending.output_sequence is None:
                 self._track_repair_plan_update(key, pending)
+        self._note_committed_1m_rows(rows)
         if committed:
             self._candle_repair_event.set()
+
+    def _resolve_committed_candle_symbol(self, instrument_public_id: str) -> str | None:
+        """Resolve native symbol from an instrument UUID if tracked locally.
+
+        Args:
+            instrument_public_id: Canonical instrument identifier stamped on a committed row.
+
+        Returns:
+            Matching native symbol, or ``None`` when the publisher has not mapped it.
+        """
+        symbol = self._instrument_id_to_symbol.get(instrument_public_id)
+        if symbol is not None:
+            return symbol
+        if (
+            instrument_public_id in self._pending_candle_repairs_by_symbol
+            or instrument_public_id in self._catchup_clean_windows
+        ):
+            return instrument_public_id
+        return None
+
+    def _note_committed_1m_rows(self, rows: Sequence[CandleUpsertRow]) -> None:
+        """Notify source-waiters and catchup cache for any committed complete 1m rows.
+
+        Args:
+            rows: Committed candle rows from live writes or catchup persistence.
+        """
+        minutes_by_symbol: dict[str, set[datetime]] = {}
+        for row in rows:
+            if row.get("timeframe") != "1m" or not row.get("complete"):
+                continue
+            symbol = self._resolve_committed_candle_symbol(row["instrument_public_id"])
+            if symbol is not None:
+                minutes_by_symbol.setdefault(symbol, set()).add(row["open_at"])
+        for symbol, minutes in minutes_by_symbol.items():
+            self._note_committed_1m_candles(symbol, minutes)
+
+    def _note_committed_1m_candles(self, symbol: str, minutes: Iterable[datetime]) -> None:
+        """Bump source generation, trim clean catchup bounds, and wake parked repairs.
+
+        Args:
+            symbol: Canonical symbol whose committed 1m plane changed.
+            minutes: Minute open timestamps inserted or revised for ``symbol``.
+        """
+        minute_set = set(minutes)
+        if not minute_set:
+            return
+        self._candle_source_version_by_symbol[symbol] = (
+            self._candle_source_version_by_symbol.get(symbol, 0) + 1
+        )
+        self._bump_pending_repair_source_versions(symbol, minute_set)
+        self._invalidate_catchup_clean_windows(symbol, minute_set)
+        self._wake_waiting_candle_repairs(symbol, minute_set)
+
+    @staticmethod
+    def _minutes_intersect_window(key: _CandleRepairKey, minutes: set[datetime]) -> bool:
+        """Return whether any 1m open timestamp falls within ``key``'s window."""
+        window_end = key.window_begin + timedelta(seconds=window_seconds(key.timeframe))
+        return any(key.window_begin <= minute < window_end for minute in minutes)
+
+    def _bump_pending_repair_source_versions(self, symbol: str, minutes: set[datetime]) -> None:
+        """Advance per-key source versions for repairs intersecting ``minutes``."""
+        pending_keys = self._pending_candle_repairs_by_symbol.get(symbol)
+        if not pending_keys:
+            return
+        for key in pending_keys:
+            pending = self._pending_candle_repairs.get(key)
+            if pending is not None and self._minutes_intersect_window(key, minutes):
+                pending.source_version += 1
+
+    def _wake_waiting_candle_repairs(self, symbol: str, minutes: set[datetime]) -> None:
+        """Unpark repairs waiting for 1m inputs within windows intersecting ``minutes``.
+
+        Args:
+            symbol: Canonical symbol whose 1m data committed.
+            minutes: Newly committed or corrected complete 1m minute opens.
+        """
+        waiting = self._waiting_candle_repairs_by_symbol.get(symbol)
+        if not waiting:
+            return
+        woke = False
+        for key in list(waiting):
+            if not self._minutes_intersect_window(key, minutes):
+                continue
+            woke = self._resume_parked_candle_repair(key) or woke
+        if woke:
+            self._candle_repair_event.set()
+
+    def _resume_parked_candle_repair(self, key: _CandleRepairKey) -> bool:
+        """Clear waiting state on one parked repair so it becomes immediately due."""
+        pending = self._pending_candle_repairs.get(key)
+        if pending is None or not pending.waiting_for_source:
+            self._unpark_candle_repair(key, None)
+            return False
+        self._unpark_candle_repair(key, pending)
+        pending.retry_at = -math.inf
+        pending.recovery_retry_at = -math.inf
+        pending.missing_source_attempts = 0
+        pending.last_repair_round = -1
+        self._track_repair_plan_update(key, pending)
+        return True
+
+    @staticmethod
+    def _symbol_clean_spread_s(symbol: str) -> float:
+        """Return deterministic per-symbol jitter in seconds up to the slow-check spread."""
+        bucket = zlib.crc32(symbol.encode()) % int(_PARKED_REPAIR_SLOW_SPREAD_S * 1000)
+        return bucket / 1000.0
+
+    def _park_candle_repair_for_source(
+        self, key: _CandleRepairKey, pending: _PendingCandleRepair
+    ) -> None:
+        """Park a missing-source repair on 15s checks while announceable, then ~10m+spread.
+
+        Args:
+            key: Repair key missing complete 1m source rows.
+            pending: Active pending repair state for ``key``.
+        """
+        now_mono = monotonic()
+        if pending.first_missing_source_at is None:
+            pending.first_missing_source_at = now_mono
+        pending.waiting_for_source = True
+        pending.retry_at = -math.inf
+        if self._voided_candle_window_is_current(key):
+            pending.recovery_retry_at = now_mono + _RECOVERED_CANDLE_RETRY_S
+        else:
+            pending.recovery_retry_at = (
+                now_mono + _PARKED_REPAIR_SLOW_RETRY_S + self._symbol_clean_spread_s(key.symbol)
+            )
+        self._waiting_candle_repairs_by_symbol.setdefault(key.symbol, set()).add(key)
+        self._next_candle_repair_at = min(self._next_candle_repair_at, pending.recovery_retry_at)
+
+    def _unpark_candle_repair(
+        self, key: _CandleRepairKey, pending: _PendingCandleRepair | None = None
+    ) -> None:
+        """Clear source-wait indexing for one repair key.
+
+        Args:
+            key: Repair key being resumed, refreshed, or dropped.
+            pending: Optional pending object to clear the wait flag on.
+        """
+        if pending is not None:
+            pending.waiting_for_source = False
+            pending.recovery_retry_at = -math.inf
+        waiting = self._waiting_candle_repairs_by_symbol.get(key.symbol)
+        if waiting is not None:
+            waiting.discard(key)
+            if not waiting:
+                del self._waiting_candle_repairs_by_symbol[key.symbol]
+
+    def _invalidate_catchup_clean_windows(self, symbol: str, minutes: set[datetime]) -> None:
+        """Drop cached clean catchup windows intersecting any committed 1m minute.
+
+        Live commits for open higher-timeframe windows match no closed cached
+        entry, leaving all previously verified clean history intact. Uses the
+        per-symbol tracked timeframe set to avoid scanning cached windows on
+        every committed minute.
+
+        Args:
+            symbol: Canonical symbol whose 1m data committed.
+            minutes: Committed complete 1m minute opens.
+        """
+        clean = self._catchup_clean_windows.get(symbol)
+        if not clean:
+            return
+        cached_timeframes = self._catchup_clean_timeframes.get(symbol)
+        if cached_timeframes is None:
+            cached_timeframes = {timeframe for timeframe, _begin in clean}
+            self._catchup_clean_timeframes[symbol] = cached_timeframes
+        for minute in minutes:
+            for timeframe in cached_timeframes:
+                window_begin = CandleAggregator._floor(minute, window_seconds(timeframe))
+                clean.pop((timeframe, window_begin), None)
+        if not clean:
+            del self._catchup_clean_windows[symbol]
+            self._catchup_clean_timeframes.pop(symbol, None)
 
     def _resolve_candle_repair_output(self, sequence: int, *, committed: bool) -> None:
         """Resolve one output acknowledgement without clearing a newer input generation."""
@@ -4169,6 +4448,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 pending.last_observed_minute_count = None
                 pending.attempts = 0
                 pending.missing_source_attempts = 0
+                pending.first_missing_source_at = None
+                pending.retry_at = -math.inf
+                pending.last_repair_round = -1
+                self._unpark_candle_repair(key, pending)
                 pending.historical_grid_ready = None
                 pending.historical_window_end = None
                 changed = True
@@ -4181,19 +4464,24 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     pending.last_observed_minute_count = None
                     pending.attempts = 0
                     pending.missing_source_attempts = 0
+                    pending.first_missing_source_at = None
+                    self._unpark_candle_repair(key, pending)
                     pending.historical_grid_ready = None
                     pending.historical_window_end = None
                     changed = True
             if revised:
                 self._forget_candle_repair_output(pending)
+                self._unpark_candle_repair(key)
                 self._set_pending_candle_repair(
                     key,
                     replace(
                         pending,
                         attempts=0,
                         missing_source_attempts=0,
+                        first_missing_source_at=None,
                         last_observed_minute_count=None,
                         revised=True,
+                        waiting_for_source=False,
                         recovery_retry_at=-math.inf,
                         last_repair_round=-1,
                         historical_grid_ready=None,
@@ -4238,6 +4526,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 self._forget_candle_repair_output(pending)
                 pending.attempts = 0
                 pending.missing_source_attempts = 0
+                pending.first_missing_source_at = None
+                pending.retry_at = -math.inf
+                self._unpark_candle_repair(key, pending)
                 pending.last_repair_round = -1
                 self._link_repair_to_late_drop(key, late_key)
                 self._track_repair_plan_update(key, pending)
@@ -4417,6 +4708,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._replace_candle_write_sequence_reference(previous_sequence, pending.required_sequence)
         self._update_repair_sequence_index(key, previous_sequence, pending.required_sequence)
         self._pending_candle_repairs[key] = pending
+        self._pending_candle_repairs_by_symbol.setdefault(key.symbol, set()).add(key)
         if previous is None and not self._candle_repair_key_protected(key):
             self._unprotected_candle_repairs[key] = None
         self._track_repair_plan_update(key, pending)
@@ -4425,9 +4717,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """Remove a repair and release its exact input dependency."""
         pending = self._pending_candle_repairs.pop(key, None)
         self._unprotected_candle_repairs.pop(key, None)
+        self._unpark_candle_repair(key, pending)
         if pending is not None:
             self._replace_candle_write_sequence_reference(pending.required_sequence, None)
             self._update_repair_sequence_index(key, pending.required_sequence, None)
+            symbol_repairs = self._pending_candle_repairs_by_symbol[key.symbol]
+            symbol_repairs.discard(key)
+            if not symbol_repairs:
+                del self._pending_candle_repairs_by_symbol[key.symbol]
         return pending
 
     def _set_pending_late_candle_drop(
@@ -4942,6 +5239,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                             result.key,
                             result.required_sequence,
                             missing_sources=result.missing_sources,
+                            source_version=result.source_version,
+                            slow_retry_fired=result.slow_retry_fired,
                         )
                         or retry
                     )
@@ -4985,12 +5284,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         required_sequence: int | None,
         *,
         missing_sources: bool = False,
+        source_version: int = 0,
+        slow_retry_fired: bool = False,
     ) -> bool:
         """Record a failed repair attempt and decide whether it may retry.
 
-        Event-driven retries normally wait through the debounce. During a
-        ready backlog, set that delay on the failed key so other repairs can
-        keep moving without spending the failed key's remaining attempts early.
+        Missing-source failures park without polling until new complete 1m
+        source minutes arrive for ``key.symbol``, unless a source commit landed
+        while the failed read was in flight. Event-driven retries otherwise wait
+        through the debounce or recovery cadence.
 
         Args:
             key: Repair key that failed to produce a candle.
@@ -4998,14 +5300,24 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 or ``None`` for count-only seeded repairs.
             missing_sources: True only when the database read succeeded and
                 reported incomplete or missing 1m source minutes.
+            source_version: Window-scoped 1m commit counter captured before the read.
+            slow_retry_fired: Whether the in-flight read began as a due slow retry.
 
         Returns:
-            True when the repair should be retried, False when it was dropped or
-            no longer matches the pending state.
+            True when the repair should retry immediately, False when parked,
+            deferred, dropped, or superseded by a newer pending generation.
         """
         pending = self._pending_candle_repairs.get(key)
         if pending is None or pending.required_sequence != required_sequence:
             return False
+        if missing_sources:
+            return self._record_missing_source_repair_failure(
+                key,
+                pending,
+                required_sequence,
+                source_version,
+                slow_retry_fired=slow_retry_fired,
+            )
         if self._voided_candle_window_is_current(key):
             pending.recovery_retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
             self._next_candle_repair_at = min(
@@ -5013,24 +5325,89 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             )
             return False
         pending.attempts += 1
-        if missing_sources:
+        total_max_attempts = (
+            _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
+            if pending.expected_source_minutes is not None
+            else _CANDLE_REPAIR_MAX_ATTEMPTS
+        )
+        if pending.attempts < total_max_attempts:
+            if self._candle_repair_backlog:
+                pending.retry_at = monotonic() + _CANDLE_REPAIR_DEBOUNCE_S
+                self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
+            return True
+        self._abandon_exhausted_candle_repair(key, pending, required_sequence)
+        return False
+
+    def _record_missing_source_repair_failure(
+        self,
+        key: _CandleRepairKey,
+        pending: _PendingCandleRepair,
+        required_sequence: int | None,
+        source_version: int,
+        *,
+        slow_retry_fired: bool = False,
+    ) -> bool:
+        """Park missing-source repairs until 1m sources arrive, or retry if sources raced.
+
+        Args:
+            key: Repair key whose database read lacked complete 1m sources.
+            pending: Pending repair entry for ``key``.
+            required_sequence: Exact writer sequence gate, or ``None``.
+            source_version: Window-scoped 1m commit counter before the failed DB read.
+            slow_retry_fired: Whether this attempt entered as a due parked slow retry.
+
+        Returns:
+            True if an in-window 1m commit raced with the read and requires an
+            immediate retry, False once parked or abandoned.
+        """
+        now_mono = monotonic()
+        announceable = self._voided_candle_window_is_current(key)
+        source_changed = pending.source_version != source_version
+        if not announceable and not slow_retry_fired and not source_changed:
+            pending.attempts += 1
             pending.missing_source_attempts += 1
         total_max_attempts = (
             _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
             if pending.expected_source_minutes is not None
             else _CANDLE_REPAIR_MAX_ATTEMPTS
         )
+        if source_changed:
+            self._unpark_candle_repair(key, pending)
+            pending.missing_source_attempts = 0
+            pending.last_repair_round = -1
+            self._track_repair_plan_update(key, pending)
+            return True
+        if announceable:
+            self._park_candle_repair_for_source(key, pending)
+            return False
+        age_expired = (
+            pending.first_missing_source_at is not None
+            and now_mono - pending.first_missing_source_at >= _PARKED_REPAIR_MAX_AGE_S
+        )
         short_exhausted = (
-            missing_sources
-            and pending.historical_only
+            pending.historical_only
             and not pending.revised
             and pending.missing_source_attempts >= _HISTORICAL_REPAIR_MAX_ATTEMPTS
         )
-        if not short_exhausted and pending.attempts < total_max_attempts:
-            if self._candle_repair_backlog:
-                pending.retry_at = monotonic() + _CANDLE_REPAIR_DEBOUNCE_S
-                self._next_candle_repair_at = min(self._next_candle_repair_at, pending.retry_at)
-            return True
+        if not age_expired and not short_exhausted and pending.attempts < total_max_attempts:
+            self._park_candle_repair_for_source(key, pending)
+            return False
+        self._abandon_exhausted_candle_repair(key, pending, required_sequence)
+        return False
+
+    def _abandon_exhausted_candle_repair(
+        self,
+        key: _CandleRepairKey,
+        pending: _PendingCandleRepair,
+        required_sequence: int | None,
+    ) -> None:
+        """Drop a repair after its retry budget is exhausted and log a warning.
+
+        Args:
+            key: Repair key that exceeded its retry limit.
+            pending: Pending repair state being abandoned.
+            required_sequence: Exact writer sequence gate to release, or ``None``.
+        """
         self._drop_pending_candle_repair(key)
         self._cleanup_committed_candle_write_sequence(required_sequence)
         if pending.expected_source_minutes is not None:
@@ -5046,14 +5423,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 f"source_1m_count={observed}/{pending.expected_minute_count} "
                 f"attempts={pending.attempts}; manual backfill required"
             )
-            return False
+            return
         logger.warning(
             f"abandoned candle repair after retry limit: symbol={key.symbol} "
             f"timeframe={key.timeframe} window={key.window_begin.isoformat()} "
             f"attempts={pending.attempts}; source 1m or synthesized persistence unavailable; "
             "manual backfill resyncs the synthesized window"
         )
-        return False
 
     async def _drain_candle_repairs_on_shutdown(self, exchange: MarketDataExchange) -> None:
         """Drain committed and closed candle repairs during graceful shutdown.
@@ -5091,6 +5467,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_write_sequence_references.clear()
         self._candle_repair_keys_by_sequence.clear()
         self._candle_repair_output_keys.clear()
+        self._pending_candle_repairs_by_symbol.clear()
+        self._waiting_candle_repairs_by_symbol.clear()
+        self._catchup_clean_windows.clear()
+        self._catchup_clean_timeframes.clear()
         self._candle_write_sequence_by_row_id.clear()
         self._invalidate_candle_repair_plan()
 
@@ -5210,6 +5590,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 queued = self._pending_candle_repairs.get(key)
                 if queued is None or queued.required_sequence != required_sequence:
                     continue
+                source_version = queued.source_version
+                slow_retry_fired = (
+                    queued.waiting_for_source and monotonic() >= queued.recovery_retry_at
+                )
                 outcome = await self._repair_candle_key(key, exchange, expected_source_minutes)
                 pending = self._pending_candle_repairs.get(key)
                 output_sequence = None if pending is None else pending.output_sequence
@@ -5222,6 +5606,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                         expected_source_minutes,
                         lock_sqlstate=outcome if isinstance(outcome, str) else None,
                         missing_sources=outcome is _REPAIR_MISSING_SOURCES,
+                        source_version=source_version,
+                        slow_retry_fired=slow_retry_fired,
                     )
                 )
             return results
@@ -5573,6 +5959,270 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         aggregator = self._candle_aggregator
         return isinstance(aggregator, CandleAggregator) and aggregator.requires_full_grid()
+
+    async def _reconcile_catchup_repairs(
+        self, symbol: str, start: datetime, end: datetime, changed: frozenset[datetime]
+    ) -> None:
+        """Schedule historical-only repairs once full minute grids commit.
+
+        Repeated unchanged passes skip storage reads and Python higher-timeframe
+        re-aggregation for verified clean higher-timeframe windows until a 1m
+        commit affects them or their slow-verification TTL expires.
+
+        Args:
+            symbol: Canonical symbol whose bounded catchup pass finished.
+            start: Inclusive UTC start of the reconciled window.
+            end: Exclusive horizon of closed minutes considered.
+            changed: Minutes inserted or corrected by catchup whose commits were
+                acknowledged.
+        """
+        if self._candle_aggregator is None:
+            return
+        timeframes = [tf for tf in self.settings.timeframes if tf in SUPPORTED_SYNTHESIS_TIMEFRAMES]
+        if not timeframes:
+            return
+        skip_windows: set[tuple[str, datetime]]
+        if changed:
+            self._note_committed_1m_candles(symbol, changed)
+            check_start, check_end, target_timeframes, skip_windows = (
+                start,
+                end,
+                timeframes,
+                set(),
+            )
+        else:
+            check_start, check_end, target_timeframes, skip_windows = (
+                self._uncovered_catchup_windows(symbol, start, end, timeframes)
+            )
+        if not target_timeframes:
+            return
+        source_version = self._candle_source_version_by_symbol.get(symbol, 0)
+        rows = await self._require_repository().get_candles(
+            symbol,
+            "1m",
+            repair_read_start(check_start, target_timeframes),
+            check_end - timedelta(microseconds=1),
+            self._get_exchange_name(),
+            datetime.now(UTC),
+            limit=_CATCHUP_REPAIR_SOURCE_ROW_LIMIT,
+            order="asc",
+        )
+        windows = [
+            window
+            for window in complete_repair_windows(
+                rows,
+                check_start,
+                check_end,
+                target_timeframes,
+                allow_unknown_statistics=self._allow_unknown_catchup_statistics(),
+            )
+            if (window.timeframe, window.begin) not in skip_windows
+        ]
+        revised_windows = [window for window in windows if not window.minutes.isdisjoint(changed)]
+        unchanged_windows = [window for window in windows if window.minutes.isdisjoint(changed)]
+        for window in revised_windows:
+            self._schedule_seeded_incomplete_candle_repair_key(
+                _CandleRepairKey(symbol, window.timeframe, window.begin),
+                window.minutes,
+                historical_only=True,
+                revised=True,
+            )
+        existing = await self._existing_higher_tf_windows(symbol, unchanged_windows, rows)
+        for window in unchanged_windows:
+            if (window.timeframe, window.begin) in existing:
+                continue
+            key = _CandleRepairKey(symbol, window.timeframe, window.begin)
+            self._schedule_seeded_incomplete_candle_repair_key(
+                key,
+                window.minutes,
+                historical_only=True,
+                revised=False,
+            )
+            if self._resume_parked_candle_repair(key):
+                self._candle_repair_event.set()
+        if (
+            len(rows) < _CATCHUP_REPAIR_SOURCE_ROW_LIMIT
+            and self._candle_source_version_by_symbol.get(symbol, 0) == source_version
+        ):
+            self._record_catchup_clean_windows(symbol, existing)
+
+    def _prune_expired_clean_windows(
+        self, symbol: str, now_mono: float
+    ) -> dict[tuple[str, datetime], float] | None:
+        """Evict expired clean-window entries for ``symbol`` and return remaining ones."""
+        cached = self._catchup_clean_windows.get(symbol)
+        if cached is None:
+            return None
+        expired = [win_key for win_key, expires_at in cached.items() if expires_at <= now_mono]
+        for win_key in expired:
+            del cached[win_key]
+        if not cached:
+            del self._catchup_clean_windows[symbol]
+            self._catchup_clean_timeframes.pop(symbol, None)
+            return None
+        return cached
+
+    def _uncovered_catchup_windows(
+        self, symbol: str, start: datetime, end: datetime, timeframes: list[str]
+    ) -> tuple[datetime, datetime, list[str], set[tuple[str, datetime]]]:
+        """Narrow an unchanged catchup pass to unverified or expired closed windows."""
+        now_mono = monotonic()
+        cached = self._prune_expired_clean_windows(symbol, now_mono)
+        min_start = end
+        max_end = start
+        active: list[str] = []
+        skip_windows: set[tuple[str, datetime]] = set()
+        for timeframe in timeframes:
+            width = window_seconds(timeframe)
+            step = timedelta(seconds=width)
+            begin = CandleAggregator._floor(start, width)
+            end_closed = CandleAggregator._floor(end, width)
+            tf_has_uncovered = False
+            while begin < end_closed:
+                win_key = (timeframe, begin)
+                repair_key = _CandleRepairKey(symbol, timeframe, begin)
+                expires_at = None if cached is None else cached.get(win_key)
+                is_clean = (
+                    expires_at is not None
+                    and repair_key not in self._pending_candle_repairs
+                    and repair_key not in self._voided_candle_windows
+                )
+                if is_clean:
+                    skip_windows.add(win_key)
+                else:
+                    tf_has_uncovered = True
+                    min_start = min(min_start, begin)
+                    max_end = max(max_end, begin + step)
+                begin += step
+            if tf_has_uncovered:
+                active.append(timeframe)
+        return min_start, max_end, active, skip_windows
+
+    def _record_catchup_clean_windows(
+        self, symbol: str, verified_windows: set[tuple[str, datetime]]
+    ) -> None:
+        """Prune expired clean-window entries for ``symbol`` and record newly verified ones."""
+        now_mono = monotonic()
+        symbol_clean = self._prune_expired_clean_windows(symbol, now_mono)
+        if not verified_windows:
+            return
+        if symbol_clean is None:
+            symbol_clean = self._catchup_clean_windows.setdefault(symbol, {})
+        tracked_timeframes = self._catchup_clean_timeframes.setdefault(symbol, set())
+        expires_at = now_mono + _CATCHUP_CLEAN_WINDOW_TTL_S + self._symbol_clean_spread_s(symbol)
+        for timeframe, window_begin in verified_windows:
+            repair_key = _CandleRepairKey(symbol, timeframe, window_begin)
+            if (
+                repair_key in self._pending_candle_repairs
+                or repair_key in self._voided_candle_windows
+            ):
+                continue
+            symbol_clean[(timeframe, window_begin)] = expires_at
+            tracked_timeframes.add(timeframe)
+
+    async def _existing_higher_tf_windows(
+        self,
+        symbol: str,
+        windows: list[CatchupRepairWindow],
+        source_rows: list[CandleRow],
+    ) -> set[tuple[str, datetime]]:
+        """Read which unchanged higher-timeframe windows already match their 1m sources.
+
+        Args:
+            symbol: Canonical symbol whose higher-timeframe rows are checked.
+            windows: Complete closed windows with no changed source minute.
+            source_rows: Committed 1m rows already loaded for ``symbol``.
+
+        Returns:
+            ``(timeframe, open_at)`` pairs whose persisted higher-timeframe row is
+            already complete and consistent with ``source_rows``.
+        """
+        if not windows:
+            return set()
+        by_timeframe: dict[str, dict[datetime, CatchupRepairWindow]] = {}
+        for window in windows:
+            by_timeframe.setdefault(window.timeframe, {})[window.begin] = window
+        source_by_minute = {row["open_at"]: row for row in source_rows if row["complete"]}
+        repository = self._require_repository()
+        exchange = self._get_exchange_name()
+        existing: set[tuple[str, datetime]] = set()
+        for timeframe, window_by_begin in by_timeframe.items():
+            persisted = await repository.get_candles(
+                symbol,
+                timeframe,
+                min(window_by_begin),
+                max(window_by_begin),
+                exchange,
+                None,
+                complete=True,
+                order="asc",
+            )
+            for row in persisted:
+                matched = window_by_begin.get(row["open_at"])
+                if (
+                    matched is not None
+                    and row["timeframe"] == timeframe
+                    and row["complete"]
+                    and self._persisted_higher_tf_matches_sources(
+                        symbol, matched, row, source_by_minute
+                    )
+                ):
+                    existing.add((timeframe, row["open_at"]))
+        return existing
+
+    def _persisted_higher_tf_matches_sources(
+        self,
+        symbol: str,
+        window: CatchupRepairWindow,
+        persisted: CandleRow,
+        source_by_minute: dict[datetime, CandleRow],
+    ) -> bool:
+        """Compare a stored higher-TF row against the exact 1m grid including null provenance.
+
+        Args:
+            symbol: Canonical symbol owning the window.
+            window: Complete closed higher-timeframe window being checked.
+            persisted: Active complete higher-timeframe row read from storage.
+            source_by_minute: Committed 1m rows indexed by ``open_at``.
+
+        Returns:
+            True when repairing the window would be a no-op against storage.
+        """
+        if persisted["source"] != "synthesized":
+            return True
+        window_end = window.begin + timedelta(seconds=window_seconds(window.timeframe))
+        repair_aggregator = CandleAggregator(
+            [window.timeframe], live_epoch=window.begin, forward_fill=True
+        )
+        constituents = [source_by_minute[minute] for minute in sorted(window.minutes)]
+        for row in constituents:
+            repair_aggregator.fold(self._candle_update_from_row(row, symbol))
+        vwap_unknown = any(row["vwap"] is None and row["volume"] > 0 for row in constituents)
+        trades_unknown = any(row["trades"] is None for row in constituents)
+        persisted_values: tuple[object, ...] = (
+            persisted["open"],
+            persisted["high"],
+            persisted["low"],
+            persisted["close"],
+            persisted["volume"],
+            persisted["vwap"],
+            persisted["trades"],
+        )
+        return any(
+            timeframe == window.timeframe
+            and candidate.interval_begin == window.begin
+            and persisted_values
+            == (
+                candidate.open,
+                candidate.high,
+                candidate.low,
+                candidate.close,
+                candidate.volume,
+                None if vwap_unknown else candidate.vwap,
+                None if trades_unknown else candidate.trades,
+            )
+            for timeframe, candidate in repair_aggregator.flush(window_end)
+        )
 
     async def _candle_writer_loop(self) -> None:
         """Drain :attr:`_candle_write_queue` and flush candles to the database.
@@ -6428,22 +7078,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         trade_probe = get_trade_probe()
         exchange = self._get_data_exchange()
         exchange_label = self._get_exchange_name()
-        iterator = self._exchange_client.subscribe_trades(trade_symbols).__aiter__()
-        next_fut: asyncio.Future[TradeUpdate | object] | None = None
+        iterator = self._exchange_client.subscribe_trades(trade_symbols)
         try:
             t_iter_start = perf_counter_ns()
-            while self.running:
-                next_fut = next_fut or asyncio.ensure_future(anext(iterator, _STREAM_END))
-                done, _ = await asyncio.wait({next_fut}, timeout=self._batch_max_age_s)
-                if not done:
-                    continue
+            async for trade_update in iterator:
                 t_after_wait = perf_counter_ns()
                 trade_probe.record("iter_wait", t_after_wait - t_iter_start)
-                next_fut = None
-                trade = done.pop().result()
-                if trade is _STREAM_END:
+                if not self.running:
                     break
-                trade_update = cast(TradeUpdate, trade)
                 row = await self._process_trade(trade_update, exchange)
                 if row is not None and self._should_persist_row(
                     "trades", exchange, trade_update.symbol
@@ -6460,8 +7102,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             raise
         except Exception as e:
             logger.error(f"Trade loop error for {trade_symbols}: {e}")
-        finally:
-            _cleanup_pending_future(next_fut)
 
     async def _trade_writer_loop(self) -> None:
         """Drain :attr:`_trade_write_queue` and flush trades to the database.

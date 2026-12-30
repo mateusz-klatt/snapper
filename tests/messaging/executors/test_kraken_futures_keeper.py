@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -14,23 +15,32 @@ import pytest
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.core.execution_route_authority import client_selection_digest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.types import OrderExchange
 from snapper.core.types import TradeSideEnum
+from snapper.data import futures_keeper_loss_store
+from snapper.data.futures_keeper_loss_store import KeeperLossTrip
+from snapper.data.futures_keeper_loss_store import list_keeper_loss_notices
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.implementations.kraken_futures import (
+    KrakenFuturesExchangeClient,
+)
 from snapper.infrastructure.network.egress_context import EgressIdentity
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.messaging.executors import kraken_futures as module
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
+from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import TARGET
 from tests.application.futures_keeper.fakes import WALLET
@@ -39,6 +49,10 @@ from tests.application.futures_keeper.fakes import FakeKraken
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import FakeTables
 from tests.application.futures_keeper.fakes import at
+from tests.helpers.native_account_authority import capture_native_account_read
+from tests.helpers.native_account_authority import native_authority_scenario
+from tests.helpers.native_account_authority import native_authority_uuid
+from tests.helpers.native_account_authority import rotate_native_credential
 
 KEY, SECRET = "a key", "a secret"
 
@@ -137,6 +151,9 @@ async def test_executor_rehearses_what_the_strategy_wants(
     desk.settings.values[FUTURES_KEEPER_SWITCH] = "dry_run"
     wish = KeeperWish(TradeSideEnum.BUY, at("09:02"), "the strategy wants a position")
     monkeypatch.setattr(module.KeeperTables, "read_wish", AsyncMock(return_value=wish))
+    monkeypatch.setattr(
+        module.KeeperTables, "read_account_digest", AsyncMock(return_value=ACCOUNT_DIGEST)
+    )
     await desk.run_until(lambda: bool(desk.keeper.statuses))
     [records] = (await load_records(desk.repository, "dry_run")).values()
     assert [(record.event, record.order.scope.wallet_public_id) for record in records] == [
@@ -324,3 +341,102 @@ def test_clock_is_the_real_one_with_a_zone() -> None:
     """
     before = datetime.now(UTC)
     assert before <= module._our_clock() <= datetime.now(UTC)
+
+
+async def test_keeper_reuses_startup_identity_through_rotation_and_refuses_new_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bind a trip to the verified account through actual local startup proof writes.
+
+    Given: A stored loss trip using an existing signed key-check proof.
+    When: A key rotates on the same account and later a different account presents itself.
+    Then: The same account keeps its trip, and normal startup refusal records an owner notice.
+    """
+    async with native_authority_scenario(tmp_path, monkeypatch) as scenario:
+        original_selection = scenario.selection
+        wallet = original_selection.wallet_public_id
+        settings = FakeSettings()
+        tables = module.KeeperTables(scenario.repository, settings, selection=scenario.selection)
+        assert await tables.read_account_digest() is None
+        await tables.note_startup_account_mismatch(scenario.clock.current)
+        assert not scenario.adapter.calls
+        await capture_native_account_read(scenario)
+        original_calls = len(scenario.adapter.calls)
+        digest = await tables.read_account_digest()
+        assert digest is not None and len(digest) == 64
+        assert scenario.adapter.account_uid not in digest
+        assert len(scenario.adapter.calls) == original_calls
+        trip = KeeperLossTrip(
+            wallet, "live", scenario.clock.current, Decimal(-10), Decimal(8), digest
+        )
+        await tables.trip_loss(trip)
+
+        await rotate_native_credential(scenario)
+        await capture_native_account_read(scenario)
+        same = module.KeeperTables(scenario.repository, settings, selection=scenario.selection)
+        await same.note_startup_account_mismatch(scenario.clock.current)
+        assert await same.read_account_digest() == digest
+        with monkeypatch.context() as damaged_index:
+            damaged_index.setattr(
+                futures_keeper_loss_store,
+                "client_selection_digest",
+                lambda _: client_selection_digest(original_selection),
+            )
+            assert await same.read_account_digest() is None
+        assert (await same.read_loss_state(wallet, "live")).trip == trip
+        assert {
+            notice.kind
+            for notice in await list_keeper_loss_notices(
+                scenario.repository, scenario.clock.current
+            )
+        } == {"trip"}
+
+        await rotate_native_credential(scenario)
+        scenario.adapter.account_uid = native_authority_uuid(81)
+        executor = KrakenFuturesOrderExecutor(wallet_public_id=wallet)
+        executor.repository = scenario.repository
+        executor._settings_service = settings
+        executor.exchange_client = scenario.client
+        monkeypatch.setattr(module, "_our_clock", lambda: scenario.clock.current)
+
+        async def original_startup(
+            executor: ExchangeExecutorService[KrakenFuturesExchangeClient],
+            exchange_name: OrderExchange,
+        ) -> None:
+            """Reproduce master's startup refusal after its normal local account proof."""
+            await capture_native_account_read(scenario)
+            raise ValueError("private_owner_preparation_unsuccessful")
+
+        monkeypatch.setattr(
+            ExchangeExecutorService, "_prepare_connected_execution_source", original_startup
+        )
+        with pytest.raises(ValueError, match="private_owner_preparation_unsuccessful"):
+            await executor._prepare_connected_execution_source("kraken_futures")
+        changed = module.KeeperTables(scenario.repository, settings, selection=scenario.selection)
+        assert await changed.read_account_digest() != digest
+        assert (await changed.read_loss_state(wallet, "live")).trip == trip
+        assert {
+            notice.kind
+            for notice in await list_keeper_loss_notices(
+                scenario.repository, scenario.clock.current
+            )
+        } == {"trip", "account"}
+
+
+async def test_native_startup_failure_without_context_retains_the_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave startup errors alone when there is no keeper account context.
+
+    Given: The native startup preparation fails before a keeper database is installed.
+    When: The futures executor handles the error.
+    Then: It preserves the failure and never attempts to publish a mismatch.
+    """
+    executor = KrakenFuturesOrderExecutor()
+    prepare = AsyncMock(side_effect=RuntimeError("startup refused"))
+    notify = AsyncMock()
+    monkeypatch.setattr(ExchangeExecutorService, "_prepare_connected_execution_source", prepare)
+    monkeypatch.setattr(module.KeeperTables, "note_startup_account_mismatch", notify)
+    with pytest.raises(RuntimeError, match="startup refused"):
+        await executor._prepare_connected_execution_source("kraken_futures")
+    notify.assert_not_awaited()

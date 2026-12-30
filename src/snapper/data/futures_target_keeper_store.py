@@ -41,7 +41,11 @@ class KeeperRepository(Protocol):
     """The part of the repository that the store needs."""
 
     def session(self) -> AbstractAsyncContextManager[AsyncSession]:
-        """Open a session."""
+        """Open a session.
+
+        Returns:
+            The asynchronous session context.
+        """
         ...
 
 
@@ -174,6 +178,27 @@ async def load_records(
     async with repository.session() as session:
         rows = (await session.scalars(query)).all()
     return _by_scope(rows)
+
+
+async def load_keeper_scope_rounds(
+    session: AsyncSession, wallet_public_id: str, mode: KeeperMode
+) -> tuple[KeeperRound, ...]:
+    """Read all keeper rounds for one wallet and mode under the caller's fence.
+
+    Args:
+        session: The transaction performing the scoped loss reset.
+        wallet_public_id: Canonical wallet identity.
+        mode: Keeper mode, either live or dry run.
+
+    Returns:
+        Rounds reconstructed separately for each contract in the selected scope.
+    """
+    query = select(FuturesKeeperRecord).where(
+        FuturesKeeperRecord.wallet_public_id == wallet_public_id,
+        FuturesKeeperRecord.mode == mode,
+    )
+    rows = (await session.scalars(query)).all()
+    return tuple(round_ for records in _by_scope(rows).values() for round_ in read_rounds(records))
 
 
 async def load_current_rounds(

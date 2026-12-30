@@ -3,6 +3,8 @@
 import asyncio
 import math
 from collections import Counter
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -17,6 +19,7 @@ from snapper.data.market_quote_funding_samples import QuoteFundingSample
 from snapper.data.market_quote_funding_samples import prune_quote_funding_samples
 from snapper.data.market_quote_funding_samples import write_quote_funding_samples
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 
 _MINUTE: Final = timedelta(minutes=1)
@@ -27,6 +30,21 @@ _WRITE_TIMEOUT_SECONDS: Final = 0.25
 _DIAGNOSTIC_LOG_INTERVAL_SECONDS: Final = 60.0
 _SPOT_SYMBOLS: Final = {"BTC-USD": "BTC", "ETH-USD": "ETH"}
 _PERPETUAL_SYMBOLS: Final = {"BTC-USD-PERP": "BTC", "ETH-USD-PERP": "ETH"}
+
+
+@asynccontextmanager
+async def _capture_repository(repository: Repository) -> AsyncIterator[Repository]:
+    """Keep recorder transactions out of the live PostgreSQL connection pool."""
+    if not isinstance(repository, SQLAlchemyRepository) or repository.dialect_name != "postgresql":
+        yield repository
+        return
+    dedicated = SQLAlchemyRepository(
+        repository.db_url, application_name="snapper-quote-funding", caller_disposes=True
+    )
+    try:
+        yield dedicated
+    finally:
+        await dedicated.engine.dispose()
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +157,14 @@ class KrakenQuoteFundingCapture:
             ticker: Quote or forecast from the existing Kraken feed.
             received_at: UTC receipt time recorded before the frame was queued.
         """
+        try:
+            self._observe(ticker, received_at)
+        except Exception as exc:
+            self._diagnostic_counts["observation_failures"] += 1
+            self._pending_diagnostic = f"observation_{type(exc).__name__}"
+
+    def _observe(self, ticker: TickerUpdate, received_at: datetime) -> None:
+        """Select recent observations without performing I/O on the ticker path."""
         asset = self._symbols.get(ticker.symbol)
         if asset is None or ticker.is_delayed or not self._has_valid_venue_clock(ticker):
             return
@@ -188,6 +214,20 @@ class KrakenQuoteFundingCapture:
         )
 
     async def run(self) -> None:
+        """Own the recorder connection pool and contain failures within this task."""
+        live_repository = self._repository
+        try:
+            async with _capture_repository(live_repository) as repository:
+                self._repository = repository
+                await self._run()
+        except Exception as exc:
+            logger.warning(
+                "Kraken {} quote snapshot task stopped: {}", self._label, type(exc).__name__
+            )
+        finally:
+            self._repository = live_repository
+
+    async def _run(self) -> None:
         """Allow two seconds for old ingress frames before writing the original cutoff."""
         cutoff = _minute_start(datetime.now(UTC)) + _MINUTE
         while True:

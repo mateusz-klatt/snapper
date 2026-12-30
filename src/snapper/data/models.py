@@ -4690,6 +4690,94 @@ class FuturesKeeperRecord(Base):
     recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
 
 
+class FuturesKeeperLossTrip(Base):
+    """One loss trip episode and its optional audited owner reset."""
+
+    __tablename__ = "futures_keeper_loss_trips"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_trips_mode"),
+        CheckConstraint(
+            "(reset_at IS NULL AND reset_operator_public_id IS NULL AND reset_reason IS NULL "
+            "AND baseline_usd IS NULL) OR (reset_at IS NOT NULL AND reset_at > tripped_at "
+            "AND reset_operator_public_id IS NOT NULL AND reset_reason IS NOT NULL "
+            "AND baseline_usd IS NOT NULL)",
+            name="ck_futures_keeper_loss_trips_reset",
+        ),
+        Index(
+            "uq_futures_keeper_loss_trips_current",
+            "wallet_public_id",
+            "mode",
+            unique=True,
+            sqlite_where=text("reset_at IS NULL"),
+            postgresql_where=text("reset_at IS NULL"),
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    tripped_at: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    account_digest: Mapped[str] = mapped_column(String(64))
+    result_usd: Mapped[str] = mapped_column(Text)
+    limit_usd: Mapped[str] = mapped_column(Text)
+    reset_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    reset_operator_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
+    reset_reason: Mapped[str | None] = mapped_column(Text)
+    baseline_usd: Mapped[str | None] = mapped_column(Text)
+
+
+class FuturesKeeperLossUnknown(Base):
+    """First timestamp of a still-unreadable keeper risk interval."""
+
+    __tablename__ = "futures_keeper_loss_unknown"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_unknown_mode"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    since: Mapped[datetime] = mapped_column(TZDateTime())
+    account_mismatch: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class FuturesKeeperForeignPosition(Base):
+    """Retain an outside-position episode for paging after the live wallet recovers."""
+
+    __tablename__ = "futures_keeper_foreign_positions"
+    __table_args__ = (
+        Index(
+            "uq_futures_keeper_foreign_position_active",
+            "wallet_public_id",
+            unique=True,
+            sqlite_where=text("cleared_at IS NULL"),
+            postgresql_where=text("cleared_at IS NULL"),
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    since: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    cleared_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+
+
+class FuturesKeeperLossRound(Base):
+    """Last open loss and explicit acceptance of missing finished-round P&L."""
+
+    __tablename__ = "futures_keeper_loss_rounds"
+    __table_args__ = (
+        CheckConstraint(CK_FUTURES_KEEPER_MODE, name="ck_futures_keeper_loss_rounds_mode"),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    round_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    account_digest: Mapped[str] = mapped_column(String(64))
+    marked_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    last_loss_usd: Mapped[str | None] = mapped_column(Text)
+    unknown_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    accepted_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    accepted_by: Mapped[str | None] = mapped_column(UUIDColumn())
+    acceptance_reason: Mapped[str | None] = mapped_column(Text)
+
+
 class FuturesKeeperRequest(Base):
     """One durable manual open or child close request for the futures target keeper.
 

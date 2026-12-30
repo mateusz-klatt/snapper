@@ -8,6 +8,7 @@ from datetime import UTC as _UTC
 from datetime import datetime as _dt
 from datetime import timedelta as _td
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -4137,29 +4138,39 @@ class TestNotImplementedMethods:
     async def test_subscribe_candles_timeout_loops_until_candle_arrives(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
-        """The yield loop survives queue-empty timeouts without spinning out.
+        """Empty candle queues wait silently on ``Queue.get`` without polling timers.
 
-        Given: The candle queue is empty and the aggregator never
-            emits anything,
+        Given: The candle queue is empty and the aggregator never emits anything,
         When: subscribe_candles is awaited with a tight outer timeout,
-        Then: The inner ``asyncio.wait_for`` raises ``TimeoutError``,
-            the ``await asyncio.sleep(0.01)`` branch executes, and
-            the outer ``wait_for`` is the one that finally bails — proving
-            the empty-queue branch is reachable.
+        Then: No internal ``asyncio.sleep`` or ``asyncio.wait_for`` polling fires and
+            only the outer timeout bounds the empty queue wait.
         """
-        real_sleep = asyncio.sleep
+        sleep_mock = AsyncMock()
+        wait_for_calls: list[object] = []
+        real_wait_for = asyncio.wait_for
 
-        async def fast_sleep(_: float) -> None:
-            await real_sleep(0)
+        async def spy_wait_for(coro: Any, timeout: float | None = None) -> Any:
+            """Record awaited objects passed to ``asyncio.wait_for``."""
+            wait_for_calls.append(coro)
+            return await real_wait_for(coro, timeout=timeout)
 
-        with patch(
-            "snapper.infrastructure.exchanges.implementations.kraken_equities.asyncio.sleep",
-            new=fast_sleep,
+        async def _idle_aggregator() -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(client, "_candle_aggregator", side_effect=_idle_aggregator),
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_equities.asyncio.sleep",
+                new=sleep_mock,
+            ),
+            patch("asyncio.wait_for", side_effect=spy_wait_for),
         ):
             iterator = client.subscribe_candles(["MNQM6-CME"], "1m")
             next_candle = iterator.__anext__()
             with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(next_candle, timeout=0.2)
+                await asyncio.wait_for(next_candle, timeout=0.05)
+        sleep_mock.assert_not_awaited()
+        assert wait_for_calls == [next_candle]
 
     @pytest.mark.asyncio
     async def test_subscribe_candles_rejects_non_1m(
@@ -5626,6 +5637,64 @@ class TestConnectRaceHardening:
             ws_cls.return_value.close = AsyncMock(side_effect=RuntimeError("close fail"))
             with pytest.raises(RuntimeError, match="replaced during connect"):
                 await client._ensure_ws_connected()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_tickers_and_trades_exit_cleanly_on_disconnect(
+    client: KrakenEquitiesExchangeClient,
+) -> None:
+    """Ticker and trade subscriptions wake and exit cleanly when disconnect starts.
+
+    Given: A client with empty ticker and trade queues and an active WS slot,
+    When: ``disconnect`` marks the client closing and closes the socket while
+        consumers are awaiting empty queues,
+    Then: Both iterators exit normally without cancelling and invoke cleanup.
+    """
+    ws_client = AsyncMock()
+    ws_client.close = AsyncMock()
+    client._ws_client = ws_client
+
+    async def _run_ticker_then_disconnect() -> list[object]:
+        """Consume tickers until disconnect terminates the stream."""
+        received: list[object] = []
+
+        async def _consume() -> None:
+            async for item in client.subscribe_ticks(["MNQM6-CME"]):
+                received.append(item)
+
+        with (
+            patch.object(client, "_send_ws_subscribe", AsyncMock()),
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_equities.native_to_kraken_equities_ws",
+                side_effect=lambda s: s,
+            ),
+        ):
+            task = asyncio.create_task(_consume())
+            await asyncio.sleep(0)
+            await client.disconnect()
+            await asyncio.wait_for(task, timeout=1.0)
+        return received
+
+    assert await _run_ticker_then_disconnect() == []
+
+    client._ws_closing = False
+    client._ws_client = ws_client
+
+    async def _consume_trades() -> list[object]:
+        """Consume trades until disconnect terminates the stream."""
+        return [item async for item in client.subscribe_trades(["MNQM6-CME"])]
+
+    with (
+        patch.object(client, "_send_ws_subscribe", AsyncMock()),
+        patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.native_to_kraken_equities_ws",
+            side_effect=lambda s: s,
+        ),
+    ):
+        trade_task = asyncio.create_task(_consume_trades())
+        await asyncio.sleep(0)
+        await client.disconnect()
+        assert await asyncio.wait_for(trade_task, timeout=1.0) == []
 
 
 @pytest.fixture(autouse=True)

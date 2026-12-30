@@ -434,12 +434,20 @@ class KeeperPosition:
         read_at: Our clock when the request was sent.
         server_time: Kraken's clock in the reply.
         repeats: Looks in a row that showed this size, including this one.
+        mark_price: Venue mark price when available.
+        mark_at: Time of the mark when available.
+        other_contract_present: Wallet exposure in a contract the keeper cannot value.
+        other_contract_repeats: Consecutive looks confirming that exposure.
     """
 
     size: Decimal
     read_at: datetime
     server_time: datetime
     repeats: int
+    mark_price: Decimal | None = None
+    mark_at: datetime | None = None
+    other_contract_present: bool = False
+    other_contract_repeats: int = 0
 
     def __post_init__(self) -> None:
         """Refuse a size that is no number.
@@ -656,8 +664,7 @@ class KeeperRound:
         Returns:
             USD. A size that somebody else closed counts only with its fees.
         """
-        orders = (*self.openings, *self.closings)
-        fees = sum((state.fee_usd for state in orders), _NOTHING)
+        fees = self.fees_usd
         opened, closed = _executed(self.openings), _executed(self.closings)
         matched = min(opened, closed)
         if not matched:
@@ -666,6 +673,26 @@ class KeeperRound:
         received = sum((state.value_usd for state in self.closings), _NOTHING) / closed
         gain = (received - paid) * matched
         return (gain if self.side == TradeSideEnum.BUY else -gain) - fees
+
+    @property
+    def fees_usd(self) -> Decimal:
+        """Sum execution fees already incurred by the round.
+
+        Returns:
+            Recorded or estimated paid fees in USD.
+        """
+        return sum((state.fee_usd for state in (*self.openings, *self.closings)), _NOTHING)
+
+    @property
+    def has_unknown_result(self) -> bool:
+        """Report whether a finished round lacks evidence of what it traded.
+
+        Returns:
+            Whether the finished round's known executions leave a possible position unresolved.
+        """
+        possible = sum((state.possible for state in self.openings), _NOTHING)
+        opened, closed = _executed(self.openings), _executed(self.closings)
+        return self.finished_at is not None and not possible == opened == closed
 
     @property
     def ends_at(self) -> datetime:
@@ -762,6 +789,92 @@ def total_result(rounds: Iterable[KeeperRound]) -> Decimal:
         USD after fees of all rounds that are over.
     """
     return sum((item.result_usd for item in rounds if item.is_over), _NOTHING)
+
+
+def fresh_keeper_timestamp(at: datetime, now: datetime, max_age: timedelta) -> bool:
+    """Report whether timestamped evidence is usable at the current look.
+
+    Args:
+        at: Time of the observation, with a timezone.
+        now: Time of the current look, with a timezone.
+        max_age: Maximum allowed time since observation.
+
+    Returns:
+        Whether the observation is no later than the look and no older than the limit.
+    """
+    return (
+        at.utcoffset() is not None
+        and now.utcoffset() is not None
+        and _NO_TIME <= now - at <= max_age
+    )
+
+
+def current_keeper_position(position: KeeperPosition, now: datetime) -> bool:
+    """Check position age and the venue's clock.
+
+    Args:
+        position: A position read from the venue.
+        now: Clock of the current guard evaluation.
+
+    Returns:
+        Whether the position and its venue clock are current enough for ownership checks.
+    """
+    return (
+        fresh_keeper_timestamp(position.read_at, now, MAX_LOOK_AGE)
+        and position.server_time.utcoffset() is not None
+        and _clock_gap(position) <= MAX_CLOCK_GAP
+    )
+
+
+def keeper_position_in_range(rounds: Sequence[KeeperRound], size: Decimal) -> bool:
+    """Check whether keeper orders can explain a signed venue position.
+
+    Args:
+        rounds: Keeper journal for the contract.
+        size: Current signed base size shown by the venue.
+
+    Returns:
+        Whether the size falls within the amounts the keeper could still hold.
+    """
+    parts = [_signed(item, item.possible) for item in rounds if not item.is_over]
+    lowest = sum((min(part, _NOTHING) for part in parts), _NOTHING)
+    highest = sum((max(part, _NOTHING) for part in parts), _NOTHING)
+    return lowest <= size <= highest
+
+
+def confirmed_keeper_rounds(
+    rounds: Sequence[KeeperRound], position: KeeperPosition | None, now: datetime
+) -> tuple[KeeperRound, ...] | None:
+    """Reconcile a fresh venue position to known keeper inventory for one contract.
+
+    Args:
+        rounds: Keeper records for this wallet, mode, and contract.
+        position: Current venue position, including a confirmed zero.
+        now: Current look time.
+
+    Returns:
+        Open rounds with proven inventory, an empty tuple for a confirmed flat
+        position, or None when ownership, freshness, or outstanding closing
+        executions cannot be established.
+    """
+    if position is None or not current_keeper_position(position, now):
+        return None
+    unfinished = tuple(item for item in rounds if not item.is_over)
+    if any(
+        state.outcome is None and state.executed < state.size
+        for item in unfinished
+        for state in item.closings
+    ):
+        return None
+    if any(item.held != item.possible for item in unfinished):
+        return None
+    held = tuple(item for item in unfinished if item.held)
+    parts = tuple(_signed(item, item.held) for item in held)
+    if position.size != sum(parts, _NOTHING) or any(
+        part * position.size <= _NOTHING for part in parts
+    ):
+        return None
+    return held
 
 
 def decide(
@@ -963,13 +1076,6 @@ def _is_unanswered(item: KeeperRound, now: datetime) -> bool:
     return last.outcome is None and not last.executed and last.is_settled(now)
 
 
-def _has_unknown_result(item: KeeperRound) -> bool:
-    """Report whether a round ended although the records don't say what it traded."""
-    possible = sum((state.possible for state in item.openings), _NOTHING)
-    opened, closed = _executed(item.openings), _executed(item.closings)
-    return item.finished_at is not None and not possible == opened == closed
-
-
 def _signed(item: KeeperRound, size: Decimal) -> Decimal:
     """Return a size of a round as Kraken shows it, below zero for a short position."""
     return size if item.side == TradeSideEnum.BUY else -size
@@ -997,30 +1103,36 @@ def find_troubles(rounds: Sequence[KeeperRound], look: KeeperLook) -> tuple[str,
         for item in rounds[-1:]
         if look.now - (item.finished_at or item.last_sent_at) < NEWS_TIME
     ]
-    size = _steady_size(rounds, look)
-    parts = [_signed(item, item.possible) for item in unfinished]
-    lowest, highest = (
-        sum((pick(part, _NOTHING) for part in parts), _NOTHING) for pick in (min, max)
-    )
+    size = steady_keeper_size(rounds, look.position, look.now)
     held = sum((_signed(item, item.held) for item in unfinished), _NOTHING)
     gap = _NO_TIME if look.position is None else _clock_gap(look.position)
     checks = (
         (any(item.is_overdue(look.clock) for item in unfinished), "still_open"),
         (any(item.last_closing >= ALARM_CLOSINGS for item in unfinished), "closing_fails"),
-        (size is not None and not lowest <= size <= highest, "foreign_position"),
+        (size is not None and not keeper_position_in_range(unfinished, size), "foreign_position"),
         (size == 0 and held != 0, "position_missing"),
         (any(_is_unanswered(item, look.now) for item in unfinished), "opening_unanswered"),
         (any(_has_failed(item, look.now) for item in news), "opening_failed"),
-        (any(_has_unknown_result(item) for item in news), "result_unknown"),
+        (any(item.has_unknown_result for item in news), "result_unknown"),
         (gap > MAX_CLOCK_GAP, "clocks_differ"),
     )
     return tuple(code for is_true, code in checks if is_true)
 
 
-def _steady_size(rounds: Sequence[KeeperRound], look: KeeperLook) -> Decimal | None:
-    """Return Kraken's position, or None while it is unknown or may still change."""
-    position = look.position
+def steady_keeper_size(
+    rounds: Sequence[KeeperRound], position: KeeperPosition | None, now: datetime
+) -> Decimal | None:
+    """Return Kraken's position once consecutive looks agree and orders have settled.
+
+    Args:
+        rounds: Keeper journal for the contract.
+        position: Latest position from Kraken.
+        now: Clock for measuring time since the last order.
+
+    Returns:
+        Steady signed position size, or None while it is unknown or may still change.
+    """
     if position is None or position.repeats < STEADY_LOOKS:
         return None
-    is_quiet = all(look.now - item.last_sent_at >= SETTLE_TIME for item in rounds)
+    is_quiet = all(now - item.last_sent_at >= SETTLE_TIME for item in rounds)
     return position.size if is_quiet else None

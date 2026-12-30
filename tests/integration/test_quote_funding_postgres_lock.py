@@ -31,6 +31,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.messaging.publishers import quote_funding_capture
 from snapper.messaging.publishers.quote_funding_capture import KrakenQuoteFundingCapture
+from snapper.messaging.publishers.quote_funding_capture import _capture_repository
 
 pytestmark = pytest.mark.integration
 _ENV = "SNAPPER_QUOTE_LOCK_WITNESS_URL"
@@ -38,7 +39,7 @@ _MINUTE = datetime(2026, 12, 30, 2, 20, tzinfo=UTC)
 _CUTOFF = _MINUTE + timedelta(minutes=1)
 _FOLLOWING_CUTOFF = _CUTOFF + timedelta(minutes=1)
 _SAMPLE_TABLE = MarketQuoteFundingSample.__tablename__
-_MIGRATION = import_module("snapper.data.migrations.versions.0098_market_quote_funding_samples")
+_MIGRATION = import_module("snapper.data.migrations.versions.0099_market_quote_funding_samples")
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +47,7 @@ class _ScratchDatabase:
     """An independently named schema inside the dedicated loopback scratch database."""
 
     repository: SQLAlchemyRepository
+    locker: SQLAlchemyRepository
     schema: str
 
 
@@ -62,7 +64,7 @@ def _create_tables(connection: Connection) -> None:
 
 
 @pytest.fixture
-async def scratch_database() -> AsyncIterator[_ScratchDatabase]:
+async def scratch_database(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_ScratchDatabase]:
     """Accept only the dedicated local scratch database and isolate a fresh schema."""
     raw = os.environ.get(_ENV)
     if not raw:
@@ -75,24 +77,40 @@ async def scratch_database() -> AsyncIterator[_ScratchDatabase]:
         or url.port <= 1024
         or url.port == 5432
         or url.username != "snapper_quote_witness"
-        or url.database != "snapper_quote_lock_witness"
+        or url.database != "snapper_quote_lock_scratch"
         or url.query
     ):
         pytest.fail(f"{_ENV} must identify the dedicated nondefault-port loopback scratch database")
-    repo = SQLAlchemyRepository(url.render_as_string(hide_password=False), caller_disposes=True)
+    monkeypatch.setenv("DB_POOL_SIZE", "1")
+    monkeypatch.setenv("DB_MAX_OVERFLOW", "0")
+    db_url = url.render_as_string(hide_password=False)
+    repo = SQLAlchemyRepository(db_url, caller_disposes=True)
+    locker = SQLAlchemyRepository(db_url, caller_disposes=True)
     schema = f"quote_lock_{uuid4().hex}"
     repo.engine.update_execution_options(schema_translate_map={None: schema})
     try:
         async with repo.engine.begin() as conn:
             await conn.execute(CreateSchema(schema))
             await conn.run_sync(_create_tables)
-        yield _ScratchDatabase(repo, schema)
+        yield _ScratchDatabase(repo, locker, schema)
     finally:
         try:
             async with repo.engine.begin() as conn:
                 await conn.execute(DropSchema(schema, cascade=True, if_exists=True))
         finally:
             await repo.engine.dispose()
+            await locker.engine.dispose()
+
+
+@pytest.fixture
+async def recorder(scratch_database: _ScratchDatabase) -> AsyncIterator[KrakenQuoteFundingCapture]:
+    """Use the production recorder pool and point it at the witness schema."""
+    async with _capture_repository(scratch_database.repository) as repository:
+        assert isinstance(repository, SQLAlchemyRepository)
+        repository.engine.update_execution_options(
+            schema_translate_map={None: scratch_database.schema}
+        )
+        yield KrakenQuoteFundingCapture(repository, is_perpetual=False)
 
 
 def _btc_quote() -> TickerUpdate:
@@ -158,16 +176,18 @@ async def _write_tick(repository: Repository) -> int:
 
 
 async def test_postgres_blocked_quote_write_drops_and_keeps_regular_ticks_live(
-    scratch_database: _ScratchDatabase, monkeypatch: pytest.MonkeyPatch
+    scratch_database: _ScratchDatabase,
+    recorder: KrakenQuoteFundingCapture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the production write deadline with a genuine heavyweight database lock.
 
-    Given an exclusive PostgreSQL relation lock on the recorder table,
+    Given an exclusive relation lock on the recorder table and a one-connection live pool,
     When the timed sampler and the real ordinary tick writer run concurrently,
     Then the tick commits during the lock, the old minute drops once, and the next minute persists.
     """
     repo = scratch_database.repository
-    capture = KrakenQuoteFundingCapture(repo, is_perpetual=False)
+    capture = recorder
     attempts: Counter[datetime] = Counter()
 
     async def record_attempts(repository: Repository, samples: list[QuoteFundingSample]) -> None:
@@ -179,7 +199,11 @@ async def test_postgres_blocked_quote_write_drops_and_keeps_regular_ticks_live(
     ticker = _btc_quote()
     capture.observe(ticker, _MINUTE)
     qualified = f"{scratch_database.schema}.{_SAMPLE_TABLE}"
-    async with asyncio.timeout(5), repo.session() as locker, asyncio.TaskGroup() as tasks:
+    async with (
+        asyncio.timeout(5),
+        scratch_database.locker.session() as locker,
+        asyncio.TaskGroup() as tasks,
+    ):
         oid = await locker.scalar(sa.text("SELECT to_regclass(:name)::oid"), {"name": qualified})
         assert isinstance(oid, int)
         await locker.execute(sa.text(f"LOCK TABLE {qualified} IN ACCESS EXCLUSIVE MODE"))

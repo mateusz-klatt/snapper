@@ -48,6 +48,7 @@ from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import MAX_CLOCK_GAP
 from snapper.core.futures_target_keeper import MAX_EVENT_LENGTH
 from snapper.core.futures_target_keeper import ORDER_DEADLINE
 from snapper.core.futures_target_keeper import REFUSED
@@ -313,6 +314,23 @@ def _signed_size(row: _Part) -> Decimal:
     return size if side == "long" else size.copy_negate()
 
 
+def _mark_observation(
+    row: _Part | None, read_at: datetime, server_time: datetime
+) -> tuple[Decimal, datetime] | None:
+    """Bound the observation time of a positive native mark by both valid clocks.
+
+    The earlier of the request send time and the response's server clock is
+    conservative under tolerated clock skew. The last trade time is unrelated
+    to the mark observation.
+    """
+    mark = None if row is None else row.fields.get("markPrice")
+    if not isinstance(mark, Decimal) or not mark.is_finite() or mark <= _NOTHING:
+        return None
+    if abs(server_time - read_at) > MAX_CLOCK_GAP:
+        return None
+    return mark, min(server_time, read_at)
+
+
 def _read_fill(row: _Part, order: KeeperOrder) -> KeeperRecord:
     """Return the record of one fill. Kraken's list doesn't name the fee."""
     if not row.is_about(_SYMBOLS[order.scope.instrument]):
@@ -553,11 +571,26 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         """
         symbol = _symbol_of("openpositions", instrument)
         read_at, reply = await self._read("openpositions")
-        rows = reply.rows_of("openPositions", symbol)
+        wallet_rows = reply.rows("openPositions")
+        rows = [row for row in wallet_rows if row.is_about(symbol)]
         if len(rows) > 1:
             raise reply.error("the contract has more than one position")
-        size = _signed_size(rows[0]) if rows else _NOTHING
-        return KeeperPosition(size, read_at, reply.time("serverTime"), repeats=1)
+        row = rows[0] if rows else None
+        size = _signed_size(row) if row is not None else _NOTHING
+        server_time = reply.time("serverTime")
+        mark = _mark_observation(row, read_at, server_time)
+        mark_price, mark_at = mark if mark is not None else (None, None)
+        return KeeperPosition(
+            size,
+            read_at,
+            server_time,
+            repeats=1,
+            mark_price=mark_price,
+            mark_at=mark_at,
+            other_contract_present=any(
+                row.text("symbol").upper() not in _SYMBOLS.values() for row in wallet_rows
+            ),
+        )
 
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Read open orders, the value of the account and the last price.
@@ -586,6 +619,29 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             last_price=ticker.amount("last"),
             price_at=ticker.time("lastTime"),
         )
+
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Read the mark using only the contract's public ticker.
+
+        Args:
+            instrument: Canonical name of the contract.
+
+        Returns:
+            The native mark and its observation time, or ``None`` when unavailable.
+        """
+        symbol = _symbol_of("tickers", instrument)
+        _, mark = await self._read_ticker_with_mark(symbol)
+        return mark
+
+    async def _read_ticker_with_mark(
+        self, symbol: str
+    ) -> tuple[_Part, tuple[Decimal, datetime] | None]:
+        """Validate the public ticker identity and keep its mark separate from trade prices."""
+        read_at, reply = await self._read("tickers", symbol)
+        ticker = reply.part("ticker")
+        if not ticker.is_about(symbol):
+            raise ticker.error("the price belongs to another contract")
+        return ticker, _mark_observation(ticker, read_at, reply.time("serverTime"))
 
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Look for executions of some orders in Kraken's list of the last 100 fills.

@@ -34,6 +34,7 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import NOTHING
 from tests.application.futures_keeper.fakes import TARGET
@@ -51,6 +52,10 @@ _POSTGRESQL = pytest.param(
 
 class _Tables(KeeperTables):
     """The real tables, and a strategy that has wanted a long position since 09:02."""
+
+    async def read_account_digest(self) -> str | None:
+        """Both loops use the same synthetic verified account binding."""
+        return ACCOUNT_DIGEST
 
     async def read_wish(self, target: KeeperTarget, now: datetime) -> KeeperWish | None:
         """Return the same wish for ever."""

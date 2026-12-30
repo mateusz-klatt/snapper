@@ -15,6 +15,8 @@ Two rules hold for every implementation:
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Final
 from typing import Protocol
 
@@ -79,6 +81,16 @@ class KeeperVenue(Protocol):
 
         Returns:
             Open orders, value of the account and last price.
+        """
+
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Read the mark and its observation time from the public ticker.
+
+        Args:
+            instrument: Canonical name of the contract.
+
+        Returns:
+            Valid mark and observation time, or ``None`` for unavailable evidence.
         """
 
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:

@@ -17,6 +17,7 @@ from snapper.config.app import AppSettings
 from snapper.core.types import ExchangeEnum
 from snapper.data.market_quote_funding_samples import QuoteFundingSample
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.messaging.publishers import kraken
 from snapper.messaging.publishers import kraken_futures
@@ -24,6 +25,7 @@ from snapper.messaging.publishers import quote_funding_capture
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.messaging.publishers.kraken_futures import KrakenFuturesMarketDataPublisher
 from snapper.messaging.publishers.quote_funding_capture import KrakenQuoteFundingCapture
+from snapper.messaging.publishers.quote_funding_capture import _capture_repository
 
 _MINUTE = datetime(2026, 12, 30, 2, 20, tzinfo=UTC)
 _CUTOFF = _MINUTE + timedelta(minutes=1)
@@ -409,6 +411,42 @@ async def test_capture_propagates_external_cancellation(writer: AsyncMock) -> No
     assert writer.await_count == 1
 
 
+async def test_capture_keeps_the_existing_sqlite_repository() -> None:
+    """Preserve access to SQLite databases scoped to one engine.
+
+    Given: The publisher uses an in-memory SQLite repository.
+    When: The quote recorder selects its repository.
+    Then: The recorder can access the same engine and its in-memory tables.
+    """
+    repository = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:", caller_disposes=True)
+    try:
+        async with _capture_repository(repository) as capture_repository:
+            assert capture_repository is repository
+    finally:
+        await repository.engine.dispose()
+
+
+async def test_capture_task_contains_unexpected_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recorder loop error stays inside its task.
+
+    Given: The recorder loop raises an unexpected exception.
+    When: The background task runs.
+    Then: It logs the failure and completes without raising into the publisher.
+    """
+    capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=False)
+    failing_loop = AsyncMock(side_effect=RuntimeError("clock failed"))
+    warning = Mock()
+    monkeypatch.setattr(capture, "_run", failing_loop)
+    monkeypatch.setattr(quote_funding_capture.logger, "warning", warning)
+
+    await capture.run()
+
+    failing_loop.assert_awaited_once()
+    warning.assert_called_once_with(
+        "Kraken {} quote snapshot task stopped: {}", "spot", "RuntimeError"
+    )
+
+
 async def test_sampler_waits_two_seconds_and_keeps_each_original_cutoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -582,3 +620,32 @@ async def test_funding_capture_sees_native_ticks_before_bus_dedup_and_resets(
     publisher._mark_minute_feed_break()
     await capture._write_previous_minute(_CUTOFF + timedelta(minutes=1))
     assert writer.await_count == 1
+
+
+async def test_bad_capture_clock_keeps_ordinary_tick_delivery(
+    monkeypatch: pytest.MonkeyPatch, writer: AsyncMock
+) -> None:
+    """A malformed recorder clock leaves ordinary price delivery live.
+
+    Given: A price tick with a naive datetime in the recorder-only venue clock.
+    When: The publisher processes the tick and the recorder flushes.
+    Then: The price publishes and the recorder drops the bad observation.
+    """
+    publisher = KrakenFuturesMarketDataPublisher(symbols=[])
+    publish = AsyncMock()
+    monkeypatch.setattr(publisher, "_publish_message", publish)
+    monkeypatch.setattr(publisher, "_ensure_instrument", AsyncMock(return_value=None))
+    capture = KrakenQuoteFundingCapture(Mock(spec=Repository), is_perpetual=True)
+    publisher._quote_funding_capture = capture
+    tick = replace(
+        _ticker("BTC-USD-PERP"),
+        quote_received_at=_MINUTE,
+        quote_venue_timestamp=_MINUTE.replace(tzinfo=None),
+    )
+
+    await publisher._process_tick(tick, ExchangeEnum.KRAKEN_FUTURES)
+    await capture._write_previous_minute(_CUTOFF)
+
+    publish.assert_awaited_once()
+    writer.assert_not_awaited()
+    assert capture._diagnostic_counts["observation_failures"] == 1
