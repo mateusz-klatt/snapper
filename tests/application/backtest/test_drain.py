@@ -18,6 +18,9 @@ async def test_progress_renews_drain_deadline(monkeypatch: pytest.MonkeyPatch) -
     Given: Three outstanding candles and a ten-second idle limit.
     When: The clock advances six seconds per acknowledgment.
     Then: The entire eighteen seconds of drain succeed.
+
+    Args:
+        monkeypatch: Fixture for controlling the event loop clock.
     """
     drain = DrainCoordinator(published_count=3)
     drain.mark_done_publishing()
@@ -40,6 +43,9 @@ async def test_progress_during_cancel_probe(monkeypatch: pytest.MonkeyPatch) -> 
     Given: An outstanding candle and a probe slower than the idle budget.
     When: The subscriber acknowledges before the probe returns.
     Then: The publisher observes the acknowledgment and finishes.
+
+    Args:
+        monkeypatch: Fixture for suspending the cancellation probe.
     """
     probe = CancelProbe(AsyncMock(), "run-1")
     drain = DrainCoordinator(published_count=1, cancel_probe=probe)

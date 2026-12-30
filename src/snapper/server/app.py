@@ -125,6 +125,7 @@ from snapper.application.ai_review.maintenance import AiReviewMaintenanceService
 from snapper.application.ai_review.service import AiReviewService
 from snapper.application.ai_review.service import get_ai_review_service
 from snapper.application.ai_review.watchdog import AiDelegateWatchdog
+from snapper.application.backtest.worker_limits import BACKTEST_WORKER_WALL_TIMEOUT_S
 from snapper.application.data_quality.trade_integrity import TradeIntegrityWatchdog
 from snapper.application.db_stats.snapshotter import DbStatsSnapshotter
 from snapper.application.db_stats.snapshotter import (
@@ -444,11 +445,12 @@ def _clear_runtime_singletons() -> None:
             continue
 
 
-async def _reconcile_stale_backtests(app: FastAPI) -> None:
-    """Mark orphaned backtest runs as failed at boot time.
+async def _reconcile_stale_backtests(app: FastAPI, *, expired_only: bool = False) -> None:
+    """Settle unfinished backtest runs at boot or after their runtime limit.
 
     Args:
         app: FastAPI application instance.
+        expired_only: Keep workers within their runtime budget and shutdown grace.
     """
     try:
         repo: Repository = get_repository_dependency()
@@ -459,11 +461,34 @@ async def _reconcile_stale_backtests(app: FastAPI) -> None:
             bus_time=now,
             session_id=tracker.session_id,
             sequence_id=tracker.next_sequence("backtest_reconcile"),
+            expired_before=now - _BACKTEST_RECOVERY_AGE if expired_only else None,
         )
         if count > 0:
-            logger.info("Reconciled {} stale backtest run(s) as failed", count)
+            logger.info("Reconciled {} stale backtest run(s)", count)
     except Exception as exc:
         logger.warning("Backtest reconciliation failed (non-fatal): {}", exc)
+
+
+_BACKTEST_RECOVERY_AGE = timedelta(seconds=BACKTEST_WORKER_WALL_TIMEOUT_S + 120)
+
+
+async def _reconcile_expired_backtests(app: FastAPI) -> None:
+    """Retry after a database outage and recover abandoned shared API workers."""
+    while True:
+        await asyncio.sleep(60)
+        await _reconcile_stale_backtests(app, expired_only=True)
+
+
+@asynccontextmanager
+async def _backtest_recovery(app: FastAPI, *, shared_api: bool) -> AsyncGenerator[None]:
+    """Sweep stale rows and keep recovery running for the application lifespan."""
+    await _reconcile_stale_backtests(app, expired_only=shared_api)
+    recovery = asyncio.create_task(_reconcile_expired_backtests(app))
+    try:
+        yield
+    finally:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
 
 
 _TRADFI_EXPIRY_ALERT_WINDOW_DAYS = 14
@@ -1411,7 +1436,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         else:
             await process_factory.start_all_processes()
             await process_factory.spawn_per_wallet_executors()
-            await _reconcile_stale_backtests(app)
         plan_executor = process_factory.started_processes.get("plan_executor")
         app.state.plan_executor = plan_executor
         manager_ref: WebSocketConnectionManager = app.state.manager
@@ -1472,9 +1496,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await _warn_on_tradfi_near_expiry(settings)
         mcp_sub_app = app.state.mcp_sub_app
         try:
-            async with android_runtime_lifespan(
-                app, get_repository(settings.db_url)
-            ), mcp_sub_app.router.lifespan_context(mcp_sub_app), event_loop_watchdog():
+            async with (
+                android_runtime_lifespan(app, get_repository(settings.db_url)),
+                mcp_sub_app.router.lifespan_context(mcp_sub_app),
+                event_loop_watchdog(),
+                _backtest_recovery(app, shared_api=settings.server_api_only),
+            ):
                 logger.info("MCP sub-app session manager started")
                 yield
         except RuntimeError as exc:

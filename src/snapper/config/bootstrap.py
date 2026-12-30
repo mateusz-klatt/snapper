@@ -47,8 +47,10 @@ Example:
         TRADE_COMMAND_DISPATCH_TTL_S=30.0
 """
 
+import os
 from decimal import Decimal
 from typing import Any
+from typing import Final
 from typing import Self
 from urllib.parse import urlparse
 
@@ -62,7 +64,7 @@ from snapper.config.env_contract import validate_env_file
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ProcessAutostartProfileEnum
 
-__all__ = ["BootstrapSettingsLoader"]
+__all__ = ["BACKTEST_WORKER_ENV_MARKER", "BootstrapSettingsLoader", "is_managed_backtest_worker"]
 
 
 DEFAULT_MASTER_PASSWORD = "snapper_default_master_password_v1"
@@ -70,12 +72,23 @@ DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD = Decimal("0.50")
 DEVELOPMENT_ENVIRONMENTS = frozenset({"development", "dev", "test", "testing", "ci"})
 PRODUCTION_ENVIRONMENTS = frozenset({"production", "prod", "staging"})
 SUPPORTED_ENVIRONMENTS = DEVELOPMENT_ENVIRONMENTS | PRODUCTION_ENVIRONMENTS
+BACKTEST_WORKER_ENV_MARKER: Final[str] = "SNAPPER_MANAGED_BACKTEST_WORKER"
+
+
+def is_managed_backtest_worker() -> bool:
+    """Check whether the process launcher supplied a restricted worker environment.
+
+    Returns:
+        True when the launcher marked this process as a managed backtest worker.
+    """
+    return os.environ.get(BACKTEST_WORKER_ENV_MARKER) == "1"
 
 
 class BootstrapSettingsLoader(BaseSettings):
     """Pydantic settings loader for bootstrap configuration.
 
-    Loads configuration from environment variables and .env file.
+    Loads configuration from environment variables and, outside managed backtest
+    workers, the .env file.
     These are infrastructure-level settings required before the application
     can connect to the database.
 
@@ -219,7 +232,7 @@ class BootstrapSettingsLoader(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=None if is_managed_backtest_worker() else ".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -364,7 +377,8 @@ class BootstrapSettingsLoader(BaseSettings):
         one layer up — :mod:`env_contract` enforces the shared
         allowlist and surfaces :mod:`difflib` suggestions on typos.
         """
-        validate_env_file()
+        if not is_managed_backtest_worker():
+            validate_env_file()
         return data
 
     @field_validator("position_dust_notional_threshold")

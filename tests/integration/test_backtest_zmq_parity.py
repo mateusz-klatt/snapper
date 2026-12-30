@@ -27,6 +27,7 @@ from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.backtest.zmq_engine import ZmqReplayEngine
 from snapper.core.types import BacktestRunStatusEnum
 from snapper.messaging.publishers import replay_publisher
+from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
@@ -168,6 +169,9 @@ async def test_slow_strategy_completes_with_bounded_replay(
     Given: The strategy waits for the publisher to fill the window.
     When: The publisher reaches capacity and strategy processing continues.
     Then: Every candle is evaluated without exceeding the window.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
     """
 
     class SlowStrategy(_DeterministicStrategy):
@@ -199,6 +203,11 @@ async def test_stalled_strategy_fails_during_publish_or_final_flush(
     Given: A strategy awaiting a candle operation that never returns.
     When: Replay exceeds the injected inactivity limit.
     Then: The engine raises a drain error and leaves no result artifacts.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
+        monkeypatch: Fixture for installing the stalled strategy and idle limit.
+        num_candles: One candle exercises the final flush. More candles fill the backlog.
     """
     entered = asyncio.Event()
     monkeypatch.setattr(_StalledStrategy, "entered", entered, raising=False)
@@ -228,6 +237,10 @@ async def test_stored_cancel_interrupts_full_replay_window(
     Given: A full window and a strategy stalled in a candle operation.
     When: A cancel request becomes visible to the run's probe.
     Then: The engine propagates cancellation before the inactivity timeout.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
+        monkeypatch: Fixture for exposing when the strategy starts waiting.
     """
     entered = asyncio.Event()
     monkeypatch.setattr(_StalledStrategy, "entered", entered, raising=False)
@@ -263,6 +276,9 @@ async def test_strategy_can_end_while_publisher_is_waiting(
     Given: A strategy that exits after its first candle operation.
     When: The replay window fills before that operation finishes.
     Then: The engine flushes the buffered candle and returns promptly.
+
+    Args:
+        replay_window_full: Event signalled when the backlog reaches capacity.
     """
 
     class EarlyStopStrategy(_DeterministicStrategy):
@@ -329,6 +345,91 @@ class TestEnginesParity:
             assert d_pid == d_link
         for z_pid, z_link in zmq["signal_trade_link"]:
             assert z_pid == z_link
+
+    @pytest.mark.timeout(30)
+    @pytest.mark.parametrize("has_history", [True, False])
+    async def test_declared_warmup_at_non_aligned_start(self, has_history: bool) -> None:
+        """Use a complete pre-start bar without exposing a candle that spans the start.
+
+        Given: A noon start inside a daily bar, with or without a preceding closed bar.
+        When: Each engine reads from a repository that honors its range and limit.
+        Then: The first active signal fills when the requested history is available.
+        """
+        observed: list[datetime] = []
+
+        class OneBarWarmup(_DeterministicStrategy):
+            """Buy once after seeing one eligible history bar."""
+
+            def required_candle_history(self) -> int:
+                """Request exactly one bar per instrument."""
+                return 1
+
+            async def _handle_candle_data(
+                self, instrument: str, payload: str
+            ) -> list[StrategySignal]:
+                """Record each observed bar and buy on the second one."""
+                candle = CandleData.model_validate_json(payload)
+                observed.append(candle.open_at)
+                if len(observed) != 2:
+                    return []
+                return [
+                    StrategySignal(
+                        instrument=instrument,
+                        side="buy",
+                        strength=1.0,
+                        reason="bounded-warmup",
+                        price=candle.close,
+                    )
+                ]
+
+        rows = [
+            {**_candle_row(NOW + timedelta(days=day), close), "timeframe": "1d"}
+            for day, close in enumerate((100.0, 110.0, 120.0, 151.0))
+            if has_history or day > 0
+        ]
+
+        async def stored_candles(
+            *,
+            start: datetime | None,
+            end: datetime | None,
+            order: str,
+            limit: int | None = None,
+            **_scope: object,
+        ) -> list[dict[str, Any]]:
+            """Use the production repository's exact inclusive range and SQL LIMIT order."""
+            ordered = reversed(rows) if order == "desc" else iter(rows)
+            selected = [
+                row
+                for row in ordered
+                if (start is None or start <= row["open_at"])
+                and (end is None or row["open_at"] <= end)
+            ]
+            return selected[:limit]
+
+        signal_at, fill_at = (NOW + timedelta(days=day) for day in (2, 3))
+        config = _make_config()
+        config.timeframe = "1d"
+        config.start_date = NOW + timedelta(days=1, hours=12)
+        config.end_date = fill_at + timedelta(days=1)
+        with patch.dict(
+            "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
+            {"parity_stub": OneBarWarmup},
+        ):
+            for engine_class in (DirectDbEngine, ZmqReplayEngine):
+                observed.clear()
+                repo = _make_repo()
+                repo.get_candles.side_effect = stored_candles
+                collector = ResultCollector()
+                await engine_class(repo, config.end_date).run("warmup", config, collector)
+                assert observed == ([NOW] if has_history else []) + [signal_at, fill_at]
+                (signal,) = collector.signals
+                assert signal["signal_time"] == (signal_at if has_history else fill_at)
+                fills = [(trade["executed_at"], trade["price"]) for trade in collector.trades]
+                assert fills == ([(fill_at, 150.0)] if has_history else [])
+                assert all(
+                    trade["signal_public_id"] == signal["public_id"] for trade in collector.trades
+                )
+                assert collector.unfilled_orders_at_end == int(not has_history)
 
     @pytest.mark.timeout(30)
     async def test_polygon_and_kraken_share_a_replay_broker(self) -> None:

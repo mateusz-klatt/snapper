@@ -5,6 +5,7 @@ cancel, rerun, trades, signals, and events. All reads accept ``as_of``
 for temporal queries and are wallet-scoped via auth context.
 """
 
+import asyncio
 from datetime import UTC
 from datetime import datetime
 from typing import Annotated
@@ -60,13 +61,15 @@ from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
 from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.metrics import PROMOTED_METRIC_NAMES
+from snapper.application.process_manager.launcher import BacktestWorkerBusyError
+from snapper.application.process_manager.launcher import BacktestWorkerSpawnError
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
-from snapper.config.settings import get_settings
+from snapper.core.types import BacktestRunStatusEnum
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
@@ -195,6 +198,7 @@ _COMPARISON_NOT_FOUND_RESPONSE: dict[int | str, dict[str, Any]] = {
 }
 _BACKTEST_CREATE_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"description": _NO_ACTIVE_WALLET},
+    409: {"description": _BACKTEST_REQUEST_CONFLICT},
     500: {"description": _BACKTEST_REQUEST_FAILED},
 }
 _BACKTEST_LIST_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -382,7 +386,7 @@ async def _resolve_backtest_instrument(
         return resolved
     try:
         normalized = str(UUID(str(instrument_ref)))
-    except (ValueError, AttributeError, TypeError):
+    except ValueError, AttributeError, TypeError:
         raise _unknown_instrument(instrument_ref, exchange) from None
     symbol = await repo.get_symbol_for_instrument(
         instrument_public_id=normalized,
@@ -469,8 +473,6 @@ async def create_backtest(
     now = datetime.now(UTC)
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)
-    settings = get_settings()
-
     run_public_id = str(uuid7())
     process_name = f"backtest_runner_{run_public_id}"
 
@@ -520,7 +522,6 @@ async def create_backtest(
             "config_hash": config_hash,
             "target_execution_exchange": body.target_execution_exchange,
             "created_by_user_id": principal.username,
-            "process_name": process_name,
             "session_id": sid,
             "sequence_id": seq,
             "timestamp": now,
@@ -533,21 +534,18 @@ async def create_backtest(
     config = ProcessConfigModel(
         name=process_name,
         enabled=True,
-        mode=ProcessModeEnum.THREAD,
+        mode=ProcessModeEnum.PROCESS,
         class_path="snapper.application.backtest.runner.BacktestRunnerProcess",
         method="start",
-        parameters={
-            "run_public_id": public_id,
-            "db_url": settings.db_url,
-        },
+        parameters={"run_public_id": public_id},
         lifecycle=ProcessLifecycleEnum.ONE_SHOT,
         role=ProcessRoleEnum.BACKTEST,
         tags=("backtest",),
+        template="backtest_runner",
     )
-    factory = _get_process_factory(request)
     try:
-        await factory.start_process(config)
-    except Exception as exc:
+        await _get_process_factory(request).start_process(config)
+    except (Exception, asyncio.CancelledError) as exc:
         run = await bt_repo.record_launch_failure(
             public_id=public_id,
             bus_time=max(now, datetime.now(UTC)),
@@ -555,14 +553,21 @@ async def create_backtest(
             sequence_id=tracker.next_sequence(_REST_STREAM),
             error=f"Launch failed: {str(exc)[:512]}",
         )
-        if run is None:
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        if run is None and isinstance(exc, BacktestWorkerBusyError):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if run is None or (
+            isinstance(exc, BacktestWorkerSpawnError)
+            and run["status"] == BacktestRunStatusEnum.FAILED
+        ):
             logger.error("Failed to launch backtest runner {}: {}", public_id[:8], exc)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed to launch backtest: {str(exc)[:256]}",
             ) from exc
     else:
-        run = await bt_repo.get_run(public_id, as_of=datetime.now(UTC))
+        run = await bt_repo.get_current_run(public_id)
     if run is None:
         raise HTTPException(status_code=500, detail="Run created but not found")
 
@@ -1114,7 +1119,7 @@ async def cancel_backtest(
     seq = tracker.next_sequence(_REST_STREAM)
     now = datetime.now(UTC)
 
-    run = await bt_repo.get_run(run_id, as_of=now)
+    run = await bt_repo.get_current_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     _enforce_run_wallet(wallet_id, run)
@@ -1124,15 +1129,16 @@ async def cancel_backtest(
             detail=f"Cannot cancel run in status '{run['status']}'",
         )
 
-    await bt_repo.update_run_status(
+    accepted = await bt_repo.request_cancel(
         public_id=run_id,
-        new_status="cancel_requested",
         bus_time=now,
         session_id=sid,
         sequence_id=tracker.next_sequence(_REST_STREAM),
     )
+    if not accepted:
+        raise HTTPException(status_code=409, detail="Run is no longer cancellable")
 
-    updated = await bt_repo.get_run(run_id, as_of=datetime.now(UTC))
+    updated = await bt_repo.get_current_run(run_id)
     if updated is None:
         raise HTTPException(status_code=500, detail="Run updated but not found")
 
@@ -1149,7 +1155,7 @@ async def cancel_backtest(
 @router.post(
     "/{run_id}/rerun",
     dependencies=[Depends(validate_csrf_token)],
-    responses=_BACKTEST_READ_RESPONSES,
+    responses={**_BACKTEST_READ_RESPONSES, **_BACKTEST_CONFLICT_RESPONSE},
 )
 async def rerun_backtest(
     run_id: str,

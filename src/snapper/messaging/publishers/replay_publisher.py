@@ -201,7 +201,9 @@ class ReplayPublisher:
                 continue
         raise BacktestReadinessTimeoutError(timeout_message)
 
-    async def _stream_candles(self, socket: zmq.asyncio.Socket) -> None:
+    async def _stream_candles(
+        self, socket: zmq.asyncio.Socket, *, warmup_bars: int | None = None
+    ) -> None:
         """Stream every historical candle in time-sorted order.
 
         Wait for capacity before each send and for full acknowledgment
@@ -211,7 +213,7 @@ class ReplayPublisher:
             BacktestDrainTimeoutError: If the strategy stalls during either wait.
         """
         async for chunk in iter_sorted_candle_chunks(
-            self._config, self._repository, self._snapshot_as_of
+            self._config, self._repository, self._snapshot_as_of, warmup_bars=warmup_bars
         ):
             for event in chunk:
                 await self._drain.wait_for_backlog(MAX_IN_FLIGHT_CANDLES - 1, DRAIN_TIMEOUT_S)
@@ -224,12 +226,15 @@ class ReplayPublisher:
         self._drain.mark_done_publishing()
         await self._drain.wait_for_backlog(0, DRAIN_TIMEOUT_S)
 
-    async def start(self) -> None:
+    async def start(self, *, warmup_bars: int | None = None) -> None:
         """Run the publisher: handshake, stream, drain. Always cleans up.
 
         ZMQ context and PUB socket are created here and torn down in a
         ``finally`` block regardless of which step raised, so the engine
         does not leak ports if a backtest fails partway through.
+
+        Args:
+            warmup_bars: Pre-start bars per instrument, or None for full history.
         """
         ctx = zmq.asyncio.Context()
         socket: zmq.asyncio.Socket | None = None
@@ -238,7 +243,7 @@ class ReplayPublisher:
             socket.setsockopt(zmq.SNDHWM, HWM_MARKET_DATA)
             socket.connect(self._local_xsub)
             await self._handshake(socket)
-            await self._stream_candles(socket)
+            await self._stream_candles(socket, warmup_bars=warmup_bars)
         finally:
             if socket is not None:
                 socket.setsockopt(zmq.LINGER, 0)

@@ -26,6 +26,8 @@ callable injected by the owner. In production the runner wires this
 to ``MessagePublisher.send``; tests inject an in-memory collector.
 """
 
+import asyncio
+import sys
 import time
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -33,8 +35,11 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
+from typing import IO
 from typing import Literal
 from uuid import uuid7
+
+from pydantic import ValidationError
 
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import BacktestProgressData
@@ -42,6 +47,8 @@ from snapper.messaging.schemas.data import BacktestProgressEvent
 
 _PROGRESS_STREAM = "backtest_progress"
 _DEFAULT_THROTTLE_MS = 250
+_WORKER_PROGRESS_PREFIX = b"SNAPPER_BACKTEST_PROGRESS "
+_MAX_WORKER_PROGRESS_LINE = 8192
 _MILESTONE_THRESHOLDS: dict[Literal["25pct", "50pct", "75pct"], float] = {
     "25pct": 0.25,
     "50pct": 0.50,
@@ -50,6 +57,42 @@ _MILESTONE_THRESHOLDS: dict[Literal["25pct", "50pct", "75pct"], float] = {
 
 
 PublishFn = Callable[[str, BacktestProgressData], Awaitable[None]]
+
+
+async def publish_worker_progress(_topic: str, data: BacktestProgressData) -> None:
+    """Write a progress frame to the managed worker's stdout.
+
+    Args:
+        _topic: Unused topic name. The parent derives it from the validated frame.
+        data: Typed progress from the child runner.
+    """
+    sys.stdout.buffer.write(_WORKER_PROGRESS_PREFIX + data.model_dump_json().encode() + b"\n")
+    sys.stdout.buffer.flush()
+
+
+async def receive_worker_progress(pipe: IO[bytes], run_id: str, publish: PublishFn) -> None:
+    """Drain bounded worker progress frames without blocking the server loop.
+
+    Args:
+        pipe: Captured stdout of one managed worker.
+        run_id: Single run this pipe is allowed to report.
+        publish: Parent callback that checks ownership and sends typed progress.
+    """
+    discard_rest = False
+    while line := await asyncio.to_thread(pipe.readline, _MAX_WORKER_PROGRESS_LINE + 1):
+        complete = line.endswith(b"\n")
+        if not complete or discard_rest or len(line) > _MAX_WORKER_PROGRESS_LINE:
+            discard_rest = not complete
+            continue
+        if not line.startswith(_WORKER_PROGRESS_PREFIX):
+            continue
+        try:
+            data = BacktestProgressData.model_validate_json(line[len(_WORKER_PROGRESS_PREFIX) :])
+        except ValidationError:
+            continue
+        if data.run_public_id == run_id:
+            await publish(f"backtest.{data.wallet_public_id}.{run_id}.{data.event}", data)
+    pipe.close()
 
 
 async def noop_publish(_topic: str, _data: BacktestProgressData) -> None:

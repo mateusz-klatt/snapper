@@ -15,7 +15,7 @@ it still runs, so its rows have to stay as they are.
 import contextlib
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from pathlib import Path
 from typing import Final
 
@@ -27,18 +27,30 @@ SESSION_DIRECTORY: Final[Path] = Path("data/process-managers")
 _LOCK_SUFFIX: Final[str] = ".lock"
 _PENDING_SUFFIX: Final[str] = ".new"
 _READY_SUFFIX: Final[str] = ".ready"
+CLI_BACKTEST_OWNER_PREFIX: Final[str] = "backtest-cli-"
+
+
+def cli_backtest_sessions_directory() -> Path:
+    """Keep CLI backtest locks out of process-manager session recovery.
+
+    Returns:
+        Shared directory dedicated to backtest ownership locks.
+    """
+    return SESSION_DIRECTORY / "backtests"
 
 
 class ManagerSession:
     """The lock that shows the other process managers that this one runs."""
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, *, directory: Path | None = None) -> None:
         """Prepare a session without a lock.
 
         Args:
             session_id: Session ID that this manager writes into its rows.
+            directory: Optional separate session namespace.
         """
         self._session_id = session_id
+        self._directory = SESSION_DIRECTORY if directory is None else directory
         self._descriptor: int | None = None
 
     def claim(self) -> None:
@@ -52,19 +64,25 @@ class ManagerSession:
         """
         if self._descriptor is not None:
             return
-        SESSION_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        self._directory.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             self._descriptor = self._claim_windows()
             return
         self._descriptor = self._claim_posix()
 
+    def close(self) -> None:
+        """Release liveness ownership and leave the marker for recovery."""
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
+
     def _claim_posix(self) -> int:
         """Create, lock, and atomically rename the session lock file on POSIX."""
-        unlocked = SESSION_DIRECTORY / f"{self._session_id}{_PENDING_SUFFIX}"
+        unlocked = self._directory / f"{self._session_id}{_PENDING_SUFFIX}"
         descriptor = os.open(unlocked, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o644)
         try:
             acquire_nonblocking_file_lock(descriptor)
-            unlocked.rename(SESSION_DIRECTORY / f"{self._session_id}{_LOCK_SUFFIX}")
+            unlocked.rename(self._directory / f"{self._session_id}{_LOCK_SUFFIX}")
         except BaseException:
             os.close(descriptor)
             raise
@@ -72,12 +90,12 @@ class ManagerSession:
 
     def _claim_windows(self) -> int:
         """Create and lock ``.lock`` first, then publish ``.ready`` on Windows."""
-        lock_path = SESSION_DIRECTORY / f"{self._session_id}{_LOCK_SUFFIX}"
+        lock_path = self._directory / f"{self._session_id}{_LOCK_SUFFIX}"
         descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o644)
         try:
             os.write(descriptor, b"\0")
             acquire_nonblocking_file_lock(descriptor)
-            ready_path = SESSION_DIRECTORY / f"{self._session_id}{_READY_SUFFIX}"
+            ready_path = self._directory / f"{self._session_id}{_READY_SUFFIX}"
             ready_path.write_bytes(b"")
         except BaseException:
             os.close(descriptor)
@@ -85,34 +103,52 @@ class ManagerSession:
         return descriptor
 
 
-def dead_sessions() -> Iterator[str]:
+def dead_sessions(directory: Path | None = None) -> Generator[str]:
     """Go through the sessions of dead process managers.
 
     A session marker is deleted only when the caller asks for the next session.
     If the caller fails before that, the marker stays for the next start of a
     manager.
 
+    Args:
+        directory: Optional separate session namespace to scan.
+
     Yields:
         The session ID of one dead manager, which no other manager gets meanwhile.
     """
+    root = SESSION_DIRECTORY if directory is None else directory
     if sys.platform == "win32":
-        yield from _dead_windows_sessions()
+        yield from _dead_windows_sessions(root)
         return
-    yield from _dead_posix_sessions()
+    yield from _dead_posix_sessions(root)
 
 
-def _dead_posix_sessions() -> Iterator[str]:
-    """Yield dead sessions on POSIX by locking each ``.lock`` file."""
-    for path in sorted(SESSION_DIRECTORY.glob(f"*{_LOCK_SUFFIX}")):
+def _dead_posix_sessions(directory: Path) -> Generator[str]:
+    """Yield dead sessions on POSIX by locking each ``.lock`` file.
+
+    Args:
+        directory: Directory containing the published session locks.
+
+    Yields:
+        Dead session identifiers whose locks were acquired.
+    """
+    for path in sorted(directory.glob(f"*{_LOCK_SUFFIX}")):
         with contextlib.suppress(OSError), path.open("r+b") as file:
             acquire_nonblocking_file_lock(file.fileno())
             yield path.stem
             path.unlink()
 
 
-def _dead_windows_sessions() -> Iterator[str]:
-    """Yield dead sessions on Windows by locking ``.lock`` for each ``.ready`` marker."""
-    for ready_path in sorted(SESSION_DIRECTORY.glob(f"*{_READY_SUFFIX}")):
+def _dead_windows_sessions(directory: Path) -> Generator[str]:
+    """Yield dead sessions on Windows by locking ``.lock`` for each ``.ready`` marker.
+
+    Args:
+        directory: Directory containing session locks and their ready markers.
+
+    Yields:
+        Dead session identifiers whose locks were acquired.
+    """
+    for ready_path in sorted(directory.glob(f"*{_READY_SUFFIX}")):
         lock_path = ready_path.with_suffix(_LOCK_SUFFIX)
         cleaned = False
         with contextlib.suppress(OSError), lock_path.open("r+b") as file:
