@@ -19,6 +19,8 @@ from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SC
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SINCE
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatBalanceEntry
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBoundaryEvidence
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBoundaryOrder
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanInput
@@ -29,12 +31,14 @@ from snapper.application.portfolio.walutomat_venue_scan import (
 )
 from snapper.application.portfolio.walutomat_venue_scan import trim_history_to_pre_since_edge
 from snapper.application.portfolio.walutomat_venue_scan import verify_two_walutomat_venue_scans
+from snapper.application.portfolio.walutomat_venue_scan import walutomat_boundary_target
 from snapper.data.repository_types import SpotNeverSubmittedCandidate
 from snapper.data.repository_types import SpotOwnedOrderPopulation
 from snapper.data.repository_types import SpotOwnedOrderRow
 from snapper.data.repository_types import SpotOwnedSubmitCommandRow
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
+from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 
 
@@ -429,6 +433,327 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
         active_orders=(),
         history=_window(unfiltered),
     )
+
+
+def _historical_exchange() -> WalutomatVenueScanInput:
+    """Build two walks in which the primary fee hides the preceding market credit."""
+    original = _clean_four_order_scan_input()
+    assert original.history is not None
+    at = datetime(2026, 4, 5, 12, tzinfo=UTC)
+    prior = at - timedelta(days=3)
+    fee = _with_item(
+        _fx_entry(420, at, ("-0.10", "50.00"), "older", "submission"),
+        operation_type="COMMISSION",
+    )
+    fee = replace(fee, item=replace(fee.item, transaction_id="tx-418"))
+    debit = _pln_fx_leg(419, at, ("-43.00", "215.00"), ("tx-418", "older", "submission"))
+    credit = _fx_entry(418, at, ("10.00", "50.10"), "older", "submission")
+    pln = _with_item(
+        _fx_entry(417, prior, ("258", "258"), None, None), operation_type="PAYIN", currency="PLN"
+    )
+    eur = _with_item(_fx_entry(416, prior, ("40.10", "40.10"), None, None), operation_type="PAYIN")
+    narrow = (*original.history.unfiltered_rows[:-2], fee, debit)
+    wide = (*narrow, credit, pln, eur)
+    order = WalutomatBoundaryOrder(
+        legs=VenueOrderFillLegs(
+            order_id="older",
+            bought_currency="EUR",
+            sold_currency="PLN",
+            commission_currency="EUR",
+            bought_amount=Decimal("10.00"),
+            sold_amount=Decimal("43.00"),
+            commission_amount=Decimal("0.10"),
+            buy_sell="BUY",
+        ),
+        submit_id="submission",
+        submitted_at=at - timedelta(seconds=2),
+        updated_at=at,
+    )
+    history = replace(_window(wide), date_from_rows=wide[:-2])
+    return replace(
+        original, history=_window(narrow), boundary=WalutomatBoundaryEvidence(history, order)
+    )
+
+
+def test_verified_historical_exchange_only_accounts_for_the_two_retained_edges() -> None:
+    """Require matching terminal and extended evidence in both passes.
+
+    Given: Two historical API rows share an order absent from the current wallet ledger.
+    When: A wider walk supplies its missing credit and the venue attests to all three totals.
+    Then: The two exact rows are explained and the primary control count is unchanged.
+    """
+    case = _historical_exchange()
+    assert case.history is not None and case.boundary is not None
+    assert walutomat_boundary_target(case.history, case.since) == (
+        "older",
+        datetime(2026, 4, 4, tzinfo=UTC),
+    )
+    before = evaluate_walutomat_venue_scan(replace(case, boundary=None))
+    assert before.refusals == (
+        "api_attributed_unknown_order_id",
+        "foreign_or_unknown_submit_id_on_venue",
+    )
+    after = evaluate_walutomat_venue_scan(case)
+    assert not after.refusals
+    assert after.verified_boundary_row_count == 2
+    assert after.calibrated_owned_order_count == after.owned_order_count == 4
+    assert (
+        after.external_rows_with_submit_id_count == before.external_rows_with_submit_id_count == 2
+    )
+    assert verify_two_walutomat_venue_scans(after, after).verified_clean
+    assert not verify_two_walutomat_venue_scans(before, after).verified_clean
+    assert after.to_public_log_summary()["verified_boundary_row_count"] == 2
+    changed = replace(
+        case.boundary.order, submitted_at=case.boundary.order.submitted_at - timedelta(seconds=1)
+    )
+    other = evaluate_walutomat_venue_scan(
+        replace(case, boundary=replace(case.boundary, order=changed))
+    )
+    assert not other.refusals
+    assert not verify_two_walutomat_venue_scans(after, other).repeat_digest_matched
+
+
+def test_boundary_target_requires_two_distinct_active_currency_edges() -> None:
+    """Reject ambiguous edges even if their timestamps look historical.
+
+    Given: A historical fee and market debit below a populated window.
+    When: The primary walk is incomplete, has no current rows, or an edge loses its identity.
+    Then: No order lookup can qualify.
+    """
+    case = _historical_exchange()
+    history = case.history
+    assert history is not None
+    rows = history.unfiltered_rows
+    last = rows[-1]
+    assert walutomat_boundary_target(replace(history, date_from_complete=False), case.since) is None
+    assert walutomat_boundary_target(_window(rows[:-1]), case.since) is None
+    assert walutomat_boundary_target(_window(rows[-2:]), case.since) is None
+    for item in (
+        replace(last.item, order_id=None),
+        replace(last.item, submit_id="other"),
+        replace(last.item, operation_type="PAYIN"),
+        replace(last.item, ordered_by="API/another"),
+        replace(last.item, item_id=431),
+    ):
+        updated = _window((*rows[:-1], replace(last, item=item)))
+        assert walutomat_boundary_target(updated, case.since) is None
+    minimum = replace(last, occurred_at=datetime(1, 1, 1, tzinfo=UTC))
+    assert walutomat_boundary_target(_window((*rows[:-1], minimum)), case.since) is None
+    assert not evaluate_walutomat_venue_scan(
+        _clean_four_order_scan_input()
+    ).verified_boundary_row_count
+
+
+def test_terminal_dates_identity_and_each_exact_amount_must_agree() -> None:
+    """Keep both original refusals for every incompatible terminal response.
+
+    Given: A complete foreign historical group.
+    When: Any identity, date, cumulative amount or currency contradicts the history.
+    Then: The two attribution reasons survive unchanged.
+    """
+    case = _historical_exchange()
+    evidence = case.boundary
+    assert evidence is not None
+    order = evidence.order
+    legs = order.legs
+    for wrong in (
+        replace(order, submitted_at=order.submitted_at.replace(tzinfo=None)),
+        replace(order, updated_at=order.updated_at.replace(tzinfo=None)),
+        replace(order, updated_at=case.since),
+        replace(order, submitted_at=order.updated_at + timedelta(seconds=1)),
+        replace(order, submit_id="unexpected"),
+        *(
+            replace(order, legs=values)
+            for values in (
+                replace(legs, order_id="wrong"),
+                replace(legs, bought_amount=Decimal("0")),
+                replace(legs, sold_amount=Decimal("NaN")),
+                replace(legs, bought_amount=Decimal("11")),
+                replace(legs, sold_amount=Decimal("42")),
+                replace(legs, commission_amount=Decimal("0.11")),
+                replace(legs, bought_currency="PLN"),
+                replace(legs, commission_currency="PLN"),
+            )
+        ),
+    ):
+        report = evaluate_walutomat_venue_scan(
+            replace(case, boundary=replace(evidence, order=wrong))
+        )
+        assert report.refusals == (
+            "api_attributed_unknown_order_id",
+            "foreign_or_unknown_submit_id_on_venue",
+        )
+        assert not report.verified_boundary_row_count
+
+
+def test_boundary_local_collisions_and_unknown_commands_keep_the_refusal() -> None:
+    """Never use historical evidence to bypass local lineage.
+
+    Given: The independent terminal order and complete historical fills match.
+    When: A blocked order, identified order, excluded submit or local command collides.
+    Then: The attribution refusal survives.
+    """
+    case = _historical_exchange()
+    resolved: SpotOwnedOrderRow = {"order_public_id": "legacy", "exchange_order_id": "older"}
+    first, *rest = case.population["commands"]
+    command: SpotOwnedSubmitCommandRow = {
+        **first,
+        "client_order_id": "submission",
+        "venue_client_id": "submission",
+    }
+    variants: tuple[SpotOwnedOrderPopulation, ...] = (
+        {**case.population, "blocked_order_ids": frozenset({"older"})},
+        {**case.population, "excluded_client_order_ids": frozenset({"submission"})},
+        {**case.population, "resolved_orders": (*case.population["resolved_orders"], resolved)},
+        {**case.population, "commands": (command, *rest)},
+    )
+    for population in variants:
+        report = evaluate_walutomat_venue_scan(replace(case, population=population))
+        assert not report.verified_boundary_row_count
+        assert "api_attributed_unknown_order_id" in report.refusals
+    clean = _clean_four_order_scan_input()
+    assert not evaluate_walutomat_venue_scan(
+        replace(clean, boundary=case.boundary)
+    ).verified_boundary_row_count
+
+
+def test_extended_walk_requires_matching_tip_prefix_chain_and_missing_credit() -> None:
+    """Do not accept contradictions hidden below the ordinary cutoff.
+
+    Given: A matching credit only appears in a second, extended walk.
+    When: The tip, projected prefix, walk completeness, hidden credit or balance changes.
+    Then: The edge retains both refusals, and the changed evidence alters the digest.
+    """
+    case = _historical_exchange()
+    evidence = case.boundary
+    assert evidence is not None
+    history = evidence.history
+    rows = history.unfiltered_rows
+    fee = rows[-5]
+    credit = rows[-3]
+    changed_fee = replace(fee, item=replace(fee.item, ordered_by="API/another"))
+    changed = (*rows[:-5], changed_fee, *rows[-4:])
+    alternatives = [
+        replace(history, end_item_id=499),
+        replace(history, date_from_complete=False),
+        replace(history, unfiltered_rows=changed, date_from_rows=changed[:-2]),
+    ]
+    for item in (
+        replace(credit.item, balance_after=Decimal("50.12")),
+        replace(credit.item, correcting_entry=True),
+        replace(credit.item, transaction_id="not-the-edge"),
+        replace(credit.item, order_id="wrong"),
+        replace(credit.item, submit_id=None),
+        replace(credit.item, ordered_by=""),
+        replace(credit.item, operation_type="PAYIN"),
+    ):
+        modified = (*rows[:-3], replace(credit, item=item), *rows[-2:])
+        alternatives.append(
+            replace(history, unfiltered_rows=modified, date_from_rows=modified[:-2])
+        )
+    complete = evaluate_walutomat_venue_scan(case)
+    for extended in alternatives:
+        result = evaluate_walutomat_venue_scan(
+            replace(case, boundary=replace(evidence, history=extended))
+        )
+        assert result.refusals == (
+            "api_attributed_unknown_order_id",
+            "foreign_or_unknown_submit_id_on_venue",
+        )
+        assert result.scan_digest != complete.scan_digest
+
+
+def test_historical_settlement_does_not_cover_later_fees_or_reused_identifiers() -> None:
+    """Keep later effects in scope even when an older transaction is paid in full.
+
+    Given: All three amounts of a historical exchange agree with the venue.
+    When: An in-window fee reuses any of its identifiers or all three.
+    Then: The older exchange cannot explain the fee or remove the ownership refusal.
+    """
+    case = _historical_exchange()
+    assert case.history is not None and case.boundary is not None
+    history = case.boundary.history
+    rows = history.unfiltered_rows
+    index = next(i for i, row in enumerate(rows) if row.item.item_id == 480)
+    fee = rows[index]
+    for item in (
+        replace(fee.item, order_id="older"),
+        replace(fee.item, transaction_id="tx-418"),
+        replace(fee.item, submit_id="submission"),
+        replace(
+            fee.item,
+            order_id="older",
+            transaction_id="tx-418",
+            submit_id="submission",
+            ordered_by="API/key",
+        ),
+    ):
+        wide = (*rows[:index], replace(fee, item=item), *rows[index + 1 :])
+        boundary = replace(
+            case.boundary, history=replace(history, unfiltered_rows=wide, date_from_rows=wide[:-2])
+        )
+        result = evaluate_walutomat_venue_scan(
+            replace(case, boundary=boundary, history=_window(wide[:-3]))
+        )
+        assert "api_attributed_unknown_order_id" in result.refusals
+        assert not result.verified_boundary_row_count
+
+
+async def test_verified_boundary_does_not_depend_on_page_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use actual descending adapter walks for every supported page size.
+
+    Given: The oldest retained commission hides the market credit in the primary window.
+    When: Both the date-filtered and unfiltered adapter walks page at every size from 1 to 200.
+    Then: The qualified rows, verdict and complete evidence digest are identical.
+
+    Args:
+        monkeypatch: Replace network reads with synthetic descending history pages.
+    """
+    case = _historical_exchange()
+    assert case.boundary is not None
+    full = case.boundary.history.unfiltered_rows
+    client = WalutomatExchangeClient()
+
+    async def read_page(
+        _client: object, cursor: int | None, item_limit: int, date_from: str | None = None
+    ) -> list[object]:
+        """Return at most one page with the same exclusive cursor and inclusive date bound."""
+        return [
+            {
+                "historyItemId": r.item.item_id,
+                "ts": r.occurred_at.isoformat(),
+                "operationType": r.item.operation_type,
+                "operationAmount": str(r.item.operation_amount),
+                "balanceAfter": str(r.item.balance_after),
+                "currency": r.item.currency,
+                "transactionId": r.item.transaction_id,
+                "orderedBy": r.item.ordered_by,
+                "orderId": r.item.order_id,
+                "submitId": r.item.submit_id,
+            }
+            for r in full
+            if (cursor is None or r.item.item_id < cursor)
+            and (date_from is None or r.occurred_at >= datetime.fromisoformat(date_from))
+        ][:item_limit]
+
+    monkeypatch.setattr(client, "_require_authenticated", object)
+    monkeypatch.setattr(client, "_read_descending_history_page", read_page)
+    original = evaluate_walutomat_venue_scan(case)
+    for size in range(1, 201):
+        primary = await client.read_account_history_back_to(
+            case.since, end_item_id=500, item_limit=size
+        )
+        target = walutomat_boundary_target(primary, case.since)
+        assert target is not None
+        extended = await client.read_account_history_back_to(
+            target[1], end_item_id=500, item_limit=size
+        )
+        observed = replace(case, history=primary, boundary=replace(case.boundary, history=extended))
+        result = evaluate_walutomat_venue_scan(observed)
+        assert result.verified_boundary_row_count == 2
+        assert verify_two_walutomat_venue_scans(original, result).verified_clean
 
 
 def test_clean_scan_calibrates_all_four_filled_orders_and_records_external_fx_times() -> None:

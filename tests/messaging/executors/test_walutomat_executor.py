@@ -12,6 +12,7 @@ from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 
 import httpx
 import pytest
@@ -19,6 +20,9 @@ from loguru import logger
 
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_CLEAN_VERDICT
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_REFUSED_VERDICT
+from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SINCE
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBoundaryEvidence
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBoundaryOrder
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
 from snapper.config.app import AppSettings
@@ -32,6 +36,8 @@ from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
+from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
+from snapper.infrastructure.exchanges.implementations.walutomat import _WALUTOMAT_SCAN_READ
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.infrastructure.rest.tracker import get_rest_call_tracker
 from snapper.infrastructure.rest.tracker import reset_rest_call_tracker_for_tests
@@ -186,6 +192,97 @@ def _sample_history_window() -> tuple[VenueAccountHistoryTip, WalutomatHistoryWi
         date_from_complete=True,
     )
     return tip, window
+
+
+def _boundary_scan() -> (
+    tuple[WalutomatOrderExecutor, MagicMock, WalutomatHistoryWindowRead, WalutomatBoundaryEvidence]
+):
+    """Build a scan where the old EUR commission hides the credit of a prior exchange."""
+    tip, window = _sample_history_window()
+    eur, pln, seed = window.unfiltered_rows
+    head = replace(eur, item=replace(eur.item, balance_after=Decimal("19.90")))
+    old = datetime(2026, 4, 5, 10, tzinfo=UTC)
+    credit = replace(
+        eur.item,
+        item_id=496,
+        transaction_id="tx-old",
+        order_id="order-old",
+        submit_id="submit-old",
+        occurred_at=old,
+    )
+    debit = replace(
+        credit,
+        item_id=497,
+        currency="PLN",
+        operation_amount=Decimal("-40.00"),
+        balance_after=Decimal("40.00"),
+    )
+    fee = replace(
+        credit,
+        item_id=498,
+        operation_type="COMMISSION",
+        operation_amount=Decimal("-0.10"),
+        balance_after=Decimal("9.90"),
+    )
+    deposit = replace(
+        seed.item,
+        item_id=495,
+        operation_amount=Decimal("80.00"),
+        balance_after=Decimal("80.00"),
+        occurred_at=old.replace(day=4),
+    )
+    primary = replace(
+        window,
+        unfiltered_rows=(
+            head,
+            pln,
+            WalutomatTimestampedHistoryItem(fee, old),
+            WalutomatTimestampedHistoryItem(debit, old),
+        ),
+        date_from_rows=(head, pln),
+        reached_before_since=True,
+        reached_genesis=False,
+    )
+    rows = (
+        *primary.unfiltered_rows,
+        WalutomatTimestampedHistoryItem(credit, old),
+        WalutomatTimestampedHistoryItem(deposit, old.replace(day=4)),
+    )
+    evidence = WalutomatBoundaryEvidence(
+        history=replace(window, unfiltered_rows=rows, date_from_rows=rows),
+        order=WalutomatBoundaryOrder(
+            legs=VenueOrderFillLegs(
+                order_id="order-old",
+                bought_amount=Decimal("10.00"),
+                sold_amount=Decimal("40.00"),
+                commission_amount=Decimal("0.10"),
+                bought_currency="EUR",
+                sold_currency="PLN",
+                commission_currency="EUR",
+                buy_sell="BUY",
+            ),
+            submit_id="submit-old",
+            submitted_at=old.replace(hour=9),
+            updated_at=old.replace(hour=11),
+        ),
+    )
+    executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
+    executor._credential_version = _sample_credential_version()
+    client = MagicMock(spec=WalutomatExchangeClient)
+    client.read_account_history_tip.return_value = replace(
+        tip, items=(head.item,), reached_genesis=False
+    )
+    client.read_native_balances.return_value = [
+        _native_balance_row("EUR", "19.90"),
+        _native_balance_row("PLN", "0.00"),
+    ]
+    client.read_active_orders_for_scan.return_value = ()
+    client.read_closed_boundary_order.return_value = evidence.order
+    repo = MagicMock(spec=SQLAlchemyRepository)
+    repo.get_spot_anchor_owned_order_population.return_value = _sample_clean_population()
+    executor.exchange_client = client
+    executor.repository = repo
+    return executor, client, primary, evidence
 
 
 def test_native_balance_snapshots_validates_currency_raw_decimals_and_bounds() -> None:
@@ -416,6 +513,8 @@ async def test_run_verified_opening_history_scan_validates_preconditions_and_ide
     assert verified.both_passes_complete is True
     assert verified.verified_clean is True
     assert verified.first.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert client.read_account_history_back_to.await_count == 2
+    client.read_closed_boundary_order.assert_not_awaited()
 
     executor._credential_version = CredentialVersion(
         public_id="cred-off-scope",
@@ -447,6 +546,171 @@ async def test_run_verified_opening_history_scan_validates_preconditions_and_ide
     swapped = await executor.run_verified_opening_history_scan()
     assert swapped.verified_clean is False
     assert swapped.repeat_digest_matched is False
+
+
+async def test_boundary_reads_are_bracketed_and_repeated_at_the_same_tip(
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Verify both opening passes independently read the hidden FX leg and its order.
+
+    Given: One retained API exchange and fee from before the primary window.
+    When: Two scans gather matching wider history and closed-order evidence.
+    Then: The scan verifies and both extra reads run under the scan reservation.
+    """
+    executor, client, primary, evidence = _boundary_scan()
+    wider_since = datetime(2026, 4, 4, tzinfo=UTC)
+
+    async def read_history(since: datetime, *, end_item_id: int) -> WalutomatHistoryWindowRead:
+        assert _WALUTOMAT_SCAN_READ.get()
+        assert end_item_id == 500
+        return primary if since == WALUTOMAT_SCAN_SINCE else evidence.history
+
+    async def read_order(order_id: str) -> WalutomatBoundaryOrder:
+        assert _WALUTOMAT_SCAN_READ.get()
+        assert order_id == "order-old"
+        return evidence.order
+
+    client.read_account_history_back_to.side_effect = read_history
+    client.read_closed_boundary_order.side_effect = read_order
+    verified = await executor.run_verified_opening_history_scan()
+
+    assert (
+        client.method_calls
+        == [
+            call.read_account_history_tip(1),
+            call.read_native_balances(),
+            call.read_active_orders_for_scan(),
+            call.read_account_history_back_to(WALUTOMAT_SCAN_SINCE, end_item_id=500),
+            call.read_account_history_back_to(wider_since, end_item_id=500),
+            call.read_closed_boundary_order("order-old"),
+            call.read_account_history_tip(1),
+        ]
+        * 2
+    )
+    assert not _WALUTOMAT_SCAN_READ.get()
+    assert verified.first.refusals == ()
+    assert verified.repeat_digest_matched
+    assert verified.verified_clean
+
+
+async def test_second_pass_boundary_order_drift_invalidates_verification(
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Include the closed order in the repeated scan comparison.
+
+    Given: The second lookup reports a different update time for the same order.
+    When: Both scans independently validate the pre-window exchange.
+    Then: The different evidence prevents the pair from verifying.
+    """
+    executor, client, primary, evidence = _boundary_scan()
+    client.read_account_history_back_to.side_effect = [primary, evidence.history] * 2
+    client.read_closed_boundary_order.side_effect = [
+        evidence.order,
+        replace(evidence.order, updated_at=evidence.order.updated_at.replace(minute=1)),
+    ]
+
+    verified = await executor.run_verified_opening_history_scan()
+
+    assert verified.first.refusals == verified.second.refusals == ()
+    assert not verified.repeat_digest_matched
+    assert not verified.verified_clean
+
+
+@pytest.mark.parametrize(
+    "failure", ["revision", "active", "balances", "reserved", "pin", "incomplete"]
+)
+async def test_invalid_primary_reads_skip_optional_boundary_requests(
+    mocked_settings: SimpleNamespace, failure: str
+) -> None:
+    """Avoid supplementary requests when required evidence is already invalid.
+
+    Given: A candidate and a missing revision, failed read or inconsistent pin.
+    When: The primary scan runs.
+    Then: It refuses the scan without starting the wider walk or order lookup.
+    """
+    executor, client, primary, _ = _boundary_scan()
+    if failure == "revision":
+        executor._credential_version = None
+    elif failure == "active":
+        client.read_active_orders_for_scan.side_effect = RuntimeError
+    elif failure == "balances":
+        client.read_native_balances.side_effect = RuntimeError
+    elif failure == "reserved":
+        client.read_native_balances.return_value = [
+            _native_balance_row("EUR", "19.90", "18.90", "1.00"),
+            _native_balance_row("PLN", "0.00"),
+        ]
+    elif failure == "incomplete":
+        primary = replace(primary, date_from_complete=False)
+    client.read_account_history_back_to.return_value = primary
+    report = await executor.run_opening_history_scan(end_item_id=499 if failure == "pin" else 500)
+
+    assert report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert client.read_account_history_back_to.await_count == 1
+    client.read_closed_boundary_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["history", "stale", "order", "missing"])
+async def test_boundary_read_failures_retain_primary_refusals_and_redact_logs(
+    mocked_settings: SimpleNamespace, failure: str
+) -> None:
+    """Retain the original refusal for missing or untrustworthy boundary evidence.
+
+    Given: A unique target whose wider walk or closed-order lookup fails.
+    When: The executor evaluates the original primary history.
+    Then: Both ownership refusals survive and no exception text or identity is logged.
+    """
+    executor, client, primary, evidence = _boundary_scan()
+    wider = replace(evidence.history, end_item_id=499) if failure == "stale" else evidence.history
+    error = RuntimeError("LEAK_BOUNDARY order-old submit-old")
+    client.read_account_history_back_to.side_effect = [
+        primary,
+        error if failure == "history" else wider,
+    ]
+    client.read_closed_boundary_order.side_effect = [error if failure == "order" else None]
+    captured_logs: list[str] = []
+    sink_id = logger.add(lambda message: captured_logs.append(str(message)), level="WARNING")
+    try:
+        report = await executor.run_opening_history_scan()
+    finally:
+        logger.remove(sink_id)
+
+    assert client.read_account_history_tip.await_count == 2
+    assert client.read_closed_boundary_order.await_count == int(failure in {"order", "missing"})
+    assert "api_attributed_unknown_order_id" in report.refusals
+    assert "foreign_or_unknown_submit_id_on_venue" in report.refusals
+    combined = "\n".join(captured_logs)
+    if failure in {"history", "order"}:
+        assert "reason=boundary_read_failed error_type=RuntimeError" in combined
+    assert all(value not in combined for value in ("LEAK_BOUNDARY", "order-old", "submit-old"))
+
+
+async def test_boundary_reads_do_not_extend_the_scan_budget_or_swallow_cancellation(
+    mocked_settings: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original pass timeout and propagate caller cancellation.
+
+    Given: A boundary order lookup that suspends the opening scan.
+    When: The caller cancels or the original pass reaches its deadline.
+    Then: The exception propagates and the scan reservation is released.
+    """
+    executor, client, primary, evidence = _boundary_scan()
+    client.read_account_history_back_to.side_effect = [primary, evidence.history] * 2
+    client.read_closed_boundary_order.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await executor.run_opening_history_scan()
+    assert not _WALUTOMAT_SCAN_READ.get()
+
+    async def suspend(order_id: str) -> None:
+        assert order_id == "order-old"
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("snapper.messaging.executors.walutomat._OPENING_SCAN_PASS_TIMEOUT_S", 0.0)
+    client.read_closed_boundary_order.side_effect = suspend
+    with pytest.raises(TimeoutError):
+        await executor.run_opening_history_scan()
+    assert client.read_closed_boundary_order.await_count == 2
+    assert not _WALUTOMAT_SCAN_READ.get()
 
 
 async def test_opening_scan_refuses_naive_since_before_any_read(
