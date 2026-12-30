@@ -25,68 +25,95 @@ Two helpers live here so the engine remains a thin loop driver:
 import heapq
 from collections.abc import AsyncIterator
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import cast
 
 from snapper.application.backtest.batch_processor import CandleEvent
 from snapper.core.types import AllExchange
 from snapper.data.repository import Repository
+from snapper.strategies.base import BaseStrategy
 
 __all__ = ["merge_sorted_streams", "stream_candles_for_instrument"]
 
 
+@dataclass(frozen=True, slots=True)
+class CandleReadWindow:
+    """Market-time bounds and visibility shared by the instrument streams."""
+
+    snapshot_as_of: datetime
+    end: datetime | None
+    start: datetime = datetime.min.replace(tzinfo=UTC)
+    warmup_bars: int | None = None
+
+
+def declared_warmup_bars(strategy: BaseStrategy) -> int | None:
+    """Return the number of bars when each instrument can be bounded independently."""
+    if (
+        getattr(type(strategy), "required_candle_history", None)
+        is BaseStrategy.required_candle_history
+    ):
+        return None
+    if strategy.requires_aligned_warmup() is True:
+        return None
+    bars = strategy.required_candle_history()
+    return bars if type(bars) is int and bars >= 0 else None
+
+
 async def stream_candles_for_instrument(
     repository: Repository,
-    exchange: str,
-    instrument: str,
+    source: tuple[str, str],
     timeframe: str,
-    end_date: datetime | None,
-    snapshot_as_of: datetime,
+    window: CandleReadWindow,
 ) -> AsyncIterator[CandleEvent]:
-    """Yield ``CandleEvent`` rows for one (exchange, instrument) in order.
-
-    Wraps ``Repository.get_candles`` so the merge layer can treat each
-    instrument as an independent stream. Reads completed candles only and
-    keeps pre-start history for strategy warmup. Emits rows in ascending
-    ``open_at`` order (the repository contract specifies ``order='asc'``).
-
-    The ``exchange`` parameter is typed as ``str`` to match the keys
-    in :class:`BacktestConfig.instruments`; it is cast to
-    :data:`AllExchange` at the repository boundary because the
-    repository signature uses the Literal alias. This keeps the helper
-    free of ``Any`` usage while remaining call-site compatible with the
-    config layer.
+    """Yield complete candles in ascending order, with up to the declared pre-start bars.
 
     Args:
         repository: Database repository for candle queries.
-        exchange: Source exchange identifier (config-string form).
-        instrument: Instrument symbol.
+        source: Source exchange and instrument symbol.
         timeframe: Candle timeframe (e.g. ``"1d"``, ``"1h"``, ``"1m"``).
-        end_date: Inclusive upper bound on ``open_at``; ``None`` means
-            "no upper bound".
-        snapshot_as_of: Temporal snapshot for as-of reads.
+        window: Requested period, warmup count and temporal snapshot.
 
     Yields:
         ``CandleEvent`` rows for this instrument in ascending order.
     """
+    exchange, instrument = source
+    earliest = datetime.min.replace(tzinfo=UTC)
+    if window.warmup_bars and window.start > earliest:
+        warmup = await repository.get_candles(
+            instrument=instrument,
+            timeframe=timeframe,
+            start=earliest,
+            end=window.start - timedelta(microseconds=1),
+            exchange=cast(AllExchange, exchange),
+            as_of=window.snapshot_as_of,
+            limit=window.warmup_bars,
+            order="desc",
+            complete=True,
+        )
+        for row in reversed(warmup):
+            yield CandleEvent(row["open_at"], exchange, instrument, row)
     rows = await repository.get_candles(
         instrument=instrument,
         timeframe=timeframe,
-        start=datetime.min.replace(tzinfo=UTC) if end_date is not None else None,
-        end=end_date,
+        start=_period_start(window, earliest),
+        end=window.end,
         exchange=cast(AllExchange, exchange),
-        as_of=snapshot_as_of,
+        as_of=window.snapshot_as_of,
         order="asc",
         complete=True,
     )
     for row in rows:
-        yield CandleEvent(
-            open_at=row["open_at"],
-            exchange=exchange,
-            instrument=instrument,
-            row=row,
-        )
+        yield CandleEvent(row["open_at"], exchange, instrument, row)
+
+
+def _period_start(window: CandleReadWindow, earliest: datetime) -> datetime | None:
+    """Choose the lower bound for the main query, preserving unbounded reads."""
+    if window.end is None:
+        return None
+    return earliest if window.warmup_bars is None else window.start
 
 
 async def merge_sorted_streams(

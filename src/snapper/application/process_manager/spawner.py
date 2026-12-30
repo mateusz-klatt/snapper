@@ -5,6 +5,7 @@ It handles cross-platform (Windows/POSIX) process creation, termination,
 and cleanup with proper process group management.
 """
 
+import asyncio
 import contextlib
 import importlib
 import json
@@ -20,15 +21,22 @@ from typing import Any
 from typing import Final
 from typing import cast
 
+import psutil
 from loguru import logger
+from sqlalchemy.engine import make_url
 
+from snapper.application.backtest.worker_limits import BACKTEST_POOL_PLUGIN
+from snapper.application.backtest.worker_limits import BACKTEST_RUNNER_CLASS
 from snapper.application.process_manager.delegate_config_guard import is_delegate_config
 from snapper.application.process_manager.delegate_config_guard import (
     validate_delegate_config_references,
 )
+from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessInstanceInfo
 from snapper.application.process_manager.models import SpawnerStatusSnapshot
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.config.bootstrap import BACKTEST_WORKER_ENV_MARKER
+from snapper.config.settings import get_bootstrap_settings
 from snapper.core.json_types import JsonObject
 from snapper.core.process_exit import EX_TEMPFAIL
 from snapper.core.types import ProcessRoleEnum
@@ -39,6 +47,14 @@ CTRL_BREAK_EVENT: Final[int] = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTER
 SIGKILL_SIGNAL: Final[int] = getattr(signal, "SIGKILL", signal.SIGTERM)
 _DELEGATE_SAFE_PATH: Final[str] = "/opt/appenv/bin:/usr/local/bin:/usr/bin:/bin"
 _DELEGATE_LOG_FILE: Final[str] = "data/log/delegate/{model_alias}/delegate.log"
+_BACKTEST_RUNTIME_ENV: Final[tuple[str, ...]] = (
+    "SYSTEMROOT",
+    "PATH",
+    "PYTHONPATH",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+)
 _preexec_setsid: Callable[[], None] | None
 _posix_killpg: Callable[[int, int], None] | None
 _posix_getpgid: Callable[[int], int] | None
@@ -71,6 +87,40 @@ def _build_delegate_environment(model_alias: str) -> dict[str, str]:
         "PYTHONSAFEPATH": "1",
         "SNAPPER_LOG_FILE": _DELEGATE_LOG_FILE.format(model_alias=model_alias),
         "STRATEGY_EXTRA_PACKAGES": "snapper_delegate",
+    }
+
+
+def _build_backtest_environment(db_url: str) -> dict[str, str]:
+    """Pass runtime paths, simulation settings and the canonical DB endpoint.
+
+    The import path can contain the mounted strategy package. Windows also
+    needs its system root for native libraries and both platforms use the
+    platform temporary directory when an override is set.
+
+    Args:
+        db_url: Database URL of the server handling the run.
+
+    Returns:
+        Exact environment exposed to the backtest subprocess.
+    """
+    bootstrap = get_bootstrap_settings()
+    return {
+        **{key: os.environ[key] for key in _BACKTEST_RUNTIME_ENV if key in os.environ},
+        BACKTEST_WORKER_ENV_MARKER: "1",
+        "SNAPPER_BACKTEST_PARENT_PID": str(os.getpid()),
+        "DB_URL": db_url,
+        "ZMQ_BROKER_XSUB": "inproc://backtest-disabled-xsub",
+        "ZMQ_BROKER_XPUB": "inproc://backtest-disabled-xpub",
+        "STRATEGY_EXTRA_PACKAGES": bootstrap.strategy_extra_packages,
+        "PAPER_FEE_BPS": str(bootstrap.paper_fee_bps),
+        "PAPER_FUTURES_FEE_BPS": str(bootstrap.paper_futures_fee_bps),
+        "PYTHON_DOTENV_DISABLED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONUTF8": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
     }
 
 
@@ -255,6 +305,8 @@ class ProcessSpawnerService:
         self,
         cmd: list[str],
         environment: dict[str, str] | None = None,
+        *,
+        backtest: bool = False,
     ) -> subprocess.Popen[bytes]:
         """Create and start a subprocess with platform-appropriate settings.
 
@@ -262,6 +314,7 @@ class ProcessSpawnerService:
             cmd: Command list for subprocess.Popen.
             environment: Explicit environment for a restricted child, or None
                 to preserve native parent-environment inheritance.
+            backtest: Use the native session flag without a Python pre-exec callback.
 
         Returns:
             Started Popen handle.
@@ -270,6 +323,18 @@ class ProcessSpawnerService:
         creation_flags = CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0
         stdout_stream: int | None = subprocess.PIPE if self._capture_output else None
         stderr_stream: int | None = subprocess.PIPE if self._capture_output else None
+        if backtest:
+            if environment is None:
+                raise ValueError("The managed backtest worker requires an explicit environment")
+            return subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                stdin=subprocess.DEVNULL,
+                creationflags=creation_flags,
+                start_new_session=not IS_WINDOWS,
+                env=environment,
+            )
         if environment is not None:
             return subprocess.Popen(
                 cmd,
@@ -314,6 +379,94 @@ class ProcessSpawnerService:
         )
         self.processes[name] = info
         return info
+
+    async def spawn_backtest(
+        self, config: ProcessConfigModel, *, db_url: str
+    ) -> ProcessInstanceInfo:
+        """Spawn a managed backtest without blocking the server's event loop.
+
+        Args:
+            config: Backtest runner definition and associated run ID.
+            db_url: Database URL of the server handling the run.
+
+        Returns:
+            The registered subprocess handle.
+        """
+        if (config.class_path, config.method) != (BACKTEST_RUNNER_CLASS, "start"):
+            raise ValueError("The managed backtest worker requires the backtest runner")
+        run_public_id = config.parameters.get("run_public_id")
+        if not isinstance(run_public_id, str) or not run_public_id:
+            raise ValueError("The managed backtest worker requires a run_public_id")
+        database = make_url(db_url)
+        if database.get_backend_name() == "sqlite" and (
+            not database.database
+            or database.database == ":memory:"
+            or database.query.get("mode") == "memory"
+        ):
+            raise ValueError("Managed backtests require file-backed SQLite or PostgreSQL")
+        parameters = {"run_public_id": run_public_id}
+        command = _build_process_command(
+            config.name,
+            config.class_path,
+            config.method,
+            parameters,
+            role=ProcessRoleEnum.BACKTEST,
+        )
+        worker_url = database.update_query_dict({"plugin": BACKTEST_POOL_PLUGIN}, append=True)
+        environment = _build_backtest_environment(worker_url.render_as_string(hide_password=False))
+        launch = asyncio.create_task(
+            asyncio.to_thread(self._launch_subprocess, command, environment, backtest=True)
+        )
+        try:
+            process = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            cleanup = asyncio.create_task(self._discard_cancelled_backtest_spawn(launch))
+            while not cleanup.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            raise
+        return self._register_spawned_process(
+            config.name, config.class_path, config.method, parameters, process
+        )
+
+    @staticmethod
+    async def _discard_cancelled_backtest_spawn(
+        launch: asyncio.Future[subprocess.Popen[bytes]],
+    ) -> None:
+        """Stop an unregistered child if its caller left during the OS launch."""
+        try:
+            process = await launch
+        except Exception:
+            return
+        try:
+            await asyncio.to_thread(ProcessSpawnerService.stop_backtest, process)
+        except Exception as exc:
+            logger.warning("Could not reap abandoned backtest worker ({})", type(exc).__name__)
+        finally:
+            if process.stdout is not None:
+                process.stdout.close()
+
+    @staticmethod
+    def stop_backtest(process: subprocess.Popen[bytes]) -> None:
+        """Stop and reap a managed child, including the Windows venv interpreter.
+
+        Args:
+            process: Handle of the managed worker to stop.
+        """
+        if process.poll() is not None:
+            return
+        children: list[psutil.Process] = []
+        if IS_WINDOWS:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                children = psutil.Process(process.pid).children(recursive=True)
+            for child in children:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    child.kill()
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        process.wait(timeout=2)
+        if children and psutil.wait_procs(children, timeout=2)[1]:
+            raise TimeoutError("Backtest interpreter did not exit")
 
     def spawn(
         self,

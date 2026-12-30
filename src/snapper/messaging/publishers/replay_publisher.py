@@ -202,7 +202,9 @@ class ReplayPublisher:
                 continue
         raise BacktestReadinessTimeoutError(timeout_message)
 
-    async def _stream_candles(self, socket: zmq.asyncio.Socket) -> None:
+    async def _stream_candles(
+        self, socket: zmq.asyncio.Socket, *, warmup_bars: int | None = None
+    ) -> None:
         """Stream every historical candle in time-sorted order.
 
         Each publish bumps ``drain.on_publish`` so the strategy knows how
@@ -215,7 +217,7 @@ class ReplayPublisher:
                 to the published count within the drain budget.
         """
         async for chunk in iter_sorted_candle_chunks(
-            self._config, self._repository, self._snapshot_as_of
+            self._config, self._repository, self._snapshot_as_of, warmup_bars=warmup_bars
         ):
             for event in chunk:
                 data = candle_row_to_data(event, self._config.timeframe)
@@ -234,12 +236,15 @@ class ReplayPublisher:
                 f"processed={self._drain.processed_count}"
             ) from e
 
-    async def start(self) -> None:
+    async def start(self, *, warmup_bars: int | None = None) -> None:
         """Run the publisher: handshake, stream, drain. Always cleans up.
 
         ZMQ context and PUB socket are created here and torn down in a
         ``finally`` block regardless of which step raised, so the engine
         does not leak ports if a backtest fails partway through.
+
+        Args:
+            warmup_bars: Pre-start bars per instrument, or None for full history.
         """
         ctx = zmq.asyncio.Context()
         socket: zmq.asyncio.Socket | None = None
@@ -247,7 +252,7 @@ class ReplayPublisher:
             socket = ctx.socket(zmq.PUB)
             socket.connect(self._local_xsub)
             await self._handshake(socket)
-            await self._stream_candles(socket)
+            await self._stream_candles(socket, warmup_bars=warmup_bars)
         finally:
             if socket is not None:
                 socket.setsockopt(zmq.LINGER, 0)

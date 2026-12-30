@@ -335,7 +335,10 @@ class TestDirectDbEngine:
             _config: BacktestConfig,
             _repository: object,
             _snapshot_as_of: datetime,
+            *,
+            warmup_bars: int | None = None,
         ) -> AsyncIterator[list[CandleEvent]]:
+            assert warmup_bars == 0
             yield []
             yield [
                 CandleEvent(
@@ -522,7 +525,10 @@ class TestCooperativeCancel:
             _config: BacktestConfig,
             _repository: object,
             _snapshot_as_of: datetime,
+            *,
+            warmup_bars: int | None = None,
         ) -> AsyncIterator[list[CandleEvent]]:
+            assert warmup_bars == 0
             for ev in events:
                 yield [ev]
 

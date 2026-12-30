@@ -174,6 +174,17 @@ def discover_processes() -> None:
     mount logs a warning instead of aborting discovery.
     """
     import_all_under("snapper")
+    _discover_extra_packages()
+
+
+def discover_backtest_strategies() -> None:
+    """Load strategies without discovering the server's process templates."""
+    import_all_under("snapper.strategies")
+    _discover_extra_packages()
+
+
+def _discover_extra_packages() -> None:
+    """Load the configured extension packages in both discovery paths."""
     extra = get_bootstrap_settings().strategy_extra_packages
     for package in (part.strip() for part in extra.split(",")):
         if not package:

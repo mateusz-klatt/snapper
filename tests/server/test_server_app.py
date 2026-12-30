@@ -4636,10 +4636,11 @@ class TestReconcileStaleBacktests:
     """Tests for _reconcile_stale_backtests boot helper."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("expired_only", [False, True])
     @patch("snapper.server.app.get_repository_dependency")
     @patch("snapper.server.app.BacktestRepository")
     async def test_reconciles_stale_runs(
-        self, mock_bt_cls: MagicMock, mock_get_repo: MagicMock
+        self, mock_bt_cls: MagicMock, mock_get_repo: MagicMock, expired_only: bool
     ) -> None:
         """Calls reconcile_stale_runs and logs when count > 0."""
         mock_repo = MagicMock()
@@ -4653,9 +4654,11 @@ class TestReconcileStaleBacktests:
         app = FastAPI()
         app.state.rest_tracker = SequenceTracker()
 
-        await _reconcile_stale_backtests(app)
+        await _reconcile_stale_backtests(app, expired_only=expired_only)
 
-        mock_bt.reconcile_stale_runs.assert_called_once()
+        mock_bt.reconcile_stale_runs.assert_awaited_once()
+        cutoff = mock_bt.reconcile_stale_runs.await_args.kwargs["expired_before"]
+        assert (cutoff is not None) == expired_only
 
     @pytest.mark.asyncio
     @patch("snapper.server.app.get_repository_dependency")

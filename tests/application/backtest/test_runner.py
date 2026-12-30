@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 
 import snapper.data.repository as repo_module
 from snapper.application.backtest.config import BacktestExecutionMode
+from snapper.application.backtest.progress import publish_worker_progress
 from snapper.application.backtest.runner import BacktestRunnerProcess
 from snapper.application.backtest.runner import noop_publish
 from snapper.application.backtest.runner import run_to_config_dict
@@ -24,6 +25,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.data.backtest_conflict import SINGLE_RUNNING_INDEX
 from snapper.data.backtest_repository import BacktestRepository
 from snapper.data.repository_types import BacktestRunRow
+from snapper.messaging.schemas.data import BacktestProgressData
 
 NOW = datetime(2026, 4, 14, 12, 0, 0, tzinfo=UTC)
 
@@ -133,23 +135,62 @@ class TestBacktestRunnerProcess:
     """Tests for BacktestRunnerProcess lifecycle."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("db_url", [None, "sqlite://"])
     @patch("snapper.application.backtest.runner.get_repository")
-    async def test_run_not_found_aborts(self, mock_get_repo: MagicMock) -> None:
-        """Runner aborts gracefully when run is not found."""
+    async def test_run_not_found_aborts(self, mock_get_repo: MagicMock, db_url: str | None) -> None:
+        """Resolve bootstrap locally unless overridden and abort if the run is absent.
+
+        Args:
+            mock_get_repo: Database repository factory patched for the runner.
+            db_url: Database override passed to the runner.
+        """
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
         mock_get_repo.return_value = mock_repo
 
-        with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
+        with (
+            patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls,
+            patch("snapper.application.backtest.runner.get_bootstrap_settings") as mock_bootstrap,
+        ):
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=None)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=None)
             mock_bt_repo_cls.return_value = mock_bt_repo
+            mock_bootstrap.return_value.db_url = "sqlite+aiosqlite:///worker-test.db"
 
-            runner = BacktestRunnerProcess(run_public_id="nonexistent", db_url="sqlite://")
+            runner = BacktestRunnerProcess(run_public_id="nonexistent", db_url=db_url)
             await runner.start()
 
+            mock_get_repo.assert_called_once_with(db_url or mock_bootstrap.return_value.db_url)
             mock_bt_repo.insert_event.assert_not_called()
-            mock_bt_repo.update_run_status.assert_not_called()
+            mock_bt_repo.record_worker_failure.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("snapper.application.backtest.runner.get_repository")
+    @patch("snapper.application.backtest.runner.BacktestRepository")
+    async def test_lost_worker_claim_leaves_no_start_event(
+        self, mock_bt_repo_cls: MagicMock, mock_get_repo: MagicMock
+    ) -> None:
+        """A worker which loses the reservation leaves the winner's lifecycle untouched.
+
+        Args:
+            mock_bt_repo_cls: Repository constructor patched for the runner.
+            mock_get_repo: Database repository factory patched for the runner.
+        """
+        mock_get_repo.return_value.session_factory = MagicMock()
+        repository = AsyncMock()
+        repository.get_current_run.return_value = _make_run_row()
+        repository.start_run.return_value = False
+        mock_bt_repo_cls.return_value = repository
+
+        runner = BacktestRunnerProcess(
+            run_public_id="run-1", db_url="sqlite://", worker_name="duplicate"
+        )
+        await runner.start()
+
+        repository.start_run.assert_awaited_once()
+        assert repository.start_run.await_args.kwargs["worker_name"] == "duplicate"
+        repository.insert_event.assert_not_awaited()
+        repository.record_worker_failure.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -167,8 +208,8 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
+            mock_bt_repo.finish_cancelled = AsyncMock(return_value=True)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
@@ -176,9 +217,8 @@ class TestBacktestRunnerProcess:
 
             mock_engine_cls.assert_not_called()
             mock_bt_repo.insert_event.assert_not_called()
-            assert mock_bt_repo.update_run_status.await_count == 1
-            kwargs = mock_bt_repo.update_run_status.await_args.kwargs
-            assert kwargs["new_status"] == "cancelled"
+            mock_bt_repo.finish_cancelled.assert_awaited_once()
+            assert mock_bt_repo.finish_cancelled.await_args.args[0].public_id == "run-1"
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -207,21 +247,22 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(side_effect=[conflict, 1])
+            mock_bt_repo.start_run = AsyncMock(side_effect=conflict)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             await runner.start()
 
             mock_engine_cls.assert_not_called()
-            assert mock_bt_repo.update_run_status.await_count == 2
-            first_call = mock_bt_repo.update_run_status.await_args_list[0].kwargs
-            second_call = mock_bt_repo.update_run_status.await_args_list[1].kwargs
-            assert first_call["new_status"] == "running"
-            assert second_call["new_status"] == "failed"
-            assert "another backtest is already running" in (second_call["error"] or "")
+            mock_bt_repo.start_run.assert_awaited_once()
+            mock_bt_repo.insert_event.assert_not_awaited()
+            mock_bt_repo.reject_worker_start.assert_awaited_once()
+            assert (
+                "another backtest is already running"
+                in mock_bt_repo.reject_worker_start.await_args.args[-1]
+            )
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -250,9 +291,9 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(side_effect=unrelated)
+            mock_bt_repo.start_run = AsyncMock(side_effect=unrelated)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
@@ -262,6 +303,7 @@ class TestBacktestRunnerProcess:
         mock_engine_cls.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminal_notify_raises", [False, True])
     @patch("snapper.application.backtest.runner.get_repository")
     @patch("snapper.application.backtest.runner.DirectDbEngine")
     @patch("snapper.application.backtest.runner.BacktestConfig")
@@ -270,8 +312,9 @@ class TestBacktestRunnerProcess:
         mock_config_cls: MagicMock,
         mock_engine_cls: MagicMock,
         mock_get_repo: MagicMock,
+        terminal_notify_raises: bool,
     ) -> None:
-        """Pending run transitions to running then completed."""
+        """Persist completion even if the terminal notification fails."""
         run = _make_run_row()
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
@@ -287,40 +330,34 @@ class TestBacktestRunnerProcess:
         mock_engine.run = AsyncMock(return_value=(mock_portfolio, {"BTC-USD": 50000.0}))
         mock_engine_cls.return_value = mock_engine
 
+        async def publish(topic: str, _data: BacktestProgressData) -> None:
+            """Simulate a notification failure only after artifacts are committed."""
+            if terminal_notify_raises and topic.endswith(".completed"):
+                raise OSError("progress pipe closed")
+
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
-            mock_bt_repo.insert_signals_batch = AsyncMock()
-            mock_bt_repo.insert_trades_batch = AsyncMock()
-            mock_bt_repo.insert_equity_points_batch = AsyncMock()
-            mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
+            mock_bt_repo.complete_run = AsyncMock(return_value=True)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
-            runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
+            runner = BacktestRunnerProcess(
+                run_public_id="run-1", db_url="sqlite://", progress_publish=publish
+            )
             await runner.start()
 
-            event_calls = mock_bt_repo.insert_event.call_args_list
-            event_types = [call.kwargs["row"]["event_type"] for call in event_calls]
-            assert event_types[0] == "run_started"
-            warning_events = [
-                call for call in event_calls if call.kwargs["row"]["event_type"] == "metric_warning"
-            ]
-            assert {call.kwargs["row"]["detail"]["metric"] for call in warning_events} == {
+            mock_bt_repo.insert_event.assert_awaited_once()
+            assert mock_bt_repo.insert_event.await_args.kwargs["row"]["event_type"] == "run_started"
+            mock_bt_repo.start_run.assert_awaited_once()
+            mock_bt_repo.complete_run.assert_awaited_once()
+            mock_bt_repo.record_worker_failure.assert_not_awaited()
+            artifacts = mock_bt_repo.complete_run.await_args.args[1]
+            assert {event["detail"]["metric"] for event in artifacts.events} == {
                 "max_drawdown_duration_seconds",
                 "exposure_ratio",
                 "turnover_ratio",
             }
-
-            status_calls = mock_bt_repo.update_run_status.call_args_list
-            assert len(status_calls) == 2
-            assert status_calls[0].kwargs["new_status"] == "running"
-            assert status_calls[0].kwargs["started_at"] is not None
-            assert status_calls[1].kwargs["new_status"] == "completed"
-            assert status_calls[1].kwargs["completed_at"] is not None
-
-            mock_bt_repo.insert_result.assert_called_once()
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -353,13 +390,9 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
-            mock_bt_repo.insert_signals_batch = AsyncMock()
-            mock_bt_repo.insert_trades_batch = AsyncMock()
-            mock_bt_repo.insert_equity_points_batch = AsyncMock()
-            mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
+            mock_bt_repo.complete_run = AsyncMock(return_value=True)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
@@ -394,25 +427,21 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             with pytest.raises(RuntimeError, match="candle fetch failed"):
                 await runner.start()
 
-            status_calls = mock_bt_repo.update_run_status.call_args_list
-            assert len(status_calls) == 2
-            assert status_calls[0].kwargs["new_status"] == "running"
-            assert status_calls[1].kwargs["new_status"] == "failed"
-            assert "candle fetch failed" in (status_calls[1].kwargs["error"] or "")
-
-            event_calls = mock_bt_repo.insert_event.call_args_list
-            assert len(event_calls) == 2
-            assert event_calls[1].kwargs["row"]["event_type"] == "run_failed"
-            assert "candle fetch failed" in str(event_calls[1].kwargs["row"]["detail"]["error"])
+            mock_bt_repo.start_run.assert_awaited_once()
+            mock_bt_repo.record_worker_failure.assert_awaited_once()
+            failure = mock_bt_repo.record_worker_failure.await_args.kwargs
+            assert failure["error"] == "candle fetch failed"
+            mock_bt_repo.insert_event.assert_awaited_once()
+            assert failure["failure_event"]["event_type"] == "run_failed"
+            assert failure["failure_event"]["detail"]["error"] == "candle fetch failed"
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -445,13 +474,11 @@ class TestBacktestRunnerProcess:
         mock_engine.run = AsyncMock(return_value=(mock_portfolio, {}))
         mock_engine_cls.return_value = mock_engine
 
-        with patch(
-            "snapper.application.backtest.runner.BacktestRepository"
-        ) as mock_bt_repo_cls, patch(
-            "snapper.application.backtest.runner.ResultCollector"
-        ) as mock_collector_cls, patch(
-            "snapper.application.backtest.runner.compute_metrics"
-        ) as mock_compute:
+        with (
+            patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls,
+            patch("snapper.application.backtest.runner.ResultCollector") as mock_collector_cls,
+            patch("snapper.application.backtest.runner.compute_metrics") as mock_compute,
+        ):
             mock_collector = MagicMock()
             mock_collector.signals = [{"signal": "data"}]
             mock_collector.trades = [{"trade": "data"}]
@@ -482,23 +509,18 @@ class TestBacktestRunnerProcess:
             mock_compute.return_value = mock_metrics
 
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
-            mock_bt_repo.insert_signals_batch = AsyncMock()
-            mock_bt_repo.insert_trades_batch = AsyncMock()
-            mock_bt_repo.insert_equity_points_batch = AsyncMock()
-            mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
+            mock_bt_repo.complete_run = AsyncMock(return_value=True)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             await runner.start()
 
-            mock_bt_repo.insert_signals_batch.assert_called_once()
-            mock_bt_repo.insert_trades_batch.assert_called_once()
-            mock_bt_repo.insert_equity_points_batch.assert_called_once()
-            mock_bt_repo.insert_result.assert_called_once()
-            result_row = mock_bt_repo.insert_result.call_args.args[0]
+            mock_bt_repo.complete_run.assert_awaited_once()
+            artifacts = mock_bt_repo.complete_run.await_args.args[1]
+            assert artifacts.signals and artifacts.trades and artifacts.equity_points
+            result_row = artifacts.result
             assert result_row["total_trades"] == 5
             assert result_row["cagr"] == 0.5
             assert result_row["sortino_ratio"] == 2.0
@@ -538,13 +560,11 @@ class TestBacktestRunnerProcess:
         mock_engine.run = AsyncMock(return_value=(mock_portfolio, {}))
         mock_engine_cls.return_value = mock_engine
 
-        with patch(
-            "snapper.application.backtest.runner.BacktestRepository"
-        ) as mock_bt_repo_cls, patch(
-            "snapper.application.backtest.runner.ResultCollector"
-        ) as mock_collector_cls, patch(
-            "snapper.application.backtest.runner.compute_metrics"
-        ) as mock_compute:
+        with (
+            patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls,
+            patch("snapper.application.backtest.runner.ResultCollector") as mock_collector_cls,
+            patch("snapper.application.backtest.runner.compute_metrics") as mock_compute,
+        ):
             mock_collector = MagicMock()
             mock_collector.signals = []
             mock_collector.trades = []
@@ -575,20 +595,16 @@ class TestBacktestRunnerProcess:
             mock_compute.return_value = mock_metrics
 
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
-            mock_bt_repo.insert_signals_batch = AsyncMock()
-            mock_bt_repo.insert_trades_batch = AsyncMock()
-            mock_bt_repo.insert_equity_points_batch = AsyncMock()
-            mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
+            mock_bt_repo.complete_run = AsyncMock(return_value=True)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             await runner.start()
 
-            mock_bt_repo.insert_result.assert_called_once()
-            result_row = mock_bt_repo.insert_result.call_args.args[0]
+            mock_bt_repo.complete_run.assert_awaited_once()
+            result_row = mock_bt_repo.complete_run.await_args.args[1].result
             assert result_row["extra_metrics"] == {"cross_asset_blocked_fills": 3}
 
     def test_get_status_returns_run_id(self) -> None:
@@ -629,22 +645,19 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
-            mock_bt_repo.insert_signals_batch = AsyncMock()
-            mock_bt_repo.insert_trades_batch = AsyncMock()
-            mock_bt_repo.insert_equity_points_batch = AsyncMock()
-            mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
+            mock_bt_repo.complete_run = AsyncMock(return_value=True)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             await runner.start()
 
-            mock_bt_repo.insert_signals_batch.assert_not_called()
-            mock_bt_repo.insert_trades_batch.assert_not_called()
-            mock_bt_repo.insert_equity_points_batch.assert_not_called()
-            mock_bt_repo.insert_result.assert_called_once()
+            mock_bt_repo.complete_run.assert_awaited_once()
+            artifacts = mock_bt_repo.complete_run.await_args.args[1]
+            assert not artifacts.signals
+            assert not artifacts.trades
+            assert not artifacts.equity_points
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -654,7 +667,7 @@ class TestBacktestRunnerProcess:
         mock_config_cls: MagicMock,
         mock_get_repo: MagicMock,
     ) -> None:
-        """Config validation error before running still marks failed."""
+        """Invalid config after claiming the run records an owned failure."""
         run = _make_run_row()
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
@@ -664,19 +677,18 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             with pytest.raises(ValueError, match="bad strategy"):
                 await runner.start()
 
-            status_calls = mock_bt_repo.update_run_status.call_args_list
-            assert len(status_calls) == 1
-            assert status_calls[0].kwargs["new_status"] == "failed"
-            assert "bad strategy" in (status_calls[0].kwargs["error"] or "")
+            mock_bt_repo.start_run.assert_awaited_once()
+            mock_bt_repo.insert_event.assert_not_awaited()
+            mock_bt_repo.record_worker_failure.assert_awaited_once()
+            assert mock_bt_repo.record_worker_failure.await_args.kwargs["error"] == "bad strategy"
 
     @pytest.mark.asyncio
     @patch("snapper.application.backtest.runner.get_repository")
@@ -688,7 +700,7 @@ class TestBacktestRunnerProcess:
         mock_engine_cls: MagicMock,
         mock_get_repo: MagicMock,
     ) -> None:
-        """CancelledError transitions run to cancelled and re-raises."""
+        """A direct caller cancelling the task records cancellation and still receives the error."""
         run = _make_run_row()
         mock_repo = MagicMock()
         mock_repo.session_factory = MagicMock()
@@ -704,19 +716,18 @@ class TestBacktestRunnerProcess:
 
         with patch("snapper.application.backtest.runner.BacktestRepository") as mock_bt_repo_cls:
             mock_bt_repo = AsyncMock()
-            mock_bt_repo.get_run = AsyncMock(return_value=run)
+            mock_bt_repo.get_current_run = AsyncMock(return_value=run)
             mock_bt_repo.insert_event = AsyncMock(return_value="evt-1")
-            mock_bt_repo.update_run_status = AsyncMock(return_value=1)
             mock_bt_repo_cls.return_value = mock_bt_repo
 
             runner = BacktestRunnerProcess(run_public_id="run-1", db_url="sqlite://")
             with pytest.raises(asyncio.CancelledError):
                 await runner.start()
 
-            status_calls = mock_bt_repo.update_run_status.call_args_list
-            assert len(status_calls) == 2
-            assert status_calls[0].kwargs["new_status"] == "running"
-            assert status_calls[1].kwargs["new_status"] == "cancelled"
+            mock_bt_repo.start_run.assert_awaited_once()
+            mock_bt_repo.finish_cancelled.assert_awaited_once()
+            assert mock_bt_repo.finish_cancelled.await_args.kwargs["allow_running"] is True
+            mock_bt_repo.complete_run.assert_not_awaited()
 
 
 class TestReconcileStaleRuns:
@@ -781,8 +792,12 @@ class TestReconcileStaleRuns:
         assert count == 0
 
     @pytest.mark.asyncio
-    async def test_cancel_requested_marked_failed(self, tmp_path: Path) -> None:
-        """cancel_requested run is swept as failed."""
+    async def test_restart_finalizes_accepted_cancellation(self, tmp_path: Path) -> None:
+        """Recover a run with an accepted cancellation as cancelled after restart.
+
+        Args:
+            tmp_path: Private directory for disposable test files and databases.
+        """
         repo = await _make_bt_repo(tmp_path)
         _, pid = await repo.create_run(_insert_row(), bus_time=NOW, session_id="s1", sequence_id=1)
         t2 = NOW + timedelta(seconds=2)
@@ -795,6 +810,10 @@ class TestReconcileStaleRuns:
             sequence_id=10,
         )
         assert count == 1
+        run = await repo.get_current_run(pid)
+        assert run is not None
+        assert run["status"] == "cancelled"
+        assert run["error"] is None
 
     @pytest.mark.asyncio
     async def test_multiple_stale_runs(self, tmp_path: Path) -> None:
@@ -813,28 +832,6 @@ class TestReconcileStaleRuns:
             sequence_id=100,
         )
         assert count == 3
-
-    @pytest.mark.asyncio
-    async def test_update_returns_none_skips_count(self, tmp_path: Path) -> None:
-        """When update_run_status returns None, that row is not counted."""
-        repo = await _make_bt_repo(tmp_path)
-        await repo.create_run(_insert_row(), bus_time=NOW, session_id="s1", sequence_id=1)
-        reconcile_time = NOW + timedelta(seconds=5)
-        original_update = repo.update_run_status
-
-        async def _update_returns_none(
-            public_id: str, new_status: str, **kwargs: Any
-        ) -> int | None:
-            """Simulate race condition where row vanishes between select and update."""
-            await original_update(public_id, new_status, **kwargs)
-            return None
-
-        repo.update_run_status = _update_returns_none
-        count = await repo.reconcile_stale_runs(
-            bus_time=reconcile_time, session_id="s1", sequence_id=10
-        )
-        assert count == 0
-        repo.update_run_status = original_update
 
 
 def _insert_row() -> dict[str, Any]:
@@ -862,7 +859,25 @@ async def _make_bt_repo(tmp_path: Path) -> BacktestRepository:
 
 
 class TestRunnerProgressPublisher:
-    """Tests for the runner owning a real ZMQ publisher."""
+    """Tests for selecting the runner's progress transport."""
+
+    def test_managed_worker_uses_pipe_before_live_publisher(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Select stdout in a managed worker.
+
+        Given: A backtest launched as a managed worker.
+        When: It resolves its progress publisher.
+        Then: It uses the parent pipe without constructing a broker socket.
+
+        Args:
+            monkeypatch: Fixture for temporary runtime patches.
+        """
+        monkeypatch.setenv("SNAPPER_MANAGED_BACKTEST_WORKER", "1")
+        with patch("snapper.application.backtest.runner.zmq.asyncio.Context") as zmq_context:
+            worker = BacktestRunnerProcess(run_public_id="run-x", db_url="sqlite://")
+            assert worker._resolve_progress_publish() is publish_worker_progress
+            zmq_context.assert_not_called()
 
     def test_override_is_used_verbatim(self) -> None:
         """Test-injected publish override replaces the owned publisher.
@@ -999,8 +1014,6 @@ class TestRunnerProgressPublisher:
         runner = BacktestRunnerProcess(run_public_id="run-z", db_url="sqlite://")
         try:
             adapter = runner._resolve_progress_publish()
-            from snapper.messaging.schemas.data import BacktestProgressData
-
             payload = BacktestProgressData(
                 public_id="p",
                 timestamp=NOW,

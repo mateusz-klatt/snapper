@@ -62,6 +62,39 @@ exchange, symbol, interval and dates. Both engines fail a run with no
 candles in the requested period, even if they read earlier warmup bars.
 A run with candles can complete with zero trades.
 
+Both engines load up to the latest `required_candle_history` completed bars
+per instrument before the requested start. Gaps do not count as bars.
+Strategies without a declared warmup keep all available history. Strategies
+that require aligned legs also keep full history, since the latest bars of
+each leg can fall on different dates. Results can change slightly for strategies
+that keep state over the whole history, because a bounded warmup starts that
+state later.
+
+## Backtests started from the API
+
+The web UI and API run each backtest in a separate, low-priority worker
+process. Each API server admits one worker at a time and returns HTTP
+409 while that worker owns the slot, including during cancellation.
+The worker receives an allowlist of settings, including the database URL
+and strategy discovery path. It skips dotenv loading and uses the server's
+database account. SQLite and PostgreSQL use up to two asynchronous
+connections and one synchronous connection for symbol lookups.
+Replay uses a private broker. The worker writes progress to a pipe that the API reads
+and publishes. A SQLite API server uses a file-backed database shared with
+its worker. The CLI runs in its own calling process.
+
+The worker has a 30-minute runtime limit and a 2 GiB memory limit.
+Linux enforces the memory limit on address space. The API also monitors
+elapsed time and resident memory, including on Windows. The API reserves
+one process occurrence per run before it launches the worker. On worker
+exit, the API finalizes an accepted cancellation or marks the owning
+worker's unfinished run as failed. Graceful shutdown stops the child before
+settling its run. After a server crash, startup finalizes accepted cancellations
+and marks other unfinished runs as failed. In API-only deployments that can
+share a database, recovery waits for the runtime limit plus two minutes so a
+server restart preserves workers owned by another instance. Cancelling a
+backtest directly from the CLI also records cancellation for that run.
+
 The create API returns the run and its status even if the runner recorded
 a failure before the launch call returned. Check `payload.status` and
 `payload.error` for the outcome. A failure to launch the runner itself
@@ -139,7 +172,10 @@ aiosqlite); see `snapper.data.backtest_conflict` for detection details.
 `probe_timeout_s` (default 1.0 s). A timed-out probe logs a warning and
 the next safe point retries. Cancellation is cooperative: strategy work,
 database-driver cancellation cleanup, and terminal-status persistence can
-extend latency beyond those settings.
+extend latency beyond those settings. Completion and cancellation claim the
+same current run row. If cancellation takes effect first, the worker discards
+its proposed result. A cancellation request returns HTTP 409 if completion
+has already won.
 
 End-to-end cancel SLA target: ≤ 5 s from the API call
 `POST /api/backtests/{run_id}/cancel` (which sets status to

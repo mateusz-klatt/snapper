@@ -1,15 +1,25 @@
 """Tests for BacktestRepository CRUD operations."""
 
+import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from uuid import uuid7
 
 import pytest
+from sqlalchemy import ColumnElement
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+import snapper.data.backtest_repository as backtest_repository_module
 import snapper.data.repository as repo_module
 from snapper.core.types import ExchangeEnum
 from snapper.data.backtest_repository import BacktestRepository
+from snapper.data.backtest_repository import BacktestRunArtifacts
+from snapper.data.backtest_repository import BacktestRunTransition
+from snapper.data.models import BacktestRun
 
 NOW = datetime(2026, 4, 13, 12, 0, 0, tzinfo=UTC)
 
@@ -20,6 +30,235 @@ async def _make_repo(tmp_path: Path, name: str = "bt") -> BacktestRepository:
     r = repo_module.SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     await r.create_all()
     return BacktestRepository(r.session_factory)
+
+
+async def _create_transition_run(repo: BacktestRepository) -> str:
+    """Create a pending run for lifecycle tests and return its public ID."""
+    _, public_id = await repo.create_run(
+        {
+            "wallet_public_id": "w-1",
+            "strategy_name": "test",
+            "instrument_public_id": "inst-1",
+            "exchange": "kraken",
+            "timeframe": "1h",
+            "start_date": NOW,
+            "end_date": NOW + timedelta(hours=1),
+        },
+        bus_time=NOW,
+        session_id="launcher",
+        sequence_id=1,
+    )
+    return public_id
+
+
+def _completion_artifacts(public_id: str) -> BacktestRunArtifacts:
+    """Build matching signal, trade, equity, result and warning rows."""
+    signal_id = str(uuid7())
+    return BacktestRunArtifacts(
+        result={"run_public_id": public_id, "total_trades": 1},
+        signals=(
+            {
+                "public_id": signal_id,
+                "run_public_id": public_id,
+                "signal_time": NOW,
+                "signal_type": "buy",
+                "instrument": "BTC-USD",
+                "price": 100.0,
+                "indicators": {},
+                "session_id": "worker",
+                "sequence_id": 1,
+                "timestamp": NOW,
+            },
+        ),
+        trades=(
+            {
+                "run_public_id": public_id,
+                "executed_at": NOW,
+                "instrument": "BTC-USD",
+                "side": "buy",
+                "quantity": 1.0,
+                "price": 100.0,
+                "fee": 0.0,
+                "pnl": None,
+                "position_after": 1.0,
+                "signal_public_id": signal_id,
+                "session_id": "worker",
+                "sequence_id": 2,
+                "timestamp": NOW,
+            },
+        ),
+        equity_points=(
+            {
+                "run_public_id": public_id,
+                "point_time": NOW,
+                "equity": 1000.0,
+                "cash": 900.0,
+                "position_value": 100.0,
+                "drawdown": 0.0,
+                "session_id": "worker",
+                "sequence_id": 3,
+                "timestamp": NOW,
+            },
+        ),
+        events=(
+            {
+                "run_public_id": public_id,
+                "event_type": "metric_warning",
+                "detail": {"metric": "sharpe_ratio", "reason": "insufficient observations"},
+                "session_id": "worker",
+                "sequence_id": 4,
+                "timestamp": NOW,
+            },
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_backtest_cancel_and_completion_have_one_atomic_winner(tmp_path: Path) -> None:
+    """Persist all artifacts only when completion wins a competing cancel.
+
+    Given:
+        A running backtest and its prepared artifacts.
+    When:
+        Independent transactions concurrently claim cancellation and completion.
+    Then:
+        Exactly one succeeds and artifacts exist only for a completed run.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    assert await repo.start_run(public_id, NOW + timedelta(seconds=2), "worker", 1)
+    artifacts = _completion_artifacts(public_id)
+    observed_at = NOW + timedelta(seconds=3)
+    cancel_won, completion_won = await asyncio.gather(
+        repo.request_cancel(public_id, observed_at, "operator", 1),
+        repo.complete_run(BacktestRunTransition(public_id, observed_at, "worker", 2), artifacts),
+    )
+    assert cancel_won != completion_won
+    run = await repo.get_run(public_id, as_of=observed_at)
+    assert run is not None
+    assert run["status"] == ("completed" if completion_won else "cancel_requested")
+    signals = await repo.get_signals(public_id, as_of=observed_at)
+    trades = await repo.get_trades(public_id, as_of=observed_at)
+    assert bool(signals) is completion_won
+    assert bool(trades) is completion_won
+    assert bool(await repo.get_equity_points(public_id, as_of=observed_at)) is completion_won
+    assert bool(await repo.get_result(public_id, as_of=observed_at)) is completion_won
+    assert bool(await repo.get_events(public_id, as_of=observed_at)) is completion_won
+    assert not await repo.request_cancel(public_id, observed_at, "operator", 2)
+    assert not await repo.complete_run(
+        BacktestRunTransition(public_id, observed_at, "worker", 3), artifacts
+    )
+    if completion_won:
+        assert trades[0]["signal_public_id"] == signals[0]["public_id"]
+        assert run["completed_at"] == observed_at
+    else:
+        assert await repo.finish_cancelled(
+            BacktestRunTransition(public_id, observed_at, "worker", 4), claimed=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_pending_cancel_prevents_worker_claim_even_with_earlier_clock(tmp_path: Path) -> None:
+    """Preserve a cancellation requested while the backtest waited to start.
+
+    Given:
+        A pending run with an accepted cancellation request.
+    When:
+        A delayed worker attempts to start and then acknowledges cancellation.
+    Then:
+        It cannot claim the run and its backwards clock does not reopen history.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    cancel_at = NOW + timedelta(seconds=2)
+    assert await repo.request_cancel(public_id, cancel_at, "operator", 1)
+    assert not await repo.start_run(public_id, NOW, "worker", 1)
+    assert not await repo.complete_run(
+        BacktestRunTransition(public_id, NOW, "worker", 2), _completion_artifacts(public_id)
+    )
+    assert await repo.finish_cancelled(BacktestRunTransition(public_id, NOW, "worker", 3))
+    run = await repo.get_current_run(public_id)
+    assert run is not None
+    assert run["status"] == "cancelled"
+    assert run["completed_at"] == cancel_at
+    historical_run = await repo.get_run(public_id, as_of=NOW)
+    assert historical_run is not None
+    assert historical_run["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_direct_task_can_cancel_its_own_running_revision(tmp_path: Path) -> None:
+    """Settle a direct task interruption without requiring an API cancellation.
+
+    Given:
+        A direct worker owns a running revision without an accepted cancel request.
+    When:
+        A different session and the worker attempt to settle the interruption.
+    Then:
+        Only the owning worker with the explicit interruption flag can cancel the run.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    at = NOW + timedelta(seconds=1)
+    assert await repo.start_run(public_id, at, "worker", 1)
+    assert not await repo.finish_cancelled(
+        BacktestRunTransition(public_id, at, "worker", 2), claimed=True
+    )
+    assert not await repo.finish_cancelled(
+        BacktestRunTransition(public_id, at, "other", 1), claimed=True, allow_running=True
+    )
+    assert await repo.finish_cancelled(
+        BacktestRunTransition(public_id, NOW, "worker", 3), claimed=True, allow_running=True
+    )
+    saved = await repo.get_current_run(public_id)
+    assert saved is not None
+    assert saved["status"] == "cancelled"
+    assert saved["completed_at"] == at
+    assert saved["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_completion_insert_failure_rolls_back_status_and_artifacts(tmp_path: Path) -> None:
+    """Retain a running revision when an artifact cannot be inserted.
+
+    Given:
+        A running backtest whose result repeats a signal public ID.
+    When:
+        The database rejects that result during publication.
+    Then:
+        No artifact and no completed status commits, so a valid retry can finish.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    assert await repo.start_run(public_id, NOW + timedelta(seconds=2), "worker", 1)
+    artifacts = _completion_artifacts(public_id)
+    invalid = replace(artifacts, signals=(*artifacts.signals, *artifacts.signals))
+    completed_at = NOW + timedelta(seconds=3)
+    with pytest.raises(IntegrityError):
+        await repo.complete_run(
+            BacktestRunTransition(public_id, completed_at, "worker", 2), invalid
+        )
+    run = await repo.get_run(public_id, as_of=completed_at)
+    assert run is not None
+    assert run["status"] == "running"
+    assert not await repo.get_signals(public_id, as_of=completed_at)
+    assert not await repo.get_result(public_id, as_of=completed_at)
+    assert await repo.complete_run(
+        BacktestRunTransition(public_id, completed_at, "worker", 3), artifacts
+    )
+    assert not await repo.request_cancel(public_id, completed_at, "operator", 1)
 
 
 @pytest.mark.asyncio
@@ -127,6 +366,413 @@ async def test_launch_failure_claims_only_the_pending_revision(tmp_path: Path) -
     assert saved["status"] == "failed"
     assert saved == await repo.get_run(pid, as_of=failure)
     assert await repo.record_launch_failure("missing", failure, "s1", 4, "Missing") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "can_record_exit"),
+    [
+        ("pending", True),
+        ("running", True),
+        ("cancel_requested", True),
+        ("completed", False),
+        ("failed", False),
+        ("cancelled", False),
+    ],
+)
+async def test_worker_exit_claims_only_a_current_nonterminal_run(
+    tmp_path: Path, status: str, can_record_exit: bool
+) -> None:
+    """Keep a terminal result and preserve temporal order on a backwards clock.
+
+    Given:
+        A revision whose timestamp is ahead of the exit observer's clock.
+    When:
+        The observer reports the exit and then reports it again.
+    Then:
+        Only a nonterminal revision closes, at its own timestamp, once.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+        status: Initial state of the backtest revision.
+        can_record_exit: Whether the run's initial status permits exit settlement.
+    """
+    repo = await _make_repo(tmp_path)
+    _, pid = await repo.create_run(
+        {
+            "wallet_public_id": "w-1",
+            "strategy_name": "test",
+            "instrument_public_id": "inst-1",
+            "exchange": "kraken_futures",
+            "target_execution_exchange": ExchangeEnum.KRAKEN,
+            "timeframe": "1h",
+            "start_date": NOW,
+            "end_date": NOW + timedelta(hours=1),
+            "process_name": "worker-1",
+        },
+        bus_time=NOW,
+        session_id="runner",
+        sequence_id=1,
+    )
+    status_at = NOW + timedelta(seconds=2)
+    await repo.update_run_status(pid, status, status_at, "runner", 2, error="Runner diagnostic")
+    original = await repo.get_run(pid, as_of=status_at)
+    assert original is not None
+
+    observed_at = NOW + timedelta(seconds=1)
+    assert (
+        await repo.record_worker_exit(
+            BacktestRunTransition(pid, observed_at, "observer", 1),
+            "Worker exit",
+            worker_name="worker-1",
+        )
+        is can_record_exit
+    )
+    assert not await repo.record_worker_exit(
+        BacktestRunTransition(pid, status_at, "observer", 2), "Duplicate", worker_name="worker-1"
+    )
+    saved = await repo.get_run(pid, as_of=status_at)
+    assert saved is not None
+    assert saved["timestamp"] == status_at
+    assert saved["target_execution_exchange"] == "kraken"
+    if can_record_exit:
+        assert saved["status"] == ("cancelled" if status == "cancel_requested" else "failed")
+        assert saved["completed_at"] == status_at
+        assert saved["error"] == (None if status == "cancel_requested" else "Worker exit")
+    else:
+        assert saved == original
+    previous = await repo.get_run(pid, as_of=observed_at)
+    assert previous is not None
+    assert previous["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_stale_reconciliation_preserves_a_racing_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep a terminal status committed between stale enumeration and failure.
+
+    Given:
+        A pending run included in the startup scan.
+    When:
+        Its runner commits completion just before the exit observer writes.
+    Then:
+        The observer leaves the completed run and reports zero failures.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+        monkeypatch: Fixture for temporary runtime patches.
+    """
+    repo = await _make_repo(tmp_path)
+    _, pid = await repo.create_run(
+        {
+            "wallet_public_id": "w-1",
+            "strategy_name": "test",
+            "instrument_public_id": "inst-1",
+            "exchange": "kraken",
+            "timeframe": "1h",
+            "start_date": NOW,
+            "end_date": NOW + timedelta(hours=1),
+        },
+        bus_time=NOW,
+        session_id="runner",
+        sequence_id=1,
+    )
+    scan_at = NOW + timedelta(seconds=1)
+    completed_at = scan_at + timedelta(seconds=1)
+    original_close = backtest_repository_module._close_after_competing_transition
+
+    async def finish_before_claim(
+        session: AsyncSession,
+        public_id: str,
+        bus_time: datetime,
+        statuses: tuple[str, ...],
+        predicates: tuple[ColumnElement[bool], ...],
+    ) -> BacktestRun | None:
+        """Commit the result after enumeration but before the conditional write."""
+        await repo.update_run_status(pid, "completed", completed_at, "runner", 2)
+        return await original_close(session, public_id, bus_time, statuses, predicates)
+
+    monkeypatch.setattr(
+        backtest_repository_module, "_close_after_competing_transition", finish_before_claim
+    )
+    assert await repo.reconcile_stale_runs(scan_at, "observer", 1) == 0
+    saved = await repo.get_run(pid, as_of=completed_at)
+    assert saved is not None
+    assert saved["status"] == "completed"
+    assert saved["error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "running", "cancel_requested"])
+async def test_startup_reconciliation_preserves_accepted_cancellation(
+    tmp_path: Path, status: str
+) -> None:
+    """Settle orphaned runs according to the last durable state.
+
+    Given:
+        An orphaned pending, running, or cancel-requested run.
+    When:
+        The restarted server reconciles orphaned runs.
+    Then:
+        An accepted cancellation remains cancelled; the other runs keep a restart diagnostic.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+        status: Initial state of the backtest revision.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    at = NOW + timedelta(seconds=1)
+    if status != "pending":
+        assert await repo.start_run(public_id, at, "worker", 1)
+    if status == "cancel_requested":
+        assert await repo.request_cancel(public_id, at, "operator", 1)
+    restart_at = at + timedelta(seconds=1)
+    assert await repo.reconcile_stale_runs(restart_at, "server", 1) == 1
+    saved = await repo.get_current_run(public_id)
+    assert saved is not None
+    assert saved["completed_at"] == restart_at
+    if status == "cancel_requested":
+        assert saved["status"] == "cancelled"
+        assert saved["error"] is None
+    else:
+        assert saved["status"] == "failed"
+        assert saved["error"] == "Orphaned run — process terminated before completion"
+
+
+@pytest.mark.asyncio
+async def test_shared_api_recovery_waits_for_worker_expiry(tmp_path: Path) -> None:
+    """Settle only runs that a shared API server can safely consider abandoned.
+
+    Given: A managed worker that accepted cancellation and an unrelated direct CLI run.
+    When: Recovery runs before and after the managed worker's expiry.
+    Then: The later sweep settles the cancellation and leaves the CLI run's ownership intact.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    direct_id = await _create_transition_run(repo)
+    assert await repo.start_run(direct_id, NOW, "cli", 1)
+    managed_id = await _create_transition_run(repo)
+    assert await repo.reserve_worker(managed_id, NOW, "server", 1, worker_name="managed")
+    at = NOW + timedelta(seconds=1)
+    assert await repo.request_cancel(managed_id, at, "operator", 1)
+    later = at + timedelta(hours=1)
+    assert await repo.reconcile_stale_runs(at, "other-server", 1, expired_before=at) == 0
+    assert await repo.reconcile_stale_runs(later, "other-server", 2, expired_before=later) == 1
+    managed = await repo.get_current_run(managed_id)
+    direct = await repo.get_current_run(direct_id)
+    assert managed is not None and managed["status"] == "cancelled"
+    assert direct is not None and direct["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_worker_reservation_fences_other_launches_and_exit_observers(tmp_path: Path) -> None:
+    """Keep a reserved run under the authority of its actual worker occurrence.
+
+    Given:
+        Two launcher instances competing to reserve the same pending run.
+    When:
+        The losing launcher tries to fail, start, complete and reap the run.
+    Then:
+        Only the winning occurrence may act, and its exit honors accepted cancellation.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    at = NOW + timedelta(seconds=1)
+    first, second = await asyncio.gather(
+        repo.reserve_worker(public_id, at, "first", 1, worker_name="first-worker"),
+        repo.reserve_worker(public_id, at, "second", 1, worker_name="second-worker"),
+    )
+    assert first != second
+    owner, other = ("first-worker", "second-worker") if first else ("second-worker", "first-worker")
+    current = await repo.record_launch_failure(public_id, at, "observer", 1, "Launch failed")
+    assert current is not None
+    assert current["process_name"] == owner
+    assert current["status"] == "pending"
+    assert not await repo.start_run(public_id, at, "unassigned", 1)
+    assert not await repo.start_run(public_id, at, "other", 1, worker_name=other)
+    assert not await repo.record_worker_exit(
+        BacktestRunTransition(public_id, at, "observer", 2), "Wrong exit", worker_name=other
+    )
+    assert await repo.start_run(public_id, at, "worker", 1, worker_name=owner)
+    assert not await repo.finish_cancelled(
+        BacktestRunTransition(public_id, at, "worker", 2),
+        worker_name=owner,
+        claimed=True,
+        allow_running=True,
+    )
+    assert not await repo.complete_run(
+        BacktestRunTransition(public_id, at, "other", 2),
+        _completion_artifacts(public_id),
+        worker_name=other,
+    )
+    assert await repo.request_cancel(public_id, at, "operator", 1)
+    assert not await repo.finish_cancelled(
+        BacktestRunTransition(public_id, at, "other", 2), worker_name=other
+    )
+    assert not await repo.record_worker_exit(
+        BacktestRunTransition(public_id, at, "observer", 3), "Wrong exit", worker_name=other
+    )
+    assert await repo.record_worker_exit(
+        BacktestRunTransition(public_id, at, "observer", 4), "Worker exit", worker_name=owner
+    )
+    settled = await repo.get_current_run(public_id)
+    assert settled is not None
+    assert settled["status"] == "cancelled"
+    assert settled["error"] is None
+    assert settled["process_name"] == owner
+    assert not await repo.get_result(public_id, as_of=at)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+async def test_direct_worker_failure_respects_owner_and_records_only_a_real_failure(
+    tmp_path: Path, cancel_first: bool
+) -> None:
+    """Resolve a worker exception against its own current claim and cancellation state.
+
+    Given:
+        A direct worker that owns a running run, optionally already cancelled by its operator.
+    When:
+        Another session and the actual worker both report exceptions.
+    Then:
+        Only the worker settles the run and only a committed failure emits its diagnostic.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+        cancel_first: Whether the operator accepts cancellation before the failure.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    at = NOW + timedelta(seconds=1)
+    assert await repo.start_run(public_id, at, "worker", 1)
+    if cancel_first:
+        assert await repo.request_cancel(public_id, at, "operator", 1)
+    event = _completion_artifacts(public_id).events[0].copy()
+    event["event_type"] = "run_failed"
+    assert (
+        await repo.record_worker_failure(
+            BacktestRunTransition(public_id, at, "other", 1), "Not the owner", failure_event=event
+        )
+        is None
+    )
+    assert await repo.record_worker_failure(
+        BacktestRunTransition(public_id, at, "worker", 2), "Engine failed", failure_event=event
+    ) == ("cancelled" if cancel_first else "failed")
+    assert (
+        await repo.record_worker_failure(
+            BacktestRunTransition(public_id, at, "worker", 3), "Late failure", failure_event=event
+        )
+        is None
+    )
+    current = await repo.get_current_run(public_id)
+    assert current is not None
+    assert current["error"] == (None if cancel_first else "Engine failed")
+    assert [row["event_type"] for row in await repo.get_events(public_id, as_of=at)] == (
+        [] if cancel_first else ["run_failed"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_worker_exit_racing_cancel_resolves_the_accepted_state(tmp_path: Path) -> None:
+    """Settle an accepted cancellation even when the observer simultaneously sees an exit.
+
+    Given:
+        A running managed backtest.
+    When:
+        The operator and observer start independent writes for cancellation and worker exit.
+    Then:
+        If the request commits first, exit settles cancelled. Otherwise cancel is refused.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    at = NOW + timedelta(seconds=1)
+    assert await repo.reserve_worker(public_id, at, "launcher", 1, worker_name="worker-1")
+    assert await repo.start_run(public_id, at, "runner", 1, worker_name="worker-1")
+    accepted, settled = await asyncio.gather(
+        repo.request_cancel(public_id, at, "operator", 1),
+        repo.record_worker_exit(
+            BacktestRunTransition(public_id, at, "observer", 1),
+            "Worker exit",
+            worker_name="worker-1",
+        ),
+    )
+    assert settled
+    current = await repo.get_current_run(public_id)
+    assert current is not None
+    assert current["status"] == ("cancelled" if accepted else "failed")
+    assert current["error"] == (None if accepted else "Worker exit")
+
+
+@pytest.mark.asyncio
+async def test_launch_failure_acknowledges_unassigned_prestart_cancellation(tmp_path: Path) -> None:
+    """Retain an accepted pre-start cancellation when no managed worker could launch.
+
+    Given:
+        An unassigned pending run with an accepted cancellation.
+    When:
+        The launcher reports its failure.
+    Then:
+        The response contains the cancelled state and no launch diagnostic.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    assert await repo.request_cancel(public_id, NOW, "operator", 1)
+    run = await repo.record_launch_failure(public_id, NOW, "launcher", 2, "Cannot spawn")
+    assert run is not None
+    assert run["status"] == "cancelled"
+    assert run["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_direct_start_rejection_requires_the_observed_pending_revision(
+    tmp_path: Path,
+) -> None:
+    """Settle a racing cancellation only for the exact pending revision.
+
+    Given:
+        A direct start saw a pending run that an operator then cancelled.
+    When:
+        Start failures claim the wrong and the actual pending sequence.
+    Then:
+        Only the exact pending claim can acknowledge cancellation.
+
+    Args:
+        tmp_path: Private directory for disposable test files and databases.
+    """
+    repo = await _make_repo(tmp_path)
+    public_id = await _create_transition_run(repo)
+    assert await repo.request_cancel(public_id, NOW, "operator", 1)
+    assert (
+        await repo.reject_worker_start(
+            BacktestRunTransition(public_id, NOW, "runner", 1),
+            "Rejected",
+            pending_session_id="launcher",
+            pending_sequence_id=2,
+        )
+        is None
+    )
+    assert (
+        await repo.reject_worker_start(
+            BacktestRunTransition(public_id, NOW, "runner", 2),
+            "Rejected",
+            pending_session_id="launcher",
+            pending_sequence_id=1,
+        )
+        == "cancelled"
+    )
 
 
 @pytest.mark.asyncio
