@@ -66,6 +66,7 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWait
+from snapper.core.futures_target_keeper import current_keeper_position
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper import find_troubles
 from snapper.core.futures_target_keeper import fresh_keeper_timestamp
@@ -181,6 +182,7 @@ class _Book:
         unsaved: Records that it doesn't have yet.
         shown: Size in the last look, or None after a look that showed nothing.
         repeats: Looks in a row that showed this size.
+        other_contract_repeats: Looks in a row with fresh exposure outside the tracked contracts.
         blind_looks: Looks in a row that showed nothing.
     """
 
@@ -189,6 +191,7 @@ class _Book:
     unsaved: list[KeeperRecord] = field(default_factory=list)
     shown: Decimal | None = None
     repeats: int = 0
+    other_contract_repeats: int = 0
     blind_looks: int = 0
     last_held: Decimal | None = None
 
@@ -213,8 +216,14 @@ class _Book:
         """Report whether nothing is open and everything is stored."""
         return not self.unsaved and all(item.is_over for item in self.rounds)
 
-    def see(self, position: KeeperPosition | None) -> KeeperPosition | None:
+    def see(self, position: KeeperPosition | None, now: datetime) -> KeeperPosition | None:
         """Count how often Kraken has shown the same position, or nothing at all."""
+        other_present = (
+            position is not None
+            and position.other_contract_present
+            and current_keeper_position(position, now)
+        )
+        self.other_contract_repeats = self.other_contract_repeats + 1 if other_present else 0
         if position is None:
             self.shown = None
             self.blind_looks += 1
@@ -222,7 +231,9 @@ class _Book:
         self.repeats = self.repeats + 1 if position.size == self.shown else 1
         self.shown = position.size
         self.blind_looks = 0
-        return replace(position, repeats=self.repeats)
+        return replace(
+            position, repeats=self.repeats, other_contract_repeats=self.other_contract_repeats
+        )
 
 
 @dataclass(slots=True)
@@ -695,7 +706,12 @@ class FuturesTargetKeeper:
         now = self._clock()
         exposures = [
             (
-                keeper_foreign_position(KeeperLossLeg(item.rounds, item.look.position), now),
+                keeper_foreign_position(
+                    KeeperLossLeg(item.rounds, item.look.position),
+                    now,
+                    just_finished=isinstance(item.step, KeeperRecord)
+                    and item.step.event == FINISHED,
+                ),
                 item.look.position.read_at,
             )
             for item in observed
@@ -1049,8 +1065,9 @@ class FuturesTargetKeeper:
             signal = await _ask("reading the signal", reading, database=self._database_answer)
         await self._collect_fills(desk, book)
         shown = await _ask("reading the position", desk.venue.read_position(book.scope.instrument))
-        position = book.see(shown)
-        now, rounds = self._clock(), book.rounds
+        now = self._clock()
+        position = book.see(shown, now)
+        rounds = book.rounds
         look = KeeperLook(
             now=now,
             wish=choose_wish(rounds, brief.request, signal, now),

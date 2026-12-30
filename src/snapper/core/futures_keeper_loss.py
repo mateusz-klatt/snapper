@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Final
 
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
+from snapper.core.futures_target_keeper import STEADY_LOOKS
 from snapper.core.futures_target_keeper import TAKER_FEE
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRound
@@ -15,6 +16,7 @@ from snapper.core.futures_target_keeper import confirmed_keeper_rounds
 from snapper.core.futures_target_keeper import current_keeper_position
 from snapper.core.futures_target_keeper import fresh_keeper_timestamp
 from snapper.core.futures_target_keeper import keeper_position_in_range
+from snapper.core.futures_target_keeper import steady_keeper_size
 from snapper.core.types import TradeSideEnum
 
 FOREIGN_POSITION_CODE: Final = "loss_foreign_position"
@@ -49,12 +51,15 @@ def keeper_loss_limit(limits: Sequence[Decimal], usd_per_euro: Decimal | None) -
     return min((*limits, owner_ceiling))
 
 
-def keeper_foreign_position(leg: KeeperLossLeg, now: datetime) -> bool | None:
+def keeper_foreign_position(
+    leg: KeeperLossLeg, now: datetime, *, just_finished: bool = False
+) -> bool | None:
     """Distinguish outside exposure from attributable or uncertain positions.
 
     Args:
         leg: Current venue position and keeper records for one contract.
         now: Time at which the joint look is evaluated.
+        just_finished: Whether the keeper finished a round using this same look.
 
     Returns:
         True for proven outside exposure, False when the position is attributed, or
@@ -63,8 +68,12 @@ def keeper_foreign_position(leg: KeeperLossLeg, now: datetime) -> bool | None:
     position = leg.position
     if position is None or not current_keeper_position(position, now):
         return None
-    if position.other_contract_present or not keeper_position_in_range(leg.rounds, position.size):
-        return True
+    if not just_finished:
+        steady = steady_keeper_size(leg.rounds, position, now)
+        if steady is not None and not keeper_position_in_range(leg.rounds, steady):
+            return True
+    if position.other_contract_present:
+        return True if position.other_contract_repeats >= STEADY_LOOKS else None
     return False if confirmed_keeper_rounds(leg.rounds, position, now) is not None else None
 
 

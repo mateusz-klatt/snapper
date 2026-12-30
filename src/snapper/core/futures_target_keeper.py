@@ -437,6 +437,7 @@ class KeeperPosition:
         mark_price: Venue mark price when available.
         mark_at: Time of the mark when available.
         other_contract_present: Wallet exposure in a contract the keeper cannot value.
+        other_contract_repeats: Consecutive looks confirming that exposure.
     """
 
     size: Decimal
@@ -446,6 +447,7 @@ class KeeperPosition:
     mark_price: Decimal | None = None
     mark_at: datetime | None = None
     other_contract_present: bool = False
+    other_contract_repeats: int = 0
 
     def __post_init__(self) -> None:
         """Refuse a size that is no number.
@@ -1101,7 +1103,7 @@ def find_troubles(rounds: Sequence[KeeperRound], look: KeeperLook) -> tuple[str,
         for item in rounds[-1:]
         if look.now - (item.finished_at or item.last_sent_at) < NEWS_TIME
     ]
-    size = _steady_size(rounds, look)
+    size = steady_keeper_size(rounds, look.position, look.now)
     held = sum((_signed(item, item.held) for item in unfinished), _NOTHING)
     gap = _NO_TIME if look.position is None else _clock_gap(look.position)
     checks = (
@@ -1117,10 +1119,20 @@ def find_troubles(rounds: Sequence[KeeperRound], look: KeeperLook) -> tuple[str,
     return tuple(code for is_true, code in checks if is_true)
 
 
-def _steady_size(rounds: Sequence[KeeperRound], look: KeeperLook) -> Decimal | None:
-    """Return Kraken's position, or None while it is unknown or may still change."""
-    position = look.position
+def steady_keeper_size(
+    rounds: Sequence[KeeperRound], position: KeeperPosition | None, now: datetime
+) -> Decimal | None:
+    """Return Kraken's position once consecutive looks agree and orders have settled.
+
+    Args:
+        rounds: Keeper journal for the contract.
+        position: Latest position from Kraken.
+        now: Clock for measuring time since the last order.
+
+    Returns:
+        Steady signed position size, or None while it is unknown or may still change.
+    """
     if position is None or position.repeats < STEADY_LOOKS:
         return None
-    is_quiet = all(look.now - item.last_sent_at >= SETTLE_TIME for item in rounds)
+    is_quiet = all(now - item.last_sent_at >= SETTLE_TIME for item in rounds)
     return position.size if is_quiet else None

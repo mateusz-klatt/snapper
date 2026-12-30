@@ -1910,7 +1910,7 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `opening_failed` | No opening order of this round was executed. |
 | `result_unknown` | The round is over, but the records don't say what it traded. |
 | `loss_limit_reached` | The wallet-and-mode loss limit stopped openings. Two breaching reads within two minutes latch the guard. |
-| `loss_foreign_position` | A futures position was opened outside the keeper. The combined loss is unknown and new live openings are blocked. The owner gets one page per episode, even on a contract without a keeper target. |
+| `loss_foreign_position` | A futures position was opened outside the keeper. New live openings are blocked from the first unexplained look. The owner gets one page per episode after the size is steady and keeper orders have settled. For unsupported contracts, two consecutive looks confirm the exposure. |
 | `loss_result_unreadable` | The combined risk has been unknown for five minutes. The owner gets an alert, and unknown risk blocks new openings from the first unreadable observation. |
 | `loss_guard_failed` | Loss accounting failed unexpectedly. The pass blocks openings and the loop retries on the next pass. |
 | `loss_guard_timeout` | Loss accounting exceeded the shared five-second budget for both modes. Openings wait for fresh evidence. |

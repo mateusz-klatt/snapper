@@ -781,7 +781,7 @@ async def test_outside_position_blocks_wallet_until_attribution_is_restored(
         if outside and instrument == BTC:
             return replace(observed, size=_BTC_SIZE)
         if stale:
-            return replace(observed, read_at=at("09:09:59"), server_time=at("09:09:59"))
+            return replace(observed, read_at=at("09:10:14"), server_time=at("09:10:14"))
         return observed
 
     monkeypatch.setattr(harness.kraken, "read_position", positions)
@@ -790,28 +790,33 @@ async def test_outside_position_blocks_wallet_until_attribution_is_restored(
     await harness.step("09:10")
     assert not harness.kraken.sent
     assert not harness.tables.loss_trips
-    status = harness.reports()[ETH]
-    assert status.result_usd is None
-    assert FOREIGN_POSITION_CODE in status.troubles
+    assert not harness.tables.foreign_positions
+    assert FOREIGN_POSITION_CODE not in harness.reports()[ETH].troubles
+    assert "loss result is unknown" in harness.reports()[ETH].note
+
+    await harness.step("09:10:15")
+    assert not harness.kraken.sent
+    assert harness.reports()[ETH].result_usd is None
+    assert FOREIGN_POSITION_CODE in harness.reports()[ETH].troubles
     assert any(FOREIGN_POSITION_REASON in reason for reason in harness.keeper.problems)
     if unsupported:
         assert not harness.tables.foreign_positions
         harness.tables.failures.clear()
-        await harness.step("09:10:01")
+        await harness.step("09:10:16")
     assert FOREIGN_POSITION_REASON in harness.reports()[ETH].note
-    assert harness.tables.foreign_positions == {WALLET: at("09:10")}
+    assert harness.tables.foreign_positions == {WALLET: at("09:10:15")}
 
     harness.restart()
     outside = False
     stale = True
-    await harness.step("09:10:02")
+    await harness.step("09:10:17")
     assert not harness.kraken.sent
-    assert harness.tables.foreign_positions == {WALLET: at("09:10")}
+    assert harness.tables.foreign_positions == {WALLET: at("09:10:15")}
 
     harness.kraken.failures.add("read_position")
     await harness.step("09:11")
     assert not harness.kraken.sent
-    assert harness.tables.foreign_positions == {WALLET: at("09:10")}
+    assert harness.tables.foreign_positions == {WALLET: at("09:10:15")}
     assert FOREIGN_POSITION_CODE in harness.reports()[ETH].troubles
 
     stale = False

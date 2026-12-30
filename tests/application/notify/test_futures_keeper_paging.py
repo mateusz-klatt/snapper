@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
 
+from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.notify import futures_keeper_paging as paging
 from snapper.application.notify.futures_keeper_paging import FuturesKeeperPagingScanner
 from snapper.application.notify.live_halt_paging import AlertRowEmitter
@@ -39,8 +40,10 @@ from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_loss_store import KeeperLossObservation
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
@@ -59,6 +62,14 @@ from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
+from tests.application.futures_keeper.fakes import BTC
+from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import NOTHING
+from tests.application.futures_keeper.fakes import WALLET
+from tests.application.futures_keeper.fakes import FakeClock
+from tests.application.futures_keeper.fakes import FakeKraken
+from tests.application.futures_keeper.fakes import FakeTables
+from tests.application.futures_keeper.fakes import at
 from tests.helpers.live_halt import SYSTEM_ACTOR
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
@@ -173,6 +184,40 @@ async def case(tmp_path: Path) -> AsyncIterator[_Case]:
         yield replace(empty, admin=await empty.add_user("admin"))
     finally:
         await repo.engine.dispose()
+
+
+@dataclass(frozen=True, slots=True)
+class _KeeperPagingRun:
+    """One keeper that writes outside-position episodes to the notifier's database."""
+
+    case: _Case
+    tables: FakeTables
+    venue: FakeKraken
+    keeper: FuturesTargetKeeper
+
+    async def step(self, moment: str) -> None:
+        """Run the keeper and scan the resulting evidence at the same clock time."""
+        self.venue.clock.move_to(moment)
+        await self.keeper.make_pass()
+        await self.case.notifier().scanner.run_once(self.venue.clock())
+
+
+@pytest.fixture
+def keeper_run(case: _Case, monkeypatch: pytest.MonkeyPatch) -> _KeeperPagingRun:
+    """Join the fake venue and keeper journal to durable outside-position paging."""
+    tables, clock = FakeTables(), FakeClock()
+    venue = FakeKraken(tables, clock)
+    remember = tables.set_foreign_position
+
+    async def persist(wallet: str, observed_at: datetime, *, present: bool) -> bool:
+        """Persist the episode for the real scanner and mirror it for the fake guard reads."""
+        async with case.repo.session() as session:
+            await write_keeper_foreign_position(session, wallet, observed_at, present=present)
+            await session.commit()
+        return await remember(wallet, observed_at, present=present)
+
+    monkeypatch.setattr(tables, "set_foreign_position", persist)
+    return _KeeperPagingRun(case, tables, venue, FuturesTargetKeeper(tables, venue, WALLET, clock))
 
 
 @pytest.fixture
@@ -703,3 +748,104 @@ async def test_outside_position_is_paged_once_per_episode_after_notifier_restart
         for page in pages
     )
     assert all(page.is_safety_critical and page.user_public_id == case.admin for page in pages)
+
+
+@pytest.mark.parametrize("phase", ["opening", "closing", "finishing"])
+async def test_lagging_snapshot_after_keeper_order_does_not_page(
+    keeper_run: _KeeperPagingRun, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    """Keep old venue snapshots from causing a false outside-position episode.
+
+    Given: A keeper round with an executed opening and, for the closing cases, a full timed close.
+    When: The position list lags for one look after an execution or while the round is finished.
+    Then: The risk is unknown during the lag and recovers on the next look without a page.
+    """
+    run = keeper_run
+    run.tables.signal = KeeperWish(BUY, at("09:09"), "open ETH")
+    await run.step("09:10")
+    [opening] = run.venue.sent
+    if phase != "opening":
+        await run.step("15:00")
+        _, close = run.venue.sent
+        assert close.order.purpose == "close" and close.size == opening.size
+    lagging, fresh = {
+        "opening": ("09:10:15", "09:10:30"),
+        "closing": ("15:00:15", "15:00:30"),
+        "finishing": ("15:01", "15:01:15"),
+    }[phase]
+    read_position = run.venue.read_position
+
+    async def lag_once(instrument: str) -> KeeperPosition:
+        """Return the pre-execution size in exactly one snapshot."""
+        position = await read_position(instrument)
+        if instrument == ETH and run.venue.clock() == at(lagging):
+            return replace(position, size=NOTHING if phase == "opening" else opening.size)
+        return position
+
+    monkeypatch.setattr(run.venue, "read_position", lag_once)
+    await run.step(lagging)
+    assert not run.tables.foreign_positions
+    assert not await run.case.pages()
+    live = run.keeper._desks["live"]
+    assert live.marked_result is None
+    assert any(record.event == FINISHED for record in run.tables.records) == (phase == "finishing")
+
+    await run.step(fresh)
+    assert live.marked_result is not None
+    assert not run.tables.foreign_positions
+    assert not await run.case.pages()
+
+
+@pytest.mark.parametrize("kind", ["tracked", "unsupported", "disappears"])
+async def test_new_outside_exposure_blocks_before_it_can_page(
+    keeper_run: _KeeperPagingRun, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Block openings while the keeper waits for outside exposure to be confirmed.
+
+    Given: A flat keeper journal and an opening signal, with exposure outside the journal.
+    When: Later looks confirm it, find a flat wallet, or briefly return a stale snapshot.
+    Then: Persistent exposure pages once, and one unsupported look sends no page.
+    """
+    run = keeper_run
+    run.tables.signal = KeeperWish(BUY, at("09:09"), "open ETH")
+    read_position = run.venue.read_position
+
+    async def show_exposure(instrument: str) -> KeeperPosition:
+        """Show a tracked size or the venue's independent unsupported-contract flag."""
+        position = await read_position(instrument)
+        if kind == "tracked" and instrument == BTC:
+            return replace(position, size=LOT)
+        if kind == "unsupported" and run.venue.clock() == at("09:10:15"):
+            old = at("09:09")
+            return replace(position, read_at=old, server_time=old, other_contract_present=True)
+        if kind != "tracked" and (kind != "disappears" or run.venue.clock() == at("09:10")):
+            return replace(position, other_contract_present=True)
+        return position
+
+    monkeypatch.setattr(run.venue, "read_position", show_exposure)
+    await run.step("09:10")
+    assert not run.venue.sent
+    assert not run.tables.foreign_positions
+    assert not await run.case.pages()
+
+    await run.step("09:10:15")
+    if kind == "unsupported":
+        assert not run.tables.foreign_positions
+        await run.step("09:10:30")
+        assert not run.venue.sent
+        assert not await run.case.pages()
+        await run.step("09:10:45")
+
+    if kind == "disappears":
+        [opening] = run.venue.sent
+        assert opening.order.scope.instrument == ETH
+        assert not run.tables.foreign_positions
+        assert not await run.case.pages()
+    else:
+        confirmed_at = run.venue.clock()
+        assert not run.venue.sent
+        assert run.tables.foreign_positions == {WALLET: confirmed_at}
+        await run.step("09:16")
+        [page] = await run.case.pages()
+        assert page.title == "Futures position opened outside the keeper"
+        assert page.timestamp == confirmed_at
