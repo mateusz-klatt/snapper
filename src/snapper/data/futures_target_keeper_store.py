@@ -34,6 +34,7 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.types import TradeSideEnum
+from snapper.data.models import FuturesKeeperLossRound
 from snapper.data.models import FuturesKeeperRecord
 
 _CURRENT_DAYS: Final[timedelta] = timedelta(days=2)
@@ -217,6 +218,40 @@ async def load_keeper_scope_rounds(
     )
     rows = (await session.scalars(query)).all()
     return tuple(round_ for records in _by_scope(rows).values() for round_ in read_rounds(records))
+
+
+async def load_keeper_fee_round(
+    session: AsyncSession, opening: KeeperOrder
+) -> tuple[KeeperRound | None, str | None]:
+    """Read one journal round and its existing account binding for fee reporting.
+
+    Args:
+        session: Read session for the keeper journal and round evidence.
+        opening: First opening order of the selected wallet, mode, contract and round.
+
+    Returns:
+        The reconstructed round and its account digest, when available.
+    """
+    scope = opening.scope
+    query = select(FuturesKeeperRecord).where(
+        FuturesKeeperRecord.wallet_public_id == scope.wallet_public_id,
+        FuturesKeeperRecord.mode == scope.mode,
+        FuturesKeeperRecord.instrument == scope.instrument,
+        FuturesKeeperRecord.trading_day == opening.trading_day,
+        FuturesKeeperRecord.round_number == opening.round_number,
+    )
+    rounds = read_rounds(_to_record(row) for row in (await session.scalars(query)).all())
+    if not rounds:
+        return None, None
+    round_ = rounds[0]
+    digest = await session.scalar(
+        select(FuturesKeeperLossRound.account_digest).where(
+            FuturesKeeperLossRound.wallet_public_id == scope.wallet_public_id,
+            FuturesKeeperLossRound.mode == scope.mode,
+            FuturesKeeperLossRound.round_public_id == round_.first.client_order_id,
+        )
+    )
+    return round_, digest
 
 
 async def load_current_rounds(

@@ -18,9 +18,11 @@ from alembic.operations import Operations
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.execution_route_authority import ExecutionClientSelection
+from snapper.data import futures_keeper_loss_store
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
-from snapper.data.futures_keeper_loss_store import _keeper_account_digest
 from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
+from snapper.data.futures_keeper_loss_store import keeper_account_digest
 from snapper.data.futures_keeper_loss_store import lock_keeper_loss_scope
 from snapper.data.models import FuturesKeeperLossTrip
 from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
@@ -199,18 +201,54 @@ def test_account_digest_separates_kraken_environments_and_accounts() -> None:
     Then: Each combination is distinct and contains no raw account UUID.
     """
     other = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
-    original = _keeper_account_digest(_WALLET, "production")
+    original = keeper_account_digest(_WALLET, "production")
     assert (
         len(
             {
                 original,
-                _keeper_account_digest(_WALLET, "demo"),
-                _keeper_account_digest(other, "production"),
+                keeper_account_digest(_WALLET, "demo"),
+                keeper_account_digest(other, "production"),
             }
         )
         == 3
     )
     assert _WALLET not in original
+
+
+async def test_history_digest_matches_the_existing_executor_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use a single account digest for the keeper startup and fee history.
+
+    Given: An executor selection with a matching persisted demo startup proof.
+    When: The keeper reads its account binding.
+    Then: The stored digest matches the one derived for the history response.
+
+    Args:
+        monkeypatch: Supplies the invented native account proof.
+    """
+    account = "12345678-1000-4000-8000-000000000008"
+    selection = ExecutionClientSelection(
+        wallet_public_id=_WALLET,
+        exchange="kraken_futures",
+        mode="live",
+        environment="demo",
+        credential_public_id="12345678-1000-4000-8000-000000000009",
+        credential_timestamp=_AT,
+        public_api_origin="https://demo-futures.kraken.com",
+    )
+    session = AsyncMock(spec=AsyncSession)
+    session.scalar.return_value = "12345678-1000-4000-8000-000000000010"
+    observation = Mock(client_selection=selection, account_uid=account)
+    proof = Mock(payload=Mock(observation=observation))
+    monkeypatch.setattr(
+        futures_keeper_loss_store,
+        "get_bound_native_account_identity",
+        AsyncMock(return_value=proof),
+    )
+    assert await futures_keeper_loss_store.read_keeper_account_digest(
+        session, selection
+    ) == keeper_account_digest(account, "demo")
 
 
 def test_migration_leaves_the_previous_keeper_journal_writable(

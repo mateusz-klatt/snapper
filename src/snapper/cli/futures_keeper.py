@@ -12,6 +12,8 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
+from os import getenv
 from typing import Annotated
 from uuid import UUID
 
@@ -33,12 +35,19 @@ from snapper.cli.operator_support import failure_text
 from snapper.cli.operator_support import refuse
 from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import TAKER_FEE
 from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.json_types import JsonObject
 from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
+from snapper.data.futures_target_keeper_store import load_keeper_fee_round
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import read_round_fee
 
 futures_keeper_app = typer.Typer(help="Futures target keeper of the Kraken Futures executor")
 
@@ -166,6 +175,70 @@ def status() -> None:
         return json.dumps(status, indent=2)
 
     _run(read)
+
+
+async def _round_fee_report(opening: KeeperOrder, environment: KrakenHistoryEnvironment) -> str:
+    """Read the journal snapshot, release the DB session and compare fees."""
+    repository = get_repository(get_bootstrap_settings().db_url)
+    try:
+        async with repository.session() as session:
+            round_, account_digest = await load_keeper_fee_round(session, opening)
+    finally:
+        await dispose_repositories()
+    if round_ is None or round_.finished_at is None:
+        raise KeeperRequestError("No finished live keeper round matches that selection")
+    value = sum((state.value_usd for state in (*round_.openings, *round_.closings)), Decimal(0))
+    estimate = value * TAKER_FEE
+    key = getenv("SNAPPER_KEEPER_HISTORY_API_KEY")
+    secret = getenv("SNAPPER_KEEPER_HISTORY_API_SECRET")
+    real = None
+    if account_digest is None:
+        status = "missing_account_binding"
+    elif not key or not secret:
+        status = "missing_history_credentials"
+    else:
+        real = await read_round_fee(round_, account_digest, environment, key, secret)
+        status = "unknown" if real is None else "verified"
+    return json.dumps(
+        {
+            "estimated_fee_usd": format(estimate, "f"),
+            "real_fee_usd": None if real is None else format(real, "f"),
+            "real_fee_status": status,
+        },
+        indent=2,
+    )
+
+
+@futures_keeper_app.command("round-fee")
+def round_fee(
+    wallet: _Wallet,
+    instrument: _Instrument,
+    day: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"], help="Keeper trading day")],
+    environment: Annotated[KrakenHistoryEnvironment, typer.Option(help="Kraken history host")],
+    round_number: Annotated[
+        int, typer.Option(min=0, help="0 for strategy, or manual round number")
+    ] = 0,
+) -> None:
+    """Compare a finished live round's estimated fee with Kraken's verified USD fee.
+
+    Args:
+        wallet: Public UUID of the keeper wallet.
+        instrument: Canonical keeper contract name.
+        day: The round's trading day in the keeper plan's time zone.
+        environment: Kraken production or demo environment.
+        round_number: Zero for a strategy round or the number of a manual round.
+    """
+    if instrument not in KEEPER_CONTRACTS:
+        refuse("refused: choose BTC-USD-PERP or ETH-USD-PERP")
+    scope = KeeperScope(str(wallet), "live", instrument)
+    opening = KeeperOrder(scope, day.date(), round_number, "open", 1)
+    try:
+        result = asyncio.run(_round_fee_report(opening, environment))
+    except KeeperRequestError as error:
+        refuse(str(error))
+    except Exception as error:
+        refuse(f"Could not read the futures keeper round fee: {failure_text(error)}")
+    typer.echo(result)
 
 
 @futures_keeper_app.command("flat")
