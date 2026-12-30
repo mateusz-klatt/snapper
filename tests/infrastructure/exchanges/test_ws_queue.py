@@ -132,11 +132,17 @@ async def test_queued_candle_stream_handoff_isolates_blocked_old_waiter_from_liv
         candle, and the replacement iterator yields the live candle.
     """
     stream = _DummyQueuedStream()
+    old_queue = stream._candle_queue
     first = stream._subscribe_candles_impl(["BTC-USD"], "1m")
     pending_first = asyncio.create_task(anext(first))
     await asyncio.sleep(0)
+    old_owner = stream._candle_stream_owner
 
     second = stream._subscribe_candles_impl(["BTC-USD"], "1m")
+    pending_second = asyncio.create_task(anext(second))
+    await asyncio.sleep(0)
+    assert stream._candle_stream_owner is not old_owner
+    assert stream._candle_queue is not old_queue
     candle = CandleUpdate(
         symbol="BTC-USD",
         open=100.0,
@@ -153,7 +159,7 @@ async def test_queued_candle_stream_handoff_isolates_blocked_old_waiter_from_liv
 
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(pending_first, timeout=1.0)
-    assert await asyncio.wait_for(anext(second), timeout=1.0) is candle
+    assert await asyncio.wait_for(pending_second, timeout=1.0) is candle
 
     await first.aclose()
     await second.aclose()
@@ -224,3 +230,35 @@ async def test_queued_candle_stream_stale_owner_close_preserves_new_owner() -> N
         await pending_second
     await second.aclose()
     assert stream._candle_stream_owner is None
+
+
+@pytest.mark.asyncio
+async def test_iter_ws_queue_yields_cooperatively_during_full_queue_drain() -> None:
+    """Draining a saturated queue yields to sibling tasks at the cooperative burst limit.
+
+    Given: A queue pre-filled with 150 ready items and a runnable sibling task.
+    When: ``iter_ws_queue`` drains the queue via its non-empty fast path.
+    Then: Sibling work executes mid-drain rather than starving until all 150 items complete.
+    """
+    queue: asyncio.Queue[int] = asyncio.Queue(maxsize=200)
+    for idx in range(150):
+        queue.put_nowait(idx)
+
+    seen: list[int] = []
+    peer_ran_at: int | None = None
+    peer_task: asyncio.Task[None] | None = None
+
+    async def _peer() -> None:
+        nonlocal peer_ran_at
+        peer_ran_at = len(seen)
+
+    async for value in iter_ws_queue(queue, lambda: len(seen) >= 150):
+        seen.append(value)
+        if peer_task is None:
+            peer_task = asyncio.create_task(_peer())
+
+    assert peer_task is not None
+    await peer_task
+    assert seen == list(range(150))
+    assert peer_ran_at is not None
+    assert 1 < peer_ran_at < 150

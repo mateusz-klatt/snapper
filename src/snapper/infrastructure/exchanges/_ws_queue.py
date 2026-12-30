@@ -9,6 +9,7 @@ from typing import cast
 
 WS_QUEUE_WAKE: Final[Any] = object()
 _CONNECTOR_ATTRS: Final = ("_conn", "_private_conn", "_pub_conn", "_priv_conn")
+_QUEUE_DRAIN_COOPERATIVE_YIELD_EVERY: Final[int] = 64
 
 
 def wake_ws_queue(queue: asyncio.Queue[Any]) -> None:
@@ -60,6 +61,24 @@ def attach_connector_wake_hooks(client: object, on_done: Callable[[], None]) -> 
             task.add_done_callback(lambda _task: on_done())
 
 
+async def dequeue_ws_queue(queue: asyncio.Queue[Any], ready_burst: int) -> tuple[Any, int]:
+    """Pop one queued item or sentinel, yielding cooperatively on long drains.
+
+    Args:
+        queue: Source asyncio queue of exchange updates or ``WS_QUEUE_WAKE``.
+        ready_burst: Count of consecutive ready items drained without awaiting.
+
+    Returns:
+        Tuple of the dequeued item or wake sentinel and updated ``ready_burst``.
+    """
+    if not queue.empty():
+        if ready_burst >= _QUEUE_DRAIN_COOPERATIVE_YIELD_EVERY:
+            await asyncio.sleep(0)
+            return WS_QUEUE_WAKE, 0
+        return queue.get_nowait(), ready_burst + 1
+    return await queue.get(), 0
+
+
 async def iter_ws_queue[T](
     queue: asyncio.Queue[T],
     should_stop: Callable[[], bool],
@@ -68,7 +87,7 @@ async def iter_ws_queue[T](
 
     Reads populated queues via ``get_nowait()`` and awaits ``queue.get()`` directly
     when empty, avoiding per-message ``asyncio.wait_for`` timers and polling sleeps
-    while honoring ``WS_QUEUE_WAKE`` wakeups to re-check ``should_stop``.
+    while yielding cooperatively on long bursts and honoring ``WS_QUEUE_WAKE``.
 
     Args:
         queue: Source asyncio queue of exchange updates.
@@ -77,8 +96,9 @@ async def iter_ws_queue[T](
     Yields:
         Non-sentinel items from ``queue`` while ``should_stop()`` remains False.
     """
+    ready_burst = 0
     while not should_stop():
-        item: Any = queue.get_nowait() if not queue.empty() else await queue.get()
+        item, ready_burst = await dequeue_ws_queue(queue, ready_burst)
         if item is WS_QUEUE_WAKE:
             continue
         yield cast(T, item)

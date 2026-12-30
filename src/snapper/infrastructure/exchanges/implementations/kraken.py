@@ -91,6 +91,7 @@ from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBu
 from snapper.infrastructure.exchanges._trade_candle_builder import stop_candle_producer
 from snapper.infrastructure.exchanges._ws_queue import WS_QUEUE_WAKE
 from snapper.infrastructure.exchanges._ws_queue import attach_connector_wake_hooks
+from snapper.infrastructure.exchanges._ws_queue import dequeue_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import handoff_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
 from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
@@ -4419,12 +4420,13 @@ class KrakenExchangeClient(ExchangeClientBase):
                 self._trade_built_candle_aggregator()
             )
         try:
+            ready_burst = 0
             while self._trade_candle_stream_owner is owner:
                 brk = self._next_trade_candle_break()
                 if brk is not None:
                     yield brk
                     continue
-                item_or_wake: Any = queue.get_nowait() if not queue.empty() else await queue.get()
+                item_or_wake, ready_burst = await dequeue_ws_queue(queue, ready_burst)
                 if item_or_wake is WS_QUEUE_WAKE:
                     continue
                 pending = self._take_pending_trade_candle_break()

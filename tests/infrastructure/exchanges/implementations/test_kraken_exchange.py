@@ -3816,11 +3816,17 @@ class TestWebsocketTimeoutPaths:
         When: A second ``_trade_built_items`` consumer takes ownership and a candle arrives,
         Then: The stale waiter exits with ``StopAsyncIteration`` and the replacement yields the bar.
         """
+        old_queue = kraken_client._trade_built_candle_queue
         first = kraken_client._trade_built_items()
         pending_first = asyncio.create_task(anext(first))
         await asyncio.sleep(0)
+        old_owner = kraken_client._trade_candle_stream_owner
 
         second = kraken_client._trade_built_items()
+        pending_second = asyncio.create_task(anext(second))
+        await asyncio.sleep(0)
+        assert kraken_client._trade_candle_stream_owner is not old_owner
+        assert kraken_client._trade_built_candle_queue is not old_queue
         candle = CandleUpdate(
             symbol="BTC-USD",
             open=100.0,
@@ -3837,10 +3843,63 @@ class TestWebsocketTimeoutPaths:
 
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(pending_first, timeout=1.0)
-        assert await asyncio.wait_for(anext(second), timeout=1.0) is candle
+        assert await asyncio.wait_for(pending_second, timeout=1.0) is candle
 
         await first.aclose()
         await second.aclose()
+        assert kraken_client._trade_candle_stream_owner is None
+
+    @pytest.mark.asyncio
+    async def test_trade_built_items_yields_cooperatively_during_full_queue_drain(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """Draining a saturated trade-built queue yields to sibling tasks mid-burst.
+
+        Given: A trade-built candle queue containing 150 ready bars and a runnable
+            sibling task.
+        When: ``_trade_built_items`` drains those 150 queued bars.
+        Then: The sibling task receives an event-loop turn before all 150 bars finish.
+        """
+        for idx in range(150):
+            kraken_client._trade_built_candle_queue.put_nowait(
+                CandleUpdate(
+                    symbol="BTC-USD",
+                    open=100.0 + idx,
+                    high=101.0 + idx,
+                    low=99.0 + idx,
+                    close=100.5 + idx,
+                    vwap=100.2 + idx,
+                    trades=1,
+                    volume=1.0,
+                    interval_begin=datetime(2026, 10, 28, 21, 0, tzinfo=UTC)
+                    + timedelta(minutes=idx),
+                    interval=60,
+                )
+            )
+
+        seen: list[object] = []
+        peer_ran_at: int | None = None
+        peer_task: asyncio.Task[None] | None = None
+
+        async def _peer() -> None:
+            nonlocal peer_ran_at
+            peer_ran_at = len(seen)
+
+        agen = kraken_client._trade_built_items()
+        try:
+            async for item in agen:
+                seen.append(item)
+                if peer_task is None:
+                    peer_task = asyncio.create_task(_peer())
+                if len(seen) == 150:
+                    break
+        finally:
+            await agen.aclose()
+
+        assert peer_task is not None
+        await peer_task
+        assert peer_ran_at is not None
+        assert 1 < peer_ran_at < 150
         assert kraken_client._trade_candle_stream_owner is None
 
     @pytest.mark.asyncio

@@ -3647,8 +3647,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 await sweep_task
             else:
                 await self._stop_sibling_candle_tasks(pending)
-            for task in done:
-                task.result()
+            outcomes = await asyncio.gather(consume_task, sweep_task, return_exceptions=True)
+            for task, outcome in zip((consume_task, sweep_task), outcomes, strict=True):
+                if task in done and isinstance(outcome, BaseException):
+                    raise outcome
             if consume_task in done and self.running:
                 await self._sweep_completed_minute(exchange, timeframe)
         finally:
@@ -3658,13 +3660,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     async def _stop_sibling_candle_tasks(
         tasks: Iterable[asyncio.Task[None]],
     ) -> None:
-        """Cancel and await unfinished candle loop tasks during teardown."""
-        pending = [task for task in tasks if not task.done()]
-        for task in pending:
-            task.cancel()
-        for task in pending:
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        """Cancel pending siblings and join outcomes while preserving caller cancellation."""
+        task_list = list(tasks)
+        for task in task_list:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*task_list, return_exceptions=True)
 
     async def _consume_candle_stream_item(
         self,
