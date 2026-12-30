@@ -15,11 +15,13 @@ from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Annotated
+from uuid import UUID
 
 import typer
 from pydantic import ValidationError
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.requests import KEEPER_MODES
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
 from snapper.application.futures_keeper.requests import describe
@@ -37,7 +39,9 @@ from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import normalize_idempotency_key
+from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.json_types import JsonObject
+from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
@@ -47,6 +51,20 @@ futures_keeper_app = typer.Typer(help="Futures target keeper of the Kraken Futur
 _Instrument = Annotated[str, typer.Option(help="BTC-USD-PERP or ETH-USD-PERP")]
 _Mode = Annotated[str, typer.Option(help="dry_run or live")]
 _Operator = Annotated[str, typer.Option(help="Public id or username of an admin")]
+_Wallet = Annotated[UUID, typer.Option(help="Keeper wallet public UUID")]
+_Reason = Annotated[str, typer.Option(help="Nonempty reason recorded in the reset audit")]
+_ExpectedTrip = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--expected",
+        "--expected-trip",
+        help="Exact active trip timestamp from status, including its timezone.",
+    ),
+]
+_AcceptRounds = Annotated[
+    list[UUID] | None,
+    typer.Option("--accept-round", help="Finished round UUID from status. Repeat for each round."),
+]
 _IdempotencyKey = Annotated[
     str | None,
     typer.Option("--idempotency-key", help="Stable key so retries return the same live request"),
@@ -139,13 +157,17 @@ def _parse(document: JsonObject) -> KeeperRequest:
 def status() -> None:
     """Show switch, targets, last request, open positions and results as JSON.
 
+    Execution fees are estimated at 0.05% until Kraken's fill is stored.
     It reads only the database. What troubles the loop stands in the heartbeat of the
     futures executor.
     """
 
     async def read(desk: KeeperDesk) -> str:
         """Read everything without changing anything."""
-        return json.dumps(describe(await desk.read(), _clock()), indent=2)
+        state = await desk.read()
+        status = describe(state, _clock())
+        status["loss_scopes"] = await desk.loss_status(state)
+        return json.dumps(status, indent=2)
 
     _run(read)
 
@@ -200,6 +222,64 @@ def flat(
         document,
         lambda desk, request: desk.close(request, idempotency_key=parsed_key),
     )
+
+
+@futures_keeper_app.command("reset-loss")
+def reset_loss(
+    wallet: _Wallet,
+    mode: _Mode,
+    operator: _Operator,
+    reason: _Reason,
+    _expected_trip: _ExpectedTrip = None,
+    accept_round: _AcceptRounds = None,
+) -> None:
+    """Audit the active loss guard reset for one disabled keeper mode.
+
+    The wallet must have no unresolved rounds in that mode.
+
+    Args:
+        wallet: Public UUID of the keeper wallet.
+        mode: Keeper mode, either live or dry_run.
+        operator: Public ID or username of an existing authorized administrator.
+        reason: Nonempty explanation recorded in the audit.
+        _expected_trip: Exact active trip timestamp shown by status.
+        accept_round: Finished-round UUIDs whose unknown P&L the operator accepts.
+    """
+    if mode not in KEEPER_MODES:
+        refuse("refused: mode must be live or dry_run")
+    audit_reason = reason.strip()
+    if not audit_reason:
+        refuse("refused: a nonempty reset reason is required")
+    keeper_mode: KeeperMode = mode
+    expected_trip = _parse_expected_trip(_expected_trip or [])
+    accept_rounds = tuple(str(round_id) for round_id in accept_round or ())
+    if expected_trip is None and not accept_rounds:
+        refuse("refused: name the active trip or at least one unknown finished round")
+
+    async def work(desk: KeeperDesk, asked_by: str) -> str:
+        """Pass the canonical wallet and resolved operator to the keeper desk."""
+        return await desk.reset_loss(
+            str(wallet),
+            keeper_mode,
+            KeeperLossResetRequest(asked_by, audit_reason, expected_trip, accept_rounds),
+        )
+
+    _run_as(operator.strip(), work)
+
+
+def _parse_expected_trip(values: list[str]) -> datetime | None:
+    """Parse an exact timestamp without accepting a clock with an unspecified zone."""
+    if not values:
+        return None
+    if len(values) != 1:
+        refuse("refused: name only one expected trip")
+    try:
+        timestamp = datetime.fromisoformat(values[0])
+    except ValueError:
+        refuse("refused: use the ISO timestamp from keeper status for --expected-trip")
+    if timestamp.utcoffset() is None:
+        refuse("refused: the expected trip timestamp must include its timezone")
+    return timestamp
 
 
 @futures_keeper_app.command(

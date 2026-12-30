@@ -29,12 +29,13 @@ from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
-from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import NOTHING
 from tests.application.futures_keeper.fakes import TARGET
@@ -53,6 +54,10 @@ _POSTGRESQL = pytest.param(
 class _Tables(KeeperTables):
     """The real tables, and a strategy that has wanted a long position since 09:02."""
 
+    async def read_account_digest(self) -> str | None:
+        """Both loops use the same synthetic verified account binding."""
+        return ACCOUNT_DIGEST
+
     async def read_wish(self, target: KeeperTarget, now: datetime) -> KeeperWish | None:
         """Return the same wish for ever."""
         return KeeperWish(TradeSideEnum.BUY, at("9:02"), "a long position")
@@ -67,16 +72,12 @@ class _Kraken(FakeKraken):
         self.repository, self.scope = repository, scope
 
     async def send(
-        self,
-        record: KeeperRecord,
-        *,
-        expires_at: datetime | None = None,
-        may_dispatch: ManualDispatchCheck | None = None,
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
     ) -> KeeperAnswer:
         """Read the records, let the other loop go on, and execute the order."""
         self.tables.records = (await load_records(self.repository, "live"))[self.scope]
         await asyncio.sleep(0)
-        return await super().send(record, expires_at=expires_at, may_dispatch=may_dispatch)
+        return await super().send(record)
 
 
 @dataclass(slots=True)

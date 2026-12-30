@@ -233,6 +233,9 @@ _POSITIONS_STRICT_CORRUPT = [
     pytest.param(_positions_json(size=float("inf")), id="size_infinity"),
     pytest.param(_positions_json(size=True), id="size_bool"),
     pytest.param(_positions_json(entry_price="5"), id="entry_price_numeric_string"),
+    pytest.param(_positions_json(mark_price="5"), id="mark_price_numeric_string"),
+    pytest.param(_positions_json(mark_source=""), id="mark_source_empty"),
+    pytest.param(_positions_json(mark_source=123), id="mark_source_non_string"),
 ]
 
 _INCOHERENT_ROWS = [
@@ -787,6 +790,24 @@ def test_positions_invalid_json_is_corrupt() -> None:
     assert result.open_positions is None
 
 
+@pytest.mark.parametrize("key", ["mark_price", "unrealized_funding"])
+def test_missing_position_operand_requires_an_explicit_null(key: str) -> None:
+    """Reject an omitted operand even when the operand is nullable.
+
+    Given: A stored position with a missing mark price or funding key.
+    When: The mapper validates the position.
+    Then: The incomplete stored record cannot become authoritative.
+    """
+    positions = json.loads(_VALID_POSITIONS_JSON)
+    del positions[0][key]
+    account = build_portfolio_account_state(
+        _make_row(open_positions_json=json.dumps(positions)), _NOW
+    )
+    assert account.effective_status == EFFECTIVE_CORRUPT
+    assert account.open_positions is None
+    assert not account.is_authoritative
+
+
 @pytest.mark.parametrize("open_positions_json", _POSITIONS_STRICT_CORRUPT)
 def test_positions_strict_parse_corruption(open_positions_json: str) -> None:
     """Strict position-field validation rejects every malformed value.
@@ -910,6 +931,109 @@ def test_positions_parse_both_sides_by_value() -> None:
     assert short_pos.side == "sell"
     assert short_pos.size == 3.0
     assert short_pos.timestamp == datetime.fromisoformat(_POS2_TS)
+
+
+def test_positions_accept_nullable_mark_and_funding_with_source() -> None:
+    """Explicit null mark_price/unrealized_funding and mark_source preserve observed positions.
+
+    Given: A coherent observed account row whose open positions contain one entry
+        with explicit JSON null ``mark_price``, ``mark_source``, and
+        ``unrealized_funding`` plus another with a ``futures_ticker`` mark.
+    When: The mapper parses ``open_positions_json``.
+    Then: The account remains authoritative and preserves both the missing
+        values and the ticker's own timestamp. A malformed timestamp makes
+        the account corrupt.
+    """
+    tick_at = _RECENT - timedelta(seconds=15)
+    payload = json.dumps(
+        [
+            {
+                "symbol": "ETH-USD-PERP",
+                "side": "sell",
+                "size": 0.001,
+                "entry_price": 1536.1,
+                "mark_price": None,
+                "mark_source": None,
+                "mark_as_of": None,
+                "unrealized_pnl": -0.0012,
+                "unrealized_funding": None,
+                "timestamp": _RECENT.isoformat(),
+            },
+            {
+                "symbol": "BTC-USD-PERP",
+                "side": "buy",
+                "size": 0.5,
+                "entry_price": 60000.0,
+                "mark_price": 60500.0,
+                "mark_source": "futures_ticker",
+                "mark_as_of": tick_at.isoformat(),
+                "unrealized_pnl": 250.0,
+                "unrealized_funding": 0.0,
+                "timestamp": _RECENT.isoformat(),
+            },
+        ]
+    )
+    result = build_portfolio_account_state(
+        _make_row(exchange="kraken_futures", open_positions_json=payload), _NOW
+    )
+    assert result.effective_status == "observed"
+    assert result.is_authoritative is True
+    assert result.open_positions is not None
+    assert len(result.open_positions) == 2
+    assert result.open_positions[0].mark_price is None
+    assert result.open_positions[0].mark_source is None
+    assert result.open_positions[0].mark_as_of is None
+    assert result.open_positions[0].unrealized_funding is None
+    assert result.open_positions[1].mark_price == 60500.0
+    assert result.open_positions[1].mark_source == "futures_ticker"
+    assert result.open_positions[1].mark_as_of == tick_at
+    assert result.open_positions[1].timestamp == _RECENT
+
+    bad_mark_as_of = json.dumps(
+        [
+            {
+                "symbol": "BTC-USD-PERP",
+                "side": "buy",
+                "size": 0.5,
+                "entry_price": 60000.0,
+                "mark_price": 60500.0,
+                "mark_source": "futures_ticker",
+                "mark_as_of": 12345,
+                "unrealized_pnl": 250.0,
+                "unrealized_funding": 0.0,
+                "timestamp": _RECENT.isoformat(),
+            }
+        ]
+    )
+    corrupt = build_portfolio_account_state(
+        _make_row(exchange="kraken_futures", open_positions_json=bad_mark_as_of), _NOW
+    )
+    assert corrupt.effective_status == EFFECTIVE_CORRUPT
+    assert corrupt.is_authoritative is False
+
+
+@pytest.mark.parametrize(
+    "mark_time",
+    ["2026-07-13", "2026-07-13T11:00:00", "bad-clock", "0001-01-01T00:00:00+01:00"],
+)
+def test_unusable_mark_clock_only_removes_the_indicative_price(mark_time: str) -> None:
+    """Keep the original position even when the mark has no usable instant.
+
+    Given: A stored mark with an ambiguous, invalid or out-of-range timestamp.
+    When: The mapper reads the position.
+    Then: The mark and its metadata disappear while the position and reported P&L remain.
+    """
+    payload = _positions_json(mark_source="futures_ticker", mark_as_of=mark_time)
+    result = build_portfolio_account_state(
+        _make_row(exchange="kraken_futures", open_positions_json=payload), _NOW
+    )
+    assert result.open_positions is not None
+    (position,) = result.open_positions
+    assert position.mark_price is None
+    assert position.mark_source is None
+    assert position.mark_as_of is None
+    assert position.unrealized_pnl == 1.0
+    assert position.unrealized_funding == 1.0
 
 
 def test_empty_payload_lists_map_to_empty_not_none() -> None:

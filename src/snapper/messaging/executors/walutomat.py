@@ -20,6 +20,7 @@ from loguru import logger
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SINCE
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatBalanceEntry
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBoundaryEvidence
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanInput
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanReport
@@ -27,6 +28,7 @@ from snapper.application.portfolio.walutomat_venue_scan import WalutomatVerified
 from snapper.application.portfolio.walutomat_venue_scan import evaluate_walutomat_venue_scan
 from snapper.application.portfolio.walutomat_venue_scan import is_supported_walutomat_decimal
 from snapper.application.portfolio.walutomat_venue_scan import verify_two_walutomat_venue_scans
+from snapper.application.portfolio.walutomat_venue_scan import walutomat_boundary_target
 from snapper.application.process_manager.registry import register_process
 from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
@@ -93,6 +95,59 @@ class _VenueScanEvidence:
     balances: dict[str, WalutomatBalanceEntry] | None
     active_orders: tuple[WalutomatActiveOrderEntry, ...] | None
     history: WalutomatHistoryWindowRead | None
+    boundary: WalutomatBoundaryEvidence | None
+
+
+def _is_pinned_window(history: WalutomatHistoryWindowRead, tip: VenueAccountHistoryTip) -> bool:
+    """Check that the completed walk still starts at the opening scan's pinned tip."""
+    return (
+        history.date_from_complete
+        and history.end_item_found
+        and history.end_item_id == tip.item_id
+        and (history.reached_before_since or history.reached_genesis)
+        and bool(history.unfiltered_rows)
+        and history.unfiltered_rows[0].item.item_id == tip.item_id
+        and tip.items == (history.unfiltered_rows[0].item,)
+    )
+
+
+async def _read_boundary_evidence(
+    client: WalutomatExchangeClient,
+    history: WalutomatHistoryWindowRead,
+    tip: VenueAccountHistoryTip,
+    since: datetime,
+) -> WalutomatBoundaryEvidence | None:
+    """Read the wider history and closed order for a unique pre-window candidate.
+
+    Args:
+        client: Client bound to the current scan pass.
+        history: Primary window retained for evaluation even if these reads fail.
+        tip: Opening tip shared by both history walks.
+        since: Inclusive UTC lower bound of the primary window.
+
+    Returns:
+        Supplementary evidence for validation, or None if either read is unusable.
+    """
+    try:
+        if not _is_pinned_window(history, tip):
+            return None
+        target = walutomat_boundary_target(history, since)
+        if target is None:
+            return None
+        order_id, earlier_since = target
+        wider = await client.read_account_history_back_to(earlier_since, end_item_id=tip.item_id)
+        if not _is_pinned_window(wider, tip):
+            return None
+        order = await client.read_closed_boundary_order(order_id)
+        if order is None:
+            return None
+        return WalutomatBoundaryEvidence(history=wider, order=order)
+    except Exception as exc:
+        logger.warning(
+            f"[walutomat] opening history scan degraded: "
+            f"reason=boundary_read_failed error_type={type(exc).__name__}"
+        )
+        return None
 
 
 def _scoped_walutomat_revision(
@@ -169,6 +224,8 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         client: WalutomatExchangeClient,
         end_item_id: int | None,
         since: datetime,
+        *,
+        revision_available: bool,
     ) -> _VenueScanEvidence:
         """Read bracketed history tip, balances, open orders, and history window."""
         with walutomat_scan_reads():
@@ -208,6 +265,20 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                     f"[walutomat] opening history scan degraded: "
                     f"reason=history_read_failed error_type={type(exc).__name__}"
                 )
+            boundary = None
+            if (
+                revision_available
+                and tip_before is not None
+                and tip_before.item_id == target_end
+                and balances
+                and all(
+                    balance.reserved == 0 and balance.available == balance.total >= 0
+                    for balance in balances.values()
+                )
+                and active_orders == ()
+                and history is not None
+            ):
+                boundary = await _read_boundary_evidence(client, history, tip_before, since)
             tip_after: VenueAccountHistoryTip | None = None
             try:
                 tip_after = await client.read_account_history_tip(1)
@@ -224,6 +295,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
             balances=balances,
             active_orders=active_orders,
             history=history,
+            boundary=boundary,
         )
 
     async def run_opening_history_scan(
@@ -261,7 +333,12 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         repository = self._require_sqlalchemy_repository()
         since_utc = since.astimezone(UTC)
         async with asyncio.timeout(_OPENING_SCAN_PASS_TIMEOUT_S):
-            evidence = await self._read_scan_venue_evidence(client_before, end_item_id, since_utc)
+            evidence = await self._read_scan_venue_evidence(
+                client_before,
+                end_item_id,
+                since_utc,
+                revision_available=revision_before is not None,
+            )
             population = await repository.get_spot_anchor_owned_order_population(
                 wallet_before,
                 ExchangeEnum.WALUTOMAT.value,
@@ -291,6 +368,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 active_orders=evidence.active_orders,
                 history=evidence.history,
                 since=since_utc,
+                boundary=evidence.boundary,
             )
         )
 

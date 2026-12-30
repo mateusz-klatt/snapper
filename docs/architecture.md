@@ -314,6 +314,22 @@ path remains the only builder of the time-sensitive, fail-closed view. A
 60-second safety-net poll covers lossy bridge delivery and raises the client
 transport-staleness ceiling after three missed polls.
 
+Clients that can display positions with a missing mark price or unrealized
+funding request `GET /api/portfolio/accounts?include_optional_position_marks=true`.
+The venue mark takes precedence. If it is absent, one bounded lookup for all
+affected Futures symbols can supply a local ticker price at or before the
+inventory observation, within the freshness window. The response identifies
+this indicative price with `mark_source=futures_ticker` and gives the tick time
+in `mark_as_of`. Times with an explicit offset are normalized to UTC. An invalid
+or timezone-free time string suppresses that mark, preserving the position and
+its reported P&L. Legacy rows may omit the time. Unavailable operands remain
+null and unavailable source and time metadata are omitted. Missing funding
+prevents a complete position valuation.
+
+The default response preserves the contract for installed clients. It omits
+both metadata fields and reports positions as unavailable if displaying them
+would require an indicative price or a nullable operand.
+
 ### Spot precision certification
 
 Spot reconciliation consumes the persisted exchange column and evaluates each
@@ -429,6 +445,18 @@ summary also gives distinct and missing transaction, order and submission
 counts across those rows. The groups contain no row identifiers or amounts.
 Before-window groups describe individual timestamps. A per-currency opening
 cut also needs the complete transaction and balance history at that boundary.
+
+A fee can hide the credit leg when the scan stops at the last pre-window
+entry for each currency. If the two retained API entries are a currency
+exchange and a commission in different currencies with the same transaction,
+order, submission and origin, each pass can read a wider history at the same
+tip and look up that order. The wider history must reproduce the original
+rows and the balance chain. Both exchange legs and the commission must agree
+with the totals of a closed, fully filled order that finished before the
+window. Any conflicting identity, correction, active order, local overlap or
+incomplete evidence preserves the refusal. Only the two retained entries can
+then lose their unknown-order and unknown-submission refusals. The scan
+neither claims the historical order nor records an opening balance.
 
 Once an anchor exists, spot execution replay is live: the dispatch
 feeds the evaluator a transactionally consistent bundle — the anchor, the

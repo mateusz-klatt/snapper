@@ -13,6 +13,7 @@ from decimal import Decimal
 
 import pytest
 
+from snapper.application.futures_keeper.loop import LOSS_RESULT_UNREADABLE
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KeeperAccount
@@ -24,7 +25,7 @@ from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
-from snapper.core.futures_target_keeper_venue import ManualDispatchCheck
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import WALLET
@@ -66,23 +67,24 @@ class _Venue:
         size = self.kraken.show() if instrument == ETH else rules.NOTHING
         if size is None:
             raise KeeperVenueError("openpositions: no reply")
-        return KeeperPosition(size, now, now, 1)
+        return KeeperPosition(size, now, now, 1, mark_price=rules.PRICE, mark_at=now)
 
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Return an account that allows an opening order."""
         assert instrument == ETH
-        return KeeperAccount(self.kraken.now, 0, Decimal(60), rules.PRICE, self.kraken.now)
+        now = self.kraken.now
+        return KeeperAccount(now, 0, Decimal(60), rules.PRICE, now)
+
+    async def read_mark(self, instrument: str) -> tuple[Decimal, datetime] | None:
+        """Return the existing simulated mark without an account lookup."""
+        return rules.PRICE, self.kraken.now
 
     async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
         """Return the fills that Kraken has listed."""
         return tuple(fill for fill in self.kraken.fills if fill.order in orders)
 
     async def send(
-        self,
-        record: KeeperRecord,
-        *,
-        expires_at: datetime | None = None,
-        may_dispatch: ManualDispatchCheck | None = None,
+        self, record: KeeperRecord, *, evidence: OpeningEvidence | None = None
     ) -> KeeperAnswer:
         """Execute an order, or end the process before or after that."""
         if self.faults.happens("restart before sending"):
@@ -152,7 +154,9 @@ async def _simulate(seed: int) -> _Day:
     assert kraken.position == 0
     assert all(item.is_over for item in rounds)
     day.tables.signal = replace(wish, side=None)
-    assert await day.step(now) <= {"opening_failed", "result_unknown"}
+    final_troubles = await day.step(now)
+    allowed = {"opening_failed", "result_unknown", LOSS_RESULT_UNREADABLE}
+    assert final_troubles <= allowed
     if "result_unknown" not in troubles:
         states = [state for item in rounds for state in (*item.openings, *item.closings)]
         for purpose, size in kraken.traded.items():
@@ -165,8 +169,8 @@ async def _simulate(seed: int) -> _Day:
 async def test_every_bad_day_ends_without_a_position(block: int) -> None:
     """Keep every promise on 30 days with random faults.
 
-    The rarest fault needs a lost reply first, so these are blocks of days in which it happens
-    more than once.
+    The rarest fault needs a lost reply first. The third block also replays
+    seed 187, which exercises a missing fill with the loss guard reads enabled.
 
     Given: A Kraken, a database and a process that fail at any moment.
     When: The strategy asks for one position, and sometimes takes that back.
@@ -178,4 +182,6 @@ async def test_every_bad_day_ends_without_a_position(block: int) -> None:
     seen: Counter[str] = Counter()
     for seed in range(30 * block, 30 * (block + 1)):
         seen += (await _simulate(seed)).faults.seen
+    if block == 3:
+        seen += (await _simulate(187)).faults.seen
     assert set(seen) == set(rules.FAULTS)

@@ -33,6 +33,7 @@ nothing and sends nothing.
 """
 
 import asyncio
+import contextlib
 from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
@@ -43,7 +44,6 @@ from typing import Literal
 from typing import cast
 
 from snapper.application.futures_keeper.database import KeeperTables
-from snapper.application.futures_keeper.database import LoadedKeeperCredential
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
 from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
@@ -147,24 +147,43 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         credentials, repository = self._credentials, self.repository
         settings, wallet = self._settings_service, self.wallet_public_id
         if wallet and credentials and repository is not None and settings is not None:
-            environment = _credential_environment(credentials)
             venue = KrakenFuturesKeeperVenue(
                 credentials["api_key"],
                 credentials["api_secret"],
-                sandbox=environment == "demo",
+                sandbox=_credential_environment(credentials) == "demo",
             )
-            tables = KeeperTables(repository, settings)
-            self._futures_keeper = FuturesTargetKeeper(
-                tables,
-                venue,
-                wallet,
-                _our_clock,
-                loaded_credential=LoadedKeeperCredential(
-                    self.loaded_credential_revision(), environment
-                ),
+            client = self.exchange_client
+            selection = (
+                client.execution_client_selection()
+                if isinstance(client, KrakenFuturesExchangeClient)
+                else None
             )
+            tables = KeeperTables(repository, settings, selection=selection)
+            self._futures_keeper = FuturesTargetKeeper(tables, venue, wallet, _our_clock)
             tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
         return tasks
+
+    async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
+        """Page for a changed account even when the existing native startup guard refuses it."""
+        try:
+            await super()._prepare_connected_execution_source(exchange_name)
+        except Exception:
+            repository, settings, client = (
+                self.repository,
+                self._settings_service,
+                self.exchange_client,
+            )
+            if (
+                repository is not None
+                and settings is not None
+                and isinstance(client, KrakenFuturesExchangeClient)
+            ):
+                with contextlib.suppress(Exception):
+                    tables = KeeperTables(
+                        repository, settings, selection=client.execution_client_selection()
+                    )
+                    await tables.note_startup_account_mismatch(_our_clock())
+            raise
 
     async def stop(self) -> None:
         """End the futures loop first, then the executor.

@@ -2254,15 +2254,30 @@ snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator 
 snapper futures-keeper flat --instrument ETH-USD-PERP --mode live --operator NAME [--idempotency-key KEY]
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME --confirm-real-money [--idempotency-key KEY] [--reference-price USD]
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --expected-trip TRIPPED_AT --reason "Reviewed all keeper rounds"
+snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, active durable live requests in
     `manual_requests`, and open positions and results per contract.
+    `loss_scopes` contains active trip timestamps, outside-position onset times,
+    and finished round IDs with missing P&L. Keeper results exclude funding.
+    While Kraken's fill is absent from the journal, the keeper estimates the
+    execution fee at 0.05% of the executed value. The stored fill fee replaces the estimate.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
+- **`reset-loss`** records an audited reset for one wallet and mode. The mode
+    must be disabled. Copy `active_trip_at` from status into `--expected-trip`.
+    A replay aimed at an older trip cannot clear a newer one. Use `--accept-round`
+    to accept a specific finished round with missing P&L after reviewing it.
+    Repeat the option for multiple rounds, or combine it with `--expected-trip`
+    when resetting an active trip. The audit records the reason and the trip's
+    settled baseline. The selected mode stays disabled.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
-    `off`. With `--mode live` it cancels any waiting manual test, enqueues a
+    `off`, the loss guard has tripped, or the wallet's loss result is unreadable.
+    It reduces only positions the keeper can close under its normal rules.
+    With `--mode live` it cancels any waiting manual test, enqueues a
     durable close child when a manual test is open, stores the live `flat`
     request so older strategy signals stay suppressed, and sends a reduce-only
     closing order even if an opening order is still unanswered (`claimed` or
@@ -2284,18 +2299,19 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
     Futures account identity) and sends a real order. Optional
     `--idempotency-key KEY` makes retries idempotent (explicit blank keys are
     refused before touching the database; omitting the flag generates a fresh
-    key). Optional `--reference-price USD` supplies the USD price used to check
-    the 25 USD cap when no stored candle price is available. The switch has to
+    key). Optional `--reference-price USD` overrides the stored candle price
+    used to check the 25 USD cap. The switch has to
     be `dry_run` for a played test and `on` for a real one. The command refuses
     at once if the switch, the stop, the target, the loss limit, an open
-    position or another request speaks against the test. Otherwise it says
-    whether the test holds something, or why not, also if the strategy opened a
-    position first.
+    position or another request speaks against the test. The loop also checks
+    wallet-wide risk, including outside positions, before an opening can leave.
+    If there is no evidence of what an opening order did, the command reports
+    an unknown outcome.
 
-The loop knows only the last request of each mode. So finish one before you ask for the
-next. Any other request after `flat` in the same mode, also one for the other contract, lets
-the strategy's older decision count again. To keep it out, set the switch to `off`.
-`flat` says so when it replaces a request that isn't done yet.
+The live `flat` setting and an active durable close for the same contract are
+ordered by request time. The later one takes precedence. A later `flat` for
+another contract can replace the singleton setting and remove its previous
+strategy cutoff. `flat` reports when it replaces an unfinished request.
 
 ## Live loss
 

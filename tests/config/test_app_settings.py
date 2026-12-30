@@ -69,6 +69,7 @@ def test_bootstrap_accessors_return_values() -> None:
         SERVER_API_ONLY=True,
         ZMQ_BROKER_XSUB="tcp://127.0.0.1:7600",
         ZMQ_BROKER_XPUB="tcp://127.0.0.1:7601",
+        KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED=True,
         TELEMETRY_RECORDING_ENABLED=True,
     )
     settings = AppSettings(bootstrap, settings_service=MockSettingsService({}))
@@ -78,7 +79,20 @@ def test_bootstrap_accessors_return_values() -> None:
     assert settings.server_api_only is True
     assert settings.zmq_broker_xsub == "tcp://127.0.0.1:7600"
     assert settings.zmq_broker_xpub == "tcp://127.0.0.1:7601"
+    assert settings.kraken_quote_funding_capture_enabled is True
     assert settings.telemetry_recording_enabled is True
+
+
+def test_kraken_quote_funding_capture_defaults_to_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the recorder disabled when the process has no explicit opt-in.
+
+    Given: The process has no environment value or .env file for the recorder,
+    When: AppSettings reads the bootstrap defaults,
+    Then: The recorder remains disabled.
+    """
+    monkeypatch.delenv("KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED", raising=False)
+    bootstrap = BootstrapSettingsLoader(DB_URL="sqlite:///:memory:", _env_file=None)
+    assert AppSettings(bootstrap).kraken_quote_funding_capture_enabled is False
 
 
 class MockSettingsService:

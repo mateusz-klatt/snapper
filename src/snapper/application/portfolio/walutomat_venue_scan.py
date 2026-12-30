@@ -24,8 +24,10 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Context
 from decimal import Decimal
 from decimal import DivisionByZero
@@ -47,8 +49,9 @@ from snapper.data.repository_types import SpotOwnedOrderPopulation
 from snapper.data.repository_types import SpotOwnedSubmitCommandRow
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
+from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 
-WALUTOMAT_SCAN_SCHEMA: Final = "snapper.walutomat_venue_scan.v1"
+WALUTOMAT_SCAN_SCHEMA: Final = "snapper.walutomat_venue_scan.v2"
 """Schema identifier bound into every canonical Walutomat scan digest."""
 
 WALUTOMAT_SCAN_SINCE: Final = datetime(2026, 7, 19, 0, 0, 0, tzinfo=UTC)
@@ -259,6 +262,24 @@ class WalutomatHistoryWindowRead:
 
 
 @dataclass(frozen=True)
+class WalutomatBoundaryOrder:
+    """A closed, completely filled venue order with exact cumulative legs."""
+
+    legs: VenueOrderFillLegs
+    submit_id: str
+    submitted_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class WalutomatBoundaryEvidence:
+    """A second, wider walk and the terminal order for a retained currency edge."""
+
+    history: WalutomatHistoryWindowRead
+    order: WalutomatBoundaryOrder
+
+
+@dataclass(frozen=True)
 class WalutomatVenueScanInput:
     """All pure evidence required to evaluate one Walutomat opening history scan."""
 
@@ -275,6 +296,7 @@ class WalutomatVenueScanInput:
     credential_revision_timestamp: datetime | None = None
     credential_type: str | None = None
     tip_read_failed: bool = False
+    boundary: WalutomatBoundaryEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +408,7 @@ class _RowInspection:
     history_attribution_counts: _HistoryAttributionCounts
     history_attribution_identifier_counts: _HistoryAttributionIdentifierCounts
     refusals: frozenset[WalutomatScanRefusal]
+    verified_boundary_row_count: int
 
 
 @dataclass(frozen=True)
@@ -427,6 +450,7 @@ class WalutomatVenueScanReport:
     external_rows_with_submit_id_count: int
     website_or_external_trades_carry_submit_id: bool
     statement_sources: Mapping[str, str]
+    verified_boundary_row_count: int = 0
     history_attribution_counts: _HistoryAttributionCounts = ()
     history_attribution_identifier_counts: _HistoryAttributionIdentifierCounts = (
         _HistoryAttributionIdentifierCounts()
@@ -443,6 +467,7 @@ class WalutomatVenueScanReport:
             "verdict": self.verdict,
             "reads_complete": self.reads_complete,
             "is_current_tip": self.is_current_tip,
+            "verified_boundary_row_count": self.verified_boundary_row_count,
             "valid_through_item_id": self.valid_through_item_id,
             "refusals": list[JsonValue](self.refusals),
             "scan_digest": self.scan_digest,
@@ -1344,6 +1369,182 @@ def _collect_unique_items_and_extra_tips(
     return tuple(unique_items), tuple(extra_tip_items)
 
 
+def _boundary_rows(
+    history: WalutomatHistoryWindowRead, since: datetime
+) -> tuple[WalutomatTimestampedHistoryItem, ...]:
+    """Collect only retained pre-window currency edges marked as API activity."""
+    oldest = {row.item.currency: row.item.item_id for row in history.unfiltered_rows}
+    return tuple(
+        row
+        for row in history.pre_since_rows(since)
+        if row.item.ordered_by.startswith("API/") and row.item.item_id == oldest[row.item.currency]
+    )
+
+
+def _boundary_identity(item: VenueAccountHistoryItem) -> tuple[str | None, str | None, str | None]:
+    """Keep transaction, native order and submission identities in their own namespaces."""
+    return item.transaction_id, item.order_id, item.submit_id
+
+
+def walutomat_boundary_target(
+    history: WalutomatHistoryWindowRead, since: datetime
+) -> tuple[str, datetime] | None:
+    """Choose one candidate for an additional read without granting ownership.
+
+    Both active currencies must have a retained API edge below every in-window
+    ID. A fee in the received currency can mask the preceding market credit
+    when the ordinary read stops at that currency's most recent old row.
+
+    Args:
+        history: The primary tip-pinned scan.
+        since: Inclusive start of the primary scan.
+
+    Returns:
+        The native order and an earlier UTC bound, or no candidate.
+    """
+    if since.utcoffset() is None or not history.date_from_complete or history.newer_rows:
+        return None
+    rows = _boundary_rows(history, since)
+    current = history.in_window_rows(since)
+    if len(rows) != 2 or not current:
+        return None
+    one, two = (entry.item for entry in rows)
+    if (
+        {one.operation_type, two.operation_type} != {_MARKET_FX, _COMMISSION}
+        or one.currency == two.currency
+        or one.ordered_by != two.ordered_by
+        or _boundary_identity(one) != _boundary_identity(two)
+        or not all(is_venue_order_id(value) for value in _boundary_identity(one))
+        or max(one.item_id, two.item_id) >= min(entry.item.item_id for entry in current)
+    ):
+        return None
+    earliest = min(entry.occurred_at.astimezone(UTC) for entry in rows)
+    if earliest.year == 1:
+        return None
+    return str(one.order_id), earliest.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ) - timedelta(days=1)
+
+
+def _boundary_overlaps_local(
+    population: SpotOwnedOrderPopulation, order: WalutomatBoundaryOrder
+) -> bool:
+    """Reject even a partial link to owned, blocked or excluded local activity."""
+    native = order.legs.order_id
+    submission = order.submit_id
+    if native in population["owned_order_ids"] | population["blocked_order_ids"]:
+        return True
+    if submission in population["excluded_client_order_ids"]:
+        return True
+    if any(row["exchange_order_id"] == native for row in population["resolved_orders"]):
+        return True
+    return any(
+        command["exchange_order_id"] == native
+        or submission in (command["client_order_id"], command["venue_client_id"])
+        for command in population["commands"]
+    )
+
+
+def _boundary_history_agrees(
+    primary: WalutomatHistoryWindowRead,
+    extended: WalutomatHistoryWindowRead,
+    scan_input: WalutomatVenueScanInput,
+    earlier: datetime,
+) -> bool:
+    """Require independent walks, identical retained rows, one tip and exact balances."""
+    if extended.end_item_id != primary.end_item_id or scan_input.venue_balances is None:
+        return False
+    widened = replace(scan_input, history=extended, since=earlier, boundary=None)
+    if not _payload_is_well_formed(widened) or not _history_structure_valid(widened, earlier):
+        return False
+    trimmed, _ = trim_history_to_pre_since_edge(
+        extended.unfiltered_rows, primary.end_item_id, scan_input.since
+    )
+    if tuple(map(_exact_history_entry_key, trimmed)) != tuple(
+        map(_exact_history_entry_key, primary.unfiltered_rows)
+    ):
+        return False
+    _, _, continuous = _derive_target_balances_and_verify_chain(extended, scan_input.venue_balances)
+    return continuous
+
+
+def _boundary_totals_match(
+    rows: Sequence[WalutomatTimestampedHistoryItem], legs: VenueOrderFillLegs
+) -> bool:
+    """Match one fee and the two signed amounts against the complete venue order."""
+    totals = (legs.bought_amount, legs.sold_amount, legs.commission_amount)
+    if not all(is_supported_walutomat_decimal(amount) and amount > _ZERO for amount in totals):
+        return False
+    if (
+        legs.bought_currency == legs.sold_currency
+        or legs.commission_currency != legs.bought_currency
+    ):
+        return False
+    return {(r.item.operation_type, r.item.currency, r.item.operation_amount) for r in rows} == {
+        (_MARKET_FX, legs.bought_currency, legs.bought_amount),
+        (_MARKET_FX, legs.sold_currency, legs.sold_amount.copy_negate()),
+        (_COMMISSION, legs.commission_currency, legs.commission_amount.copy_negate()),
+    }
+
+
+def _boundary_group_matches(
+    history: WalutomatHistoryWindowRead,
+    evidence: WalutomatBoundaryEvidence,
+    since: datetime,
+    earlier: datetime,
+) -> bool:
+    """Require a single prior, settled exchange without a reused identifier or later effect."""
+    first = _boundary_rows(history, since)[0].item
+    order = evidence.order
+    if (
+        first.order_id != order.legs.order_id
+        or first.submit_id != order.submit_id
+        or order.submitted_at.utcoffset() is None
+        or order.updated_at.utcoffset() is None
+        or not order.submitted_at <= order.updated_at < since
+    ):
+        return False
+    related = tuple(
+        row
+        for row in evidence.history.unfiltered_rows
+        if row.item.transaction_id == first.transaction_id
+        or row.item.order_id == first.order_id
+        or row.item.submit_id == first.submit_id
+    )
+    floor = min(row.item.item_id for row in history.in_window_rows(since))
+    return (
+        len(related) == 3
+        and all(
+            _boundary_identity(row.item) == _boundary_identity(first)
+            and row.item.ordered_by == first.ordered_by
+            and not row.item.correcting_entry
+            and earlier <= row.occurred_at < since
+            and row.item.item_id < floor
+            for row in related
+        )
+        and _boundary_totals_match(related, order.legs)
+    )
+
+
+def _verified_boundary_items(
+    scan_input: WalutomatVenueScanInput, since: datetime
+) -> frozenset[int]:
+    """Qualify two exact edge rows only, without expanding the owned order population."""
+    history = scan_input.history
+    evidence = scan_input.boundary
+    if history is None or evidence is None or scan_input.active_orders != ():
+        return frozenset()
+    target = walutomat_boundary_target(history, since)
+    if target is None or _boundary_overlaps_local(scan_input.population, evidence.order):
+        return frozenset()
+    _, earlier = target
+    if not _boundary_history_agrees(history, evidence.history, scan_input, earlier):
+        return frozenset()
+    if not _boundary_group_matches(history, evidence, since, earlier):
+        return frozenset()
+    return frozenset(row.item.item_id for row in _boundary_rows(history, since))
+
+
 def _pre_since_fx_boundary_ids(
     history: WalutomatHistoryWindowRead, since_utc: datetime
 ) -> set[int]:
@@ -1469,6 +1670,7 @@ def _inspect_rows_and_active_orders(
     scan_input: WalutomatVenueScanInput,
     since_utc: datetime,
     classification: _CommandClassification,
+    verified_boundary: frozenset[int],
 ) -> _RowInspection:
     """Inspect all observed rows (newer, in-window, pre-since, dateFrom, tips) and orders."""
     history = scan_input.history
@@ -1515,6 +1717,10 @@ def _inspect_rows_and_active_orders(
             external_market_fx_order_ids,
             (classification, reached_genesis or in_or_above_since),
         )
+        if entry.item.item_id in verified_boundary:
+            row_refusals.difference_update(
+                ("api_attributed_unknown_order_id", "foreign_or_unknown_submit_id_on_venue")
+            )
         refusals |= row_refusals
         _count_history_attribution(
             attribution_counts,
@@ -1551,6 +1757,7 @@ def _inspect_rows_and_active_orders(
     refusals |= active_refusals
     external_with_submit_id += active_ext_submit
     return _RowInspection(
+        verified_boundary_row_count=len(verified_boundary),
         calibrated_owned_order_count=calibrated,
         external_market_fx_row_count=len(external_market_fx_timestamps_utc),
         external_market_fx_timestamps_utc=external_market_fx_timestamps_utc,
@@ -1713,6 +1920,38 @@ def _canonical_decimal_map(values: Mapping[str, Decimal] | None) -> JsonObject |
     return {currency: _canonical_decimal(amount) for currency, amount in sorted(values.items())}
 
 
+def _canonical_boundary(evidence: WalutomatBoundaryEvidence | None) -> JsonObject | None:
+    """Bind the entire extended walk, including the hidden credit, without page boundaries."""
+    if evidence is None:
+        return None
+    history = evidence.history
+    order = evidence.order
+    legs = order.legs
+    return {
+        "end": history.end_item_id,
+        "end_found": history.end_item_found,
+        "genesis": history.reached_genesis,
+        "before": history.reached_before_since,
+        "truncated": list[JsonValue](sorted(history.truncated_currencies)),
+        "date_complete": history.date_from_complete,
+        "rows": [_canonical_history_row(row) for row in history.unfiltered_rows],
+        "dated": [_canonical_history_row(row) for row in history.date_from_rows],
+        "closed_filled_order": [
+            legs.order_id,
+            order.submit_id,
+            _canonical_dt(order.submitted_at),
+            _canonical_dt(order.updated_at),
+            legs.buy_sell,
+            legs.bought_currency,
+            _canonical_decimal(legs.bought_amount),
+            legs.sold_currency,
+            _canonical_decimal(legs.sold_amount),
+            legs.commission_currency,
+            _canonical_decimal(legs.commission_amount),
+        ],
+    }
+
+
 def _canonical_scan_digest(
     scan_input: WalutomatVenueScanInput,
     context: _DigestContext,
@@ -1756,6 +1995,8 @@ def _canonical_scan_digest(
     payload: JsonObject = {
         "active_orders": canonical_active,
         "boundary_before_since_item_id": context.boundary_before_since_item_id,
+        "boundary_evidence": _canonical_boundary(scan_input.boundary),
+        "verified_boundary_row_count": context.inspection.verified_boundary_row_count,
         "calibrated_owned_order_count": context.inspection.calibrated_owned_order_count,
         "credential_public_id": scan_input.credential_public_id,
         "credential_revision_timestamp": _canonical_dt(scan_input.credential_revision_timestamp),
@@ -1909,6 +2150,7 @@ def evaluate_walutomat_venue_scan(
         scan_input,
         since_utc,
         classification,
+        frozenset() if refusals else _verified_boundary_items(scan_input, since_utc),
     )
     refusals |= inspection.refusals
     ordered_refusals = tuple(sorted(refusals))
@@ -1930,6 +2172,7 @@ def evaluate_walutomat_venue_scan(
         ),
     )
     return WalutomatVenueScanReport(
+        verified_boundary_row_count=inspection.verified_boundary_row_count,
         verdict=verdict,
         refusals=ordered_refusals,
         reads_complete=reads_complete,

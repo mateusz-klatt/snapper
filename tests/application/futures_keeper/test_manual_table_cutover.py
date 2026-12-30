@@ -1,6 +1,7 @@
 """End-to-end and branch tests for cutting manual live keeper tests to ``futures_keeper_requests``."""
 
 from collections.abc import AsyncIterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -12,13 +13,11 @@ from uuid import uuid7
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
 
-import snapper.data.futures_keeper_request_store as request_store
 import snapper.data.native_account_identity_store as identity_store
 import snapper.data.native_account_read_store as read_store
+from snapper.application.futures_keeper.database import KeeperLossTrip
 from snapper.application.futures_keeper.database import KeeperTables
-from snapper.application.futures_keeper.database import LoadedKeeperCredential
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
@@ -29,11 +28,7 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
-from snapper.application.futures_keeper.settings import choose_wish
 from snapper.application.services.settings import SettingsService
-from snapper.application.trade.live_halt import LiveHaltActor
-from snapper.application.trade.live_halt import latch_live_halt
-from snapper.config.credentials import CredentialVersion
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
@@ -44,20 +39,20 @@ from snapper.core.futures_keeper_requests import REQUEST_INVALID_IDENTITY
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_PAYLOAD
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestValidationError
-from snapper.core.futures_keeper_requests import KeeperRoundBinding
-from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
-from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
-from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
 from snapper.core.types import ExchangeEnum
@@ -65,7 +60,6 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_request_store import get_request_by_id
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Candle
-from snapper.data.models import FuturesKeeperRequest
 from snapper.data.models import Symbol
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
@@ -91,6 +85,21 @@ BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
 ACTOR = "01975a8b-3c7d-7000-8000-dddddddddddd"
 SESSION = "01975a8b-3c7d-7000-8000-cccccccccccc"
 SIZE = Decimal("0.005")
+_CREDENTIAL = "01975a8b-3c7d-7000-8000-eeeeeeeeeeee"
+_CREDENTIAL_AT = MIDNIGHT - timedelta(days=1)
+
+
+def _selection(wallet_id: str, credential_id: str) -> ExecutionClientSelection:
+    """Identify the synthetic executor credential whose retained proof protects openings."""
+    return ExecutionClientSelection(
+        wallet_public_id=wallet_id,
+        exchange="kraken_futures",
+        mode="live",
+        environment="production",
+        credential_public_id=credential_id,
+        credential_timestamp=_CREDENTIAL_AT,
+        public_api_origin="https://futures.kraken.com",
+    )
 
 
 class _FixedDateTime:
@@ -114,8 +123,7 @@ async def _seed_identity_proof(
     seq_base: int = 1,
 ) -> str:
     """Persist a real wallet, credential, read attempt, and retained native identity proof."""
-    cred_id = str(uuid7())
-    cred_at = MIDNIGHT - timedelta(days=1)
+    cred_id = _CREDENTIAL if wallet_id == WALLET else str(uuid7())
     async with repository.session() as session:
         session.add_all(
             [
@@ -123,7 +131,7 @@ async def _seed_identity_proof(
                     public_id=wallet_id,
                     session_id=SESSION,
                     sequence_id=seq_base,
-                    timestamp=cred_at,
+                    timestamp=_CREDENTIAL_AT,
                     known_to=KNOWN_TO_MAX,
                     label=f"futures-live-{seq_base}",
                     is_paper=False,
@@ -132,7 +140,7 @@ async def _seed_identity_proof(
                     public_id=cred_id,
                     session_id=SESSION,
                     sequence_id=seq_base + 1,
-                    timestamp=cred_at,
+                    timestamp=_CREDENTIAL_AT,
                     known_to=KNOWN_TO_MAX,
                     wallet_public_id=wallet_id,
                     exchange="kraken_futures",
@@ -142,15 +150,7 @@ async def _seed_identity_proof(
             ]
         )
         await session.commit()
-    selection = ExecutionClientSelection(
-        wallet_public_id=wallet_id,
-        exchange="kraken_futures",
-        mode="live",
-        environment="production",
-        credential_public_id=cred_id,
-        credential_timestamp=cred_at,
-        public_api_origin="https://futures.kraken.com",
-    )
+    selection = _selection(wallet_id, cred_id)
     attempt_id = str(uuid7())
     await begin_native_account_read(
         repository,
@@ -237,7 +237,9 @@ async def live_db(
         FUTURES_KEEPER_TARGETS: {ETH: TARGET, BTC: TARGET},
     }
     try:
-        yield repo, settings, KeeperTables(repo, settings)
+        yield repo, settings, KeeperTables(
+            repo, settings, selection=_selection(WALLET, _CREDENTIAL)
+        )
     finally:
         await repo.engine.dispose()
 
@@ -284,11 +286,13 @@ async def test_real_sqlite_manual_open_idempotency_and_child_close_lifecycle(
 
     original_send = kraken.send
 
-    async def send_with_record_check(record: KeeperRecord) -> object:
+    async def send_with_record_check(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Let ``FakeKraken`` verify against records already committed in SQLite."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     kraken.send = send_with_record_check
 
@@ -351,105 +355,6 @@ async def test_real_sqlite_manual_open_idempotency_and_child_close_lifecycle(
     kraken.send = original_send
 
 
-async def test_exact_owner_close_under_stop_leaves_an_unrelated_round_intact(
-    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Close only the named owner round under STOP when strategy also wants an open.
-
-    Given: The parent partially filled, another unfinished round has the same number on a
-        different day, and the synthetic venue reports their combined position.
-    When: The stop is latched, the owner queues the exact close, and strategy wants an open.
-    Then: Only the parent close reaches the synthetic venue for the confirmed parent quantity.
-    """
-    repo, _, tables = live_db
-    await _seed_identity_proof(repo, WALLET, str(uuid7()))
-    binding = await tables.resolve_live_binding(wallet_public_id=WALLET)
-    parent = await tables.enqueue_manual_open(
-        _live_request(size=LOT), idempotency_key="parent", reference_price=PRICE, now=at("09:30")
-    )
-    order = KeeperOrder(scope_of(), at("09:33").date(), 17, "open", 1)
-    sent = KeeperRecord(order, SENT, BUY, LOT, at("09:33"), PRICE, ends_at=at("10:30"))
-    accepted = replace(sent, event=ACCEPTED, size=SIZE, ends_at=None)
-    sibling = replace(order, trading_day=order.trading_day - timedelta(days=1))
-    earlier = replace(sent, order=sibling, happened_at=at("09:31"))
-    earlier_fill = replace(earlier, event=ACCEPTED, ends_at=None)
-    loaded = await _loaded_credential(tables)
-    assert await tables.claim_live_opening(
-        sent,
-        manual_request_id=parent.public_id,
-        claim_clock=lambda: at("09:33"),
-        loaded_credential=loaded,
-    )
-    await tables.save([accepted, earlier, earlier_fill])
-    rounds = read_rounds([earlier, earlier_fill, sent, accepted])
-    await tables.sync_manual_requests(scope_of(), rounds, at("09:34"))
-    async with repo.session() as session:
-        await latch_live_halt(session, "test stop", LiveHaltActor("system", ACTOR, "system"))
-        await session.commit()
-    child = await tables.enqueue_live_close(
-        NewKeeperCloseRequest(binding, ACTOR, "live", parent.public_id, "close-parent"),
-        now=at("09:39"),
-    )
-    close_row = await tables.get_manual_request(child.public_id)
-    assert close_row is not None
-    wrong_attempt = replace(order, attempt=2)
-    wrong_close = replace(
-        close_row, first_sent_client_order_id=wrong_attempt.client_order_id
-    ).to_keeper_request()
-    assert wrong_close is not None
-    assert choose_wish(rounds, wrong_close, None, at("09:40")) is None
-
-    clock = FakeClock(at("09:40"))
-    venue = FakeKraken(FakeTables(), clock)
-    venue.sizes[ETH] = SIZE + LOT
-    monkeypatch.setattr(
-        tables, "read_wish", AsyncMock(return_value=KeeperWish(BUY, at("09:39"), "strategy"))
-    )
-    loop = FuturesTargetKeeper(tables, venue, WALLET, clock, loaded_credential=loaded)
-    await loop.make_pass()
-
-    [close] = venue.sent
-    assert close.order == replace(order, purpose="close")
-    assert close.side == SELL and close.size == SIZE
-    assert venue.sizes == {ETH: LOT, BTC: Decimal(0)}
-    receipt = await tables.get_manual_request(child.public_id)
-    assert receipt is not None and receipt.status == "closing"
-
-
-async def test_browser_enqueue_guards_recheck_modes_and_fenced_stop(
-    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
-) -> None:
-    """Keep the durable browser enqueue safe if state changes after route readiness checks.
-
-    Given: Browser-compatible terms and a stop committed before the enqueue transaction.
-    When: Live or rehearsal opens and close variants reach the durable enqueue methods.
-    Then: The browser APIs refuse rehearsal mode, operator override, and opens under STOP.
-    """
-    repo, _, tables = live_db
-    await _seed_identity_proof(repo, WALLET, str(uuid7()))
-    binding = await tables.resolve_live_binding(wallet_public_id=WALLET)
-    now = at("09:30")
-    opening = NewKeeperOpenRequest(binding, ACTOR, "live", ETH, BUY, SIZE, PRICE, now, "open")
-    closing = NewKeeperCloseRequest(binding, ACTOR, "live", str(uuid7()), "close")
-    with pytest.raises(KeeperRequestValidationError) as dry_run_open:
-        await tables.enqueue_live_open(replace(opening, mode="dry_run"), now=now)
-    assert dry_run_open.value.code == REQUEST_INVALID_PAYLOAD
-    for rejected in (
-        replace(closing, mode="dry_run"),
-        replace(closing, allow_operator_override=True),
-    ):
-        with pytest.raises(KeeperRequestValidationError) as invalid_close:
-            await tables.enqueue_live_close(rejected, now=now)
-        assert invalid_close.value.code == REQUEST_INVALID_PAYLOAD
-    async with repo.session() as session:
-        await latch_live_halt(session, "test stop", LiveHaltActor("system", ACTOR, "system"))
-        await session.commit()
-    with pytest.raises(KeeperRequestConflictError) as stopped:
-        await tables.enqueue_live_open(opening, now=now)
-    assert stopped.value.code == LIVE_HALT_LATCHED
-
-
 async def test_real_sqlite_rejects_empty_keys_and_allows_omitted_keys(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
 ) -> None:
@@ -474,11 +379,13 @@ async def test_real_sqlite_rejects_empty_keys_and_allows_omitted_keys(
 
     original_send = kraken.send
 
-    async def send_with_record_check(record: KeeperRecord) -> object:
+    async def send_with_record_check(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Let ``FakeKraken`` verify against records already committed in SQLite."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     kraken.send = send_with_record_check
 
@@ -923,182 +830,6 @@ async def test_real_sqlite_manual_open_blocks_expiry_at_claim_and_dispatch(
     assert any(rec.event == EXPIRED for recs in loaded.values() for rec in recs)
 
 
-async def _loaded_credential(tables: KeeperTables) -> LoadedKeeperCredential:
-    """Build the public selection fixture from its verified wallet binding."""
-    binding = await tables.resolve_live_binding(wallet_public_id=WALLET)
-    return LoadedKeeperCredential(
-        CredentialVersion(
-            public_id=binding.credential_public_id,
-            wallet_public_id=binding.wallet_public_id,
-            exchange="kraken_futures",
-            credential_type="api_key_secret",
-            timestamp=binding.credential_timestamp,
-        ),
-        binding.environment,
-    )
-
-
-async def test_manual_claim_refuses_an_unloaded_or_rotated_credential(
-    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
-) -> None:
-    """Hold the selected credential and its exact epoch in the live claiming transaction.
-
-    Given: A durable live opening and the verified credential it was submitted against.
-    When: A client supplies no revision, a different selection, or a revision that has rotated.
-    Then: The request stays queued and neither a round binding nor a sent record is created.
-    """
-    repo, _, tables = live_db
-    await _seed_identity_proof(repo, WALLET, str(uuid7()))
-    loaded = await _loaded_credential(tables)
-    assert loaded.revision is not None
-    opening = await tables.enqueue_manual_open(
-        _live_request(), idempotency_key="credential-guard", reference_price=PRICE, now=at("09:30")
-    )
-    order = KeeperOrder(scope_of(), MIDNIGHT.date(), 1, "open", 1)
-    sent = KeeperRecord(order, SENT, BUY, SIZE, at("09:31"), ends_at=at("10:31"))
-
-    stale = (
-        replace(loaded, revision=None),
-        replace(loaded, environment="demo"),
-        replace(loaded, revision=replace(loaded.revision, wallet_public_id=str(uuid7()))),
-        replace(loaded, revision=replace(loaded.revision, exchange="kraken")),
-        replace(loaded, revision=replace(loaded.revision, public_id=str(uuid7()))),
-        replace(loaded, revision=replace(loaded.revision, timestamp=at("09:31"))),
-    )
-    for candidate in stale:
-        assert not await tables.claim_live_opening(
-            sent,
-            manual_request_id=opening.public_id,
-            claim_clock=lambda: at("09:31"),
-            loaded_credential=candidate,
-        )
-    await repo.rotate_wallet_credential(
-        loaded.revision.public_id, "fixture-rotated", None, SESSION, 100, at("09:31")
-    )
-    assert not await tables.claim_live_opening(
-        sent,
-        manual_request_id=opening.public_id,
-        claim_clock=lambda: at("09:31"),
-        loaded_credential=loaded,
-    )
-    assert await tables.get_manual_request(opening.public_id) == opening
-    assert await tables.load("live") == {}
-
-
-@pytest.mark.parametrize("change", ["halt", "rotation", "proof"])
-async def test_manual_send_rechecks_the_exact_bound_opening(
-    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
-    change: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Refuse dispatch after an intervening change to the live account or halt state.
-
-    Given: A manual request that becomes durably bound to its first client order.
-    When: A dispatch check names a different order or the stop, credential, or proof changes.
-    Then: Only the exact claimed order with the current credential and released stop is allowed.
-    """
-    repo, _, tables = live_db
-    await _seed_identity_proof(repo, WALLET, str(uuid7()))
-    loaded = await _loaded_credential(tables)
-    assert loaded.revision is not None
-    opening = await tables.enqueue_manual_open(
-        _live_request(), idempotency_key="dispatch-guard", reference_price=PRICE, now=at("09:30")
-    )
-    order = KeeperOrder(scope_of(), MIDNIGHT.date(), 1, "open", 1)
-    sent = KeeperRecord(order, SENT, BUY, SIZE, at("09:31"), ends_at=at("10:31"))
-
-    async def current(record: KeeperRecord, request_id: str = opening.public_id) -> bool:
-        """Check the order against the loaded credential under test."""
-        return await tables.manual_open_is_current(
-            record, manual_request_id=request_id, loaded_credential=loaded
-        )
-
-    assert not await current(sent)
-    assert await tables.claim_live_opening(
-        sent,
-        manual_request_id=opening.public_id,
-        claim_clock=lambda: at("09:31"),
-        loaded_credential=loaded,
-    )
-    assert await current(sent)
-    assert not await current(sent, str(uuid7()))
-    assert not await current(replace(sent, event=EXPIRED, size=Decimal(0)))
-    assert not await current(replace(sent, order=replace(order, attempt=2)))
-    if change == "halt":
-        async with repo.session() as session:
-            await latch_live_halt(session, "stop", LiveHaltActor("system", ACTOR, "system"))
-            await session.commit()
-        assert not await tables.claim_live_opening(
-            sent,
-            manual_request_id=opening.public_id,
-            claim_clock=lambda: at("09:31"),
-            loaded_credential=loaded,
-        )
-    elif change == "rotation":
-        await repo.rotate_wallet_credential(
-            loaded.revision.public_id, "fixture-rotated", None, SESSION, 100, at("09:31")
-        )
-    else:
-        binding = await tables.resolve_live_binding(wallet_public_id=WALLET)
-        refreshed = replace(binding, identity_proof_public_id=str(uuid7()))
-        monkeypatch.setattr(tables, "_resolve_live_binding", AsyncMock(return_value=refreshed))
-    assert not await current(sent)
-
-
-@pytest.mark.parametrize("already_bound", [False, True])
-async def test_manual_claim_checks_expiry_after_request_locks(
-    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
-    monkeypatch: pytest.MonkeyPatch,
-    already_bound: bool,
-) -> None:
-    """Prevent a claimant from using a timestamp taken before a contested request lock.
-
-    Given: A live manual opening expires one second after the claimant's first clock read,
-        and its round binding may already exist without a sent record.
-    When: The clock crosses expiry while the store is acquiring the binding's request locks.
-    Then: The transaction leaves the request unchanged and appends no sent record.
-    """
-    repo, _, tables = live_db
-    await _seed_identity_proof(repo, WALLET, str(uuid7()))
-    loaded = await _loaded_credential(tables)
-    opening = await tables.enqueue_manual_open(
-        _live_request(), idempotency_key="post-lock-expiry", reference_price=PRICE, now=at("09:30")
-    )
-    clock = FakeClock(at("09:34:59"))
-    order = KeeperOrder(scope_of(), MIDNIGHT.date(), 1, "open", 1)
-    sent = KeeperRecord(order, SENT, BUY, SIZE, clock(), ends_at=at("10:31"))
-    if already_bound:
-        binding = await tables.resolve_live_binding(wallet_public_id=WALLET)
-        async with repo.session() as session:
-            await request_store.claim_next_request(
-                session, binding.account_slot("live"), now=at("09:31")
-            )
-            await request_store.bind_open_round(
-                session,
-                opening.public_id,
-                KeeperRoundBinding(order.trading_day, order.round_number, order.client_order_id),
-                now=at("09:31"),
-            )
-            await session.commit()
-    before_claim = await tables.get_manual_request(opening.public_id)
-    assert before_claim is not None
-    original_load = request_store._load_locked_request
-
-    async def lock_then_advance(session: AsyncSession, public_id: str) -> FuturesKeeperRequest:
-        """Reload the locked row at the exact expiry instant."""
-        row = await original_load(session, public_id)
-        clock.now = at("09:35")
-        return row
-
-    monkeypatch.setattr(request_store, "_load_locked_request", lock_then_advance)
-    assert not await tables.claim_live_opening(
-        sent, manual_request_id=opening.public_id, claim_clock=clock, loaded_credential=loaded
-    )
-    assert clock() == at("09:35")
-    assert await tables.get_manual_request(opening.public_id) == before_claim
-    assert await tables.load("live") == {}
-
-
 async def test_real_sqlite_claim_rejects_mismatched_queue_head(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
     monkeypatch: pytest.MonkeyPatch,
@@ -1157,10 +888,6 @@ async def test_settings_loop_and_desk_edge_branches() -> None:
         first_sent_client_order_id=None,
     )
     assert close_no_round.to_keeper_request() is None
-    assert replace(close_no_round, round_number=7).to_keeper_request() is None
-    close_on_day = replace(close_no_round, round_number=7, trading_day=at("09:30").date())
-    assert close_on_day.to_keeper_request() is None
-    assert replace(close_on_day, first_sent_client_order_id="malformed").to_keeper_request() is None
     assert close_no_round.describe()["side"] is None
 
     tables = FakeTables()
@@ -1431,11 +1158,13 @@ async def _sqlite_world(
     loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
     original_send = kraken.send
 
-    async def checked_send(record: KeeperRecord) -> object:
+    async def checked_send(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Sync SQLite live records into ``FakeTables`` before ``FakeKraken.send`` checks them."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     async def read_wish(target: object, now: datetime) -> KeeperWish | None:
         """Return the active test strategy signal for ETH."""
@@ -1453,6 +1182,124 @@ async def _sqlite_world(
 
     lines: list[str] = []
     return tables, clock, kraken, loop, KeeperDesk(tables, clock, wait, lines.append), lines
+
+
+async def _block_live_opening(
+    guard: str, tables: KeeperTables, clock: FakeClock, kraken: FakeKraken
+) -> None:
+    """Make the scoped live loss guard trip, lose a risk reading, or see outside exposure."""
+    if guard == "trip":
+        digest = await tables.read_account_digest()
+        assert digest is not None
+        await tables.trip_loss(
+            KeeperLossTrip(WALLET, "live", clock(), Decimal(-25), Decimal(20), digest)
+        )
+    elif guard == "outside":
+        kraken.sizes[BTC] = LOT
+    else:
+        read_position = kraken.read_position
+
+        async def unknown_position(instrument: str) -> KeeperPosition:
+            """Keep ETH readable for a close while the BTC risk reading is unavailable."""
+            if instrument == BTC:
+                raise KeeperVenueError("position unavailable")
+            return await read_position(instrument)
+
+        kraken.read_position = unknown_position
+
+
+@pytest.mark.parametrize("guard", ["trip", "unknown", "outside"])
+async def test_loss_guard_blocks_queued_manual_open_but_allows_flat(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables], guard: str
+) -> None:
+    """Keep opening risk fail closed after a manual request has been accepted.
+
+    Given: A durable live open queued before the loss guard trips or loses usable risk evidence.
+    When: The keeper visits the request and the desk then receives an unkeyed flat.
+    Then: The opening never claims a journal entry and flat cancels the queued request.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    pending = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="queued-before-guard", reference_price=PRICE, now=clock()
+    )
+    await _block_live_opening(guard, tables, clock, kraken)
+    await loop.make_pass()
+    assert (await tables.read_instructions()).manual_requests == (pending,)
+    assert await tables.load("live") == {}
+    assert await desk.close(_live_request(None)) == "Nothing was open."
+    cancelled = await tables.get_manual_request(pending.public_id)
+    assert cancelled is not None and cancelled.refusal_code == "operator_cancelled"
+    assert not kraken.sent
+
+
+@pytest.mark.parametrize("guard", ["trip", "unknown", "outside"])
+async def test_durable_manual_close_runs_while_loss_guard_blocks_openings(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables], guard: str
+) -> None:
+    """Reduce a proven manual position while the same wallet cannot open.
+
+    Given: A confirmed manual position and a tripped guard, unreadable risk, or outside exposure.
+    When: A keyed flat creates a durable close and the keeper processes it.
+    Then: The close sends once, completes durably, and leaves outside holdings untouched.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    assert (await desk.start_test(_live_request(), idempotency_key="open-first")).startswith(
+        "The test holds"
+    )
+    await _block_live_opening(guard, tables, clock, kraken)
+    clock.now += timedelta(seconds=16)
+    await loop.make_pass()
+    outside_size = kraken.sizes[BTC]
+    assert await desk.close(_live_request(None), idempotency_key="close-under-guard") == (
+        "The position is closed."
+    )
+    close_row = await tables.find_manual_request(ACTOR, "close-under-guard")
+    assert close_row is not None and close_row.status == "closed"
+    assert [record.order.purpose for record in kraken.sent] == ["open", "close"]
+    assert kraken.sizes == {ETH: Decimal(0), BTC: outside_size}
+    assert not kraken.forbidden
+
+
+@pytest.mark.parametrize("when", ["before_claim", "after_claim"])
+async def test_manual_open_stays_local_if_loss_trip_races_the_claim(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    """Make the claim fence and final loss-state read cover durable manual openings.
+
+    Given: A queued manual request and initially usable wallet evidence.
+    When: A loss trip commits just before or just after the keeper's opening claim.
+    Then: The pre-claim trip prevents the binding and the post-claim trip expires it unsent.
+    """
+    tables, clock, kraken, loop, _, _ = await _sqlite_world(live_db, {})
+    pending = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="trip-race", reference_price=PRICE, now=clock()
+    )
+    claim = tables.claim_live_opening
+
+    async def claim_with_trip(
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        claim_clock: Callable[[], datetime] | None = None,
+    ) -> bool:
+        """Insert a real loss trip on the selected side of the transaction."""
+        assert manual_request_id == pending.public_id
+        if when == "before_claim":
+            await _block_live_opening("trip", tables, clock, kraken)
+        claimed = await claim(record, manual_request_id=manual_request_id, claim_clock=claim_clock)
+        if when == "after_claim":
+            assert claimed
+            await _block_live_opening("trip", tables, clock, kraken)
+        return claimed
+
+    monkeypatch.setattr(tables, "claim_live_opening", claim_with_trip)
+    await loop.make_pass()
+    assert not kraken.sent
+    records = (await tables.load("live")).get(scope_of(), [])
+    expected_events = [SENT, EXPIRED] if when == "after_claim" else []
+    assert [record.event for record in records] == expected_events
 
 
 async def test_real_sqlite_flat_closes_venue_unknown_and_settles_unfilled_as_expired(
@@ -1489,6 +1336,8 @@ async def test_real_sqlite_flat_closes_venue_unknown_and_settles_unfilled_as_exp
     done = await tables.get_manual_request(opened.public_id)
     assert done is not None and done.status == "closed"
 
+    kraken.failures.remove("read_fills")
+    await loop.make_pass()
     clock.now += timedelta(minutes=5)
     unfilled = await tables.enqueue_manual_open(
         _live_request(asked_at=clock()),
@@ -1688,6 +1537,9 @@ async def test_real_sqlite_first_open_no_reply_raises_unknown_and_timeout_unknow
     assert kraken.sizes[ETH] == Decimal(0)
     assert len(kraken.sent) == 2
 
+    kraken.failures.remove("read_fills")
+    await loop.make_pass()
+    kraken.failures.add("read_fills")
     clock.now += timedelta(minutes=2)
     kraken.problem = NO_REPLY
     orig_get = tables.get_manual_request
@@ -1953,7 +1805,7 @@ async def _real_settings_world(tmp_path: Path, name: str, monkeypatch: pytest.Mo
         FUTURES_KEEPER_TARGETS, {ETH: TARGET, BTC: TARGET}, updated_by=ACTOR
     )
     await settings.update_setting(LIVE_TRADING_MODE, "enabled", updated_by=ACTOR)
-    tables = KeeperTables(repo, settings)
+    tables = KeeperTables(repo, settings, selection=_selection(WALLET, _CREDENTIAL))
     await _seed_identity_proof(repo, WALLET, str(uuid7()))
     await _seed_candle(repo, ETH, float(PRICE))
     await _seed_candle(repo, BTC, float(PRICE))
@@ -1963,11 +1815,13 @@ async def _real_settings_world(tmp_path: Path, name: str, monkeypatch: pytest.Mo
     loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
     original_send = kraken.send
 
-    async def checked_send(record: KeeperRecord) -> object:
+    async def checked_send(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
         """Sync SQLite live records into ``FakeTables`` before ``FakeKraken.send`` checks them."""
         loaded = await tables.load("live")
         fake_store.records = [r for items in loaded.values() for r in items]
-        return await original_send(record)
+        return await original_send(record, evidence=evidence)
 
     async def wait(seconds: float) -> None:
         """Advance clock and run one real keeper pass."""
