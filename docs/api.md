@@ -1582,6 +1582,15 @@ another operator is therefore `false`, and clients should hide those actions
 rather than meet a `403`. Point-in-time reads (`as_of` set) and published
 position events leave it `null`.
 
+Each position also carries `financing`: `cash` for a proven unleveraged Kraken
+Spot holding, `leverage` for a proven Kraken Spot margin position, and
+`unknown` for everything else. It is proven only on a current read, from the
+same shard pool fill replay that Kraken Spot order admission enforces; the side
+or the instrument never decide it. Other venues, paper positions, flat rows,
+point-in-time reads (`as_of` set), and published position events carry
+`unknown`. Clients should show leveraged closing guidance only for
+`leverage` and plain selling guidance only for `cash`.
+
 **Request:**
 
 ```http
@@ -1625,6 +1634,7 @@ GET /api/positions
             "mode": "live",
             "position_cycle_public_id": "019e1a2b-4d5e-7f6a-8b9c-0d1e2f3a4b5c",
             "can_protect": true,
+            "financing": "leverage",
             "is_dust": false,
             "quantity_decimals": 8,
             "price_decimals": 1

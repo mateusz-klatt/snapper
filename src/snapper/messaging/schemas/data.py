@@ -68,6 +68,7 @@ from snapper.core.types import MarketDataExchange
 from snapper.core.types import OrderEventType
 from snapper.core.types import OrderExchange
 from snapper.core.types import PairedExecutionPolicy
+from snapper.core.types import PositionFinancing
 from snapper.infrastructure.network.egress_models import EgressPoolStatusSnapshot
 from snapper.infrastructure.network.egress_models import EgressTransferInterfaceSnapshot
 from snapper.interface.websocket.schemas import ExecutionMode
@@ -742,6 +743,11 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
             and operator pass the same trade-plane check those routes
             enforce. Set only on current ``GET /positions`` reads; None on
             published events and point-in-time reads.
+        financing: How the position is financed: ``cash`` for a proven
+            unleveraged Kraken Spot holding, ``leverage`` for a proven Kraken
+            Spot margin position, ``unknown`` otherwise. Proven only on
+            current ``GET /positions`` reads from the shard's fill replay;
+            published events and point-in-time reads carry ``unknown``.
         is_dust: Inherited display flag. True when a non-zero quantity
             lot-rounds to zero, the lot-rounded absolute quantity is
             below the venue minimum order size, or the USD notional is
@@ -771,6 +777,7 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
     position_cycle_public_id: str | None = None
     wallet_public_id: str = ""
     can_protect: bool | None = None
+    financing: PositionFinancing = "unknown"
 
 
 class AccountBalanceEntry(StrictBody):

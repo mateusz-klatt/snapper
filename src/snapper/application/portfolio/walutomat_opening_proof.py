@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime
 from typing import Final
+from typing import Literal
 from typing import Protocol
 
 from snapper.application.portfolio.spot_anchor_bootstrap import SpotAnchorObservation
@@ -21,6 +22,36 @@ REVIEWED_WALUTOMAT_OPENING_DIGESTS: Final[frozenset[str]] = frozenset(
     {"6ffa620f1aa5e948c91ed537ace32efbc371a70dee55f74c712f3b269916f3e2"}
 )
 """Exact full scan digests independently reviewed for this opening, including command history."""
+
+type WalutomatOpeningRefusal = Literal[
+    "wallet_busy",
+    "guard_required",
+    "guard_scope",
+    "digest_not_reviewed",
+    "provenance",
+    "credential_scope",
+    "credential_changed",
+    "balance_observation_changed",
+    "scan_scope",
+    "scan_balances",
+    "population_changed",
+    "execution_watermark",
+]
+"""Fixed names for the checks that can refuse an opening, safe to log."""
+
+
+class WalutomatOpeningRefusedError(RuntimeError):
+    """The database refused to store an opening for one named reason."""
+
+    def __init__(self, reason: WalutomatOpeningRefusal, message: str) -> None:
+        """Keep the reason apart from the message, which is never logged.
+
+        Args:
+            reason: Name of the check that refused the opening.
+            message: Description for callers and tests.
+        """
+        super().__init__(message)
+        self.reason: WalutomatOpeningRefusal = reason
 
 
 class WalutomatOpeningRevision(Protocol):
