@@ -3,6 +3,8 @@
 import json
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
+from datetime import tzinfo
 from pathlib import Path
 from typing import NamedTuple
 from typing import cast
@@ -28,6 +30,7 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.mcp import futures_keeper_rounds
 from snapper.mcp.futures_keeper_rounds import TOOL_NAME
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import TOOL_OAUTH_SCOPES
@@ -47,6 +50,24 @@ class _World(NamedTuple):
     operator: str
     mine: str
     foreign: str
+
+
+_FIXED_NOW = KEEPER_START + timedelta(hours=1)
+
+
+class _FixedDateTime(datetime):
+    """Return a fixed instant for ``now()`` so fixture trading days never age out."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        """Return the fixed clock in the requested timezone."""
+        return _FIXED_NOW if tz is None else _FIXED_NOW.astimezone(tz)
+
+
+@pytest.fixture(autouse=True)
+def _fix_tool_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the MCP tool clock next to the synthetic keeper records."""
+    monkeypatch.setattr(futures_keeper_rounds, "datetime", _FixedDateTime)
 
 
 def _uuid() -> str:

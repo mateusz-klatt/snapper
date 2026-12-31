@@ -1,6 +1,9 @@
 """Tests for the REST read of the futures keeper rounds (#1420)."""
 
 from collections.abc import AsyncIterator
+from datetime import datetime
+from datetime import timedelta
+from datetime import tzinfo
 from pathlib import Path
 from uuid import uuid7
 
@@ -20,8 +23,10 @@ from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.server import futures_keeper_round_routes
 from snapper.server.app import create_app
 from snapper.server.dependencies import get_repository_dependency
+from tests.helpers.keeper_rounds import KEEPER_START
 from tests.helpers.keeper_rounds import KEEPER_WALLET
 from tests.helpers.keeper_rounds import OTHER_KEEPER_WALLET
 from tests.helpers.keeper_rounds import closed_strategy_round
@@ -29,6 +34,22 @@ from tests.helpers.keeper_rounds import open_operator_round
 from tests.helpers.keeper_rounds import refused_round
 
 _PATH = "/api/orders/futures-keeper-rounds"
+_FIXED_NOW = KEEPER_START + timedelta(hours=1)
+
+
+class _FixedDateTime(datetime):
+    """Return a fixed instant for ``now()`` so fixture trading days never age out."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        """Return the fixed clock in the requested timezone."""
+        return _FIXED_NOW if tz is None else _FIXED_NOW.astimezone(tz)
+
+
+@pytest.fixture(autouse=True)
+def _fix_route_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the route clock next to the synthetic keeper records."""
+    monkeypatch.setattr(futures_keeper_round_routes, "datetime", _FixedDateTime)
 
 
 @pytest.fixture
