@@ -1045,6 +1045,10 @@ async def test_identical_double_failure_retries_after_ten_minute_pause_and_then_
         and caches the verified clean key.
     """
     monkeypatch.setattr(
+        "snapper.application.portfolio.walutomat_opening_proof.REVIEWED_WALUTOMAT_OPENING_DIGESTS",
+        frozenset(),
+    )
+    monkeypatch.setattr(
         "snapper.messaging.executors.base.ExchangeExecutorService._maybe_bootstrap_spot_anchor",
         AsyncMock(),
     )

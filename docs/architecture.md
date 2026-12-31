@@ -451,8 +451,8 @@ An unreviewed scan cannot establish the opening balance. An independent
 review must cover the exact command histories, venue events, order linkage,
 refusals and two matching passes. Only the digest of that evidence belongs
 in `REVIEWED_WALUTOMAT_OPENING_DIGESTS` in `walutomat_opening_proof.py`.
-The set starts empty. A review of one window grants no authority for a later
-tip, a rotated key or a changed account. Keep identifiers and balances private.
+The set is empty until a window has been reviewed. Each approval applies only to its
+specific tip, key revision and account. Keep identifiers and balances private.
 
 Set `WALUTOMAT_PRIVATE_SCAN_RECEIPT_DIR` on the executor to retain private
 review evidence. Create the directory on an operator-only filesystem that
