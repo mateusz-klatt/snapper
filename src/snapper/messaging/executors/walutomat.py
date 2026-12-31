@@ -18,6 +18,7 @@ from typing import ClassVar
 from typing import Final
 
 from loguru import logger
+from sqlalchemy.exc import DBAPIError
 
 from snapper.application.portfolio import walutomat_opening_proof
 from snapper.application.portfolio.spot_anchor_bootstrap import SpotAnchorNotCertifiableError
@@ -60,6 +61,25 @@ _OPENING_SCAN_PASS_TIMEOUT_S: Final = 15.0
 
 _OPENING_SCAN_RETRY_COOLDOWN_S: Final = 600.0
 """Minimum monotonic pause (10 minutes) after any incomplete or refused scan attempt."""
+
+
+def _opening_failure_reason(exc: Exception) -> str:
+    """Name a failed opening attempt without exposing the error's message.
+
+    Args:
+        exc: Error that ended the attempt.
+
+    Returns:
+        A fixed reason code. ``sources_busy`` means that another writer had one
+        of the rows or tables that the insertion locks without waiting.
+    """
+    if isinstance(exc, walutomat_opening_proof.WalutomatOpeningRefusedError):
+        return exc.reason
+    if isinstance(exc, TimeoutError):
+        return "scan_timeout"
+    if isinstance(exc, DBAPIError) and getattr(exc.orig, "sqlstate", None) == "55P03":
+        return "sources_busy"
+    return "opening_scan_failed"
 
 
 async def _write_private_opening_receipt(directory: str, digest: str, canonical: bytes) -> None:
@@ -593,7 +613,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 self._next_opening_scan_retry_at = time.monotonic() + _OPENING_SCAN_RETRY_COOLDOWN_S
         except Exception as exc:
             self._next_opening_scan_retry_at = time.monotonic() + _OPENING_SCAN_RETRY_COOLDOWN_S
-            reason = "scan_timeout" if isinstance(exc, TimeoutError) else "opening_scan_failed"
+            reason = _opening_failure_reason(exc)
             logger.warning(
                 f"[walutomat] opening history scan degraded: "
                 f"reason={reason} error_type={type(exc).__name__}"

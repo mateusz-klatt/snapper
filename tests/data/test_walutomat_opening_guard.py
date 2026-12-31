@@ -20,6 +20,7 @@ from snapper.application.portfolio import walutomat_opening_proof
 from snapper.application.portfolio.walutomat_venue_scan import _population_digest
 from snapper.application.portfolio.walutomat_venue_scan import _WalutomatOpeningBinding
 from snapper.config.credentials import CredentialVersion
+from snapper.data import repository as repository_module
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import WalutomatOpeningGuard
 from snapper.data.repository_types import SpotReconciliationAnchorRow
@@ -43,6 +44,21 @@ _RAW_BALANCE = (
     '"total_decimal":"25.00","free_decimal":"25.00","used_decimal":"0.00",'
     '"numeric_provenance":"venue_raw"}'
 )
+
+_REASONS = {
+    "guard required": "guard_required",
+    "digest is not reviewed": "digest_not_reviewed",
+    "provenance mismatch": "provenance",
+    "guard scope mismatch": "guard_scope",
+    "credential scope mismatch": "credential_scope",
+    "scan scope mismatch": "scan_scope",
+    "scan balances mismatch": "scan_balances",
+    "order population changed": "population_changed",
+    "credential changed": "credential_changed",
+    "balance observation changed": "balance_observation_changed",
+    "not the committed execution tip": "execution_watermark",
+    "wallet is busy": "wallet_busy",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +135,12 @@ async def opening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
 
 
 async def _refused(opening: _Opening, guard: WalutomatOpeningGuard | None, reason: str) -> None:
-    """Require a refusal and no stored opening for the requested account."""
-    with pytest.raises(RuntimeError, match=reason):
+    """Require a refusal with its own reason code and no stored opening."""
+    with pytest.raises(
+        walutomat_opening_proof.WalutomatOpeningRefusedError, match=reason
+    ) as refusal:
         await opening.repo.record_spot_reconciliation_anchor(opening.anchor, opening_guard=guard)
+    assert refusal.value.reason == _REASONS[reason]
     stored = await opening.repo.get_spot_reconciliation_anchor(
         _WALLET, opening.anchor["exchange"], opening.anchor["mode"]
     )
@@ -350,18 +369,34 @@ async def test_guard_preserves_execution_watermark_check(opening: _Opening) -> N
     await _refused(opening, opening.guard, "not the committed execution tip")
 
 
-@pytest.mark.parametrize("available", (False, True))
-async def test_postgresql_guard_tries_the_wallet_fence(opening: _Opening, available: bool) -> None:
-    """Avoid waiting for a wallet writer when opening a PostgreSQL transaction.
+@pytest.mark.parametrize(
+    ("answers", "available"),
+    (
+        ([True], True),
+        ([False, False, True], True),
+        ([False] * repository_module._WALUTOMAT_OPENING_FENCE_TRIES, False),
+    ),
+)
+async def test_postgresql_guard_tries_the_wallet_fence(
+    opening: _Opening, answers: list[bool], available: bool
+) -> None:
+    """Wait a bounded time for a wallet writer without queueing for its lock.
 
-    Given: A PostgreSQL session with a busy or available execution fence.
+    Given: A PostgreSQL session whose execution fence is free, becomes free or stays busy.
     When: The opening transaction starts.
-    Then: It reads after acquiring a nonblocking lock on the canonical wallet.
+    Then: It repeats a nonblocking try on the canonical wallet, stops at the first
+        success and gives up after the last try.
     """
     session = AsyncMock(spec=AsyncSession)
-    session.scalar.return_value = available
-    with patch.object(
-        SQLAlchemyRepository, "dialect_name", new_callable=PropertyMock, return_value="postgresql"
+    session.scalar.side_effect = answers
+    with (
+        patch.object(
+            SQLAlchemyRepository,
+            "dialect_name",
+            new_callable=PropertyMock,
+            return_value="postgresql",
+        ),
+        patch.object(repository_module.asyncio, "sleep", new_callable=AsyncMock) as sleep,
     ):
         assert await opening.repo._begin_walutomat_opening(session, _WALLET) is available
         await opening.repo._fence_walutomat_population(session)
@@ -370,10 +405,21 @@ async def test_postgresql_guard_tries_the_wallet_fence(opening: _Opening, availa
     assert str(fence.args[0]) == (
         "LOCK TABLE instruments, orders, trade_commands, venue_events IN SHARE MODE NOWAIT"
     )
-    session.scalar.assert_awaited_once()
-    query, params = session.scalar.await_args.args
-    assert "pg_try_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))" in str(query)
-    assert params == {"wid": _WALLET}
+    assert session.scalar.await_count == len(answers)
+    pauses = [call.args for call in sleep.await_args_list]
+    assert pauses == [(repository_module._WALUTOMAT_OPENING_FENCE_PAUSE_S,)] * (len(answers) - 1)
+    for call in session.scalar.await_args_list:
+        query, params = call.args
+        assert "pg_try_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))" in str(
+            query
+        )
+        assert params == {"wid": _WALLET}
+
+
+def test_waiting_for_the_wallet_leaves_time_for_the_checks() -> None:
+    """All pauses together stay within half of the two-second opening budget."""
+    pauses = repository_module._WALUTOMAT_OPENING_FENCE_TRIES - 1
+    assert pauses * repository_module._WALUTOMAT_OPENING_FENCE_PAUSE_S <= 1.0
 
 
 async def test_busy_wallet_refuses_only_new_inserts(opening: _Opening) -> None:
