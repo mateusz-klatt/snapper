@@ -287,6 +287,7 @@ from snapper.server.pnl_read_guard import finish_pnl_reads
 from snapper.server.portfolio_timeline_routes import router as portfolio_timeline_router
 from snapper.server.position_cycle_routes import router as position_cycle_router
 from snapper.server.position_display import build_position_payloads
+from snapper.server.position_financing import with_position_financing
 from snapper.server.process_routes import router as process_router
 from snapper.server.provenance_middleware import ClientProvenanceMiddleware
 from snapper.server.rate_limiting import limiter
@@ -3049,6 +3050,9 @@ def _create_orders_executions_router() -> APIRouter:
         cycles (net of booked quote and applicable base execution fees and
         funding accruals; unpriced third-currency fees are excluded), whereas
         ``position_cycle_public_id`` identifies only the currently open cycle.
+        ``financing`` is ``cash`` or ``leverage`` only when the live Kraken
+        Spot shard's fill replay proves it on a current read, and ``unknown``
+        otherwise.
 
         Args:
             request: FastAPI request (provides REST tracker for provenance).
@@ -3072,11 +3076,15 @@ def _create_orders_executions_router() -> APIRouter:
                 wallet_public_ids=target_wallets,
                 current_marks=as_of is None,
             )
-            items = await _with_protect_eligibility(
+            items = await with_position_financing(
                 repo,
-                await build_position_payloads(repo, rows, processing_date),
-                _auth,
-                None if as_of is not None else processing_date,
+                await _with_protect_eligibility(
+                    repo,
+                    await build_position_payloads(repo, rows, processing_date),
+                    _auth,
+                    None if as_of is not None else processing_date,
+                ),
+                as_of is None,
             )
             tracker: SequenceTracker = request.app.state.rest_tracker
             sid = tracker.session_id
