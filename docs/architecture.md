@@ -482,6 +482,16 @@ An interrupted attempt must gather fresh evidence. After insertion the
 next independent observation must reconcile against the opening before
 the account can report `matched`.
 
+The insertion waits up to about one second for the wallet's execution fence,
+because orders and fills of the wallet's other exchanges use it too. If the
+fence stays busy, the opening is refused as `wallet_busy`. After any refusal
+the next attempt follows after ten minutes at the earliest. The warning
+`opening history scan degraded` names the check that refused, for example
+`credential_changed`, `population_changed` or `execution_watermark`.
+`sources_busy` means that another writer had a row or table that the
+insertion locks without waiting. The warning contains no amounts, IDs or
+database messages.
+
 A fee can hide the credit leg when the scan stops at the last pre-window
 entry for each currency. If the two retained API entries are a currency
 exchange and a commission in different currencies with the same transaction,
