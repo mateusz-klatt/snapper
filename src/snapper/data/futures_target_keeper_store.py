@@ -5,6 +5,7 @@ changes nothing. When two processes store the same order at the same time, only 
 is told that its record is new, and only that one may send the order.
 """
 
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -18,6 +19,7 @@ from typing import Literal
 from typing import Protocol
 from typing import TypedDict
 from typing import cast
+from uuid import UUID
 
 from sqlalchemy import Table
 from sqlalchemy import select
@@ -197,6 +199,51 @@ async def load_records(
     async with repository.session() as session:
         rows = (await session.scalars(query)).all()
     return _by_scope(rows)
+
+
+async def load_wallet_records(
+    repository: KeeperRepository,
+    wallet_public_ids: Collection[str] | None,
+    since: date,
+    mode: KeeperMode | None = None,
+) -> dict[KeeperScope, list[KeeperRecord]]:
+    """Read the records of some wallets whose rounds began on or after a day, for display.
+
+    It only reads and takes no lock, so it never holds up the loop. All orders of a round
+    share its trading day, so the day bound never splits a round.
+
+    Args:
+        repository: Database of the records.
+        wallet_public_ids: Wallets to read, or None for every wallet. An ID that is no UUID
+            can't name a keeper wallet and is left out.
+        since: First trading day to read.
+        mode: ``live`` or ``dry_run``, or None for both.
+
+    Returns:
+        The records per wallet, mode and contract, oldest first.
+    """
+    query = select(FuturesKeeperRecord).where(FuturesKeeperRecord.trading_day >= since)
+    if wallet_public_ids is not None:
+        wanted = sorted(_canonical_wallets(wallet_public_ids))
+        if not wanted:
+            return {}
+        query = query.where(FuturesKeeperRecord.wallet_public_id.in_(wanted))
+    if mode is not None:
+        query = query.where(FuturesKeeperRecord.mode == mode)
+    async with repository.session() as session:
+        rows = (await session.scalars(query.order_by(FuturesKeeperRecord.happened_at))).all()
+    return _by_scope(rows)
+
+
+def _canonical_wallets(wallet_public_ids: Iterable[str]) -> set[str]:
+    """Write wallet IDs the way the keeper stores them, and drop what is no UUID."""
+    found: set[str] = set()
+    for wallet in wallet_public_ids:
+        try:
+            found.add(str(UUID(wallet)))
+        except ValueError:
+            continue
+    return found
 
 
 async def load_keeper_scope_rounds(

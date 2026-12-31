@@ -61,6 +61,7 @@ TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "get_market_view": frozenset({SNAPPER_READ}),
     "list_research_rounds": frozenset({SNAPPER_READ}),
     "list_orders": frozenset({SNAPPER_READ}),
+    "list_futures_keeper_rounds": frozenset({SNAPPER_READ}),
     "get_order_status": frozenset({SNAPPER_READ}),
     "list_positions": frozenset({SNAPPER_READ}),
     "list_venue_account_states": frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ}),
