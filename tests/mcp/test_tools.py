@@ -22,6 +22,7 @@ from typing import Any
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
@@ -392,6 +393,11 @@ def _price_fields_for(order_type: str) -> dict[str, float]:
 class TestSubmitManualOrderTool:
     """Coverage for the ``submit_manual_order`` MCP tool."""
 
+    @pytest.fixture(autouse=True)
+    def _no_plan_holds_the_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Answer every key lookup of the mocked repository with "no plan holds the key"."""
+        monkeypatch.setattr("snapper.mcp.tools.load_stored_key_plan", AsyncMock(return_value=None))
+
     @pytest.mark.parametrize(
         ("has_caps", "price", "latched", "refusal"),
         [
@@ -464,8 +470,10 @@ class TestSubmitManualOrderTool:
             assert repo.insert_trade_command.await_args.args[0]["quantity"] == 0.001
             assert repo.insert_execution_plan.await_args.args[0]["total_quantity"] == 0.001
             return
-        with pytest.raises(ToolError, match=refusal):
-            await call_raw_tool(server, "submit_manual_order", arguments)
+        with patch("snapper.mcp.tools.load_stored_key_plan", AsyncMock(return_value=None)):
+            answer = _decode_envelope(await call_raw_tool(server, "submit_manual_order", arguments))
+        assert (answer["success"], answer["error_code"]) == (False, refusal)
+        assert answer["details"]["outcome"] == "refused_before_sending"
         repo.insert_execution_plan.assert_not_awaited()
         repo.insert_trade_command.assert_not_awaited()
 
@@ -1231,7 +1239,8 @@ class TestSubmitManualOrderTool:
             ``reduce_only``,
         When: ``submit_manual_order`` runs,
         Then: the plan params carry exactly the key set they carried
-            before the modifiers existed and the command row still
+            before the modifiers existed, plus the request digest that
+            tells a retry from another order, and the command row still
             holds ``leverage=None`` / ``reduce_only=False``. This is
             the compatibility proof: every MCP client that never
             learns about the new parameters keeps producing identical
@@ -1246,6 +1255,7 @@ class TestSubmitManualOrderTool:
             "child_client_order_id",
             "native_instrument",
             "price",
+            "request_digest",
         }
         assert cmd_row["leverage"] is None
         assert cmd_row["reduce_only"] is False
@@ -1673,12 +1683,12 @@ class TestSubmitManualOrderTool:
 
     @pytest.mark.asyncio
     async def test_caps_violation_propagates(self) -> None:
-        """Enforcer rejection → CapsViolationError surfaces to MCP client.
+        """Enforcer rejection → the caps refusal envelope reaches the MCP client.
 
-        Given: the caps guard raises on entry,
+        Given: the caps guard raises on entry and no plan holds the key,
         When: ``submit_manual_order`` runs,
-        Then: CapsViolationError propagates and the repository insert
-            is NEVER invoked — mirroring REST 422 behavior.
+        Then: the envelope names the cap, says the key is still free, and
+            the repository insert is NEVER invoked — mirroring REST 422.
         """
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock()
@@ -1688,28 +1698,31 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_reject(),
         )
-        with pytest.raises(ToolError) as exc:
-            await call_raw_tool(
-                server,
-                "submit_manual_order",
-                {
-                    "exchange": "kraken",
-                    "instrument": "BTC-USD",
-                    "instrument_public_id": "inst-1",
-                    "side": "buy",
-                    "order_type": "market",
-                    "quantity": 1.0,
-                    "wallet_public_id": "wallet-1",
-                    "idempotency_key": "idem-x",
-                },
+        with patch("snapper.mcp.tools.load_stored_key_plan", AsyncMock(return_value=None)):
+            answer = _decode_envelope(
+                await call_raw_tool(
+                    server,
+                    "submit_manual_order",
+                    {
+                        "exchange": "kraken",
+                        "instrument": "BTC-USD",
+                        "instrument_public_id": "inst-1",
+                        "side": "buy",
+                        "order_type": "market",
+                        "quantity": 1.0,
+                        "wallet_public_id": "wallet-1",
+                        "idempotency_key": "idem-x",
+                    },
+                )
             )
-        assert "max_open_orders" in str(exc.value)
+        assert (answer["success"], answer["error_code"]) == (False, "max_open_orders")
+        assert answer["details"]["new_idempotency_key_required"] is False
         repo.insert_execution_plan.assert_not_called()
         repo.insert_trade_command.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_denied_for_role_without_create_orders(self) -> None:
-        """Caller missing CREATE_ORDERS → PermissionError, no DB touch."""
+        """Caller missing CREATE_ORDERS → ``permission_denied`` envelope, no DB touch."""
         repo = AsyncMock()
         saved = ROLE_PERMISSIONS.get(UserRole.VIEWER)
         ROLE_PERMISSIONS[UserRole.VIEWER] = set()
@@ -1721,7 +1734,7 @@ class TestSubmitManualOrderTool:
                 caps_enforcer_getter=lambda: None,
                 claims_getter=lambda: _make_claims(role=UserRole.VIEWER),
             )
-            with pytest.raises(ToolError) as exc:
+            answer = _decode_envelope(
                 await call_raw_tool(
                     server,
                     "submit_manual_order",
@@ -1736,7 +1749,10 @@ class TestSubmitManualOrderTool:
                         "idempotency_key": "idem-y",
                     },
                 )
-            assert "create:orders" in str(exc.value)
+            )
+            assert (answer["success"], answer["error_code"]) == (False, "permission_denied")
+            assert "create:orders" in answer["message"]
+            assert repo.mock_calls == []
         finally:
             if saved is not None:
                 ROLE_PERMISSIONS[UserRole.VIEWER] = saved
@@ -1769,19 +1785,17 @@ class TestSubmitManualOrderTool:
         assert "lifespan startup" in str(exc.value)
 
     @pytest.mark.asyncio
-    async def test_idempotency_conflict_postgres_sqlstate_maps_to_http_409(self) -> None:
-        """PostgreSQL unique-violation SQLSTATE 23505 → HTTP 409.
+    async def test_idempotency_conflict_postgres_sqlstate_maps_to_key_reused(self) -> None:
+        """PostgreSQL unique-violation SQLSTATE 23505 → ``idempotency_key_reused``.
 
         Given: ``insert_execution_plan`` raises :class:`IntegrityError`
             whose driver-level ``orig`` exception carries
             ``pgcode='23505'`` (PostgreSQL standard SQLSTATE for
             unique-constraint violation),
         When: the write tool runs,
-        Then: the client-visible :class:`ToolError` carries the 409
-            conflict detail, with the ``status_code=409``
-            :class:`fastapi.HTTPException` as its cause — on the
-            JSON-RPC tool path no ASGI handler exists, so the message
-            is the only channel a retrying client can read. Detection
+        Then: the client gets the ``idempotency_key_reused`` envelope
+            because the plan holding the key can't be read, and no
+            command is written. Detection
             uses structured inspection of ``orig.pgcode`` and the
             violated ``constraint_name``, NOT
             substring matching — a reformatted message from a psycopg
@@ -1802,31 +1816,34 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError) as exc:
-            await call_raw_tool(
-                server,
-                "submit_manual_order",
-                {
-                    "exchange": "kraken",
-                    "instrument": "BTC-USD",
-                    "instrument_public_id": "inst-1",
-                    "side": "buy",
-                    "order_type": "market",
-                    "quantity": 1.0,
-                    "wallet_public_id": "wallet-1",
-                    "idempotency_key": "idem-dup-pg",
-                },
+        with patch("snapper.mcp.tools.load_stored_key_plan", AsyncMock(return_value=None)):
+            answer = _decode_envelope(
+                await call_raw_tool(
+                    server,
+                    "submit_manual_order",
+                    {
+                        "exchange": "kraken",
+                        "instrument": "BTC-USD",
+                        "instrument_public_id": "inst-1",
+                        "side": "buy",
+                        "order_type": "market",
+                        "quantity": 1.0,
+                        "wallet_public_id": "wallet-1",
+                        "idempotency_key": "idem-dup-pg",
+                    },
+                )
             )
-        assert "Idempotency key already used" in str(exc.value)
-        anticipated = exc.value.__cause__
-        assert isinstance(anticipated, ToolError)
-        http_cause = anticipated.__cause__
-        assert isinstance(http_cause, HTTPException)
-        assert http_cause.status_code == 409
+        assert (answer["success"], answer["error_code"]) == (False, "idempotency_key_reused")
+        assert answer["details"] == {
+            "outcome": "unknown",
+            "payload_matches": None,
+            "send_again": False,
+        }
+        repo.insert_trade_command.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_idempotency_conflict_sqlite_extcode_maps_to_http_409(self) -> None:
-        """SQLite extended result code 2067 → HTTP 409.
+    async def test_idempotency_conflict_sqlite_extcode_maps_to_key_reused(self) -> None:
+        """SQLite extended result code 2067 → ``idempotency_key_reused``.
 
         Given: ``insert_execution_plan`` raises :class:`IntegrityError`
             whose driver ``orig`` exception carries
@@ -1854,27 +1871,30 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError) as exc:
-            await call_raw_tool(
-                server,
-                "submit_manual_order",
-                {
-                    "exchange": "kraken",
-                    "instrument": "BTC-USD",
-                    "instrument_public_id": "inst-1",
-                    "side": "buy",
-                    "order_type": "market",
-                    "quantity": 1.0,
-                    "wallet_public_id": "wallet-1",
-                    "idempotency_key": "idem-dup-sqlite",
-                },
+        with patch("snapper.mcp.tools.load_stored_key_plan", AsyncMock(return_value=None)):
+            answer = _decode_envelope(
+                await call_raw_tool(
+                    server,
+                    "submit_manual_order",
+                    {
+                        "exchange": "kraken",
+                        "instrument": "BTC-USD",
+                        "instrument_public_id": "inst-1",
+                        "side": "buy",
+                        "order_type": "market",
+                        "quantity": 1.0,
+                        "wallet_public_id": "wallet-1",
+                        "idempotency_key": "idem-dup-sqlite",
+                    },
+                )
             )
-        assert "Idempotency key already used" in str(exc.value)
-        anticipated = exc.value.__cause__
-        assert isinstance(anticipated, ToolError)
-        http_cause = anticipated.__cause__
-        assert isinstance(http_cause, HTTPException)
-        assert http_cause.status_code == 409
+        assert (answer["success"], answer["error_code"]) == (False, "idempotency_key_reused")
+        assert answer["details"] == {
+            "outcome": "unknown",
+            "payload_matches": None,
+            "send_again": False,
+        }
+        repo.insert_trade_command.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1984,9 +2004,9 @@ class TestSubmitManualOrderTool:
             raises,
         When: ``submit_manual_order`` runs,
         Then: the tool calls ``update_execution_plan_status`` with
-            ``new_status='failed'`` before re-raising, preventing an
-            orphaned pending plan — matches REST ``create_order``
-            compensation in order_routes.py.
+            ``new_status='failed'``, preventing an orphaned pending plan —
+            matches REST ``create_order`` compensation in order_routes.py —
+            and answers that the outcome is unknown, without the error text.
         """
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(return_value=(1, "plan-pid"))
@@ -1997,7 +2017,7 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError) as exc:
+        answer = _decode_envelope(
             await call_raw_tool(
                 server,
                 "submit_manual_order",
@@ -2012,11 +2032,15 @@ class TestSubmitManualOrderTool:
                     "idempotency_key": "idem-cmd-fail",
                 },
             )
-        assert "broker down" in str(exc.value)
+        )
+        assert (answer["success"], answer["error_code"]) == (False, "order_outcome_unknown")
+        assert answer["details"]["send_again"] is False
+        assert "broker down" not in json.dumps(answer)
         repo.update_execution_plan_status.assert_awaited_once()
         compensation_kwargs = repo.update_execution_plan_status.await_args.kwargs
         assert compensation_kwargs["public_id"] == "plan-pid"
         assert compensation_kwargs["new_status"] == "failed"
+        assert compensation_kwargs["last_error"] == "MCP TradeCommand insert failed: broker down"
         plan_row = repo.insert_execution_plan.await_args.args[0]
         cmd_row = repo.insert_trade_command.await_args.args[0]
         assert is_uuid7(compensation_kwargs["session_id"])
@@ -2024,15 +2048,15 @@ class TestSubmitManualOrderTool:
         assert compensation_kwargs["sequence_id"] == cmd_row["sequence_id"] + 1
 
     @pytest.mark.asyncio
-    async def test_compensation_failure_still_reraises_original(self) -> None:
-        """If plan-status compensation itself fails, original error still bubbles.
+    async def test_compensation_failure_still_answers_outcome_unknown(self) -> None:
+        """If plan-status compensation itself fails, the answer stays "unknown".
 
         Given: command insert fails AND the compensation call
             (``update_execution_plan_status``) also fails,
         When: the tool runs,
-        Then: the ORIGINAL command-insert exception is what the
-            caller sees — the compensation failure is logged but
-            does not mask the real root cause.
+        Then: the caller is told the outcome is unknown and not to send
+            again — the compensation failure is logged but does not
+            change the answer, and no error text leaks.
         """
         repo = AsyncMock()
         repo.insert_execution_plan = AsyncMock(return_value=(1, "plan-pid"))
@@ -2045,7 +2069,7 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError) as exc:
+        answer = _decode_envelope(
             await call_raw_tool(
                 server,
                 "submit_manual_order",
@@ -2060,7 +2084,10 @@ class TestSubmitManualOrderTool:
                     "idempotency_key": "idem-dbl-fail",
                 },
             )
-        assert "broker down" in str(exc.value)
+        )
+        assert (answer["success"], answer["error_code"]) == (False, "order_outcome_unknown")
+        assert "broker down" not in json.dumps(answer)
+        assert "compensation blew up" not in json.dumps(answer)
 
     @pytest.mark.asyncio
     async def test_wallet_out_of_scope_rejects_before_any_write(self) -> None:
@@ -2069,7 +2096,7 @@ class TestSubmitManualOrderTool:
         Given: the repository's ``list_accessible_wallets_for_operators``
             returns a set that does NOT include the target wallet,
         When: ``submit_manual_order`` is dispatched,
-        Then: a ``wallet_out_of_scope`` tool error surfaces AND neither
+        Then: a ``wallet_out_of_scope`` envelope comes back AND neither
             ``insert_execution_plan`` nor ``insert_trade_command`` is
             invoked — the scope gate fails closed before any write.
             Guards against regressions where a wiring refactor might
@@ -2085,7 +2112,7 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError) as exc:
+        answer = _decode_envelope(
             await call_raw_tool(
                 server,
                 "submit_manual_order",
@@ -2100,7 +2127,9 @@ class TestSubmitManualOrderTool:
                     "idempotency_key": "idem-scope-fail",
                 },
             )
-        assert "wallet_out_of_scope" in str(exc.value)
+        )
+        assert (answer["success"], answer["error_code"]) == (False, "wallet_out_of_scope")
+        assert answer["details"]["outcome"] == "refused_before_sending"
         repo.insert_execution_plan.assert_not_called()
         repo.insert_trade_command.assert_not_called()
 
@@ -2111,7 +2140,7 @@ class TestSubmitManualOrderTool:
         Given: the caller picks an ``operator_public_id`` that is not
             in their authenticated ``operator_public_ids``,
         When: ``submit_manual_order`` is dispatched,
-        Then: a ``operator_out_of_scope`` tool error surfaces AND no
+        Then: an ``operator_out_of_scope`` envelope comes back AND no
             DB calls fire (not even the scope-gate wallet lookup) —
             the operator gate short-circuits first. Closes the
             cross-operator attribution bypass.
@@ -2124,7 +2153,7 @@ class TestSubmitManualOrderTool:
             repository=repo,
             caps_enforcer=self._make_enforcer_admit(),
         )
-        with pytest.raises(ToolError) as exc:
+        answer = _decode_envelope(
             await call_raw_tool(
                 server,
                 "submit_manual_order",
@@ -2140,7 +2169,9 @@ class TestSubmitManualOrderTool:
                     "operator_public_id": "op-NOT-MINE",
                 },
             )
-        assert "operator_out_of_scope" in str(exc.value)
+        )
+        assert (answer["success"], answer["error_code"]) == (False, "operator_out_of_scope")
+        assert answer["details"]["outcome"] == "refused_before_sending"
         repo.list_accessible_wallets_for_operators.assert_not_called()
         repo.insert_execution_plan.assert_not_called()
         repo.insert_trade_command.assert_not_called()
