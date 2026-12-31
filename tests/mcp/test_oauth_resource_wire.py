@@ -282,7 +282,7 @@ async def test_account_discovery_prompts_before_calling(
     """
     token = _access_token(wire_case)
     original = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token, version=version))
-    assert len(original) == 15
+    assert len(original) == 16
     await _allow_account_read(wire_case)
     catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token, version=version))
     assert catalog.keys() == original.keys() | _ACCOUNT_TOOLS
@@ -356,7 +356,7 @@ async def test_account_discovery_requires_a_new_grant(wire_case: HttpCase) -> No
     assert refreshed.status_code == 200
     reduced = refreshed.json()["access_token"]
     catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=reduced))
-    assert len(catalog) == 15
+    assert len(catalog) == 16
     assert catalog.keys().isdisjoint(_ACCOUNT_TOOLS)
 
 
@@ -373,7 +373,7 @@ async def test_discovery_does_not_apply_to_another_client(wire_case: HttpCase) -
     token = _access_token(wire_case)
     await _allow_account_read(wire_case)
     catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token))
-    assert len(catalog) == 15
+    assert len(catalog) == 16
     assert catalog.keys().isdisjoint(_ACCOUNT_TOOLS)
 
 
@@ -471,7 +471,7 @@ async def test_account_discovery_is_per_request(wire_case: HttpCase) -> None:
         asyncio.to_thread(_rpc, wire_case.client, "tools/list", {}, token=token),
         asyncio.to_thread(_rpc, wire_case.client, "tools/list", {}, token=other.access_token),
     )
-    assert len(_catalog(ordinary)) == 15
+    assert len(_catalog(ordinary)) == 16
     assert _catalog(offered).keys() == _catalog(ordinary).keys() | _ACCOUNT_TOOLS
 
 

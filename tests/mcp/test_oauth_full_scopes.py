@@ -274,14 +274,14 @@ async def test_read_only_kill_switch_rejects_existing_write_access_token(
         await read_only_service.verify_access_token(token)
 
 
-def test_full_scope_oauth_login_sees_all_30_tools_and_revocation_kills_them(
+def test_full_scope_oauth_login_sees_all_31_tools_and_revocation_kills_them(
     full_scope_case: HttpCase,
 ) -> None:
     """A full-scope OAuth login sees every catalog tool with accurate annotations.
 
     Given: An ADMIN owner approving a client registered with all 8 scopes.
     When: The access token lists tools, checks annotations, and is later revoked.
-    Then: All 30 tools appear (including the 6 history/preview tools), write tools carry
+    Then: All 31 tools appear (including the 6 history/preview tools), write tools carry
         ``readOnlyHint=False``, read tools carry ``readOnlyHint=True``, and revocation
         immediately causes ``tools/list`` to return 401.
     """
@@ -290,7 +290,7 @@ def test_full_scope_oauth_login_sees_all_30_tools_and_revocation_kills_them(
     catalog = _catalog(_rpc(full_scope_case.client, "tools/list", {}, token=token))
 
     assert set(catalog) == set(TOOL_OAUTH_SCOPES) == set(MCP_TOOL_VISIBILITY_POLICY)
-    assert len(catalog) == 30
+    assert len(catalog) == 31
     for name in _HISTORY_TOOLS:
         assert name in catalog
     for name in _WRITE_TOOLS:

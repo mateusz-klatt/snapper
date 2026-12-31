@@ -1151,6 +1151,37 @@ Permission `read:orders`, and the same wallets as `GET /api/orders`.
 GET /api/orders/not-placed?hours=24&limit=20
 ```
 
+### GET /api/orders/futures-keeper-rounds
+
+Rounds of the futures loop (the futures target keeper on Kraken Futures),
+the newest opening first, one row per round from the loop's own journal. The
+loop creates no trade commands, so `GET /api/orders` doesn't have these
+orders. The read changes nothing, and a round can't be canceled: every row
+has `source: "futures_keeper"` and `cancelable: false`.
+
+Permission `read:orders`, and the same wallets as `GET /api/orders`.
+
+| Parameter | Default | |
+|---|---|---|
+| `mode` | both | `live` or `dry_run` |
+| `days` | 30 | how far back a round may have begun, at most 366 |
+| `limit` | 50 | at most 200 |
+| `operator_public_id`, `wallet_public_id` | | optional scope |
+
+Amounts are exact decimal text, prices and money in USD, and `null` means
+unknown. `initiator` is `strategy` for round 0 of a trading day and
+`operator` for a test that an operator started. `outcome` is `in_progress`
+until the loop records the end, `closed` with a known result, `unknown`
+when the recorded executions don't add up, or `not_opened` when no opening
+order executed. `result_usd` is the profit after fees without funding, and
+`null` for `in_progress` and `unknown`. `fee_source` is `estimated` while
+an execution still carries the assumed taker fee, and then the result is
+estimated too.
+
+```http
+GET /api/orders/futures-keeper-rounds?mode=live&days=7
+```
+
 ### Order proposals of an assistant
 
 An assistant proposes a paper order over MCP, and its owner decides here. All
