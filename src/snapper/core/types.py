@@ -758,6 +758,15 @@ OrderExchange = Literal[
 ]
 """Exchanges capable of order execution (paper simulator + live venues)."""
 
+PositionFinancing = Literal["cash", "leverage", "unknown"]
+"""How an open position is financed on its venue.
+
+``cash`` is a proven unleveraged Kraken Spot holding, ``leverage`` a proven
+Kraken Spot margin position, and ``unknown`` everything else: other venues,
+paper positions, point-in-time reads, and pools whose financing is not proven.
+Financing is never inferred from the side or the instrument.
+"""
+
 MarketSubscribeExchange = Literal[
     ExchangeEnum.KRAKEN,
     ExchangeEnum.KRAKEN_FUTURES,
