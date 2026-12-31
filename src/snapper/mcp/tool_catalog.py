@@ -69,6 +69,7 @@ MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "get_market_view": partial(_is_history_visible, permission=Permission.READ_MARKET_VIEWS),
     "list_research_rounds": partial(_is_history_visible, permission=Permission.READ_MARKET_VIEWS),
     "list_orders": Permission.READ_ORDERS,
+    "list_futures_keeper_rounds": Permission.READ_ORDERS,
     "get_order_status": Permission.READ_ORDERS,
     "list_positions": Permission.READ_POSITIONS,
     "list_venue_account_states": Permission.READ_ACCOUNT_STATE,

@@ -463,6 +463,20 @@ to `caps_enforcer_getter` at registration.
     Surfaces `order_not_found` for inaccessible wallets
     (anti-enumeration).
 
+- **`list_futures_keeper_rounds(wallet_public_id?, mode?, days=30,
+    limit=50)`** — read-only rounds of the futures loop (the futures
+    target keeper on Kraken Futures), newest first. The loop keeps its own
+    journal and creates no trade commands, so these orders are not in
+    `list_orders`, and `cancel_order` can't cancel them: every row has
+    `source="futures_keeper"` and `cancelable=false`. A row names contract,
+    side, size, average entry and exit price, fee (`fee_source` is
+    `estimated` while an execution carries the assumed taker fee), result
+    after fees without funding (`null` while `in_progress` or `unknown`),
+    times, and `initiator` (`strategy` for round 0 of a day, `operator` for
+    a test started by hand). Requires `READ_ORDERS` (OAuth `snapper.read`)
+    and covers the same wallets as `list_orders`, with the same
+    `order_not_found` for inaccessible wallets.
+
 - **`get_order_status(command_public_id: str)`** — single-order
     lookup keyed by the trade-command public id returned from
     `submit_manual_order`. Requires `READ_ORDERS`; unknown or
@@ -1324,6 +1338,7 @@ Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 | `list_positions` | `read:positions` | Active positions across accessible wallets |
 | `get_position_cycle` | `read:positions` | Open-to-close audit trail for a position cycle |
 | `list_orders` | `read:orders` | Paged order history across accessible wallets |
+| `list_futures_keeper_rounds` | `read:orders` | Read-only futures loop rounds across the wallets of `list_orders`; not cancelable |
 | `get_order_status` | `read:orders` | Single-order state and execution history |
 | `list_recent_signals` | `read:signals` | Strategy signals fired after a UTC `since` timestamp |
 | `list_ai_reviews` | `read:signals` | Finished AI reviews that `get_ai_review_aftermath` would open, without prompt and signal |

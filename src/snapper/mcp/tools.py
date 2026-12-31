@@ -7,7 +7,8 @@ role-to-permission matrix as REST routes, using the permission that
 matches the action:
 
 - ``READ_MARKET_DATA`` for ``list_instruments`` and ``get_ohlcv``.
-- ``READ_ORDERS`` for ``list_orders`` and ``get_order_status``.
+- ``READ_ORDERS`` for ``list_orders``, ``get_order_status`` and the read-only
+  ``list_futures_keeper_rounds``, which shares the wallet resolver of ``list_orders``.
 - ``READ_POSITIONS`` for ``list_positions`` and ``get_position_cycle``.
 - ``READ_ACCOUNT_STATE`` for ``list_venue_account_states``.
 - ``READ_SYSTEM_STATUS`` for ``market_data_health``.
@@ -137,6 +138,7 @@ from snapper.mcp.auth import ensure_operator_in_claims
 from snapper.mcp.auth import validate_user_instrument_scope
 from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
+from snapper.mcp.futures_keeper_rounds import register_futures_keeper_round_tool
 from snapper.mcp.history_tools import register_history_tools
 from snapper.mcp.history_tools import serialize_market_view
 from snapper.mcp.market_data_health import register_market_data_health_tools
@@ -2694,6 +2696,12 @@ def _register_read_only_tools(
         mcp_server,
         repository_getter=repository_getter,
         claims_getter=claims_getter,
+    )
+    register_futures_keeper_round_tool(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+        wallet_resolver=_resolve_target_wallets_for_mcp,
     )
     _register_order_preview_tool(
         mcp_server,
