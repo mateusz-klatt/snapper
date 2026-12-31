@@ -420,7 +420,7 @@ async def test_same_key_with_another_payload_is_refused(desk: _Desk) -> None:
     assert (other["success"], other["error_code"]) == (False, "idempotency_key_reused")
     assert _details(other) == {"outcome": "not_sent", "payload_matches": False}
     assert "different payload" in cast(str, other["message"])
-    assert first["command_public_id"] not in str(other)
+    assert cast(str, first["command_public_id"]) not in str(other)
     assert len(await desk.commands()) == 1
     assert len(await desk.dispatch()) == 1
 
@@ -465,7 +465,7 @@ async def test_key_held_by_another_user_or_surface_reveals_nothing(desk: _Desk) 
         assert answer["error_code"] == "idempotency_key_reused"
         assert _details(answer) == {"outcome": "not_sent", "payload_matches": None}
         assert _OTHER_USER not in str(answer)
-        assert other["plan_public_id"] not in str(answer)
+        assert cast(str, other["plan_public_id"]) not in str(answer)
     assert len(await desk.commands()) == 1
     assert len(await desk.dispatch()) == 1
 
