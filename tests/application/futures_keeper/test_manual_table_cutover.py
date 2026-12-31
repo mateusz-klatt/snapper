@@ -1,8 +1,11 @@
 """End-to-end and branch tests for cutting manual live keeper tests to ``futures_keeper_requests``."""
 
 import asyncio
+import re
 from collections.abc import AsyncIterator
 from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -13,7 +16,10 @@ from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import Select
+from sqlalchemy import event
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
 
 import snapper.data.native_account_identity_store as identity_store
 import snapper.data.native_account_read_store as read_store
@@ -157,13 +163,25 @@ async def _seed_identity_proof(
             ]
         )
         await session.commit()
-    selection = _selection(wallet_id, cred_id)
-    attempt_id = str(uuid7())
-    await begin_native_account_read(
+    return await _append_identity_proof(
+        repository, _selection(wallet_id, cred_id), account_uid, sequence_id=seq_base + 2
+    )
+
+
+async def _append_identity_proof(
+    repository: SQLAlchemyRepository,
+    selection: ExecutionClientSelection,
+    account_uid: str,
+    *,
+    sequence_id: int,
+    observed_at: datetime | None = None,
+) -> str:
+    """Append one real retained key observation for an already provisioned wallet."""
+    attempt = await begin_native_account_read(
         repository,
         selection,
         ExecutionEvidenceIdentity(
-            public_id=attempt_id, session_id=SESSION, sequence_id=seq_base + 2
+            public_id=str(uuid7()), session_id=SESSION, sequence_id=sequence_id
         ),
     )
     observation = NativeAccountPublicIdentity.model_validate(
@@ -172,23 +190,25 @@ async def _seed_identity_proof(
             "account_uid": account_uid,
             "general_access": "READ_ONLY",
             "transfer_access": "NO_ACCESS",
-            "request_started_at": MIDNIGHT,
-            "observed_at": MIDNIGHT,
+            "request_started_at": attempt.payload.started_at,
+            "observed_at": observed_at or attempt.payload.started_at,
         }
     )
     proof = await retain_native_account_identity(
         repository,
-        attempt_id,
+        attempt.public_id,
         observation,
         ExecutionEvidenceIdentity(
-            public_id=str(uuid7()), session_id=SESSION, sequence_id=seq_base + 3
+            public_id=str(uuid7()), session_id=SESSION, sequence_id=sequence_id + 1
         ),
     )
     return proof.public_id
 
 
-async def _seed_candle(repository: SQLAlchemyRepository, contract: str, close_price: float) -> None:
-    """Persist one active Kraken Futures candle supplying a stored reference price."""
+async def _seed_candle_instrument(
+    repository: SQLAlchemyRepository, contract: str, exchange: ExchangeEnum
+) -> str:
+    """Persist a native contract and its price instrument on the selected exchange."""
     symbol = Symbol(
         native_symbol=contract,
         base=contract[:3],
@@ -202,15 +222,27 @@ async def _seed_candle(repository: SQLAlchemyRepository, contract: str, close_pr
     async with repository.session() as session:
         session.add(symbol)
         await session.commit()
-    _, inst_id = await repository.ensure_instrument(
-        symbol.public_id, ExchangeEnum.KRAKEN_FUTURES, SESSION, 51, MIDNIGHT
+    _, instrument_id = await repository.ensure_instrument(
+        symbol.public_id, exchange, SESSION, 51, MIDNIGHT
     )
+    return instrument_id
+
+
+async def _insert_candle(
+    repository: SQLAlchemyRepository,
+    instrument_id: str,
+    open_at: datetime,
+    close_price: float,
+    *,
+    timeframe: str = "1m",
+) -> None:
+    """Persist one active candle supplying a stored reference price."""
     async with repository.session() as session:
         session.add(
             Candle(
-                instrument_public_id=inst_id,
-                open_at=MIDNIGHT,
-                timeframe="1m",
+                instrument_public_id=instrument_id,
+                open_at=open_at,
+                timeframe=timeframe,
                 open=close_price,
                 high=close_price,
                 low=close_price,
@@ -225,6 +257,35 @@ async def _seed_candle(repository: SQLAlchemyRepository, contract: str, close_pr
             )
         )
         await session.commit()
+
+
+async def _seed_candle(repository: SQLAlchemyRepository, contract: str, close_price: float) -> None:
+    """Persist one active Kraken Futures candle at the fixture's default time."""
+    instrument_id = await _seed_candle_instrument(repository, contract, ExchangeEnum.KRAKEN_FUTURES)
+    await _insert_candle(repository, instrument_id, MIDNIGHT, close_price)
+
+
+@contextmanager
+def _capture_table_selects(repository: SQLAlchemyRepository, table: str) -> Iterator[list[str]]:
+    """Record SELECTs against a named table that the SQLite session actually executes."""
+    statements: list[str] = []
+
+    def capture(connection: Connection, clause: object, *_: object) -> None:
+        """Capture normalized SELECT text including literal bound parameters."""
+        if isinstance(clause, Select):
+            compiled = clause.compile(
+                dialect=connection.dialect, compile_kwargs={"literal_binds": True}
+            )
+            statement = " ".join(str(compiled).lower().split())
+            if f"from {table}" in statement:
+                statements.append(statement)
+
+    engine = repository.engine.sync_engine
+    event.listen(engine, "before_execute", capture)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_execute", capture)
 
 
 @pytest.fixture
@@ -244,8 +305,10 @@ async def live_db(
         FUTURES_KEEPER_TARGETS: {ETH: TARGET, BTC: TARGET},
     }
     try:
-        yield repo, settings, KeeperTables(
-            repo, settings, selection=_selection(WALLET, _CREDENTIAL)
+        yield (
+            repo,
+            settings,
+            KeeperTables(repo, settings, selection=_selection(WALLET, _CREDENTIAL)),
         )
     finally:
         await repo.engine.dispose()
@@ -460,7 +523,8 @@ async def test_real_sqlite_binding_price_and_claim_guards(
         )
     assert no_proof.value.code == REQUEST_INVALID_IDENTITY
 
-    proof_id = await _seed_identity_proof(repo, WALLET, str(uuid7()), seq_base=1)
+    account_uid = str(uuid7())
+    await _seed_identity_proof(repo, WALLET, account_uid, seq_base=1)
     with pytest.raises(KeeperRequestValidationError) as no_price:
         await tables.enqueue_manual_open(
             _live_request(), idempotency_key="no-price", reference_price=None, now=at("09:30")
@@ -513,6 +577,9 @@ async def test_real_sqlite_binding_price_and_claim_guards(
         wrong_round, manual_request_id=opened.public_id, claim_clock=_at_claim
     )
 
+    latest = await _append_identity_proof(
+        repo, _selection(WALLET, _CREDENTIAL), account_uid, sequence_id=10
+    )
     await _seed_identity_proof(repo, str(uuid7()), str(uuid7()), seq_base=20)
     with pytest.raises(KeeperRequestValidationError) as multi:
         await tables.enqueue_manual_open(
@@ -527,7 +594,7 @@ async def test_real_sqlite_binding_price_and_claim_guards(
                 "UPDATE native_account_identity_proofs SET canonical_payload = 'corrupt' "
                 "WHERE public_id = :pid"
             ),
-            {"pid": proof_id},
+            {"pid": latest},
         )
         await session.commit()
     with pytest.raises(KeeperRequestValidationError) as corrupt:
@@ -535,6 +602,159 @@ async def test_real_sqlite_binding_price_and_claim_guards(
             _live_request(), idempotency_key="ok-1", reference_price=PRICE, now=at("09:32")
         )
     assert corrupt.value.code == REQUEST_INVALID_IDENTITY
+
+
+async def test_manual_binding_limits_proof_reads_and_checks_all_wallets(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Choose the latest proof from a long wallet history and preserve wallet ambiguity.
+
+    Given: Many retained proofs, matching observation times, and a late older observation.
+    When: A manual open selects a proof and older and newer proofs appear for other wallets.
+    Then: The open pins the newest tie winner, unscoped requests refuse, and replay stays pinned.
+    """
+    repo, _, tables = live_db
+    account_uid = str(uuid7())
+    await _seed_identity_proof(repo, WALLET, account_uid)
+    selection = _selection(WALLET, _CREDENTIAL)
+    later = MIDNIGHT + timedelta(seconds=1)
+    with monkeypatch.context() as clocks:
+        clocks.setattr(identity_store, "datetime", _FixedDateTime(later))
+        for sequence in range(100, 162, 2):
+            await _append_identity_proof(
+                repo, selection, account_uid, sequence_id=sequence, observed_at=later
+            )
+        latest = await _append_identity_proof(
+            repo, selection, account_uid, sequence_id=162, observed_at=later
+        )
+        await _append_identity_proof(repo, selection, account_uid, sequence_id=164)
+
+    request = _live_request()
+    with _capture_table_selects(repo, "native_account_identity_proofs") as proof_queries:
+        opened = await tables.enqueue_manual_open(
+            request, idempotency_key="one-wallet", reference_price=PRICE, now=at("09:30")
+        )
+    [ordered_proof_query] = [query for query in proof_queries if "order by" in query]
+    assert re.search(r"\blimit 1\b", ordered_proof_query)
+    assert "canonical_payload" not in ordered_proof_query
+    async with repo.session() as session:
+        row = await get_request_by_id(session, opened.public_id)
+        assert row is not None
+        assert (row.wallet_public_id, row.identity_proof_public_id) == (WALLET, latest)
+
+    earlier = _FixedDateTime(MIDNIGHT - timedelta(seconds=1))
+    with monkeypatch.context() as clocks:
+        clocks.setattr(read_store, "datetime", earlier)
+        clocks.setattr(identity_store, "datetime", earlier)
+        await _seed_identity_proof(repo, str(uuid7()), account_uid, seq_base=200)
+    with pytest.raises(
+        KeeperRequestValidationError, match="more than one live Kraken Futures wallet"
+    ) as ambiguous:
+        await tables.enqueue_manual_open(
+            request, idempotency_key="two-wallets", reference_price=PRICE, now=at("09:31")
+        )
+    assert ambiguous.value.code == REQUEST_INVALID_IDENTITY
+    assert await tables.find_manual_request(ACTOR, "two-wallets") is None
+    newest = _FixedDateTime(later + timedelta(seconds=1))
+    with monkeypatch.context() as clocks:
+        clocks.setattr(read_store, "datetime", newest)
+        clocks.setattr(identity_store, "datetime", newest)
+        await _seed_identity_proof(repo, str(uuid7()), str(uuid7()), seq_base=210)
+    assert (
+        await tables.enqueue_manual_open(
+            request, idempotency_key="one-wallet", reference_price=PRICE, now=at("09:31")
+        )
+        == opened
+    )
+
+
+async def test_manual_reference_price_accepts_paper_candle_at_window_floor(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Price a manual open from one hourly Paper candle exactly 48 hours old.
+
+    Given: A verified wallet, a Paper candle at the cutoff, and a future candle.
+    When: A manual request omits its reference price.
+    Then: One time-bounded query supplies the candle close and opening time.
+    """
+    repo, _, tables = live_db
+    await _seed_identity_proof(repo, WALLET, str(uuid7()))
+    instrument_id = await _seed_candle_instrument(repo, ETH, ExchangeEnum.PAPER)
+    now = at("09:30")
+    newest_open = now - timedelta(hours=48)
+    await _insert_candle(repo, instrument_id, now + timedelta(hours=1), float(PRICE) + 1)
+    await _insert_candle(repo, instrument_id, now - timedelta(days=4), float(PRICE) - 1)
+    await _insert_candle(repo, instrument_id, newest_open, float(PRICE), timeframe="1h")
+
+    with _capture_table_selects(repo, "candles") as candle_queries:
+        opened = await tables.enqueue_manual_open(
+            _live_request(), idempotency_key="priced", reference_price=None, now=now
+        )
+
+    [query] = candle_queries
+    assert "candles.open_at >=" in query
+    async with repo.session() as session:
+        row = await get_request_by_id(session, opened.public_id)
+        assert row is not None and row.reference_price is not None
+        assert Decimal(row.reference_price) == PRICE
+        assert row.reference_price_at == newest_open
+
+
+@pytest.mark.parametrize(
+    ("age_hours", "close"),
+    [(1, 0.0), (1, -1.0), (49, float(PRICE)), (-2, float(PRICE))],
+    ids=["recent-zero", "recent-negative", "stale-positive", "future-positive"],
+)
+async def test_manual_reference_price_refuses_unusable_close_and_preserves_override(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    age_hours: int,
+    close: float,
+) -> None:
+    """Refuse an unusable latest close and keep an explicit price on replay.
+
+    Given: Stored candles with only stale, future or nonpositive closes to select from.
+    When: A request omits its price, then a different keyed request supplies one.
+    Then: The first request leaves no row, and the keyed replay keeps its explicit price.
+    """
+    repo, _, tables = live_db
+    await _seed_identity_proof(repo, WALLET, str(uuid7()))
+    instrument_id = await _seed_candle_instrument(repo, ETH, ExchangeEnum.KRAKEN_FUTURES)
+    now = at("09:30")
+    await _insert_candle(
+        repo, instrument_id, now - timedelta(hours=age_hours + 1), float(PRICE) - 1
+    )
+    await _insert_candle(repo, instrument_id, now - timedelta(hours=age_hours), close)
+    request = _live_request()
+
+    with (
+        _capture_table_selects(repo, "candles") as candle_queries,
+        pytest.raises(
+            KeeperRequestValidationError, match="no usable stored market price.*--reference-price"
+        ) as invalid,
+    ):
+        await tables.enqueue_manual_open(
+            request, idempotency_key="no-price", reference_price=None, now=now
+        )
+    assert invalid.value.code == REQUEST_INVALID_PAYLOAD
+    [query] = candle_queries
+    assert "candles.open_at >=" in query
+    assert await tables.find_manual_request(ACTOR, "no-price") is None
+
+    with _capture_table_selects(repo, "candles") as candle_queries:
+        opened = await tables.enqueue_manual_open(
+            request, idempotency_key="override", reference_price=PRICE, now=now
+        )
+        replayed = await tables.enqueue_manual_open(
+            request, idempotency_key="override", reference_price=None, now=at("09:31")
+        )
+    assert candle_queries == []
+    assert replayed == opened
+    async with repo.session() as session:
+        row = await get_request_by_id(session, replayed.public_id)
+        assert row is not None and row.reference_price is not None
+        assert Decimal(row.reference_price) == PRICE
+        assert row.reference_price_at == now
 
 
 async def test_real_sqlite_sync_covers_expiry_conflict_and_no_fill_settlements(
