@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
+from sqlalchemy.exc import DBAPIError
 
 from snapper.application.portfolio import walutomat_opening_proof
 from snapper.application.portfolio.spot_anchor_assembly import venue_history_tip_from_raw
@@ -299,3 +301,66 @@ async def test_seal_rechecks_after_gather_and_retries_with_fresh_evidence(
     assert executor._next_opening_scan_retry_at is not None
     assert not executor._opening_scan_in_flight
     assert client.read_account_history_back_to.await_count == 4
+
+
+class _DriverError(Exception):
+    """Driver error with a PostgreSQL state and text that must never be logged."""
+
+    def __init__(self, sqlstate: str) -> None:
+        """Keep the state where the PostgreSQL driver reports it."""
+        super().__init__("PRIVATE_DRIVER_TEXT")
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (
+            walutomat_opening_proof.WalutomatOpeningRefusedError("wallet_busy", "PRIVATE_TEXT"),
+            "wallet_busy",
+        ),
+        (
+            walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "population_changed", "PRIVATE_TEXT"
+            ),
+            "population_changed",
+        ),
+        (DBAPIError("PRIVATE_SQL", {}, _DriverError("55P03")), "sources_busy"),
+        (DBAPIError("PRIVATE_SQL", {}, _DriverError("08006")), "opening_scan_failed"),
+        (RuntimeError("PRIVATE_TEXT"), "opening_scan_failed"),
+        (TimeoutError("PRIVATE_TEXT"), "scan_timeout"),
+    ],
+)
+async def test_refused_write_logs_a_fixed_reason_and_keeps_the_pause(
+    failure: Exception,
+    reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Name the refusal in the log without its message and keep the ten-minute pause.
+
+    Given: A reviewed opening whose insertion ends with a refusal or a database error.
+    When: The executor handles the failed attempt.
+    Then: One warning carries the fixed reason and the error type only, and the next
+        attempt waits for the usual pause.
+    """
+    executor, _, repo = _executor(monkeypatch)
+    work, observation = _evidence()
+    await _review_fixture(executor, monkeypatch)
+    monkeypatch.setattr(
+        executor, "_gather_spot_anchor_observation", AsyncMock(return_value=observation)
+    )
+    monkeypatch.setattr(
+        "snapper.messaging.executors.walutomat.time", SimpleNamespace(monotonic=lambda: 100.0)
+    )
+    repo.record_spot_reconciliation_anchor.side_effect = failure
+    warnings: list[str] = []
+    sink_id = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        await executor._maybe_bootstrap_spot_anchor(work, _NOW)
+    finally:
+        logger.remove(sink_id)
+    [warning] = warnings
+    assert f"reason={reason} error_type={type(failure).__name__}" in warning
+    assert "PRIVATE" not in warning
+    assert executor._next_opening_scan_retry_at == 700.0
+    assert executor._last_verified_scan_key is None

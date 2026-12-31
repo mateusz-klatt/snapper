@@ -970,6 +970,12 @@ type _PnlTimelineFallbackPoolKey = (
     ]
 )
 
+_WALUTOMAT_OPENING_FENCE_TRIES: Final[int] = 11
+"""Tries for the wallet's execution fence before a reviewed opening is refused as busy."""
+
+_WALUTOMAT_OPENING_FENCE_PAUSE_S: Final[float] = 0.1
+"""Pause between two tries. All of them take about one of the two seconds an opening has."""
+
 
 @dataclass(frozen=True, slots=True)
 class WalutomatOpeningGuard:
@@ -36647,20 +36653,35 @@ class SQLAlchemyRepository(Repository):
             raise ValueError("anchor balances must use canonical sorted decimal strings")
 
     async def _begin_walutomat_opening(self, s: AsyncSession, wallet: str) -> bool:
-        """Try the execution fence without waiting for another writer.
+        """Try the execution fence for a short time while another writer has it.
 
-        Read committed gives each source read a new snapshot after the
-        associated lock is acquired. An exact replay needs no new proof.
+        Every try returns at once, so this transaction never queues in front of
+        an order or a fill. Read committed gives each source read a new snapshot
+        after the associated lock is acquired. An exact replay needs no new proof.
+
+        Args:
+            s: Transaction that inserts the opening.
+            wallet: Canonical wallet public ID.
+
+        Returns:
+            Whether this transaction holds the fence.
         """
         if self.dialect_name != "postgresql":
             await self._begin_execution_insert_transaction(s)
             return True
         await s.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-        acquired = await s.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))"),
-            {"wid": wallet},
-        )
-        return acquired is True
+        for attempt in range(_WALUTOMAT_OPENING_FENCE_TRIES):
+            if attempt:
+                await asyncio.sleep(_WALUTOMAT_OPENING_FENCE_PAUSE_S)
+            acquired = await s.scalar(
+                text(
+                    "SELECT pg_try_advisory_xact_lock(hashtext('execution_fence'), hashtext(:wid))"
+                ),
+                {"wid": wallet},
+            )
+            if acquired is True:
+                return True
+        return False
 
     async def _fence_walutomat_population(self, s: AsyncSession) -> None:
         """Exclude in-flight cross-wallet command and event links during the final read.
@@ -36694,7 +36715,9 @@ class SQLAlchemyRepository(Repository):
             or anchor["venue_cursor_scheme"] != _VENUE_CURSOR_SCHEMES["walutomat"]
             or anchor["venue_cursor_value"] != str(binding.end_item_id)
         ):
-            raise RuntimeError("Walutomat opening scan scope mismatch")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "scan_scope", "Walutomat opening scan scope mismatch"
+            )
         entries = _parse_balances(observed)
         totals, reserved, raw = parse_observed_balances(observed)
         amounts = {
@@ -36712,7 +36735,9 @@ class SQLAlchemyRepository(Repository):
             or reserved != dict(binding.reserved)
             or any(not value.is_zero() for value in reserved.values())
         ):
-            raise RuntimeError("Walutomat opening scan balances mismatch")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "scan_balances", "Walutomat opening scan balances mismatch"
+            )
 
     @staticmethod
     async def _pin_walutomat_opening_sources(
@@ -36727,7 +36752,9 @@ class SQLAlchemyRepository(Repository):
             "walutomat",
             "rsa_pem",
         ):
-            raise RuntimeError("Walutomat opening credential scope mismatch")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "credential_scope", "Walutomat opening credential scope mismatch"
+            )
         credential = select(WalletCredential.id).where(
             WalletCredential.wallet_public_id == wallet,
             WalletCredential.exchange == revision.exchange,
@@ -36737,7 +36764,9 @@ class SQLAlchemyRepository(Repository):
             WalletCredential.known_to == KNOWN_TO_MAX,
         )
         if await s.scalar(credential.with_for_update(nowait=True)) is None:
-            raise RuntimeError("Walutomat opening credential changed")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "credential_changed", "Walutomat opening credential changed"
+            )
         now = datetime.now(UTC)
         observation = (
             select(VenueAccountObservation.balances_json)
@@ -36768,7 +36797,9 @@ class SQLAlchemyRepository(Repository):
         )
         observed = await s.scalar(observation.with_for_update(nowait=True))
         if observed is None:
-            raise RuntimeError("Walutomat opening balance observation changed")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "balance_observation_changed", "Walutomat opening balance observation changed"
+            )
         return observed
 
     async def _require_walutomat_opening(
@@ -36785,18 +36816,26 @@ class SQLAlchemyRepository(Repository):
                 "walutomat",
                 "live",
             ):
-                raise RuntimeError("Walutomat opening guard required")
+                raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                    "guard_required", "Walutomat opening guard required"
+                )
             return
         if (anchor["exchange"], anchor["mode"]) != ("walutomat", "live"):
-            raise RuntimeError("Walutomat opening guard scope mismatch")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "guard_scope", "Walutomat opening guard scope mismatch"
+            )
         if guard.scan_digest not in walutomat_opening_proof.REVIEWED_WALUTOMAT_OPENING_DIGESTS:
-            raise RuntimeError("Walutomat opening digest is not reviewed")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "digest_not_reviewed", "Walutomat opening digest is not reviewed"
+            )
         if provenance not in {
             f"{prefix}{guard.scan_digest}:{window}{suffix}"
             for window in ("genesis", "windowed")
             for suffix in ("", ":external_observed")
         }:
-            raise RuntimeError("Walutomat opening provenance mismatch")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "provenance", "Walutomat opening provenance mismatch"
+            )
         observed = await self._pin_walutomat_opening_sources(s, anchor, guard.revision)
         self._check_walutomat_binding(anchor, guard, observed)
         await self._fence_walutomat_population(s)
@@ -36807,7 +36846,9 @@ class SQLAlchemyRepository(Repository):
             population != guard.population
             or _population_digest(population) != guard.binding.population_digest
         ):
-            raise RuntimeError("Walutomat opening order population changed")
+            raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                "population_changed", "Walutomat opening order population changed"
+            )
 
     async def record_spot_reconciliation_anchor(
         self,
@@ -36873,7 +36914,9 @@ class SQLAlchemyRepository(Repository):
                     raise RuntimeError("conflicting spot reconciliation bootstrap anchor")
                 return int(existing.id)
             if not fenced:
-                raise RuntimeError("Walutomat opening wallet is busy")
+                raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                    "wallet_busy", "Walutomat opening wallet is busy"
+                )
             await self._require_walutomat_opening(s, canonical_anchor, opening_guard)
             committed_tip = int(
                 (
@@ -36888,8 +36931,9 @@ class SQLAlchemyRepository(Repository):
                 or 0
             )
             if committed_tip != canonical_anchor["source_watermark"]:
-                raise RuntimeError(
-                    "spot reconciliation anchor watermark is not the committed execution tip"
+                raise walutomat_opening_proof.WalutomatOpeningRefusedError(
+                    "execution_watermark",
+                    "spot reconciliation anchor watermark is not the committed execution tip",
                 )
             row = PortfolioSpotReconciliationAnchor(**canonical_anchor, known_to=KNOWN_TO_MAX)
             s.add(row)
