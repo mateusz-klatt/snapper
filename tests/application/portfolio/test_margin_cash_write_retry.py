@@ -32,15 +32,17 @@ async def closing(run: cash._Run, first: cash._RecordedCycle) -> cash._RecordedC
     return await cash._record_cycle(run, cash._Cycle(2, 180, 105, 195), first)
 
 
-@pytest.mark.parametrize("lost_reply", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("commit_on", "lost_reply"), [(1, True), (2, False), (2, True), (3, False), (3, True)]
+)
 async def test_verdict_timeout_preserves_one_prepared_identity(
-    run: cash._Run, closing: cash._RecordedCycle, lost_reply: int
+    run: cash._Run, closing: cash._RecordedCycle, commit_on: int, lost_reply: bool
 ) -> None:
-    """Recover a timeout on either side of the actual verdict commit.
+    """Recover a timeout before or after a verdict commit, including the last attempt.
 
     Given: An opening and a matching closing cut with a complete ledger window.
-    When: The first write times out before commit or loses its reply just after commit.
-    Then: The same evidence is retried once or replayed without another publication.
+    When: Up to two writes time out and the successful write may lose its reply.
+    Then: One certificate survives with the original identity and authority deadline.
     """
     attempts: list[tuple[PortfolioReconciliationEvaluationRow, MarginCashVerdictWrite]] = []
     write = run.repository.record_certified_margin_cash_verdict
@@ -53,24 +55,25 @@ async def test_verdict_timeout_preserves_one_prepared_identity(
     ) -> int:
         assert not retry_conflicts
         attempts.append((evaluation, evidence))
-        if lost_reply == 1 or len(attempts) > 1:
+        if len(attempts) == commit_on:
             state_id = await write(evaluation, evidence, retry_conflicts=retry_conflicts)
-            if lost_reply == 0:
+            if not lost_reply:
                 return state_id
         raise TimeoutError("verdict reply unavailable")
 
     with (
         patch.object(run.repository, "record_certified_margin_cash_verdict", new=unreliable),
         patch.object(processing, "_prepare", wraps=processing._prepare) as prepare,
+        patch.object(processing, "_committed_replay", wraps=processing._committed_replay) as probes,
     ):
         result = await cash._process(run, closing.receipt, closing.pending.public_id, 2)
     prepare.assert_awaited_once()
     assert result.status == "matched", result.reason
-    assert result.replayed is bool(lost_reply)
+    assert result.replayed is lost_reply
+    assert probes.await_count == commit_on + int(lost_reply)
     evaluation, evidence = attempts[0]
-    assert len(attempts) == (1 if lost_reply == 1 else 2)
-    if len(attempts) == 2:
-        assert attempts[1][0] is evaluation and attempts[1][1] is evidence
+    assert len(attempts) == commit_on
+    assert all(row is evaluation and proof is evidence for row, proof in attempts)
     assert result.evaluation == (None if lost_reply else evaluation)
     async with run.repository.session() as session:
         state_id = (await session.scalars(select(PortfolioReconciliationState.id))).one()
@@ -85,46 +88,48 @@ async def test_verdict_timeout_preserves_one_prepared_identity(
         assert certificate.authoritative_until == closing.pending.authoritative_until
 
 
+@pytest.mark.parametrize("stalls", [1, 2])
 async def test_stalled_verdict_transaction_rolls_back_before_retry(
-    run: cash._Run, closing: cash._RecordedCycle
+    run: cash._Run, closing: cash._RecordedCycle, stalls: int
 ) -> None:
     """Cancel a fully flushed SQLite verdict inside the real writer timeout.
 
     Given: A matching closing cut with a real ledger receipt and an active opening.
-    When: The first transaction stalls after writing the state and before commit.
-    Then: Cancellation rolls back its evidence and one fresh transaction commits the match.
+    When: One or two transactions stall after writing the state and before commit.
+    Then: Each cancellation rolls back its evidence and a fresh transaction commits the match.
     """
     write = run.repository._write_portfolio_reconciliation
-    cancelled = asyncio.Event()
+    cancelled = 0
 
-    async def stall_once(
+    async def stall_before_commit(
         session: AsyncSession,
         evaluation: PortfolioReconciliationEvaluationRow,
         margin_evidence: MarginCashVerdictWrite,
     ) -> int:
-        if cancelled.is_set():
+        nonlocal cancelled
+        if cancelled:
             await checks._assert_unpublished(run, closing.pending.public_id)
         state_id = await write(session, evaluation, margin_evidence)
-        if not cancelled.is_set():
+        if cancelled < stalls:
             assert session.in_transaction()
             assert await session.get(PortfolioReconciliationState, state_id) is not None
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                cancelled.set()
+                cancelled += 1
                 raise
         return state_id
 
     with (
         patch.object(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 2.0),
         patch.object(
-            run.repository, "_write_portfolio_reconciliation", side_effect=stall_once
+            run.repository, "_write_portfolio_reconciliation", side_effect=stall_before_commit
         ) as attempts,
     ):
         async with asyncio.timeout(30):
             result = await cash._process(run, closing.receipt, closing.pending.public_id, 2)
-    assert cancelled.is_set() and attempts.await_count == 2
-    assert attempts.await_args_list[0].args[0] is not attempts.await_args_list[1].args[0]
+    assert cancelled == stalls and attempts.await_count == stalls + 1
+    assert len({id(call.args[0]) for call in attempts.await_args_list}) == stalls + 1
     assert result.status == "matched" and not result.replayed
     assert result.evaluation is not None
     async with run.repository.session() as session:
@@ -139,8 +144,9 @@ async def test_stalled_verdict_transaction_rolls_back_before_retry(
 @pytest.mark.parametrize(
     ("failure", "attempts", "reason"),
     [
-        ("repeated", 2, "cash_write_timed_out"),
+        ("repeated", 3, "cash_write_timed_out"),
         ("interrupted", 1, "order_interrupted_capture"),
+        ("late_interrupt", 2, "order_interrupted_capture"),
         ("budget", 1, "cash_write_timed_out"),
     ],
 )
@@ -150,7 +156,7 @@ async def test_verdict_retry_stops_at_order_freshness_or_attempt_limit(
     """Bound retries to quiet accounts with enough remaining evidence lifetime.
 
     Given: A prepared closing verdict whose first write does not commit.
-    When: An order starts, the write budget exceeds freshness or the second write times out.
+    When: An order starts, the write budget exceeds freshness or every write times out.
     Then: No further write runs and the candidate remains unconsumed.
     """
     calls = 0
@@ -180,7 +186,8 @@ async def test_verdict_retry_stops_at_order_freshness_or_attempt_limit(
             evaluation_session_id=run.evaluation_session_id,
             evaluation_sequence_id=2,
             asset_catalog=cash._CATALOG,
-            order_interrupted=lambda: failure == "interrupted" and calls > 0,
+            order_interrupted=lambda: failure in {"interrupted", "late_interrupt"}
+            and calls >= attempts,
         )
     assert calls == attempts
     assert result == MarginCashProcessingResult("incomplete", reason)

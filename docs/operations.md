@@ -692,12 +692,14 @@ leaves the completed frozen receipt and cursor available for the next poll.
 
 If a Kraken Spot closing verdict write times out or encounters an operational
 or integrity error, the executor first looks for the exact committed result.
-A committed result produces no second event. Otherwise the executor can retry
-the same evidence once if no order has intervened and the remaining validity
-covers a full attempt. Both writes and the replay checks share a three-second
-deadline. Each write has a one-second limit. The executor keeps the original
-evaluation identity, releases the wallet lock between attempts and rechecks
-the sources under the lock. Opening writes keep their original limit.
+A committed result produces no second event. If the lookup confirms no
+commit, the executor can retry the same evidence once. Only two consecutive
+write timeouts allow a third attempt. Each retry requires a quiet account
+and enough remaining validity for a full write. A failed lookup stops the
+sequence. Each write and each lookup has a one-second limit. Together they
+share a six-second deadline. The executor keeps the original evaluation
+identity, releases the wallet lock between attempts and rechecks the sources
+under the lock. Opening writes keep their original limit.
 
 The live Kraken Spot cash observer normally starts every 200 seconds,
 including the ledger settlement wait. After a temporary read or write failure,
