@@ -16,7 +16,7 @@ Created an order command                    ``success: true``, ``order_already_s
 Refused before sending, plan kept           the refusal code, a new key is needed
 Stored, but no order command and no         ``order_outcome_unknown``, do not send again
 recorded refusal (in flight, crashed,
-failed for another reason)
+timed out, failed for another reason)
 ==========================================  =========================================
 
 A request with the same key but another payload, a plan of another user, or a
@@ -68,7 +68,9 @@ def request_digest(fields: Mapping[str, JsonPrimitive]) -> str:
     Returns:
         The versioned SHA-256 digest of the canonical JSON of the set fields.
     """
-    material = {name: value for name, value in fields.items() if value is not None and value is not False}
+    material = {
+        name: value for name, value in fields.items() if value is not None and value is not False
+    }
     canonical = json.dumps(material, sort_keys=True, separators=(",", ":"))
     return f"{_DIGEST_VERSION}:{hashlib.sha256(canonical.encode()).hexdigest()}"
 
@@ -222,7 +224,7 @@ def stored_key_result(
     refusal_code = stored_refusal_code(plan.last_error)
     if refusal_code is not None and plan.status == "failed":
         return _refused_result(refusal_code)
-    return _unknown_result(plan)
+    return outcome_unknown_result(plan.plan_public_id, replayed=True)
 
 
 def _sent_result(plan: StoredKeyPlan, command_public_id: str) -> CallToolResult:
@@ -266,21 +268,29 @@ def _refused_result(refusal_code: str) -> CallToolResult:
     )
 
 
-def _unknown_result(plan: StoredKeyPlan) -> CallToolResult:
-    """Describe a first try that was stored without a known result."""
+def outcome_unknown_result(plan_public_id: str, *, replayed: bool) -> CallToolResult:
+    """Describe an order whose plan was stored but whose command may or may not exist.
+
+    Args:
+        plan_public_id: Public ID of the caller's own plan.
+        replayed: ``True`` when answering a retry, ``False`` for the first try.
+
+    Returns:
+        The ``order_outcome_unknown`` failure envelope.
+    """
+    subject = "The first try with this idempotency key" if replayed else "This order"
     return to_call_tool_result(
         success=False,
         error_code=ORDER_OUTCOME_UNKNOWN,
         message=(
-            "The first try with this idempotency key was stored, but whether it was sent is "
-            "not known. Do not send it again. Check list_orders before any new try, and use a "
-            "new idempotency key for it."
+            f"{subject} was stored, but whether it was sent is not known. Do not send it "
+            "again. Check list_orders before any new try, and use a new idempotency key for it."
         ),
         details=sanitize_output(
             {
                 "outcome": "unknown",
-                "replayed": True,
-                "plan_public_id": plan.plan_public_id,
+                "replayed": replayed,
+                "plan_public_id": plan_public_id,
                 "send_again": False,
             }
         ),

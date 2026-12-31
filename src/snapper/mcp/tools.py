@@ -142,7 +142,7 @@ from snapper.mcp.history_tools import register_history_tools
 from snapper.mcp.history_tools import serialize_market_view
 from snapper.mcp.manual_order_answers import cap_refusal_result
 from snapper.mcp.manual_order_answers import failed_plan_last_error
-from snapper.mcp.manual_order_answers import key_reused_result
+from snapper.mcp.manual_order_answers import outcome_unknown_result
 from snapper.mcp.manual_order_answers import permission_refusal_result
 from snapper.mcp.manual_order_answers import request_digest
 from snapper.mcp.manual_order_answers import stored_key_result
@@ -256,6 +256,15 @@ class _PreparedManualOrder:
 
 class _IdempotencyKeyTakenError(Exception):
     """The plan insert lost the idempotency key to a plan that already holds it."""
+
+
+class _CommandOutcomeUnknownError(Exception):
+    """The command insert failed without proof that no command was stored."""
+
+    def __init__(self, plan_public_id: str) -> None:
+        """Keep the public ID of the plan whose command may exist."""
+        super().__init__(plan_public_id)
+        self.plan_public_id = plan_public_id
 
 
 @dataclass
@@ -1218,9 +1227,11 @@ async def _insert_execution_plan_or_raise_conflict(
     repo: Repository,
     plan_row: ExecutionPlanInsertRow,
 ) -> str:
-    """Insert a plan row and map idempotency conflicts to HTTP 409.
+    """Insert a plan row and report a taken idempotency key to the caller.
 
-    Only a violation of ``uq_ep_idempotency_key`` is a reused key. Any other
+    Only a violation of ``uq_ep_idempotency_key`` is a reused key; it raises
+    :class:`_IdempotencyKeyTakenError`, so the caller answers with the stored
+    outcome of the plan that holds the key. Any other
     integrity failure is logged in full server-side and surfaced to the MCP
     client as a fixed HTTP 500 message: the raw ``IntegrityError`` text
     carries SQL and bound parameters, which must never reach the
@@ -1230,7 +1241,7 @@ async def _insert_execution_plan_or_raise_conflict(
         _plan_id, plan_public_id = await repo.insert_execution_plan(plan_row)
     except IntegrityError as exc:
         if is_execution_plan_idempotency_conflict(exc):
-            raise HTTPException(status_code=409, detail=idempotency_key_reused_detail()) from exc
+            raise _IdempotencyKeyTakenError from exc
         logger.error("MCP manual order plan insert failed: {}", exc)
         raise HTTPException(status_code=500, detail=_PLAN_INSERT_FAILED_DETAIL) from exc
     return plan_public_id
@@ -1323,7 +1334,7 @@ async def _compensate_failed_plan_insert(
             bus_time=bus_time,
             session_id=tracker.session_id,
             sequence_id=tracker.next_sequence(_MCP_TOOL_STREAM),
-            last_error=f"MCP TradeCommand insert failed: {exc}",
+            last_error=failed_plan_last_error(exc),
         )
     except Exception as comp_exc:
         logger.error(
@@ -2731,6 +2742,121 @@ async def _insert_manual_order_command(
     return result
 
 
+async def _stored_answer_or(
+    prepared: _PreparedManualOrder, refusal: CallToolResult | None
+) -> CallToolResult:
+    """Answer with the stored outcome when the request's key holds a plan.
+
+    A request refused before its own plan insert may still be a retry of an
+    earlier try, so the key decides first. Nothing is written or sent.
+
+    Args:
+        prepared: Order that passed every check before the caps.
+        refusal: Answer for a key that holds no plan, or ``None`` when the
+            key is known to be taken.
+
+    Returns:
+        The stored outcome of the first try, or ``refusal``.
+    """
+    plan = await load_stored_key_plan(prepared.repo, prepared.plan_row["idempotency_key"] or "")
+    if plan is None and refusal is not None:
+        return refusal
+    return stored_key_result(
+        plan, user_public_id=prepared.user_public_id, digest=prepared.request_digest
+    )
+
+
+async def _guarded_manual_order(
+    prepared: _PreparedManualOrder, attempt: _ManualOrderAttempt
+) -> tuple[str, str]:
+    """Store the plan and the order command under the caps guard.
+
+    Every cap, limit, halt and permission check runs before the command
+    exists; the command row is the only way an order reaches a venue.
+
+    Args:
+        prepared: Order that passed every check before the caps.
+        attempt: Records the plan once it is stored.
+
+    Returns:
+        Public IDs of the stored plan and order command.
+
+    Raises:
+        _IdempotencyKeyTakenError: Another plan already holds the key.
+        _CommandOutcomeUnknownError: The command insert failed without a caps
+            refusal, so the command may exist.
+        CapsViolationError: A cap refused the order; no command was stored.
+    """
+    async with prepared.enforcer.guard(prepared.submission) as caps_guard:
+        prepared = _apply_manual_order_quantity(prepared, caps_guard.executable_quantity)
+        plan_public_id = await _insert_execution_plan_or_raise_conflict(
+            prepared.repo,
+            prepared.plan_row,
+        )
+        attempt.plan_public_id = plan_public_id
+        cmd_row = _build_manual_order_command_row(
+            prepared,
+            plan_public_id,
+            submitted_notional_usd=caps_guard.submitted_notional_usd,
+        )
+        try:
+            _cmd_id, command_public_id = await _insert_manual_order_command(
+                prepared, cmd_row, caps_guard
+            )
+        except Exception as exc:
+            await _compensate_failed_plan_insert(
+                prepared.repo,
+                plan_public_id,
+                prepared.bus_time,
+                exc,
+                prepared.tracker,
+            )
+            if isinstance(exc, CapsViolationError):
+                raise
+            raise _CommandOutcomeUnknownError(plan_public_id) from exc
+    return plan_public_id, command_public_id
+
+
+async def _submit_prepared_manual_order(
+    mcp_server: MCPServer, prepared: _PreparedManualOrder
+) -> object:
+    """Admit and store a prepared manual order, answering refusals as envelopes.
+
+    See :mod:`snapper.mcp.manual_order_answers` for the answer to a request
+    whose idempotency key already holds a plan.
+
+    Args:
+        mcp_server: Server whose bound process-factory getter is consulted.
+        prepared: Order that passed every check before the caps.
+
+    Returns:
+        The accepted order, or a failure envelope.
+    """
+    trader_refusal = _trader_refusal_for_prepared(mcp_server, prepared)
+    if trader_refusal is not None:
+        return await _stored_answer_or(prepared, trader_refusal)
+    attempt = _ManualOrderAttempt()
+    try:
+        plan_public_id, command_public_id = await _guarded_manual_order(prepared, attempt)
+    except _IdempotencyKeyTakenError:
+        return await _stored_answer_or(prepared, None)
+    except _CommandOutcomeUnknownError as exc:
+        return outcome_unknown_result(exc.plan_public_id, replayed=False)
+    except CapsViolationError as exc:
+        if attempt.plan_public_id is not None:
+            return cap_refusal_result(exc, key_consumed=True)
+        return await _stored_answer_or(prepared, cap_refusal_result(exc, key_consumed=False))
+    sanitized: dict[str, object] = sanitize_output(
+        {
+            "plan_public_id": plan_public_id,
+            "command_public_id": command_public_id,
+            "source_surface": _MCP_SOURCE_SURFACE,
+            "inert_flags": list(prepared.inert_flags),
+        }
+    )
+    return sanitized
+
+
 def register_mcp_tools(
     mcp_server: MCPServer,
     *,
@@ -2892,11 +3018,22 @@ def register_mcp_tools(
 
         Returns:
             Dict with ``plan_public_id`` (UUID7), ``command_public_id``
-            (UUID7), and ``source_surface`` (always ``"mcp"``).
+            (UUID7), and ``source_surface`` (always ``"mcp"``). A refusal
+            returns the envelope ``success: false`` with ``error_code``,
+            ``message`` and ``details``; ``details.outcome`` says whether
+            the order was ``refused_before_sending``, ``not_sent`` or its
+            fate is ``unknown`` (do not send again). Missing permission,
+            ``wallet_out_of_scope``, cap refusals such as
+            ``live_halt_unfenced_venue`` and ``idempotency_key_reused``
+            all come back this way. A retry with the same idempotency key
+            and the same arguments sends nothing and returns the first
+            try's stored outcome: its refusal code (a new try needs a new
+            key), ``order_already_submitted`` with the
+            ``command_public_id`` and its present status, or
+            ``order_outcome_unknown``. The same key with other arguments
+            returns ``idempotency_key_reused``.
 
         Raises:
-            PermissionError: if the caller lacks
-                :data:`Permission.CREATE_ORDERS`.
             ValueError: if order params fail the manual-order rule
                 (unknown ``order_type``, ``limit``/``stop_limit``
                 without ``price``, ``stop``/``stop_limit`` without
@@ -2906,9 +3043,6 @@ def register_mcp_tools(
                 same evaluator rule as REST 422.
             RuntimeError: if repository / caps enforcer are not
                 initialized yet.
-            CapsViolationError: on a caps rejection — surfaced to the
-                MCP client as a tool error. Same error_code /
-                cap_type / attempted / limit shape as REST 422.
         """
         order = _ManualOrderInput(
             exchange=exchange,
@@ -2927,52 +3061,19 @@ def register_mcp_tools(
             post_only=post_only,
             reduce_only=reduce_only,
         )
-        prepared = await _reject_if_trader_refuses_prepared(
-            mcp_server,
-            await _prepare_manual_order(
+        try:
+            prepared = await _prepare_manual_order(
                 repository_getter=repository_getter,
                 caps_enforcer_getter=caps_enforcer_getter,
                 claims_getter=claims_getter,
                 order=order,
                 tracker=_tracker_getter() or SequenceTracker(),
-            ),
-        )
+            )
+        except PermissionError as exc:
+            return permission_refusal_result(exc)
         if isinstance(prepared, CallToolResult):
             return prepared
-        async with prepared.enforcer.guard(prepared.submission) as caps_guard:
-            prepared = _apply_manual_order_quantity(prepared, caps_guard.executable_quantity)
-            plan_public_id = await _insert_execution_plan_or_raise_conflict(
-                prepared.repo,
-                prepared.plan_row,
-            )
-            cmd_row = _build_manual_order_command_row(
-                prepared,
-                plan_public_id,
-                submitted_notional_usd=caps_guard.submitted_notional_usd,
-            )
-            try:
-                _cmd_id, command_public_id = await _insert_manual_order_command(
-                    prepared, cmd_row, caps_guard
-                )
-            except Exception as exc:
-                await _compensate_failed_plan_insert(
-                    prepared.repo,
-                    plan_public_id,
-                    prepared.bus_time,
-                    exc,
-                    prepared.tracker,
-                )
-                raise
-        assert command_public_id is not None
-        sanitized: dict[str, Any] = sanitize_output(
-            {
-                "plan_public_id": plan_public_id,
-                "command_public_id": command_public_id,
-                "source_surface": _MCP_SOURCE_SURFACE,
-                "inert_flags": list(prepared.inert_flags),
-            }
-        )
-        return sanitized
+        return await _submit_prepared_manual_order(mcp_server, prepared)
 
     @mcp_server.tool(
         annotations=ToolAnnotations(
