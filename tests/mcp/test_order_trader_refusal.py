@@ -9,8 +9,6 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
-from fastapi import HTTPException
-from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
 import snapper.application.trade.execution_products as product_policy
@@ -53,15 +51,23 @@ _TEST_TOKEN = "dummy.value.used.by.tests.only"
 _IDEMPOTENCY_READ_CALLS = {
     "session",
     "session().__aenter__",
-    "session().__aenter__().scalar",
+    "session().__aenter__().execute",
+    "session().__aenter__().execute().first",
     "session().__aexit__",
 }
 
 
 def _arm_idempotency_lookup(repo: AsyncMock, *, exists: bool) -> AsyncMock:
-    """Stub ``repo.session()`` so idempotency lookup reports whether a plan exists."""
+    """Stub ``repo.session()`` so the stored-key lookup finds a foreign plan or nothing."""
     session = AsyncMock()
-    session.scalar.return_value = 1 if exists else None
+    plan = Mock(
+        public_id="plan-of-key",
+        created_by_user_id="another-user",
+        status="pending",
+        last_error=None,
+        params={},
+    )
+    session.execute.return_value = Mock(first=Mock(return_value=plan if exists else None))
     cm = AsyncMock()
     cm.__aenter__.return_value = session
     cm.__aexit__.return_value = None
@@ -182,18 +188,18 @@ async def test_submit_and_preview_refuse_immediately_for_all_causes(
     repo.session.assert_called_once()
 
 
-async def test_submit_manual_order_returns_409_when_key_exists_under_refusal(
+async def test_submit_manual_order_answers_key_reused_when_key_exists_under_refusal(
     repo: AsyncMock,
     coordinator: tuple[TraderCoordinator, MagicMock],
 ) -> None:
-    """Raise HTTP 409 on a retried MCP order whose key already exists under refusal.
+    """Answer ``idempotency_key_reused`` on a retried MCP order whose key exists under refusal.
 
     Given: An MCP server whose local trader refuses orders and a repository
-        reporting an existing current execution plan for the idempotency key.
+        holding another user's current execution plan for the idempotency key.
     When: A caller invokes ``submit_manual_order`` with that key and ``preview_order``.
-    Then: Submission raises a ``ToolError`` caused by HTTP 409
-        ``idempotency_key_reused``, writes nothing, and preview still returns
-        ``trader_refusing_orders``.
+    Then: Submission returns the ``idempotency_key_reused`` envelope without
+        any detail of the stored plan, writes nothing, and preview still
+        returns ``trader_refusing_orders``.
     """
     coord, _publisher = coordinator
     _arm_paper_refusal(coord, "global")
@@ -202,29 +208,24 @@ async def test_submit_manual_order_returns_409_when_key_exists_under_refusal(
     server = _build_server(repo, enforcer, _make_claims(role=UserRole.OPERATOR))
     bind_mcp_process_factory_getter(server, lambda: _launcher(coord))
 
-    with pytest.raises(ToolError) as exc_info:
+    answer = _decode_envelope(
         await call_raw_tool(
             server,
             "submit_manual_order",
             {**_ORDER, "idempotency_key": "existing-key-1"},
         )
+    )
 
-    assert "Idempotency key already used" in str(exc_info.value)
-    anticipated = exc_info.value.__cause__
-    assert isinstance(anticipated, ToolError)
-    http_cause = anticipated.__cause__
-    assert isinstance(http_cause, HTTPException)
-    assert http_cause.status_code == 409
-    assert http_cause.detail == {
-        "error_code": "idempotency_key_reused",
-        "message": "Idempotency key already used",
-    }
-    session.scalar.assert_awaited_once()
+    assert answer["success"] is False
+    assert answer["error_code"] == "idempotency_key_reused"
+    assert answer["details"] == {"outcome": "not_sent", "payload_matches": None}
+    assert "plan-of-key" not in json.dumps(answer)
+    assert session.execute.await_count == 2
     assert [name for name in _written(repo) if name not in _IDEMPOTENCY_READ_CALLS] == []
 
     preview = _decode_envelope(await call_raw_tool(server, "preview_order", {"order": _ORDER}))
     assert preview["error_code"] == "trader_refusing_orders"
-    session.scalar.assert_awaited_once()
+    assert session.execute.await_count == 2
 
 
 async def test_mcp_order_allowed_when_local_refusal_does_not_apply(

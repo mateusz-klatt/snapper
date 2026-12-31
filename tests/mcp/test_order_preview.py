@@ -86,6 +86,7 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     repository.get_user_recent_submits.return_value = []
     repository.insert_execution_plan.return_value = (1, "plan-1")
     repository.insert_trade_command.return_value = (1, "command-1")
+    monkeypatch.setattr(mcp_tools, "load_stored_key_plan", AsyncMock(return_value=None))
     return repository
 
 
@@ -254,10 +255,16 @@ async def test_limit_refuses_the_preview_like_the_real_order(
     repo.get_user_trading_caps.return_value = {**_NO_LIMITS, **limits}
 
     answer = await _call(repo, "preview_order", {"order": _ORDER}, price=price)
-    with pytest.raises(ToolError, match=f"cap {refused_as[0]} violated"):
-        await _call(
-            repo, "submit_manual_order", {**_ORDER, "idempotency_key": "real-order-1"}, price=price
-        )
+    sent = await _call(
+        repo, "submit_manual_order", {**_ORDER, "idempotency_key": "real-order-1"}, price=price
+    )
+
+    sent_details = cast(JsonObject, sent["details"])
+    assert (sent["success"], sent["error_code"]) == (False, refused_as[0])
+    assert (sent_details["cap_type"], sent_details["attempted"], sent_details["limit"]) == (
+        refused_as
+    )
+    assert sent_details["new_idempotency_key_required"] is False
 
     details = cast(JsonObject, answer["details"])
     refusal = cast(JsonObject, details["refusal"])
@@ -406,10 +413,12 @@ async def test_login_that_only_reads_may_preview(repo: AsyncMock) -> None:
     viewer = _make_claims(role=UserRole.VIEWER)
 
     answer = await _call(repo, "preview_order", {"order": _ORDER}, claims=viewer)
-    with pytest.raises(ToolError, match=Permission.CREATE_ORDERS.value):
-        await _call(
-            repo, "submit_manual_order", {**_ORDER, "idempotency_key": "real-1"}, claims=viewer
-        )
+    sent = await _call(
+        repo, "submit_manual_order", {**_ORDER, "idempotency_key": "real-1"}, claims=viewer
+    )
+
+    assert (sent["success"], sent["error_code"]) == (False, "permission_denied")
+    assert Permission.CREATE_ORDERS.value in cast(str, sent["message"])
 
     assert cast(JsonObject, answer["details"])["would_be_accepted"] is True
     assert _written(repo) == []
