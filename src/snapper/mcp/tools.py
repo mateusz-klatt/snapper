@@ -35,6 +35,7 @@ import functools
 import json
 from collections.abc import Callable
 from collections.abc import Coroutine
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -117,9 +118,9 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_resolution import resolve_wallet_or_default
-from snapper.data.execution_plan_conflicts import execution_plan_idempotency_key_exists
-from snapper.data.execution_plan_conflicts import idempotency_key_reused_detail
+from snapper.data.execution_plan_conflicts import REQUEST_DIGEST_PARAM
 from snapper.data.execution_plan_conflicts import is_execution_plan_idempotency_conflict
+from snapper.data.execution_plan_conflicts import load_stored_key_plan
 from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import ExecutionPlanInsertRow
@@ -139,6 +140,12 @@ from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
 from snapper.mcp.history_tools import register_history_tools
 from snapper.mcp.history_tools import serialize_market_view
+from snapper.mcp.manual_order_answers import cap_refusal_result
+from snapper.mcp.manual_order_answers import failed_plan_last_error
+from snapper.mcp.manual_order_answers import key_reused_result
+from snapper.mcp.manual_order_answers import permission_refusal_result
+from snapper.mcp.manual_order_answers import request_digest
+from snapper.mcp.manual_order_answers import stored_key_result
 from snapper.mcp.market_data_health import register_market_data_health_tools
 from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.order_proposals import PaperOrderPreview
@@ -215,6 +222,9 @@ class _PreparedManualOrder:
     ``inert_flags`` is computed once at preparation time, where both the
     request and the resolved execution venue are in scope, and carried
     so the accepted envelope can name what the venue will not act on.
+
+    ``request_digest`` identifies the request behind the plan, so a later
+    request with the same idempotency key can be told apart from a retry.
     """
 
     repo: Repository
@@ -241,6 +251,18 @@ class _PreparedManualOrder:
     client_order_id: str
     tracker: SequenceTracker
     inert_flags: tuple[str, ...]
+    request_digest: str
+
+
+class _IdempotencyKeyTakenError(Exception):
+    """The plan insert lost the idempotency key to a plan that already holds it."""
+
+
+@dataclass
+class _ManualOrderAttempt:
+    """What one manual-order request stored before its command insert ended."""
+
+    plan_public_id: str | None = None
 
 
 def _require_permission(claims: TokenClaims, permission: Permission) -> None:
@@ -711,33 +733,25 @@ def _trader_order_refusal_result(
     )
 
 
-async def _reject_if_trader_refuses_prepared(
+def _trader_refusal_for_prepared(
     mcp_server: MCPServer,
-    prepared: _PreparedManualOrder | CallToolResult,
-) -> _PreparedManualOrder | CallToolResult:
-    """Short-circuit a prepared manual order when the local trader refuses its shard.
+    prepared: _PreparedManualOrder,
+) -> CallToolResult | None:
+    """Return the refusal of the local trader for a prepared manual order, if any.
 
-    When the local trader refuses new orders, first check whether the caller's
-    ``idempotency_key`` already produced a current execution plan so a retry
-    after a lost reply raises HTTP 409 ``idempotency_key_reused`` instead of
-    claiming that no plan was stored.
+    The caller has already answered a request whose idempotency key holds a
+    plan, so a retry after a lost reply gets the stored outcome rather than
+    this refusal.
 
     Args:
         mcp_server: Server whose bound process-factory getter is consulted.
-        prepared: Result from :func:`_prepare_manual_order`.
+        prepared: Order that passed every check before the caps.
 
     Returns:
-        The existing refusal, a new ``trader_refusing_orders`` refusal, or
-        the unchanged prepared manual order.
-
-    Raises:
-        HTTPException: 409 with ``error_code="idempotency_key_reused"`` when
-            the local trader refuses orders and a current execution plan
-            already carries ``idempotency_key``.
+        The ``trader_refusing_orders`` envelope, or ``None`` when the local
+        trader accepts orders for the shard.
     """
-    if isinstance(prepared, CallToolResult):
-        return prepared
-    refusal = _trader_order_refusal_result(
+    return _trader_order_refusal_result(
         mcp_server=mcp_server,
         exchange=prepared.exchange,
         instrument=prepared.instrument,
@@ -752,14 +766,6 @@ async def _reject_if_trader_refuses_prepared(
             wallet_public_id=prepared.wallet_public_id,
         ),
     )
-    if refusal is None:
-        return prepared
-    if await execution_plan_idempotency_key_exists(
-        prepared.repo,
-        prepared.plan_row.get("idempotency_key"),
-    ):
-        raise HTTPException(status_code=409, detail=idempotency_key_reused_detail())
-    return refusal
 
 
 def _manual_order_wallet_resolution_result(
@@ -1109,7 +1115,10 @@ async def _prepare_manual_order(
 
     Both optional plan-params keys are omitted when the caller leaves
     the parameter at its default, so a call that passes none of the
-    three produces byte-identical plan params to the pre-parity tool.
+    three produces the plan params of the pre-parity tool plus
+    ``request_digest``. That digest of the request, without its
+    idempotency key, lets a later request with the same key be told
+    apart from an identical retry.
     """
     claims = claims_getter()
     _require_permission(claims, Permission.CREATE_ORDERS)
@@ -1143,6 +1152,9 @@ async def _prepare_manual_order(
     resolved_operator_public_id = order.operator_public_id or claims.primary_operator_public_id
     user_public_id = claims.user_public_id or claims.username
     submission = _manual_order_submission(claims, order, checked)
+    digest = request_digest(
+        {name: value for name, value in asdict(order).items() if name != "idempotency_key"}
+    )
     plan_row: ExecutionPlanInsertRow = {
         "plan_type": "manual_once",
         "created_by_user_id": user_public_id,
@@ -1164,6 +1176,7 @@ async def _prepare_manual_order(
             **({"stop_price": order.stop_price} if order.stop_price is not None else {}),
             **({"leverage": order.leverage} if order.leverage is not None else {}),
             **({"post_only": order.post_only} if order.post_only else {}),
+            REQUEST_DIGEST_PARAM: digest,
         },
         "status": "pending",
         "created_at": created_at,
@@ -1197,6 +1210,7 @@ async def _prepare_manual_order(
         inert_flags=_inert_manual_order_flags(order, execution_exchange),
         client_order_id=client_order_id,
         tracker=tracker,
+        request_digest=digest,
     )
 
 
