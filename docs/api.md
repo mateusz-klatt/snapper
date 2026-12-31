@@ -1324,7 +1324,12 @@ Any other storage failure, including a different unique constraint, returns
 `500`, so a client never treats an unrelated failure as "this order already
 exists". To reconcile after an unknown create outcome, list execution plans:
 each plan carries its `idempotency_key`. The MCP `submit_manual_order` tool
-applies the same rule.
+also tells a taken key apart from other storage failures, but answers a taken
+key differently: an identical retry gets the first try's stored outcome, and a
+request it can't match to the first one gets `idempotency_key_reused` with
+`outcome: unknown` and `send_again: false`, because the first request with that
+key may have sent an order. See
+[AI integration](ai-integration.md) for every answer.
 
 Tokenized-asset and derivative creation retain explicit accounting refusals,
 including when a stale catalog capability allows the instrument. Cancellation

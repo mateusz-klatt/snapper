@@ -2,8 +2,10 @@
 
 Every refusal of ``submit_manual_order`` returns the usual envelope with
 ``success``, ``error_code``, ``message`` and ``details``. ``details.outcome``
-says what happened to the order: ``sent``, ``refused_before_sending``,
-``unknown`` or ``not_sent``.
+says what happened to the order: ``sent``, ``refused_before_sending`` or
+``unknown``. An answer says that nothing was sent under a used idempotency
+key only when a stored refusal proves it; every answer that can't be proven
+that way is ``unknown`` with ``send_again: false``.
 
 A request whose idempotency key already holds a plan never reaches the caps
 or the venue again. It gets the stored outcome of the first try:
@@ -19,10 +21,43 @@ recorded refusal (in flight, crashed,
 timed out, failed for another reason)
 ==========================================  =========================================
 
-A request with the same key but another payload, a plan of another user, or a
-plan that stored no request digest gets ``idempotency_key_reused`` without any
-detail of the stored plan. Messages carry only codes and the caller's own
-identifiers, never SQL, stack text or another user's data.
+A request whose key holds a plan it can't be matched with gets
+``idempotency_key_reused`` with ``outcome: unknown`` and ``send_again:
+false``, because the first request with that key may have sent an order:
+
+==========================================  =========================================
+Plan that holds the key                     Answer
+==========================================  =========================================
+The caller's own, with another payload      ``payload_matches: false``; the payload
+                                            differs, the first request may have sent
+                                            an order, check ``list_orders`` first
+Unreadable, another user's, or without a    ``payload_matches: null``; one identical
+request digest (every plan stored before    answer that this request can't be
+the digest existed)                         matched, check ``list_orders`` first
+==========================================  =========================================
+
+Neither answer carries any detail of the stored plan.
+
+The checks of permission, operator and wallet scope, venue, modifiers,
+instrument identity and scope, tradability and the instrument specification
+run first, in this order, before the key is looked up. When one of them
+refuses, the key decides the answer (:func:`early_refusal_result`):
+
+==========================================  =========================================
+Key                                         Answer
+==========================================  =========================================
+No plan                                     the refusal, ``refused_before_sending``
+                                            where it says so
+The caller's own plan, every access check   the stored outcome, as above
+passed before the refusal
+Any other plan, or the key can't be read    the refusal's code and reason with
+                                            ``outcome: unknown`` and ``send_again:
+                                            false``: the first request with this
+                                            key may have sent an order
+==========================================  =========================================
+
+Messages carry only codes and the caller's own identifiers, never SQL,
+stack text or another user's data.
 """
 
 import hashlib
@@ -30,8 +65,10 @@ import json
 import re
 from collections.abc import Mapping
 from typing import Final
+from typing import cast
 
 from mcp.types import CallToolResult
+from mcp.types import TextContent
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.core.json_types import JsonObject
@@ -54,6 +91,10 @@ _STORED_REFUSAL = re.compile(rf"\A{_REFUSAL_MARK}:([a-z0-9_]{{1,64}}): ")
 _COMMAND_INSERT_FAILED: Final = "MCP TradeCommand insert failed"
 _LAST_ERROR_MAX_LENGTH: Final = 1024
 _SCOPE_CODES: Final = (WALLET_SCOPE_ERROR_CODE, OPERATOR_SCOPE_ERROR_CODE)
+_FIRST_REQUEST_MAY_HAVE_SENT: Final = (
+    "This request sent nothing, but the first request with this idempotency key may have "
+    "sent an order. Check list_orders before you use a new key."
+)
 
 
 def request_digest(fields: Mapping[str, JsonPrimitive]) -> str:
@@ -146,7 +187,10 @@ def cap_refusal_result(exc: CapsViolationError, *, key_consumed: bool) -> CallTo
 
 
 def permission_refusal_result(exc: PermissionError) -> CallToolResult:
-    """Describe a permission or scope refusal raised before anything was stored.
+    """Describe a permission or scope refusal raised before this request stored anything.
+
+    It is the answer only when no plan holds the key; see
+    :func:`early_refusal_result`.
 
     Args:
         exc: The refusal. Its text names only the caller's own role and the
@@ -173,6 +217,10 @@ def permission_refusal_result(exc: PermissionError) -> CallToolResult:
 def key_reused_result(*, payload_matches: bool | None) -> CallToolResult:
     """Describe a request whose key is taken by a plan it can't be matched with.
 
+    This request sent nothing, but the first request with the key may have,
+    so the outcome is ``unknown`` and the caller must check ``list_orders``
+    before it uses a new key.
+
     Args:
         payload_matches: ``False`` when the caller's own earlier request with
             this key had another payload, ``None`` when the requests can't be
@@ -183,19 +231,21 @@ def key_reused_result(*, payload_matches: bool | None) -> CallToolResult:
     """
     if payload_matches is False:
         message = (
-            "This idempotency key was already used for an order with a different payload. "
-            "Nothing was sent. Use a new idempotency key for a different order."
+            "This idempotency key is already used by a request with a different payload. "
+            "This request sent nothing. The first order with this key may be out. Check "
+            "list_orders before you use a new key."
         )
     else:
         message = (
             "This idempotency key is already used, and this request can't be matched to the "
-            "first one. Nothing was sent. Use a new idempotency key."
+            "first one. This request sent nothing, but the first one may have. Check "
+            "list_orders before you use a new key."
         )
     return to_call_tool_result(
         success=False,
         error_code=IDEMPOTENCY_KEY_REUSED_ERROR_CODE,
         message=message,
-        details={"outcome": "not_sent", "payload_matches": payload_matches},
+        details={"outcome": "unknown", "payload_matches": payload_matches, "send_again": False},
     )
 
 
@@ -225,6 +275,60 @@ def stored_key_result(
     if refusal_code is not None and plan.status == "failed":
         return _refused_result(refusal_code)
     return outcome_unknown_result(plan.plan_public_id, replayed=True)
+
+
+def early_refusal_result(
+    refusal: CallToolResult,
+    plan: StoredKeyPlan | None,
+    *,
+    checked_user_public_id: str | None,
+    digest: str,
+) -> CallToolResult:
+    """Answer a request refused by a check that runs before its key is looked up.
+
+    The checks keep their order. Only the answer depends on the key: the
+    refusal proves that nothing was sent under the key only when no plan
+    holds it. See the module docstring for the decision table.
+
+    Args:
+        refusal: The refusal of this request.
+        plan: The plan holding the key, or ``None`` when no plan holds it.
+        checked_user_public_id: User of the current request once every access
+            check passed before the refusal, ``None`` otherwise.
+        digest: Request digest of the current request.
+
+    Returns:
+        ``refusal``, the stored outcome of the first try, or the refusal
+        with ``outcome: unknown``.
+    """
+    if plan is None:
+        return refusal
+    if checked_user_public_id is not None and plan.created_by_user_id == checked_user_public_id:
+        return stored_key_result(plan, user_public_id=checked_user_public_id, digest=digest)
+    return first_request_may_have_sent_result(refusal)
+
+
+def first_request_may_have_sent_result(refusal: CallToolResult) -> CallToolResult:
+    """Give the reason of a refusal whose key may already have sent an order.
+
+    The answer is the same whether the key's plan is the caller's or not,
+    and whether it could be read, so it tells nothing about stored plans.
+
+    Args:
+        refusal: The refusal of this request, built by ``to_call_tool_result``.
+
+    Returns:
+        The refusal's code and reason with ``outcome: unknown`` and
+        ``send_again: false``.
+    """
+    envelope = cast(JsonObject, json.loads(cast(TextContent, refusal.content[0]).text))
+    reason = cast(str, envelope["message"]).rstrip(". ")
+    return to_call_tool_result(
+        success=False,
+        error_code=cast(str, envelope["error_code"]),
+        message=f"{reason}. {_FIRST_REQUEST_MAY_HAVE_SENT}",
+        details={"outcome": "unknown", "send_again": False},
+    )
 
 
 def _sent_result(plan: StoredKeyPlan, command_public_id: str) -> CallToolResult:

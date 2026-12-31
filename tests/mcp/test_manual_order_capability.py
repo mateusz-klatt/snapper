@@ -12,6 +12,7 @@ import snapper.mcp.tools as mcp_tools
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.data.repository import Repository
 from snapper.data.repository_types import InstrumentValuationMetadataRow
+from snapper.mcp.tools import _ManualOrderCall
 from snapper.mcp.tools import _ManualOrderInput
 from snapper.mcp.tools import _prepare_manual_order
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -62,7 +63,7 @@ async def test_nontradable_manual_order_creates_no_intent(exchange: str) -> None
         caps_enforcer_getter=lambda: cast(TradingCapsEnforcer, enforcer),
         claims_getter=_make_claims,
         order=order,
-        tracker=SequenceTracker(),
+        call=_ManualOrderCall(SequenceTracker()),
     )
 
     assert isinstance(result, CallToolResult)
@@ -161,7 +162,7 @@ async def test_stale_mcp_capability_cannot_create_unsupported_product_intent(
         caps_enforcer_getter=lambda: cast(TradingCapsEnforcer, enforcer),
         claims_getter=_make_claims,
         order=_accounting_order(exchange, instrument, order_type),
-        tracker=SequenceTracker(),
+        call=_ManualOrderCall(SequenceTracker()),
     )
     assert isinstance(result, CallToolResult)
     envelope = _decode_envelope(result)
@@ -194,7 +195,7 @@ async def test_mcp_ordinary_spot_and_paper_keep_their_existing_preparation(
         caps_enforcer_getter=lambda: cast(TradingCapsEnforcer, enforcer),
         claims_getter=_make_claims,
         order=_accounting_order(exchange, instrument, "limit"),
-        tracker=SequenceTracker(),
+        call=_ManualOrderCall(SequenceTracker()),
     )
     assert not isinstance(result, CallToolResult)
     assert result.exchange == exchange
@@ -252,6 +253,7 @@ async def test_direct_paper_mcp_tool_refuses_unsupported_or_unproven_source_prof
         "native_to_kraken_asset_class",
         lambda _: "tokenized_asset" if profile == "token" else "currency",
     )
+    monkeypatch.setattr(mcp_tools, "load_stored_key_plan", AsyncMock(return_value=None))
     server = _build_server(repository=repo, caps_enforcer=enforcer)
     result = await call_raw_tool(
         server,

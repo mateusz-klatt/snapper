@@ -393,6 +393,11 @@ def _price_fields_for(order_type: str) -> dict[str, float]:
 class TestSubmitManualOrderTool:
     """Coverage for the ``submit_manual_order`` MCP tool."""
 
+    @pytest.fixture(autouse=True)
+    def _no_plan_holds_the_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Answer every key lookup of the mocked repository with "no plan holds the key"."""
+        monkeypatch.setattr("snapper.mcp.tools.load_stored_key_plan", AsyncMock(return_value=None))
+
     @pytest.mark.parametrize(
         ("has_caps", "price", "latched", "refusal"),
         [
@@ -1829,7 +1834,11 @@ class TestSubmitManualOrderTool:
                 )
             )
         assert (answer["success"], answer["error_code"]) == (False, "idempotency_key_reused")
-        assert answer["details"] == {"outcome": "not_sent", "payload_matches": None}
+        assert answer["details"] == {
+            "outcome": "unknown",
+            "payload_matches": None,
+            "send_again": False,
+        }
         repo.insert_trade_command.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1880,7 +1889,11 @@ class TestSubmitManualOrderTool:
                 )
             )
         assert (answer["success"], answer["error_code"]) == (False, "idempotency_key_reused")
-        assert answer["details"] == {"outcome": "not_sent", "payload_matches": None}
+        assert answer["details"] == {
+            "outcome": "unknown",
+            "payload_matches": None,
+            "send_again": False,
+        }
         repo.insert_trade_command.assert_not_called()
 
     @pytest.mark.asyncio

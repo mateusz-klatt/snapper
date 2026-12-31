@@ -28,6 +28,7 @@ import snapper.mcp.tools as mcp_tools
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.execution_modifiers import ModifierRefusal
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.auth.domain.roles import UserRole
 from snapper.core.json_types import JsonObject
@@ -39,7 +40,6 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from tests.mcp.raw_dispatch import call_raw_tool
 from tests.mcp.test_manual_order_capability import _accounting_repository
@@ -54,8 +54,27 @@ from tests.mcp.test_tools import _make_claims
 _USER = "01960000-0000-7000-8000-0000000000a1"
 _OTHER_USER = "01960000-0000-7000-8000-0000000000a2"
 _KEY = "retry-key-1"
-_T0 = datetime(2026, 12, 31, 8, tzinfo=UTC)
 _INTERNALS = ("SELECT", "INSERT", "Traceback", "UNIQUE", "sqlite", "venue timed out")
+_UNMATCHED: JsonObject = {
+    "success": False,
+    "error_code": "idempotency_key_reused",
+    "message": (
+        "This idempotency key is already used, and this request can't be matched to the "
+        "first one. This request sent nothing, but the first one may have. Check list_orders "
+        "before you use a new key."
+    ),
+    "details": {"outcome": "unknown", "payload_matches": None, "send_again": False},
+}
+_FIRST_MAY_HAVE_SENT = (
+    "This request sent nothing, but the first request with this idempotency key may have "
+    "sent an order. Check list_orders before you use a new key."
+)
+_PROVEN_NOT_SENT = ("not_sent", "Nothing was sent", "refused before sending", "refused_before")
+_STALE_SPEC = ModifierRefusal(
+    error_code="tokenized_order_metadata_unavailable",
+    message="Complete current tokenized sizing and order capabilities could not be resolved.",
+    details={"exchange": "paper", "symbol": "BTC-USD"},
+)
 
 
 class _SimulatedVenue:
@@ -173,6 +192,35 @@ async def _submit(server: MCPServer, **changes: str | float) -> JsonObject:
 def _details(answer: JsonObject) -> JsonObject:
     """Return the ``details`` object of an envelope."""
     return cast(JsonObject, answer["details"])
+
+
+def _assert_not_proven_unsent(answer: JsonObject) -> None:
+    """Fail when an answer says that nothing was sent under its key."""
+    text = str(answer)
+    for claim in _PROVEN_NOT_SENT:
+        assert claim not in text
+    assert "new_idempotency_key_required" not in text
+
+
+async def _assert_retry_sent_nothing(desk: _Desk, before: list[tuple[str, str, str]]) -> None:
+    """Fail when a retry stored a command, so that the adapter got more than the first orders.
+
+    Args:
+        desk: The desk of the test.
+        before: Every command that existed before the retry.
+    """
+    assert await desk.commands() == before
+    assert await desk.dispatch() == [client_order_id for _id, client_order_id, _s in before]
+
+
+async def _forget_request_digest(desk: _Desk) -> None:
+    """Drop the request digest of every stored plan, as a plan stored before this release."""
+    async with desk.store.session() as session:
+        for plan in (await session.execute(select(ExecutionPlan))).scalars():
+            plan.params = {
+                name: value for name, value in plan.params.items() if name != "request_digest"
+            }
+        await session.commit()
 
 
 def _assert_no_internals(answer: JsonObject) -> None:
@@ -408,8 +456,9 @@ async def test_same_key_with_another_payload_is_refused(desk: _Desk) -> None:
 
     Given: An order that was stored and sent.
     When: Another quantity is sent with the same key.
-    Then: The answer is ``idempotency_key_reused`` saying the payload differs,
-        and the venue still placed one order.
+    Then: The answer is ``idempotency_key_reused`` saying the payload differs
+        and that the first order may be out, never that nothing was sent for
+        the key, and the venue still placed one order.
     """
     server = desk.server()
     first = await _submit(server)
@@ -418,54 +467,13 @@ async def test_same_key_with_another_payload_is_refused(desk: _Desk) -> None:
     other = await _submit(server, quantity=3.0)
 
     assert (other["success"], other["error_code"]) == (False, "idempotency_key_reused")
-    assert _details(other) == {"outcome": "not_sent", "payload_matches": False}
+    assert _details(other) == {"outcome": "unknown", "payload_matches": False, "send_again": False}
     assert "different payload" in cast(str, other["message"])
+    assert "This request sent nothing. The first order with this key may be out." in cast(
+        str, other["message"]
+    )
+    _assert_not_proven_unsent(other)
     assert cast(str, first["command_public_id"]) not in str(other)
-    assert len(await desk.commands()) == 1
-    assert len(await desk.dispatch()) == 1
-
-
-async def test_key_held_by_another_user_or_surface_reveals_nothing(desk: _Desk) -> None:
-    """Refuse a key that belongs to a plan the caller can't be matched with.
-
-    Given: The key is taken by another user's order, and a second key by a
-        plan without a request digest, as another surface writes it.
-    When: The caller sends the same order with either key.
-    Then: Both answers are ``idempotency_key_reused`` without any detail of
-        the stored plan, and only the other user's order reaches the venue.
-    """
-    other = await _submit(desk.server(user=_OTHER_USER))
-    foreign_plan: ExecutionPlanInsertRow = {
-        "plan_type": "manual_once",
-        "created_via": "api",
-        "created_by_user_id": _USER,
-        "instrument_public_id": "inst-1",
-        "exchange": "paper",
-        "mode": "paper",
-        "shard_key": "paper.BTC-USD.paper.wallet-1",
-        "wallet_public_id": "wallet-1",
-        "total_quantity": 2.0,
-        "side": "buy",
-        "params": {"order_type": "limit", "side": "buy"},
-        "status": "pending",
-        "created_at": _T0,
-        "session_id": "rest-session",
-        "sequence_id": 1,
-        "timestamp": _T0,
-        "idempotency_key": "rest-key-1",
-    }
-    await desk.store.insert_execution_plan(foreign_plan)
-
-    answers = [
-        await _submit(desk.server()),
-        await _submit(desk.server(), idempotency_key="rest-key-1"),
-    ]
-
-    for answer in answers:
-        assert answer["error_code"] == "idempotency_key_reused"
-        assert _details(answer) == {"outcome": "not_sent", "payload_matches": None}
-        assert _OTHER_USER not in str(answer)
-        assert cast(str, other["plan_public_id"]) not in str(answer)
     assert len(await desk.commands()) == 1
     assert len(await desk.dispatch()) == 1
 
@@ -481,7 +489,10 @@ async def test_missing_grant_is_refused_before_anything_is_stored(desk: _Desk) -
     answer = await _submit(desk.server(role=UserRole.VIEWER))
 
     assert (answer["success"], answer["error_code"]) == (False, "permission_denied")
-    assert _details(answer)["outcome"] == "refused_before_sending"
+    assert _details(answer) == {
+        "outcome": "refused_before_sending",
+        "new_idempotency_key_required": False,
+    }
     desk.repo.insert_execution_plan.assert_not_awaited()
     assert await desk.plans() == []
     assert await desk.dispatch() == []
@@ -556,3 +567,207 @@ async def test_stop_after_a_sent_order_still_returns_that_order(
     assert _details(retry)["command_public_id"] == first["command_public_id"]
     assert desk.repo.insert_execution_plan.await_count == 1
     assert len(await desk.dispatch()) == 1
+
+
+async def test_own_plan_without_digest_with_a_stored_order_is_unknown(desk: _Desk) -> None:
+    """Never tell a retry of an order stored before this release that nothing was sent.
+
+    Given: The caller's own order, stored with its command, whose plan has no
+        request digest, as every plan stored before this release.
+    When: The same order is sent again with the same key.
+    Then: The answer is ``unknown`` with ``send_again: false``, never
+        ``not_sent``, and the adapter gets no second order.
+    """
+    server = desk.server()
+    first = await _submit(server)
+    await _forget_request_digest(desk)
+    before = await desk.commands()
+
+    answer = await _submit(server)
+
+    assert answer == _UNMATCHED
+    _assert_not_proven_unsent(answer)
+    assert cast(str, first["plan_public_id"]) not in str(answer)
+    await _assert_retry_sent_nothing(desk, before)
+
+
+async def test_unreadable_plan_is_unknown(desk: _Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer ``unknown`` when the plan holding the key can't be read.
+
+    Given: An order that was stored, and a key lookup that finds no plan.
+    When: The same order is sent again with the same key.
+    Then: The answer is the same ``unknown`` answer, and the adapter gets no
+        second order.
+    """
+    server = desk.server()
+    await _submit(server)
+    before = await desk.commands()
+    monkeypatch.setattr(mcp_tools, "load_stored_key_plan", AsyncMock(return_value=None))
+
+    answer = await _submit(server)
+
+    assert answer == _UNMATCHED
+    _assert_not_proven_unsent(answer)
+    await _assert_retry_sent_nothing(desk, before)
+
+
+async def test_key_of_another_user_gets_the_identical_answer(desk: _Desk) -> None:
+    """Answer a key of another user exactly as an unmatched plan of one's own.
+
+    Given: Another user's stored order with the same key.
+    When: The caller sends the same order with that key.
+    Then: The answer is identical to the other unmatched answers, names no
+        detail of the other user's plan, and the adapter gets no second order.
+    """
+    other = await _submit(desk.server(user=_OTHER_USER))
+    before = await desk.commands()
+
+    answer = await _submit(desk.server())
+
+    assert answer == _UNMATCHED
+    assert _OTHER_USER not in str(answer)
+    assert cast(str, other["plan_public_id"]) not in str(answer)
+    assert cast(str, other["command_public_id"]) not in str(answer)
+    await _assert_retry_sent_nothing(desk, before)
+
+
+@pytest.mark.parametrize("revoked", ["grant", "wallet"])
+async def test_revoked_access_after_a_stored_order_is_unknown(desk: _Desk, revoked: str) -> None:
+    """Never answer ``refused before sending`` for a key whose order was stored.
+
+    Given: An order that was stored, then the login lost its grant to trade
+        or its wallet.
+    When: The same order is sent again with the same key.
+    Then: The answer gives the refusal's reason with ``unknown`` and
+        ``send_again: false``, says the first request may have sent an order,
+        tells nothing about the stored plan, and the adapter gets no second
+        order.
+    """
+    first = await _submit(desk.server())
+    before = await desk.commands()
+    role = UserRole.OPERATOR
+    if revoked == "grant":
+        role = UserRole.VIEWER
+    else:
+        desk.repo.list_accessible_wallets_for_operators.return_value = [{"public_id": "wallet-2"}]
+
+    answer = await _submit(desk.server(role=role))
+
+    code = "permission_denied" if revoked == "grant" else "wallet_out_of_scope"
+    assert (answer["success"], answer["error_code"]) == (False, code)
+    assert _details(answer) == {"outcome": "unknown", "send_again": False}
+    assert cast(str, answer["message"]).endswith(_FIRST_MAY_HAVE_SENT)
+    _assert_not_proven_unsent(answer)
+    for stored in (first["plan_public_id"], first["command_public_id"], "created"):
+        assert cast(str, stored) not in str(answer)
+    await _assert_retry_sent_nothing(desk, before)
+
+
+@pytest.mark.parametrize("refusal", ["stale_specification", "market_data_only"])
+async def test_refusal_after_the_access_checks_returns_the_stored_order(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    """Return the stored order when a later check refuses its retry.
+
+    Given: An order that was stored, then its instrument specification went
+        stale or its market stopped being tradable.
+    When: The same order is sent again with the same key.
+    Then: The answer is the stored order, not a refusal, never says that
+        nothing was sent, and the adapter gets no second order.
+    """
+    first = await _submit(desk.server())
+    before = await desk.commands()
+    if refusal == "stale_specification":
+        monkeypatch.setattr(
+            mcp_tools, "manual_order_execution_refusal", AsyncMock(return_value=_STALE_SPEC)
+        )
+    else:
+        monkeypatch.setattr(mcp_tools, "is_tradeable", lambda _symbol, _exchange: False)
+
+    answer = await _submit(desk.server())
+
+    assert (answer["success"], answer["error_code"]) == (True, "order_already_submitted")
+    assert _details(answer)["command_public_id"] == first["command_public_id"]
+    assert _details(answer)["send_again"] is False
+    _assert_not_proven_unsent(answer)
+    await _assert_retry_sent_nothing(desk, before)
+
+
+async def test_stale_specification_on_a_key_of_another_user_is_unknown(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give a stale specification with ``unknown`` when the key is another user's.
+
+    Given: Another user's stored order with the same key, then a stale
+        instrument specification.
+    When: The caller sends the same order with that key.
+    Then: The answer gives the refusal's code with ``unknown``, nothing of the
+        other user's plan, and the adapter gets no second order.
+    """
+    other = await _submit(desk.server(user=_OTHER_USER))
+    before = await desk.commands()
+    monkeypatch.setattr(
+        mcp_tools, "manual_order_execution_refusal", AsyncMock(return_value=_STALE_SPEC)
+    )
+
+    answer = await _submit(desk.server())
+
+    assert (answer["success"], answer["error_code"]) == (False, _STALE_SPEC.error_code)
+    assert _details(answer) == {"outcome": "unknown", "send_again": False}
+    assert answer["message"] == f"{_STALE_SPEC.message.rstrip('.')}. {_FIRST_MAY_HAVE_SENT}"
+    assert cast(str, other["plan_public_id"]) not in str(answer)
+    await _assert_retry_sent_nothing(desk, before)
+
+
+@pytest.mark.parametrize("refusal", ["grant", "stale_specification"])
+async def test_early_refusal_without_a_plan_is_refused_before_sending(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    """Keep the refusal when no plan holds the key.
+
+    Given: No plan with the key, and a login without the grant to trade or a
+        stale instrument specification.
+    When: An order is sent.
+    Then: The answer is the refusal as before, nothing is stored and the
+        adapter was never called.
+    """
+    role = UserRole.OPERATOR
+    if refusal == "grant":
+        role = UserRole.VIEWER
+    else:
+        monkeypatch.setattr(
+            mcp_tools, "manual_order_execution_refusal", AsyncMock(return_value=_STALE_SPEC)
+        )
+
+    answer = await _submit(desk.server(role=role))
+
+    if refusal == "grant":
+        assert answer["error_code"] == "permission_denied"
+        assert _details(answer) == {
+            "outcome": "refused_before_sending",
+            "new_idempotency_key_required": False,
+        }
+    else:
+        assert answer["error_code"] == _STALE_SPEC.error_code
+        assert answer["message"] == _STALE_SPEC.message
+    assert await desk.plans() == []
+    assert await desk.dispatch() == []
+
+
+async def test_refusal_without_a_repository_is_unknown(desk: _Desk) -> None:
+    """Answer ``unknown`` when the key can't be looked up at all.
+
+    Given: A server whose repository is not ready, and a login without the
+        grant to trade.
+    When: An order is sent.
+    Then: The answer gives the refusal's reason with ``unknown``, and the
+        adapter was never called.
+    """
+    server = _build_server(None, None, _make_claims(role=UserRole.VIEWER, user_public_id=_USER))
+
+    answer = await _submit(server)
+
+    assert (answer["success"], answer["error_code"]) == (False, "permission_denied")
+    assert _details(answer) == {"outcome": "unknown", "send_again": False}
+    assert cast(str, answer["message"]).endswith(_FIRST_MAY_HAVE_SENT)
+    assert await desk.dispatch() == []

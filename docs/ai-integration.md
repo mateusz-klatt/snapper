@@ -725,6 +725,30 @@ to `caps_enforcer_getter` at registration.
     grants on every call, and fails closed on any cap violation.
     The required `idempotency_key` accepts at most 64 characters, matching REST;
     longer keys fail validation before persistence.
+    A retry with the same `idempotency_key` never sends a second order. A
+    refusal returns `success: false` with `error_code`, `message` and
+    `details.outcome`:
+
+    - Same arguments: the first try's stored outcome, which is
+        `order_already_submitted` (`outcome: sent`, with `command_public_id`
+        and its status), its stored refusal code (`refused_before_sending`,
+        a new try needs a new key), or `order_outcome_unknown`.
+    - Other arguments: `idempotency_key_reused` with `payload_matches: false`.
+        This request sent nothing; the first order with this key may be out.
+    - A plan that can't be read, belongs to another user, or was stored
+        without a request digest (every plan stored before digests existed):
+        one identical `idempotency_key_reused` answer with
+        `payload_matches: null`.
+    - A refusal of the checks that run first (permission, scope, venue,
+        modifiers, instrument, tradability, instrument specification):
+        unchanged when no plan holds the key; the stored outcome when the plan
+        is the caller's own and every access check passed; otherwise the
+        refusal's code and reason with `outcome: unknown`.
+
+    Every `outcome: unknown` answer carries `send_again: false`: check
+    `list_orders` before you use a new key. Only a stored refusal, or no plan
+    at all for the key, lets an answer say `refused_before_sending` or ask for
+    a new key.
     Validates order params with the same evaluator rule as REST:
     `price` is required for `limit`/`stop_limit` and `stop_price` is
     required for `stop`/`stop_limit` order types.

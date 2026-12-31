@@ -143,7 +143,9 @@ from snapper.mcp.futures_keeper_rounds import register_futures_keeper_round_tool
 from snapper.mcp.history_tools import register_history_tools
 from snapper.mcp.history_tools import serialize_market_view
 from snapper.mcp.manual_order_answers import cap_refusal_result
+from snapper.mcp.manual_order_answers import early_refusal_result
 from snapper.mcp.manual_order_answers import failed_plan_last_error
+from snapper.mcp.manual_order_answers import first_request_may_have_sent_result
 from snapper.mcp.manual_order_answers import outcome_unknown_result
 from snapper.mcp.manual_order_answers import permission_refusal_result
 from snapper.mcp.manual_order_answers import request_digest
@@ -970,6 +972,21 @@ async def _resolve_manual_order_route(
     return wallet_public_id, execution_exchange
 
 
+@dataclass
+class _ManualOrderCall:
+    """State of one ``submit_manual_order`` call.
+
+    Attributes:
+        tracker: Sequence tracker for the rows the call writes.
+        user_public_id: The caller, once every access check of the request
+            passed (permission, operator, wallet and instrument scope);
+            ``None`` while any of them is outstanding or refused.
+    """
+
+    tracker: SequenceTracker
+    user_public_id: str | None = None
+
+
 @dataclass(frozen=True)
 class _CheckedManualOrder:
     """Route and identity of a manual order that passed every check before the caps."""
@@ -999,7 +1016,11 @@ def _validate_manual_order_terms(order: _ManualOrderInput) -> None:
 
 
 async def _check_manual_order(
-    repo: Repository, claims: TokenClaims, order: _ManualOrderInput, created_at: datetime
+    repo: Repository,
+    claims: TokenClaims,
+    order: _ManualOrderInput,
+    created_at: datetime,
+    call: _ManualOrderCall | None = None,
 ) -> _CheckedManualOrder | CallToolResult:
     """Run every check of a manual order between its terms and the caps, without a write.
 
@@ -1011,6 +1032,8 @@ async def _check_manual_order(
         claims: Claims of the authenticated caller.
         order: Order with valid terms.
         created_at: Time at which wallet, venue and instrument are resolved.
+        call: Records the caller once every access check passed, so a
+            later refusal can tell a caller with access to the key's plan.
 
     Returns:
         The resolved order, or the envelope of the first refusal.
@@ -1042,6 +1065,8 @@ async def _check_manual_order(
         await validate_user_instrument_scope(
             claims, wallet_public_id, resolved_instrument_public_id, repo, as_of=created_at
         )
+    if call is not None:
+        call.user_public_id = claims.user_public_id or claims.username
     if not is_tradeable(order.instrument, order.exchange):
         return _manual_order_market_data_only_result(order)
     refusal = await manual_order_execution_refusal(
@@ -1100,7 +1125,7 @@ async def _prepare_manual_order(
     caps_enforcer_getter: Callable[[], TradingCapsEnforcer | None],
     claims_getter: Callable[[], TokenClaims],
     order: _ManualOrderInput,
-    tracker: SequenceTracker,
+    call: _ManualOrderCall,
 ) -> _PreparedManualOrder | CallToolResult:
     """Validate access and precompute immutable rows for manual-order dispatch.
 
@@ -1137,7 +1162,7 @@ async def _prepare_manual_order(
     validate_idempotency_key(order.idempotency_key)
     repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
     created_at = datetime.now(UTC)
-    checked = await _check_manual_order(repo, claims, order, created_at)
+    checked = await _check_manual_order(repo, claims, order, created_at, call)
     if isinstance(checked, CallToolResult):
         return checked
     manual_order_mode = checked.mode
@@ -1163,9 +1188,7 @@ async def _prepare_manual_order(
     resolved_operator_public_id = order.operator_public_id or claims.primary_operator_public_id
     user_public_id = claims.user_public_id or claims.username
     submission = _manual_order_submission(claims, order, checked)
-    digest = request_digest(
-        {name: value for name, value in asdict(order).items() if name != "idempotency_key"}
-    )
+    digest = _manual_order_digest(order)
     plan_row: ExecutionPlanInsertRow = {
         "plan_type": "manual_once",
         "created_by_user_id": user_public_id,
@@ -1192,8 +1215,8 @@ async def _prepare_manual_order(
         "status": "pending",
         "created_at": created_at,
         "idempotency_key": order.idempotency_key,
-        "session_id": tracker.session_id,
-        "sequence_id": tracker.next_sequence(_MCP_TOOL_STREAM),
+        "session_id": call.tracker.session_id,
+        "sequence_id": call.tracker.next_sequence(_MCP_TOOL_STREAM),
         "timestamp": bus_time,
     }
     return _PreparedManualOrder(
@@ -1220,8 +1243,48 @@ async def _prepare_manual_order(
         shard_key=shard_key,
         inert_flags=_inert_manual_order_flags(order, execution_exchange),
         client_order_id=client_order_id,
-        tracker=tracker,
+        tracker=call.tracker,
         request_digest=digest,
+    )
+
+
+def _manual_order_digest(order: _ManualOrderInput) -> str:
+    """Return the request digest of a manual order, without its idempotency key."""
+    return request_digest(
+        {name: value for name, value in asdict(order).items() if name != "idempotency_key"}
+    )
+
+
+async def _early_refusal_answer(
+    repository_getter: Callable[[], Repository | None],
+    order: _ManualOrderInput,
+    refusal: CallToolResult,
+    checked_user_public_id: str | None,
+) -> CallToolResult:
+    """Answer a refusal of the checks before the caps after looking the key up.
+
+    The refusal stays the answer only when no plan holds the key. Nothing is
+    written or sent. See :func:`early_refusal_result`.
+
+    Args:
+        repository_getter: Zero-arg callable returning the repository.
+        order: The refused request.
+        refusal: The refusal of this request.
+        checked_user_public_id: The caller once every access check of this
+            request passed before the refusal, ``None`` otherwise.
+
+    Returns:
+        The answer for the refusal under this request's key.
+    """
+    repo = repository_getter()
+    if repo is None:
+        return first_request_may_have_sent_result(refusal)
+    plan = await load_stored_key_plan(repo, order.idempotency_key)
+    return early_refusal_result(
+        refusal,
+        plan,
+        checked_user_public_id=checked_user_public_id,
+        digest=_manual_order_digest(order),
     )
 
 
@@ -3029,8 +3092,9 @@ def register_mcp_tools(
             (UUID7), and ``source_surface`` (always ``"mcp"``). A refusal
             returns the envelope ``success: false`` with ``error_code``,
             ``message`` and ``details``; ``details.outcome`` says whether
-            the order was ``refused_before_sending``, ``not_sent`` or its
-            fate is ``unknown`` (do not send again). Missing permission,
+            the order was ``refused_before_sending`` or its fate is
+            ``unknown`` (``send_again: false``; check ``list_orders``
+            before any new key). Missing permission,
             ``wallet_out_of_scope``, cap refusals such as
             ``live_halt_unfenced_venue`` and ``idempotency_key_reused``
             all come back this way. A retry with the same idempotency key
@@ -3038,8 +3102,17 @@ def register_mcp_tools(
             try's stored outcome: its refusal code (a new try needs a new
             key), ``order_already_submitted`` with the
             ``command_public_id`` and its present status, or
-            ``order_outcome_unknown``. The same key with other arguments
-            returns ``idempotency_key_reused``.
+            ``order_outcome_unknown``. The same key with other arguments,
+            or a key whose first request can't be matched, returns
+            ``idempotency_key_reused`` with outcome ``unknown``, because
+            the first request with that key may have sent an order.
+            The checks of permission, scope, venue, modifiers, instrument,
+            tradability and instrument specification come first. When one
+            refuses, its answer is ``refused_before_sending`` (or its own
+            refusal) only if no plan holds the key, and the stored outcome
+            only if the plan is the caller's own and every access check
+            passed; otherwise it gives the refusal's reason with outcome
+            ``unknown`` and ``send_again: false``.
 
         Raises:
             ValueError: if order params fail the manual-order rule
@@ -3069,18 +3142,23 @@ def register_mcp_tools(
             post_only=post_only,
             reduce_only=reduce_only,
         )
+        call = _ManualOrderCall(_tracker_getter() or SequenceTracker())
         try:
             prepared = await _prepare_manual_order(
                 repository_getter=repository_getter,
                 caps_enforcer_getter=caps_enforcer_getter,
                 claims_getter=claims_getter,
                 order=order,
-                tracker=_tracker_getter() or SequenceTracker(),
+                call=call,
             )
         except PermissionError as exc:
-            return permission_refusal_result(exc)
+            return await _early_refusal_answer(
+                repository_getter, order, permission_refusal_result(exc), None
+            )
         if isinstance(prepared, CallToolResult):
-            return prepared
+            return await _early_refusal_answer(
+                repository_getter, order, prepared, call.user_public_id
+            )
         return await _submit_prepared_manual_order(mcp_server, prepared)
 
     @mcp_server.tool(

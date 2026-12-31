@@ -218,7 +218,7 @@ async def test_submit_manual_order_answers_key_reused_when_key_exists_under_refu
 
     assert answer["success"] is False
     assert answer["error_code"] == "idempotency_key_reused"
-    assert answer["details"] == {"outcome": "not_sent", "payload_matches": None}
+    assert answer["details"] == {"outcome": "unknown", "payload_matches": None, "send_again": False}
     assert "plan-of-key" not in json.dumps(answer)
     assert session.execute.await_count == 2
     assert [name for name in _written(repo) if name not in _IDEMPOTENCY_READ_CALLS] == []
