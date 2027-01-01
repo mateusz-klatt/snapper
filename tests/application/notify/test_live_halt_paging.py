@@ -457,16 +457,15 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     assert revoked_reader.await_count == len(episodes)
 
 
-async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_error(
+async def test_protection_reads_check_for_new_cancels_after_the_final_page(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Skip protection detail reads once every recipient already received the page.
+    """Read late protection evidence without duplicating an existing final page.
 
     Given: One latched episode where every recipient already has the persisted
         ``.protection`` dedup row, and then a transient dedup-check error.
     When: ``LiveHaltPagingScanner.run_once`` executes.
-    Then: ``read_halt_protection`` is not called when all recipients already have
-        the page, and is called when ``check_dedup_since`` raises.
+    Then: Both scans check for new confirmed cancels and neither emits an extra summary.
     """
     episode = await _latch(halt_repo)
     now = datetime.now(UTC)
@@ -502,7 +501,7 @@ async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_e
     scanner = LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit, interval_seconds=0)
 
     await scanner.run_once(now + timedelta(seconds=10))
-    read_mock.assert_not_awaited()
+    read_mock.assert_awaited_once()
 
     monkeypatch.setattr(
         live_halt_paging,
@@ -510,7 +509,8 @@ async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_e
         AsyncMock(side_effect=RuntimeError("dedup lookup failed")),
     )
     await scanner.run_once(now + timedelta(seconds=20))
-    read_mock.assert_awaited_once()
+    assert read_mock.await_count == 2
+    assert not any(".protection" in call.args[0]["dedup_key"] for call in emit.await_args_list)
 
 
 async def test_failed_page_is_isolated_and_retried(
