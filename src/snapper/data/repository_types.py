@@ -1767,6 +1767,30 @@ class PnlTimelineAccrualRow(TypedDict):
     amount_asset: str
 
 
+class VenueHoldingCostRow(TypedDict):
+    """One holding cost a venue posted to a live account, projected for P&L.
+
+    A read-side view of a stored venue posting, such as a Kraken Spot margin
+    ``rollover`` ledger row. It is never stored. ``cost`` is signed in ``asset``:
+    positive is a charge to the holder, negative a credit. ``accrued_at`` is the
+    venue's own time of the posting. ``observed_at`` is the instant the collector
+    stored it, which bounds what an earlier knowledge horizon may see.
+    ``instrument_public_id`` is ``None`` when no local fill proves which
+    instrument the venue charged; such a row is unassigned and is charged to no
+    instrument.
+    """
+
+    wallet_public_id: str
+    exchange: str
+    instrument_public_id: str | None
+    accrual_type: str
+    accrued_at: datetime
+    cost: Decimal
+    asset: str
+    venue_posting_id: str
+    observed_at: datetime
+
+
 class InstrumentSymbolRefRow(TypedDict):
     """One knowledge-time-bounded reference for P&L price-currency proof.
 
