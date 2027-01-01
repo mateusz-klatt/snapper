@@ -148,17 +148,19 @@ async def _pnl(scope: _Scope) -> JsonObject | None:
     reasons = json.loads(sample["audit_json"]).get("reason_codes", [])
     if keeper_pnl_missing:
         reasons.append("futures_keeper_accounting_missing")
-    unrealized = None if keeper_pnl_missing else sample["unrealized_pnl"]
+    unrealized = sample["unrealized_pnl"]
     return {
         "currency": _VALUATION_CURRENCY,
         "since": _time(anchor["point_time"]),
         "measured_at": _time(sample["point_time"]),
         "status": "incomplete" if keeper_pnl_missing else sample["valuation_status"],
         "incomplete_because": reasons,
-        "net": None if unrealized is None else math.fsum((*recorded, unrealized)),
-        "realized": None if keeper_pnl_missing else sample["realized_pnl"],
-        "fees": None if keeper_pnl_missing else sample["fee_pnl"],
-        "funding_and_interest": None if keeper_pnl_missing else sample["accrual_pnl"],
+        "net": (
+            None if keeper_pnl_missing or unrealized is None else math.fsum((*recorded, unrealized))
+        ),
+        "realized": sample["realized_pnl"],
+        "fees": sample["fee_pnl"],
+        "funding_and_interest": sample["accrual_pnl"],
         "unrealized": unrealized,
         "cash": sample["cash_usd"],
         "position_value": sample["position_value_usd"],
@@ -405,8 +407,9 @@ def register_wallet_overview_tool(
             Envelope with these ``details``:
             ``pnl``: newest record in USD since ``since``, live wallets only.
             ``net`` is the sum of the other parts. Costs are negative.
-            With the status ``incomplete`` the value of the positions is
-            missing, and ``incomplete_because`` says why.
+            With status ``incomplete``, ``net`` is unavailable and
+            ``incomplete_because`` says why. If Futures keeper accounting is
+            missing, the components still show the recorded partial result.
             ``positions``: open positions from Snapper's own fills. P&L is in
             the currency of each instrument, so don't add them up.
             ``realized_pnl`` is cumulative for each ``(instrument, mode,

@@ -576,7 +576,7 @@ async def test_pnl_cannot_hide_omitted_keeper_fills(world: _World) -> None:
 
     Given: A complete stored sample with spot equity and incomplete keeper coverage.
     When: The wallet overview is read.
-    Then: It preserves cash, names the gap, and withholds the aggregate P&L.
+    Then: It keeps the recorded components, names the gap, and withholds the total.
     """
     anchor = _anchor(world)
     sample = _sample(anchor, complete=True)
@@ -592,10 +592,11 @@ async def test_pnl_cannot_hide_omitted_keeper_fills(world: _World) -> None:
 
     assert pnl["status"] == "incomplete"
     assert pnl["incomplete_because"] == ["futures_keeper_accounting_missing"]
-    assert all(
-        pnl[field] is None
-        for field in ("net", "realized", "fees", "funding_and_interest", "unrealized")
-    )
+    assert pnl["net"] is None
+    assert pnl["realized"] == 10.0
+    assert pnl["fees"] == -2.0
+    assert pnl["funding_and_interest"] == -1.0
+    assert pnl["unrealized"] == 5.0
     assert pnl["cash"] == 50.0
 
 

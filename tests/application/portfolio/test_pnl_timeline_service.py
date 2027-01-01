@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Literal
 from typing import Never
 from typing import cast
-from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -8657,18 +8656,16 @@ class TestSnapshotter5C6ServiceWiring:
         ] == [(), (), ("scope_order_regression",), ("scope_order_regression",)]
 
 
-@pytest.mark.parametrize("keeper_missing", [False, True])
 async def test_public_read_policy_threads_to_window_and_preserves_disclosure(
     monkeypatch: pytest.MonkeyPatch,
-    keeper_missing: bool,
 ) -> None:
     """Thread ``public_read`` into ``TimelineWindow`` and keep disclosure across display decoration.
 
     Given: A valid seeded scope and a stubbed pure timeline returning one adjusted
         ``PnlTimelinePoint`` with both instrument and attribution absorber metadata.
-    When: A public series is read with or without a keeper fill missing from the ledger.
-    Then: The window receives the public policy and preserves adjustment disclosures on
-        valued points. Points at or after the omitted keeper fill are withheld.
+    When: ``build_wallet_pnl_series`` runs with ``PnlSeriesReadPolicy(public_read=True)``.
+    Then: The pure builder receives ``window.public_read is True`` and the returned
+        point preserves all five ``(a″)`` disclosure fields after display decoration.
     """
     seen_windows: list[TimelineWindow] = []
     adjusted_point = PnlTimelinePoint(
@@ -8700,34 +8697,23 @@ async def test_public_read_policy_threads_to_window_and_preserves_disclosure(
         del executions, accruals, marks
         seen_windows.append(window)
         return PnlTimelineResult(
-            points=(adjusted_point, replace(adjusted_point, point_time=_m(1))),
+            points=(adjusted_point,),
             granularity=window.granularity,
             valuation_ccy=window.valuation_ccy,
         )
 
     monkeypatch.setattr(pnl_timeline_service, "_timed_build_pnl_timeline", fake_build)
-    keeper_gap = AsyncMock(return_value=_m(1) if keeper_missing else None)
-    monkeypatch.setattr(pnl_timeline_service, "first_keeper_pnl_gap", keeper_gap)
     repo = FakeRepo(executions=[_exec_row(_I1, 1, 0, "buy", 1.0, 100.0, 0.0, "USD")])
     result = await build_wallet_pnl_series(
         cast(Repository, repo),
         _W1,
         "live",
         _m(0),
-        _m(1),
+        _m(0),
         "1m",
-        _m(1),
+        _m(0),
         policy=PnlSeriesReadPolicy(allow_anchor_creation=False, public_read=True),
     )
     assert len(seen_windows) == 1
     assert seen_windows[0].public_read is True
-    keeper_gap.assert_awaited_once_with(repo, _W1, _EMPTY_ANCHOR_T0, _m(1), _m(1))
-    assert result.points[0] == adjusted_point
-    last = result.points[1]
-    if keeper_missing:
-        assert last.valuation_status == "incomplete"
-        assert last.net_pnl is None
-        assert last.realized_pnl is None
-        assert [entry.reason for entry in last.incompleteness_reasons] == ["fill_evidence_gap"]
-    else:
-        assert last == replace(adjusted_point, point_time=_m(1))
+    assert result.points == (adjusted_point,)

@@ -216,7 +216,6 @@ from snapper.application.portfolio.pnl_timeline import derive_timeline_opening
 from snapper.application.portfolio.pnl_timeline import published_minutes
 from snapper.core.numeric import is_exact_zero
 from snapper.core.numeric import is_positive_finite
-from snapper.data.futures_target_keeper_store import first_keeper_pnl_gap
 from snapper.data.fx_conversion_carry import MAX_CARRIED_MINUTES
 from snapper.data.pnl_correction_state import PnlOpeningCheckpointWrite
 from snapper.data.repository import PnlTimelineAnchorEvidenceMismatchError
@@ -2495,7 +2494,6 @@ def _withhold_series_for_global_reason(
     global_reason: PnlIncompletenessReasonEntry,
     *,
     capture_requested: bool = False,
-    from_time: datetime | None = None,
 ) -> PnlTimelineResult:
     """Post-transform a built series when one global ledger guard fails.
 
@@ -2508,53 +2506,48 @@ def _withhold_series_for_global_reason(
         result: Series built from the currently visible execution prefix.
         global_reason: Global cause stamped by the positive evidence read.
         capture_requested: Whether the caller requested checkpoint capture.
-        from_time: First affected instant, or ``None`` when the whole grid is affected.
 
     Returns:
-        The same grid and metadata with the affected points fully untrusted.
+        The same grid and metadata with every point fully untrusted.
     """
     points = tuple(
-        (
-            point
-            if from_time is not None and point.point_time < from_time
-            else PnlTimelinePoint(
-                point_time=point.point_time,
-                realized_pnl=None,
-                fee_pnl=None,
-                accrual_pnl=None,
-                unrealized_pnl=None,
-                net_pnl=None,
-                valuation_status="incomplete",
-                incompleteness_reasons=canonical_incompleteness_reasons(
-                    (
-                        *point.incompleteness_reasons,
-                        global_reason,
-                    )
-                ),
-                per_instrument=tuple(
-                    PnlInstrumentContribution(
-                        instrument_public_id=contribution.instrument_public_id,
-                        native_symbol=contribution.native_symbol,
-                        exchange=contribution.exchange,
-                        realized_pnl=None,
-                        fee_pnl=None,
-                        accrual_pnl=None,
-                        unrealized_pnl=None,
-                    )
-                    for contribution in point.per_instrument
-                ),
-                attribution=tuple(
-                    PnlAttributionContribution(
-                        origin=contribution.origin,
-                        strategy_name=contribution.strategy_name,
-                        realized_pnl=None,
-                        fee_pnl=None,
-                        accrual_pnl=None,
-                        unrealized_pnl=None,
-                    )
-                    for contribution in point.attribution
-                ),
-            )
+        PnlTimelinePoint(
+            point_time=point.point_time,
+            realized_pnl=None,
+            fee_pnl=None,
+            accrual_pnl=None,
+            unrealized_pnl=None,
+            net_pnl=None,
+            valuation_status="incomplete",
+            incompleteness_reasons=canonical_incompleteness_reasons(
+                (
+                    *point.incompleteness_reasons,
+                    global_reason,
+                )
+            ),
+            per_instrument=tuple(
+                PnlInstrumentContribution(
+                    instrument_public_id=contribution.instrument_public_id,
+                    native_symbol=contribution.native_symbol,
+                    exchange=contribution.exchange,
+                    realized_pnl=None,
+                    fee_pnl=None,
+                    accrual_pnl=None,
+                    unrealized_pnl=None,
+                )
+                for contribution in point.per_instrument
+            ),
+            attribution=tuple(
+                PnlAttributionContribution(
+                    origin=contribution.origin,
+                    strategy_name=contribution.strategy_name,
+                    realized_pnl=None,
+                    fee_pnl=None,
+                    accrual_pnl=None,
+                    unrealized_pnl=None,
+                )
+                for contribution in point.attribution
+            ),
         )
         for point in result.points
     )
@@ -8617,22 +8610,9 @@ async def _finalize_wallet_pnl_series(
     repo: Repository,
     result: PnlTimelineResult,
     assembly: _SeriesAssembly,
-    *,
-    public_read: bool,
 ) -> PnlWalletSeriesResult:
-    """Apply public P&L coverage and attach the separately observed equity."""
-    request = assembly.overlay_request
-    if public_read and request.mode == "live":
-        keeper_gap = await first_keeper_pnl_gap(
-            repo, request.wallet_public_id, request.activation_t0, request.to_time, request.as_of
-        )
-        if keeper_gap is not None:
-            result = _withhold_series_for_global_reason(
-                result,
-                PnlIncompletenessReasonEntry("fill_evidence_gap", "untrusted", "global", None),
-                from_time=keeper_gap,
-            )
-    overlay = await _resolve_equity_overlay(repo, request)
+    """Resolve the equity overlay and assemble the final wallet series result."""
+    overlay = await _resolve_equity_overlay(repo, assembly.overlay_request)
     return PnlWalletSeriesResult(
         points=result.points,
         granularity=result.granularity,
@@ -9593,7 +9573,6 @@ async def build_wallet_pnl_series(
                 checkpoint_write=checkpoint_write,
                 checkpoint_capture_refusal=capture_refusal,
             ),
-            public_read=policy.public_read,
         )
 
 
