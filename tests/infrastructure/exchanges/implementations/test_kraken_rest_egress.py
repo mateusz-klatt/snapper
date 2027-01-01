@@ -32,6 +32,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.kraken_futures_key_identity import read_futures_key_identity
 from snapper.infrastructure.exchanges.kraken_rest_egress import (
     _KRAKEN_REST_CONNECT_ERROR_QUARANTINE_S,
 )
@@ -56,6 +57,18 @@ from snapper.infrastructure.network.egress_pool import configure_egress_pool
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.infrastructure.network.egress_reservation import EgressReservation
 from snapper.infrastructure.network.egress_reservation import QuarantineReason
+from tests.infrastructure.exchanges.test_kraken_futures_key_identity import (
+    _ACCOUNT_UID as KEY_CHECK_ACCOUNT,
+)
+from tests.infrastructure.exchanges.test_kraken_futures_key_identity import (
+    _Adapter as KeyCheckAdapter,
+)
+from tests.infrastructure.exchanges.test_kraken_futures_key_identity import (
+    _client as key_check_client,
+)
+from tests.infrastructure.exchanges.test_kraken_futures_key_identity import (
+    _selection as key_check_selection,
+)
 
 
 class _FakeCcxtClient:
@@ -233,6 +246,48 @@ def test_executor_mutation_retry_requires_presend_failure(failure: str) -> None:
             with pytest.raises(type(failures[failure])):
                 run()
             assert routes == ["socks5h://ie:1081"]
+
+
+@pytest.mark.parametrize("prefer_vpn", [True, False], ids=["executor-vpn", "private-fallback"])
+def test_guarded_key_check_changes_the_route_when_nothing_was_sent(prefer_vpn: bool) -> None:
+    """Use the second route although the key check has dropped the original error.
+
+    Given: An executor that prefers its VPN, or a private read with a fallback route, and a
+        first route on which no connection comes about.
+    When: The actual key check runs through the route selection.
+    Then: The second route answers it.
+    """
+    used: list[str | None] = []
+
+    class OneDeadRoute(KeyCheckAdapter):
+        """Reach the venue on the second route only."""
+
+        def send(
+            self, request: requests.PreparedRequest, *args: object, **kwargs: object
+        ) -> requests.Response:
+            """Fail before the connection exists, or answer."""
+            used.append(getattr(user, "_FuturesClient__session").proxies.get("https"))
+            if len(used) == 1:
+                raise requests.exceptions.ConnectTimeout("private text")
+            return super().send(request, *args, **kwargs)
+
+    configure_egress_pool(_private_fallback_config())
+    with (
+        key_check_client(OneDeadRoute()) as user,
+        executor_egress_scope(
+            exchange="kraken_futures", operation="client_lifecycle", prefer_vpn=prefer_vpn
+        ),
+    ):
+        identity = route_kraken_rest_sync_call(
+            exchange="kraken_futures",
+            operation="prepare_native_private_key_identity",
+            kind="private_idempotent_read",
+            target=futures_sdk_proxy_target(user),
+            proxy_lock=threading.Lock(),
+            sync_call=lambda: read_futures_key_identity(user, key_check_selection()),
+        )
+    assert identity.account_uid == KEY_CHECK_ACCOUNT
+    assert used == (["socks5h://ie:1081", None] if prefer_vpn else [None, "socks5h://pl:1084"])
 
 
 def test_executor_does_not_retry_a_failure_while_following_redirect() -> None:

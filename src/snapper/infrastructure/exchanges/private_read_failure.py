@@ -13,6 +13,7 @@ from typing import Final
 import requests.exceptions
 import urllib3.exceptions
 from requests import Response
+from urllib3.exceptions import NewConnectionError
 
 from snapper.infrastructure.exchanges.errors import UNEXPLAINED_READ_FAILURE
 from snapper.infrastructure.exchanges.errors import PrivateReadError
@@ -42,7 +43,7 @@ _BROKEN_CONNECTIONS: Final = (
     socket.gaierror,
     ssl.SSLEOFError,
     ssl.SSLZeroReturnError,
-    urllib3.exceptions.NewConnectionError,
+    NewConnectionError,
     urllib3.exceptions.ProtocolError,
 )
 _UNCLEAR_CONNECTION_ERRORS: Final = (
@@ -123,13 +124,16 @@ def read_failure_of(error: BaseException) -> PrivateReadFailure:
 
 
 def _connection_outage(error: BaseException) -> str:
-    """Look for a timeout or a broken connection in the chain of causes."""
+    """Look for a timeout or a broken connection in the chain of causes.
+
+    urllib3 counts a refused connection among its timeouts. Here it has its own name.
+    """
     outage = ""
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, _TIMEOUTS):
+        if isinstance(current, _TIMEOUTS) and not isinstance(current, NewConnectionError):
             return TIMEOUT_OUTAGE
         if isinstance(current, _BROKEN_CONNECTIONS) or (
             isinstance(current, requests.exceptions.ConnectionError)

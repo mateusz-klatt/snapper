@@ -180,6 +180,7 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.margin_capture_binding import spot_reservation_clear_after_fill
 from snapper.data.missing_order_rows import CheckpointFillWatermark
 from snapper.data.missing_order_rows import MissingOrderCommand
@@ -1999,13 +2000,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         version = self.loaded_credential_revision()
         if version is None or not isinstance(self.repository, SQLAlchemyRepository):
             return
-        await write_loaded_credential_witness(
-            self.repository,
-            version.wallet_public_id,
-            version.exchange,
-            version.public_id,
-            version.timestamp,
-        )
+        with database_outage_boundary():
+            await write_loaded_credential_witness(
+                self.repository,
+                version.wallet_public_id,
+                version.exchange,
+                version.public_id,
+                version.timestamp,
+            )
 
     def _is_for_my_wallet(self, msg: Any) -> bool:
         """Filter guard: is this command targeted at my wallet instance?
@@ -3577,15 +3579,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
         """Prepare actual native ownership before recovery, private subscriptions or order tasks.
 
+        The preparation never passes on a lost connection to the venue as such. So any lost
+        connection that arrives here is the one to the database.
+
         Args:
             exchange_name: Established venue used in the existing lifecycle log context.
         """
-        await prepare_native_execution_observation_capture(
-            self.repository,
-            self._require_exchange_client(),
-            self._current_execution_route,
-            self._tracker,
-        )
+        with database_outage_boundary():
+            await prepare_native_execution_observation_capture(
+                self.repository,
+                self._require_exchange_client(),
+                self._current_execution_route,
+                self._tracker,
+            )
         logger.info(
             f"ExchangeExecutorService[{exchange_name}]: Exchange client initialized with WebSocket"
         )

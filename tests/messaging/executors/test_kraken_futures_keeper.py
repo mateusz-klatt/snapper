@@ -31,6 +31,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import VenueUnavailableError
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -421,6 +422,95 @@ async def test_keeper_reuses_startup_identity_through_rotation_and_refuses_new_a
                 scenario.repository, scenario.clock.current
             )
         } == {"trip", "account"}
+
+
+async def test_a_venue_that_is_away_says_nothing_about_the_account(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave the owners alone while the start only waits for the venue.
+
+    Given: An executor with a database, settings and a connection.
+    When: Its preparation ends because the venue is away, and later because of a refusal.
+    Then: Only the refusal makes the executor look for a changed account. Both errors go on.
+    """
+    notify = AsyncMock()
+    away = VenueUnavailableError("read failed", "timeout")
+    prepare = AsyncMock(side_effect=[away, ValueError("refused")])
+    monkeypatch.setattr(ExchangeExecutorService, "_prepare_connected_execution_source", prepare)
+    monkeypatch.setattr(module.KeeperTables, "note_startup_account_mismatch", notify)
+    desk.executor.exchange_client = KrakenFuturesExchangeClient()
+    with pytest.raises(VenueUnavailableError):
+        await desk.executor._prepare_connected_execution_source("kraken_futures")
+    notify.assert_not_awaited()
+    with pytest.raises(ValueError, match="refused"):
+        await desk.executor._prepare_connected_execution_source("kraken_futures")
+    notify.assert_awaited_once()
+
+
+async def test_an_overdue_close_goes_before_any_waiting_command(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close first what should have been closed while the executor was away.
+
+    Given: A rehearsed position that ends at 15:00, and an executor that is away from 09:03
+        to 15:05.
+    When: The next executor starts its loops and its command handler at the same moment.
+    Then: The close is stored before the handler looks at the first command.
+    """
+    desk.settings.values[FUTURES_KEEPER_SWITCH] = "dry_run"
+    wish = KeeperWish(TradeSideEnum.BUY, at("09:02"), "the strategy wants a position")
+    monkeypatch.setattr(module.KeeperTables, "read_wish", AsyncMock(return_value=wish))
+    monkeypatch.setattr(
+        module.KeeperTables, "read_account_digest", AsyncMock(return_value=ACCOUNT_DIGEST)
+    )
+    await desk.run_until(lambda: bool(desk.keeper.statuses))
+    desk.clock.move_to("15:05")
+    found: list[str] = []
+    done = asyncio.Event()
+
+    async def handle_commands(_: ExchangeExecutorService[KrakenFuturesExchangeClient]) -> None:
+        """Note what the loop has done by the time of the first command."""
+        [records] = (await load_records(desk.repository, "dry_run")).values()
+        found.extend(f"{record.order.purpose} {record.event}" for record in records)
+        done.set()
+
+    monkeypatch.setattr(ExchangeExecutorService, "_order_handler", handle_commands)
+
+    def create_tasks(_: bool) -> list[asyncio.Task[None]]:
+        """Start the handler before the loop, as the real executor does."""
+        return [asyncio.create_task(handler_after_loop())]
+
+    async def handler_after_loop() -> None:
+        """Run the executor's own handler."""
+        await desk.executor._order_handler()
+
+    monkeypatch.setattr(
+        ExchangeExecutorService, "_create_supervised_tasks", MagicMock(side_effect=create_tasks)
+    )
+    await desk.run_until(done.is_set)
+    assert found[:3] == [f"open {SENT}", f"open {ACCEPTED}", f"close {SENT}"]
+
+
+@pytest.mark.parametrize("has_loop", [True, False], ids=["stuck-loop", "no-loop"])
+async def test_commands_do_not_wait_for_ever_for_the_loop(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, has_loop: bool
+) -> None:
+    """Let an exit go although the loop gets no answer, or although there is no loop.
+
+    Given: An executor whose loop can't end its first pass, or that has none.
+    When: The command handler starts.
+    Then: It begins its work, at the latest when the patience is over.
+    """
+    monkeypatch.setattr(module, "_FIRST_PASS_PATIENCE_S", 0.02)
+    handle = AsyncMock()
+    monkeypatch.setattr(ExchangeExecutorService, "_order_handler", handle)
+    if has_loop:
+        desk.executor._futures_keeper = FuturesTargetKeeper(
+            FakeTables(), desk.kraken, WALLET, desk.clock
+        )
+    async with asyncio.timeout(20):
+        await desk.executor._order_handler()
+    handle.assert_awaited_once()
 
 
 async def test_native_startup_failure_without_context_retains_the_original_error(

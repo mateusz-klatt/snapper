@@ -231,6 +231,10 @@ health in `meta.venue_recon_failure_count`, `meta.venue_rest_reachable`,
 `meta.last_venue_recon_error`. Three consecutive failed reconciliations
 recommend a halt; two consecutive periodic ones that the venue answered
 report recovery.
+An executor that isn't running sends no heartbeat, with one exception: if its start
+takes longer than a minute, it sends ERROR frames with `meta.degraded_code:
+start_unfinished`, `meta.venue_health_halt_recommended: true` and the age of the
+start in `lag_ms`.
 When a held `order_terminal` entry is dropped — on retry-map eviction at the
 bounded limit, after an unresolvable retry with missing/empty identifiers on a
 SQL repository, or at executor shutdown — the executor counts each distinct

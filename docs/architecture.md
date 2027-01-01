@@ -793,6 +793,26 @@ jitter) until the database is back, without parking the process. A
 refused scope still spends the budget and parks it. Waiting does not
 extend the journal's deadlines: a leg that passes its three-minute
 deadline during the outage becomes an incident for the operator.
+The launcher also spends no budget on an executor that can't read its
+settings or credentials, or store its first account read, because the
+database is away.
+
+A venue that is away doesn't spend the budget either, because the
+executor waits for it inside its start
+(`messaging/executors/patient_start.py`). The guarded private reads drop
+the original error, which can hold signed headers, and keep only safe
+facts (`PrivateReadFailure`): the kind of outage, the wait that the venue
+asks for, and whether the request has left. An outage becomes a
+`VenueUnavailableError`, and the start repeats its preparation with
+growing pauses. Every other error ends the start and counts as a failed
+one. The route selection uses the same facts, so a key check changes to
+the second route when the first one could not be reached. During the wait
+the executor holds its ZMQ sockets and its HTTP connection, but no
+private stream, no database transaction and no lock. After a minute it
+reports an error and recommends a halt; the running executor releases it
+with good reconciliations of its own. Before its order handler takes the
+first command, the Futures executor lets its loop make one pass, so an
+overdue close goes before new orders.
 
 Executor heartbeats report honest status derived from these
 supervision seams instead of a hardcoded HEALTHY: active death
@@ -1904,7 +1924,9 @@ When a process exhausts its restart budget, a CORE market-data
 publisher escalates to a feed-container restart; any other process is
 parked. Parking is level-triggered and visible: `/api/health` reports
 ERROR while any process is parked (checked before every other branch,
-including the API-only early return and the TTL cache), and for
+including the API-only early return and the TTL cache). It also asks
+every process that the launcher runs for its own state, so an executor
+that has been starting for more than a minute shows as ERROR. For parked
 per-wallet executor instances the launcher bursts synthetic ERROR
 heartbeats on the instance's own per-wallet heartbeat topic,
 re-bursting hourly while parked, so the existing

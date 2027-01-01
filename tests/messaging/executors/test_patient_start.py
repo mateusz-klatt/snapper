@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -210,7 +211,7 @@ async def test_the_description_names_the_obstacle_once_it_is_known(
     Then: The text has the time, and the reason as soon as there is one.
     """
     now = 100.0
-    monkeypatch.setattr(patient_start.time, "monotonic", lambda: now)
+    monkeypatch.setattr(patient_start, "time", SimpleNamespace(monotonic=lambda: now))
     start = PatientStart()
     start.begin()
     now = 175.0

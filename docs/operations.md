@@ -1673,6 +1673,51 @@ To release an order held by an unproven delta-only frame:
     `_unresolved_fill_frames` map, allowing reconciliation and terminal
     projection to resume.
 
+### An executor that waits for its venue at the start
+
+The Futures executor checks its key and reads its account before it takes an
+order. If Kraken is away at that moment, the executor waits inside its start. It
+tries again after 5, 10 and 20 seconds, and then every 30 seconds, or after the
+time that Kraken names (at most 10 minutes). It waits only for:
+
+- a timeout or a connection that breaks off,
+- HTTP 429 and every 5xx,
+- an answer with the exact error `apiLimitExceeded`, `Unavailable` or
+    `unavailable`.
+
+Everything else ends the start as before, for example a refused key. After six
+failed starts the launcher parks the executor, and somebody has to start it again.
+
+After a minute the waiting executor reports an error with
+`degraded_code: start_unfinished`, and repeats it with every heartbeat until the
+start is over:
+
+- The trader holds back new orders of this wallet at this venue.
+- `GET /api/health` shows `error`.
+- The administrators get the system alert, for example "start not finished after
+    75s, venue away or busy (timeout). A timed close can be overdue".
+
+The last sentence is the important one: while the executor waits, the
+[Futures loop](#futures-target-keeper) can't close a position at its time. If the
+outage goes on past the time of a close and Kraken's website works, you can close
+the position there by hand. The loop then reports `position_missing`.
+
+Once Kraken answers, the executor goes on by itself:
+
+1. The Futures loop makes its first pass and closes what is overdue. Commands wait
+    for this pass, but not longer than 10 seconds.
+2. Commands that came in the meantime are worked through. A cancel is carried out.
+    A submit older than `TRADE_COMMAND_DISPATCH_TTL_S` is refused, not sent.
+3. The trader lets new orders through again after two good reconciliations, when
+    the executor has also stayed healthy for ten seconds.
+
+There is nothing to restart. A stop ends the waiting at once. If Kraken works for
+others and the alert stays, look at the reason in it and check the network and the
+VPN route of the executor.
+
+The Spot executor makes no such check in its start. If its start takes longer than
+a minute for another reason, it reports the same code.
+
 ### Executor task supervision and service restarts
 
 Every executor core loop (order handler, reconciliation, heartbeat —
@@ -1695,8 +1740,9 @@ subprocesses — rebuilds a FRESH instance, made safe by recovery-time
 corrective fills. The escalation ceiling deliberately exceeds the
 launcher's healthy-uptime reset, so escalations retry forever at a slow
 cadence instead of exhausting the restart budget; only fast startup
-crash-loops (bad credentials, DB down at boot) park the executor after
-the budget.
+crash-loops, for example with bad credentials, park the executor after
+the budget. If the database is away while the executor reads its settings
+and credentials or stores its first account read, the start doesn't count.
 
 Executor heartbeats report derived health, not a hardcoded HEALTHY:
 each beat is computed from the supervised-loop seams, so degradation

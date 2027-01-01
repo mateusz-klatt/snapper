@@ -30,14 +30,19 @@ from requests import PreparedRequest
 from requests import Response
 from requests import Session
 from requests.auth import AuthBase
+from requests.exceptions import ChunkedEncodingError
+from requests.exceptions import ConnectionError as BrokenConnection
+from requests.exceptions import ReadTimeout
 from websockets.protocol import State
 
 import snapper.application.trade.native_account_owner_preflight as preflight
 import snapper.application.trade.native_account_read as producer
 import snapper.infrastructure.exchanges.futures_native_state_privacy as privacy
+import snapper.infrastructure.exchanges.kraken_futures_account_receipts as account_transport
 import snapper.infrastructure.exchanges.kraken_futures_key_identity as transport
 from snapper.application.trade.native_account_owner_preflight import PreparedNativeAccountOwner
 from snapper.application.trade.native_private_owner_preparation import PreparedPrivateOwnerRead
+from snapper.application.trade.native_private_owner_preparation import PrivateOwnerUnavailableError
 from snapper.application.trade.native_private_owner_preparation import prepare_native_private_owner
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
@@ -48,6 +53,7 @@ from snapper.data.native_account_identity_store import find_native_account_ident
 from snapper.data.native_account_read_store import BoundNativeAccountReadAttempt
 from snapper.data.native_account_read_store import BoundNativeAccountReadOutcome
 from snapper.data.native_account_read_store import NativeAccountReadBindingError
+from snapper.infrastructure.exchanges.errors import VenueUnavailableError
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -77,6 +83,7 @@ from snapper.infrastructure.exchanges.kraken_rest_egress import futures_sdk_prox
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyToken
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyTokenError
 from tests.helpers.native_account_authority import NativeAuthorityScenario
+from tests.helpers.native_account_authority import VenueAnswer
 from tests.helpers.native_account_authority import native_authority_scenario
 from tests.helpers.native_account_authority import native_authority_uuid
 
@@ -84,6 +91,9 @@ _RUN = "_ConnectFuturesWebsocket__run"
 _KEY = "synthetic-key"
 _SECRET = "c3ludGhldGljLXNlY3JldA=="
 _CHALLENGE = "SYNTHETIC_PREPARED_CHALLENGE"
+_KEY_CHECK_PATH = "/api/auth/v1/api-keys/v3/check"
+_ACCOUNTS_PATH = "/derivatives/api/v3/accounts"
+_BUSY = b'{"result":"error","error":"apiLimitExceeded"}'
 
 
 async def test_actual_preparation_commits_same_attempt_proof_before_accounts_and_handoff(
@@ -163,6 +173,103 @@ async def test_failed_accounts_read_retains_safe_identity_but_closes_unhanded_ke
         with pytest.raises(PreparedKeyTokenError, match="closed"):
             issued[0].assert_prepared_key(user, source.selection, _KEY, source.clock.current)
         assert source.client._private_ws_client is None
+
+
+@pytest.mark.parametrize("path", [_KEY_CHECK_PATH, _ACCOUNTS_PATH], ids=["key", "accounts"])
+@pytest.mark.parametrize(
+    ("trouble", "reason_and_wait"),
+    [
+        (ReadTimeout(_KEY), ("timeout", None)),
+        (BrokenConnection(_KEY), ("connection", None)),
+        (VenueAnswer(429, headers={"Retry-After": "40"}), ("HTTP 429", 40.0)),
+        (VenueAnswer(503), ("HTTP 503", None)),
+        (VenueAnswer(200, _BUSY), ("apiLimitExceeded", None)),
+    ],
+    ids=["timeout", "connection", "429", "503", "busy"],
+)
+async def test_an_outage_at_either_read_says_that_waiting_helps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    trouble: Exception | VenueAnswer,
+    reason_and_wait: tuple[str, float | None],
+) -> None:
+    """Tell the start of an executor what it waits for, and nothing private.
+
+    Given: A venue that is away or busy at the key check or at the accounts read.
+    When: The preparation ends and its token is wanted.
+    Then: The error names the reason and the wait, still is a ``ValueError`` for older callers,
+        and has no way back to the original error. The failed read is stored.
+    """
+    async with native_authority_scenario(tmp_path, monkeypatch) as source:
+        source.adapter.trouble = lambda url: trouble if url.endswith(path) else None
+        prepared = await prepare_native_private_owner(
+            source.repository, source.client, source.tracker
+        )
+        assert prepared.outcome.payload.result.kind == "failed"
+        with pytest.raises(PrivateOwnerUnavailableError, match="unsuccessful") as caught:
+            prepared.require_token()
+    assert isinstance(caught.value, ValueError)
+    assert (caught.value.reason, caught.value.retry_after_s) == reason_and_wait
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("path", [_KEY_CHECK_PATH, _ACCOUNTS_PATH], ids=["key", "accounts"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        VenueAnswer(401),
+        VenueAnswer(403, headers={"Retry-After": "40"}),
+        VenueAnswer(200, b'{"result":"error","error":"authenticationError"}'),
+        VenueAnswer(200, b"<html>Unavailable</html>"),
+    ],
+    ids=["401", "403", "wrong-key", "no-json"],
+)
+async def test_a_refusal_at_either_read_says_that_waiting_does_not_help(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, answer: VenueAnswer
+) -> None:
+    """Keep the old error for everything that needs somebody's help.
+
+    Given: A venue that refuses the key check or the accounts read, or answers with no JSON.
+    When: The preparation ends and its token is wanted.
+    Then: The error is the plain one, for which no start waits.
+    """
+    async with native_authority_scenario(tmp_path, monkeypatch) as source:
+        source.adapter.trouble = lambda url: answer if url.endswith(path) else None
+        prepared = await prepare_native_private_owner(
+            source.repository, source.client, source.tracker
+        )
+        assert prepared.outcome.payload.result.kind == "failed"
+        with pytest.raises(ValueError, match="unsuccessful") as caught:
+            prepared.require_token()
+    assert not isinstance(caught.value, VenueUnavailableError)
+
+
+async def test_accounts_that_break_off_say_that_waiting_helps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Count a lost connection in the middle of the accounts as an outage.
+
+    Given: A good key check, and accounts whose body can't be read to its end.
+    When: The preparation ends and its token is wanted.
+    Then: The error names the broken connection, without the original error.
+    """
+    body_reader = account_transport._entity_bytes
+
+    def break_off(response: Response, deadline: float) -> bytes:
+        """Read the key check, and lose the connection in the accounts."""
+        if response.url.endswith(_ACCOUNTS_PATH):
+            raise ChunkedEncodingError(_KEY)
+        return body_reader(response, deadline)
+
+    monkeypatch.setattr(account_transport, "_entity_bytes", break_off)
+    async with native_authority_scenario(tmp_path, monkeypatch) as source:
+        prepared = await prepare_native_private_owner(
+            source.repository, source.client, source.tracker
+        )
+        with pytest.raises(PrivateOwnerUnavailableError) as caught:
+            prepared.require_token()
+    assert caught.value.reason == "connection"
 
 
 async def test_changed_external_uid_is_retained_without_replacing_root_or_reading_accounts(

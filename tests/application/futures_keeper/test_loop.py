@@ -124,6 +124,59 @@ def _opened(
     return [sent, replace(sent, event=ACCEPTED, ends_at=None)]
 
 
+async def _seconds_until_released(world: _World, patience: float) -> float:
+    """Return how long somebody waits for the first pass, on the clock of the event loop."""
+    clock = asyncio.get_running_loop()
+    began = clock.time()
+    await world.keeper.wait_for_first_pass(patience)
+    return clock.time() - began
+
+
+@pytest.mark.parametrize("ending", ["pass", "stop"])
+async def test_first_pass_or_stop_releases_who_waits_for_it(
+    world: _World, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """Let the executor's commands go as soon as the overdue closes are done.
+
+    Given: A loop whose first pass takes its time, and somebody who waits for it.
+    When: The pass ends, or the loop is stopped.
+    Then: Nobody was released before, and now nobody has to wait any more.
+    """
+    may_end = asyncio.Event()
+
+    async def make_pass() -> bool:
+        """Take as long as the test wants."""
+        await may_end.wait()
+        return False
+
+    monkeypatch.setattr(world.keeper, "make_pass", make_pass)
+    loop = asyncio.create_task(world.keeper.run())
+    waiting = asyncio.create_task(world.keeper.wait_for_first_pass(30))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not waiting.done()
+    if ending == "pass":
+        may_end.set()
+    else:
+        world.keeper.stop()
+    async with asyncio.timeout(20):
+        await waiting
+        assert await _seconds_until_released(world, 30) < 1
+        may_end.set()
+        world.keeper.stop()
+        await loop
+
+
+async def test_patience_for_the_first_pass_has_an_end(world: _World) -> None:
+    """Don't hold up an exit because the loop gets no answer.
+
+    Given: A loop that never ends its first pass.
+    When: Somebody waits for it with a little patience.
+    Then: The waiting ends without an error.
+    """
+    assert await _seconds_until_released(world, 0.02) >= 0.02
+
+
 async def test_day_with_one_position(world: _World) -> None:
     """Open once, hold, close at the end and finish the round.
 

@@ -36,6 +36,7 @@ from datetime import UTC
 from datetime import datetime
 
 from snapper.core.json_types import JsonObject
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.repository import Repository
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
 from snapper.infrastructure.security.encryption import get_encryption_service
@@ -147,16 +148,19 @@ class CredentialResolver:
 
         Raises:
             CredentialNotFoundError: No active credential row matches.
+            DatabaseUnavailableError: The database can't be reached. The
+                launcher then waits for it and counts no failed start.
             ValueError: The wallet identity is not a parseable UUID.
         """
         self._selected_version = None
         bus_time = as_of or datetime.now(UTC)
         normalized_exchange = exchange.lower()
-        row = await self._repository.get_active_credential(
-            exchange=normalized_exchange,
-            wallet_public_id=wallet_public_id,
-            as_of=bus_time,
-        )
+        with database_outage_boundary():
+            row = await self._repository.get_active_credential(
+                exchange=normalized_exchange,
+                wallet_public_id=wallet_public_id,
+                as_of=bus_time,
+            )
         if row is None:
             raise CredentialNotFoundError(
                 exchange=normalized_exchange, wallet_public_id=wallet_public_id

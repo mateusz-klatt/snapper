@@ -21,6 +21,10 @@ from requests import Response
 from requests import Session
 from requests.adapters import BaseAdapter
 from requests.auth import AuthBase
+from requests.exceptions import ConnectionError as BrokenConnection
+from requests.exceptions import ConnectTimeout
+from requests.exceptions import InvalidHeader
+from requests.exceptions import ReadTimeout
 from urllib3.response import HTTPResponse
 
 import snapper.infrastructure.exchanges.kraken_futures_account_receipts as account_transport
@@ -28,6 +32,8 @@ import snapper.infrastructure.exchanges.kraken_futures_key_identity as transport
 import snapper.infrastructure.exchanges.kraken_rest_egress as routing
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
+from snapper.infrastructure.exchanges.errors import UNEXPLAINED_READ_FAILURE
+from snapper.infrastructure.exchanges.errors import PrivateReadFailure
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -515,6 +521,113 @@ def test_network_exception_cannot_echo_its_sensitive_request_details() -> None:
     assert adapter.responses == []
 
 
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (ConnectTimeout, PrivateReadFailure("timeout", vpn_setup_failed=True, never_sent=True)),
+        (ReadTimeout, PrivateReadFailure("timeout")),
+        (BrokenConnection, PrivateReadFailure("connection")),
+        (InvalidHeader, UNEXPLAINED_READ_FAILURE),
+    ],
+)
+def test_a_failed_request_keeps_only_its_safe_facts(
+    error: type[RequestException], expected: PrivateReadFailure
+) -> None:
+    """Say whether the venue is away, without the original error and its private text.
+
+    Given: A signed request that fails with private material in its error.
+    When: The key is checked.
+    Then: The new error has a fixed text and the facts, and no way back to the old one.
+    """
+
+    class FailingAdapter(_Adapter):
+        """Fail before there is an answer."""
+
+        def send(self, request: PreparedRequest, *args: object, **kwargs: object) -> Response:
+            """Raise the error with the key in its text."""
+            raise error(f"{_KEY} {_PRIVATE_MARKER}", request=request)
+
+    with _client(FailingAdapter()) as user, pytest.raises(
+        NativeKeyIdentityTransportError, match="transport_failed"
+    ) as caught:
+        _read(user)
+
+    _assert_safe_error(caught.value)
+    assert caught.value.__context__ is None
+    assert caught.value.failure == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (429, b"", PrivateReadFailure("HTTP 429", retry_after_s=40.0)),
+        (503, b"", PrivateReadFailure("HTTP 503", retry_after_s=40.0)),
+        (401, b"", UNEXPLAINED_READ_FAILURE),
+        (
+            200,
+            b'{"result":"error","error":"apiLimitExceeded"}',
+            PrivateReadFailure("apiLimitExceeded"),
+        ),
+        (200, b'{"result":"error","error":"authenticationError"}', UNEXPLAINED_READ_FAILURE),
+    ],
+)
+def test_a_refused_key_check_tells_a_busy_venue_from_a_wrong_key(
+    status: int, body: bytes, expected: PrivateReadFailure
+) -> None:
+    """Keep the status or the known error name, and nothing else of the answer.
+
+    Given: An answer that isn't the expected one, and that names a wait of 40 seconds.
+    When: The key is checked.
+    Then: Only a busy or broken venue counts as an outage, and only its status names a wait.
+    """
+    adapter = _Adapter(body, status)
+    adapter.headers["Retry-After"] = "40"
+    with _client(adapter) as user, pytest.raises(NativeKeyIdentityTransportError) as caught:
+        _read(user)
+
+    _assert_safe_error(caught.value)
+    _assert_closed(adapter)
+    assert caught.value.__context__ is None
+    assert caught.value.failure == expected
+
+
+@pytest.mark.parametrize(
+    ("error", "outage"),
+    [(ConnectionResetError(_PRIVATE_MARKER), "connection"), (TimeoutError(_IIBAN), "timeout")],
+)
+def test_an_answer_that_breaks_off_is_an_outage(error: OSError, outage: str) -> None:
+    """Wait for a venue that stops in the middle of its answer.
+
+    Given: An answer with status 200 whose body can't be read to its end.
+    When: The key is checked.
+    Then: The failure counts as an outage, and the request counts as sent.
+    """
+
+    class BreakingBody(_BodyStream):
+        """Lose the connection at the first read."""
+
+        def read(self, size: int | None = -1) -> bytes:
+            """Raise instead of returning bytes."""
+            raise error
+
+    class BreakingAdapter(_Adapter):
+        """Send the headers, but not the body."""
+
+        def send(self, request: PreparedRequest, *args: object, **kwargs: object) -> Response:
+            """Exchange the body of the normal answer."""
+            response = super().send(request, *args, **kwargs)
+            response.raw = HTTPResponse(body=BreakingBody(b""), status=200, preload_content=False)
+            return response
+
+    with _client(BreakingAdapter()) as user, pytest.raises(
+        NativeKeyIdentityTransportError, match="transport_failed"
+    ) as caught:
+        _read(user)
+
+    _assert_safe_error(caught.value)
+    assert caught.value.failure == PrivateReadFailure(outage)
+
+
 def test_future_credential_revision_cannot_start_key_check() -> None:
     """An identity check cannot precede the exact selected public credential revision.
 
@@ -553,6 +666,7 @@ def test_body_read_deadline_failure_closes_sensitive_response(
 
     _assert_safe_error(caught.value)
     _assert_closed(adapter)
+    assert caught.value.failure == PrivateReadFailure("timeout")
 
 
 async def test_actual_dispatcher_owns_key_check_session_lock_and_restores_proxy_state(
