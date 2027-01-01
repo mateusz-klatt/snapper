@@ -49,6 +49,8 @@ from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_inventory import LIVE_HALT_INVENTORY_SCOPE
+from snapper.data.live_halt_inventory import decode_halt_inventory_receipt
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import inventory_command
 from snapper.data.live_halt_store import latch_cancel_commands
@@ -450,33 +452,39 @@ class LiveHaltVenueGuard:
         )
 
     async def _record_inventory(self, episode_id: str) -> None:
-        """Mark the first completed inventory only after processing all its orders."""
+        """Mark the first completed inventory for this episode, wallet and venue."""
         async with self.repository.session() as session:
             await reserve_live_halt_write(session)
             current = await read_live_halt(session)
             if not current.latched or current.episode_id != episode_id:
                 return
-            seen = await session.scalar(
-                select(Control.id)
-                .where(
+            payloads = await session.scalars(
+                select(Control.payload).where(
                     Control.client_public_id == episode_id,
                     Control.message_type == "live-halt-inventory",
                     Control.detail == self.wallet_public_id,
+                    Control.outcome == "ok",
                 )
-                .limit(1)
             )
-            if seen is None:
-                audit_live_halt(
-                    session,
-                    "live-halt-inventory",
-                    {
-                        "episode_id": episode_id,
-                        "wallet_public_id": self.wallet_public_id,
-                        "exchange": self.exchange,
-                    },
-                    HaltWrite(_GUARD, datetime.now(UTC), self.tracker),
+            scope = (self.wallet_public_id, self.exchange)
+            for payload in payloads:
+                receipt = decode_halt_inventory_receipt(
+                    self.wallet_public_id, payload, episode_id=episode_id
                 )
-                await session.commit()
+                if receipt is not None and (receipt.wallet_public_id, receipt.exchange) == scope:
+                    return
+            audit_live_halt(
+                session,
+                "live-halt-inventory",
+                {
+                    "episode_id": episode_id,
+                    "wallet_public_id": self.wallet_public_id,
+                    "exchange": self.exchange,
+                    "inventory_scope": LIVE_HALT_INVENTORY_SCOPE,
+                },
+                HaltWrite(_GUARD, datetime.now(UTC), self.tracker),
+            )
+            await session.commit()
 
     async def _enforce_order(
         self, order: ExchangeOrderSnapshot, state: LiveHaltState, episode_id: str
