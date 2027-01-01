@@ -9,16 +9,30 @@ from decimal import Decimal
 import pytest
 
 from snapper.core.futures_keeper_funding import FundingPosting
+from snapper.core.futures_keeper_funding import FundingReadingStatus
 from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundExecution
 from snapper.core.futures_keeper_funding import RoundFunding
+from snapper.core.types import TradeSideEnum
 
 _AT = datetime(2026, 8, 24, 18, tzinfo=UTC)
 _PAID = FundingPosting(11, _AT, Decimal("-0.0004"))
 _GOT = FundingPosting(12, _AT + timedelta(hours=1), Decimal("0.0001"))
+_OPENED = RoundExecution(
+    "fill-alpha",
+    "12345678-1000-4000-8000-000000000001",
+    TradeSideEnum.BUY,
+    _AT - timedelta(hours=1),
+    Decimal("0.0003"),
+    Decimal(94000),
+    Decimal("0.0141"),
+)
+_CLOSED = replace(_OPENED, execution_id="fill-beta", side=TradeSideEnum.SELL, executed_at=_AT)
 
 
-def _reading(verdict: FundingVerdict) -> RoundFunding:
-    """Build a reading of an invented round."""
+def _reading(verdict: FundingVerdict, minute: int = 0) -> RoundFunding:
+    """Build a reading of an invented round, made some minutes after the full hour."""
+    observed_at = _AT + timedelta(minutes=minute)
     return RoundFunding(
         "12345678-1000-4000-8000-000000000001",
         "12345678-1000-4000-8000-000000000002",
@@ -26,8 +40,8 @@ def _reading(verdict: FundingVerdict) -> RoundFunding:
         "digest",
         verdict,
         _AT - timedelta(hours=2),
-        _AT,
-        _AT,
+        observed_at,
+        observed_at,
     )
 
 
@@ -80,4 +94,59 @@ def test_later_reading_may_not_lose_a_booking(
     Then: It may, if every earlier booking is still there with the same amount, or if it
         proves that the bookings don't belong to this round alone.
     """
-    assert _reading(later).may_replace(_reading(earlier)) is expected
+    assert _reading(later, 5).may_replace(_reading(earlier)) is expected
+
+
+@pytest.mark.parametrize(
+    ("status", "executions", "expected"),
+    [
+        ("partial", (_OPENED, _CLOSED), True),
+        ("partial", (_OPENED,), True),
+        ("partial", None, False),
+        ("unassigned", None, False),
+        ("partial", (replace(_OPENED, fee_usd=Decimal("0.0142")), _CLOSED), False),
+    ],
+)
+def test_later_reading_may_not_lose_an_execution(
+    status: FundingReadingStatus, executions: tuple[RoundExecution, ...] | None, expected: bool
+) -> None:
+    """What the log has confirmed once can't become unknown.
+
+    Given: A reading with one confirmed execution.
+    When: A later one has it too, doesn't confirm it any more, or has another fee.
+    Then: It may replace the earlier one only with the same execution.
+    """
+    stored = _reading(FundingVerdict("partial", "round_open", (), (_OPENED,)))
+
+    later = _reading(FundingVerdict(status, "b", None, executions), 5)
+
+    assert later.may_replace(stored) is expected
+
+
+@pytest.mark.parametrize("minute", [-5, 0])
+def test_only_a_later_reading_may_replace_another(minute: int) -> None:
+    """A slow answer can arrive after a faster, newer one.
+
+    Given: An older and an equally old reading that have more bookings than the stored one.
+    When: They want to replace it.
+    Then: They may not.
+    """
+    stored = _reading(FundingVerdict("partial", "a", (_PAID,)))
+
+    assert not _reading(FundingVerdict("complete", "", (_PAID, _GOT)), minute).may_replace(stored)
+
+
+@pytest.mark.parametrize(
+    "later",
+    [FundingVerdict("complete", "", (_PAID, _GOT)), FundingVerdict("unassigned", "foreign_trade")],
+)
+def test_complete_reading_is_never_replaced(later: FundingVerdict) -> None:
+    """Nothing can follow after a complete reading.
+
+    Given: A complete reading.
+    When: A later one has one booking more, or proves another owner.
+    Then: The complete one stays.
+    """
+    complete = _reading(FundingVerdict("complete", "", (_PAID,)))
+
+    assert not _reading(later, 5).may_replace(complete)

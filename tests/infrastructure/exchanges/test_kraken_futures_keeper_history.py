@@ -19,6 +19,7 @@ from loguru import logger
 
 from snapper.core.futures_keeper_funding import FundingPosting
 from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundExecution
 from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
@@ -131,6 +132,7 @@ def fills(round_: KeeperRound) -> list[dict[str, object]]:
                 "clientId": order.order.client_order_id,
             },
             "quantity": quantity,
+            "price": "2880.5",
             "timestamp": int(order.sent_at.timestamp() * 1000),
             "orderData": {"fee": fee},
         }
@@ -319,6 +321,8 @@ async def test_history_deduplicates_and_preserves_signed_fees(
         "timestamp-type",
         "timestamp-outside",
         "quantity",
+        "price",
+        "no-price",
         "unresolved",
         "long",
         "unfinished",
@@ -431,6 +435,8 @@ def _bad_pages(
         "timestamp-type": [_events([fills[0] | {"timestamp": str(_TIME)}, *fills[1:]])],
         "timestamp-outside": [_events([fills[0] | {"timestamp": _TIME - 300000}, *fills[1:]])],
         "quantity": [_events([fills[0] | {"quantity": "0"}, *fills[1:]])],
+        "price": [_events([fills[0] | {"price": "0"}, *fills[1:]])],
+        "no-price": [_events([fills[0] | {"price": None}, *fills[1:]])],
         "unresolved": [],
         "long": [],
         "unfinished": [],
@@ -524,7 +530,10 @@ def log_messages() -> Iterator[list[str]]:
 
 
 def _booking(entry_id: int, minute: float, **values: object) -> dict[str, object]:
-    """Build one account log entry with every field that Kraken documents."""
+    """Build one account log entry with every field that Kraken documents.
+
+    The balance stays the same unless the values say something else.
+    """
     entry: dict[str, object] = {
         "id": entry_id,
         "date": (_AT + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z"),
@@ -533,7 +542,7 @@ def _booking(entry_id: int, minute: float, **values: object) -> dict[str, object
         "booking_uid": f"invented-{entry_id}",
         "margin_account": "flex",
         "old_balance": 12.5,
-        "new_balance": 12.25,
+        "new_balance": 12.5,
         "old_average_entry_price": None,
         "new_average_entry_price": None,
         "trade_price": None,
@@ -549,23 +558,27 @@ def _booking(entry_id: int, minute: float, **values: object) -> dict[str, object
     return entry | values
 
 
-def _traded(entry_id: int, minute: float, uid: str, old: float, new: float) -> list[object]:
+def _traded(
+    entry_id: int, minute: float, uid: str, sizes: tuple[float, float], **money: object
+) -> list[object]:
     """Build both entries of one execution, first the money and then the position."""
-    size = {"asset": "pf_ethusd", "old_balance": old, "new_balance": new}
+    size = {"asset": "pf_ethusd", "old_balance": sizes[0], "new_balance": sizes[1]}
     return [
-        _booking(entry_id, minute, execution=uid),
+        _booking(entry_id, minute, execution=uid, **money),
         _booking(entry_id + 1, minute, execution=uid, **size),
     ]
 
 
 def _whole_log() -> list[object]:
-    """Build the log of the finished round, with a booking in its last minute."""
+    """Build the log of the finished round, with the funding of an hour and of the closing."""
+    hourly = {"info": "funding rate change", "funding_rate": -0.7, "realized_funding": -0.0012}
+    last = {"realized_pnl": 0.0, "fee": -0.109, "realized_funding": -0.0003}
     return [
-        _booking(70, -50, info="cross-exchange transfer", contract=None, asset="eur"),
-        *_traded(71, 0, "fill-alpha", 0, 0.013),
-        *_traded(73, 0, "fill-beta", 0.013, 0.021000000000000001),
-        _booking(75, 9, info="funding rate change", realized_funding=-0.00125, funding_rate=-0.7),
-        *_traded(76, 10, "fill-gamma", 0.021, 0),
+        _booking(70, -50, info="transfer", contract=None, asset="eur", old_balance=None),
+        *_traded(71, 0, "fill-alpha", (0, 0.013), fee=0.074, new_balance=12.426),
+        *_traded(73, 0, "fill-beta", (0.013, 0.021000000000000001), fee=0),
+        _booking(75, 0.01, new_balance=12.4988, **hourly),
+        *_traded(76, 10, "fill-gamma", (0.021, 0), new_balance=12.608700000000001, **last),
     ]
 
 
@@ -580,11 +593,12 @@ async def _funding(
 async def test_funding_reads_every_page_of_the_log(
     monkeypatch: pytest.MonkeyPatch, round_: KeeperRound, fills: list[dict[str, object]]
 ) -> None:
-    """A finished round gets every booking, with the covered part of the log.
+    """A finished round gets every booking and execution, with the covered part of the log.
 
     Given: A round inside one hour and a log that Kraken answers in three pages.
     When: The funding is read hours later.
-    Then: Every page starts after the last ID, and the reading is complete.
+    Then: Every page starts after the last ID, and the reading is complete. The executions
+        have their own prices and the fees of the log.
 
     Args:
         monkeypatch: Installs the offline HTTP session and a small page.
@@ -608,7 +622,26 @@ async def test_funding_reads_every_page_of_the_log(
         verdict=FundingVerdict(
             "complete",
             "",
-            (FundingPosting(75, _AT + timedelta(minutes=9), Decimal("-0.00125")),),
+            (
+                FundingPosting(75, _AT + timedelta(minutes=0.01), Decimal("-0.0012")),
+                FundingPosting(76, _AT + timedelta(minutes=10), Decimal("-0.0003")),
+            ),
+            tuple(
+                RoundExecution(
+                    uid,
+                    state.order.client_order_id,
+                    state.side,
+                    state.sent_at,
+                    Decimal(size),
+                    Decimal("2880.5"),
+                    Decimal(fee),
+                )
+                for uid, state, size, fee in (
+                    ("fill-alpha", round_.openings[0], "0.013", "0.074"),
+                    ("fill-beta", round_.openings[0], "0.008", "0"),
+                    ("fill-gamma", round_.closings[0], "0.021", "-0.109"),
+                )
+            ),
         ),
         covered_from=_AT - timedelta(hours=1),
         covered_until=until,
@@ -655,12 +688,15 @@ async def test_funding_of_an_open_short_round_is_read_until_now(
             "clientId": opening.order.client_order_id,
         },
         "quantity": "0.021",
+        "price": "2880.5",
         "timestamp": _TIME,
         "orderData": {"fee": "0.03"},
     }
     log = [
-        *_traded(5, 0, "fill-short", 0, -0.021),
-        _booking(7, 60.01, info="funding rate change", realized_funding="0.002"),
+        *_traded(5, 0, "fill-short", (0, -0.021)),
+        _booking(
+            7, 60.01, info="funding rate change", realized_funding="0.002", new_balance="12.502"
+        ),
     ]
     session = _Session([_events([fill]), _Page(json.dumps(_logs(log)))])
     _install_transport(monkeypatch, session)
@@ -701,10 +737,9 @@ async def test_funding_needs_every_execution(
     "failure",
     [
         (_Page("private-error", status=429), "Kraken answered HTTP 429"),
-        (
-            _Page('{"error":"apiLimitExceeded"}', status=400),
-            "Kraken refused the request: apiLimitExceeded",
-        ),
+        (_Page('{"error":"apiLimitExceeded"}', status=400), "Kraken refused: apiLimitExceeded"),
+        (_Page('{"error":"a private account"}', status=400), "Kraken refused: another reason"),
+        (_Page('{"error":["a private account"]}', status=400), "Kraken refused: another reason"),
         (ConnectError("a private host"), "ConnectError"),
         (TimeoutError(), "TimeoutError"),
         (AllRoutesQuarantinedError("a private route"), "AllRoutesQuarantinedError"),
@@ -757,6 +792,47 @@ async def test_funding_that_cannot_be_read_is_no_reading(
     """
     page, logged = failure
     _install_transport(monkeypatch, _Session([_events(fills), page]))
+
+    assert await _funding(round_) is None
+    assert log_messages == [
+        f"Futures funding: reading {round_.first.client_order_id} failed: {logged}"
+    ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (([0, 1, 2, 3], [0, 1]), "the account log goes back"),
+        (([0, 1, 2, 3], [0, 1, 2, 3]), "the account log goes back"),
+        (([0, 1, 3, 2],), "a full page of the account log isn't in order"),
+    ],
+)
+async def test_funding_needs_pages_that_go_forward(
+    monkeypatch: pytest.MonkeyPatch,
+    log_messages: list[str],
+    round_: KeeperRound,
+    fills: list[dict[str, object]],
+    case: tuple[tuple[list[int], ...], str],
+) -> None:
+    """A page that ignores where it should begin can hide everything that follows.
+
+    Given: A log whose second page is the beginning again, short or full, or whose first page
+        isn't in order, so that nothing says where the next one has to begin.
+    When: The funding is read.
+    Then: There is no reading, and the log says why.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session and a small page.
+        log_messages: What was logged.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+        case: Which entries of the whole log every page has, and how the problem is named.
+    """
+    pages, logged = case
+    monkeypatch.setattr(history, "_FUNDING_LOG_COUNT", 4)
+    log = _whole_log()
+    answers = [_Page(json.dumps(_logs([log[index] for index in page]))) for page in pages]
+    _install_transport(monkeypatch, _Session([_events(fills), *answers]))
 
     assert await _funding(round_) is None
     assert log_messages == [

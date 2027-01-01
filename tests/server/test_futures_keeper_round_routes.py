@@ -128,7 +128,7 @@ async def test_lists_rounds_read_only_and_writes_nothing(repository: SQLAlchemyR
         the trade commands change.
     """
     await _journal(repository, *closed_strategy_round(), *open_operator_round(), *refused_round())
-    assert await store_round_funding(repository, keeper_funding(keeper_order(0)))
+    assert await store_round_funding(repository, keeper_funding(keeper_order(0)), None)
     before = await _counts(repository)
 
     rows = _rows(await _get(repository))

@@ -1,5 +1,6 @@
 """Store readings of a round's funding in SQLite, and in PostgreSQL when it is offered (#1431)."""
 
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -18,7 +19,9 @@ from sqlalchemy.exc import IntegrityError
 
 from snapper.core.futures_keeper_funding import FundingPosting
 from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundExecution
 from snapper.core.futures_keeper_funding import RoundFunding
+from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_funding_store import load_round_fundings
 from snapper.data.futures_keeper_funding_store import store_round_funding
 from snapper.data.models import FuturesKeeperRoundFunding
@@ -29,6 +32,26 @@ _POSTGRESQL = pytest.param(
     "postgresql", marks=pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")
 )
 _AT = datetime(2026, 8, 24, 18, 0, 0, 488000, tzinfo=UTC)
+_TRADED = (
+    RoundExecution(
+        "fill-alpha",
+        str(uuid7()),
+        TradeSideEnum.BUY,
+        _AT - timedelta(minutes=30),
+        Decimal("0.0003"),
+        Decimal("94010.5"),
+        Decimal("0.0141"),
+    ),
+    RoundExecution(
+        "fill-beta",
+        str(uuid7()),
+        TradeSideEnum.SELL,
+        _AT + timedelta(minutes=90),
+        Decimal("0.0000003"),
+        Decimal(94100),
+        Decimal("-0.0019"),
+    ),
+)
 _BOOKED = (
     FundingPosting(901, _AT, Decimal("-0.000400000000000001")),
     FundingPosting(907, _AT + timedelta(hours=1), Decimal("0.0000001")),
@@ -83,21 +106,21 @@ async def _stored(repository: SQLAlchemyRepository, reading: RoundFunding) -> Ro
 async def test_reading_comes_back_exactly(
     repository: SQLAlchemyRepository, reading: RoundFunding
 ) -> None:
-    """Every booking keeps Kraken's ID, time and exact amount.
+    """Every booking and execution keeps Kraken's ID, time and exact amounts.
 
     Given: A complete reading with small amounts, and one that proves no amount.
     When: Both are stored and read back.
     Then: Nothing has changed, and an unknown round has no reading.
     """
-    complete = replace(reading, verdict=FundingVerdict("complete", "", _BOOKED))
+    complete = replace(reading, verdict=FundingVerdict("complete", "", _BOOKED, _TRADED))
     unknown = replace(
         reading,
         round_public_id=str(uuid7()),
         verdict=FundingVerdict("unassigned", "foreign_trade"),
     )
 
-    assert await store_round_funding(repository, complete)
-    assert await store_round_funding(repository, unknown)
+    assert await store_round_funding(repository, complete, None)
+    assert await store_round_funding(repository, unknown, None)
 
     wanted = [complete.round_public_id, unknown.round_public_id, str(uuid7())]
     assert await load_round_fundings(repository, wanted) == {
@@ -107,35 +130,59 @@ async def test_reading_comes_back_exactly(
     assert await load_round_fundings(repository, []) == {}
 
 
-async def test_older_reading_never_replaces_a_newer_one(
+def _later(reading: RoundFunding, minutes: int, verdict: FundingVerdict) -> RoundFunding:
+    """Build a later reading of the same round."""
+    observed_at = reading.observed_at + timedelta(minutes=minutes)
+    return replace(reading, verdict=verdict, covered_until=observed_at, observed_at=observed_at)
+
+
+async def test_reading_replaces_only_the_one_that_it_was_compared_with(
     repository: SQLAlchemyRepository, reading: RoundFunding
 ) -> None:
-    """A slow answer can arrive after a faster, newer one.
+    """A reading that somebody else has stored in the meantime was compared with nothing.
 
     Given: A stored partial reading.
-    When: An older, an equally old and a newer one follow.
-    Then: Only the newer one is stored.
+    When: A reading comes that knows of no stored one, then one that was compared with it, and
+        then one that was compared with it as well, but is later.
+    Then: Only the second one is stored, so the booking that it added can't get lost.
     """
-    assert await store_round_funding(repository, reading)
-    older = replace(
-        reading,
-        verdict=FundingVerdict("partial", "round_open", ()),
-        observed_at=reading.observed_at - timedelta(seconds=1),
-    )
-    same = replace(older, observed_at=reading.observed_at)
+    assert await store_round_funding(repository, reading, None)
+    unaware = _later(reading, 60, FundingVerdict("partial", "round_open", ()))
+    second = _later(reading, 61, FundingVerdict("partial", "hour_open", _BOOKED))
+    third = _later(reading, 62, FundingVerdict("partial", "round_open", _BOOKED[:1]))
 
-    assert not await store_round_funding(repository, older)
-    assert not await store_round_funding(repository, same)
+    assert not await store_round_funding(repository, unaware, None)
     assert await _stored(repository, reading) == reading
 
-    newer = replace(
-        reading,
-        verdict=FundingVerdict("partial", "hour_open", _BOOKED),
-        covered_until=_AT + timedelta(hours=1),
-        observed_at=_AT + timedelta(hours=1, minutes=2),
+    assert await store_round_funding(repository, second, reading)
+    assert not await store_round_funding(repository, third, reading)
+    assert await _stored(repository, reading) == second
+
+
+@pytest.mark.parametrize("is_first", [True, False])
+async def test_only_one_of_two_writers_wins(
+    repository: SQLAlchemyRepository, reading: RoundFunding, is_first: bool
+) -> None:
+    """Two executors can overlap during a restart and write at the same moment.
+
+    Given: A round without a stored reading, or with one that both executors have read.
+    When: Both store their own reading at once.
+    Then: One of them is told that it lost, and the row is the one of the winner.
+    """
+    if not is_first:
+        assert await store_round_funding(repository, reading, None)
+    earlier = None if is_first else reading
+    writers = [
+        _later(reading, minute, FundingVerdict("partial", "round_open", _BOOKED[:count]))
+        for minute, count in ((1, 1), (2, 2))
+    ]
+
+    results = await asyncio.gather(
+        *(store_round_funding(repository, writer, earlier) for writer in writers)
     )
-    assert await store_round_funding(repository, newer)
-    assert await _stored(repository, reading) == newer
+
+    assert sorted(results) == [False, True]
+    assert await _stored(repository, reading) == writers[results.index(True)]
 
 
 async def test_complete_reading_is_final(
@@ -144,17 +191,14 @@ async def test_complete_reading_is_final(
     """Nothing can follow after a complete reading.
 
     Given: A complete reading.
-    When: A later one follows, whatever it says.
+    When: A later one follows that was compared with it, whatever it says.
     Then: The complete one stays.
     """
     complete = replace(reading, verdict=FundingVerdict("complete", "", _BOOKED))
-    assert await store_round_funding(repository, complete)
+    assert await store_round_funding(repository, complete, None)
 
     for verdict in (FundingVerdict("partial", "hour_missing", ()), FundingVerdict("unassigned")):
-        later = replace(
-            reading, verdict=verdict, observed_at=reading.observed_at + timedelta(days=1)
-        )
-        assert not await store_round_funding(repository, later)
+        assert not await store_round_funding(repository, _later(complete, 1440, verdict), complete)
 
     assert await _stored(repository, reading) == complete
 

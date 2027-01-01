@@ -9,8 +9,11 @@ from decimal import Decimal
 import pytest
 
 from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundExecution
+from snapper.core.types import TradeSideEnum
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingLogEntry
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingLogError
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import OwnExecution
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import RoundTrades
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import full_hour_from
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import is_contract
@@ -30,45 +33,68 @@ class _Log:
     """An account log that grows the way Kraken writes it, with rising IDs."""
 
     def __init__(self, before: str = "0") -> None:
-        """Start with a position, normally none."""
+        """Start with a position, normally none, and with some money."""
         self.entries: list[FundingLogEntry] = []
-        self.size = Decimal(before)
+        self.size, self.money = Decimal(before), Decimal("50")
 
     def add(self, when: datetime, asset: str, **values: object) -> FundingLogEntry:
-        """Append one entry."""
+        """Append one entry that changes nothing by itself."""
         entry = replace(
             FundingLogEntry(
-                len(self.entries) + 501, when, "", asset, "", "", self.size, self.size, None
+                entry_id=len(self.entries) + 501,
+                booked_at=when,
+                kind="futures trade",
+                contract=_BTC,
+                asset=asset,
+                collateral="",
+                execution="",
+                old_balance=self.size if asset == _BTC else self.money,
+                new_balance=self.size if asset == _BTC else self.money,
+                profit=_ZERO,
+                fee=_ZERO,
+                funding=None,
             ),
             **values,
         )
         self.entries.append(entry)
         return entry
 
-    def trade(
-        self, when: datetime, execution: str, change: str, money: str | None = None
-    ) -> Decimal:
-        """Append both entries of a trade and return its signed size."""
-        before, self.size = self.size, self.size + Decimal(change)
-        funding = None if money is None else Decimal(money)
-        self.add(when, "USD", contract=_BTC, execution=execution, funding=funding)
-        self.add(when, _BTC, contract=_BTC, execution=execution, old_size=before)
-        return Decimal(change)
+    def trade(self, when: datetime, execution: str, change: str, **named: str) -> OwnExecution:
+        """Append both entries of a trade, and return how the other history tells it."""
+        size, price = Decimal(change), Decimal(named.pop("price", "94000"))
+        booked = {name: Decimal(amount) for name, amount in ({"fee": "0.0141"} | named).items()}
+        money, before = self.money, self.size
+        gain = booked.get("profit", _ZERO) + booked.get("funding", _ZERO)
+        self.money, self.size = money + gain - booked["fee"], before + size
+        self.add(when, "USD", execution=execution, old_balance=money, **booked)
+        self.add(when, _BTC, execution=execution, old_balance=before)
+        side = TradeSideEnum.BUY if size > 0 else TradeSideEnum.SELL
+        return OwnExecution(f"order-{execution}", side, when, abs(size), price, booked["fee"])
 
     def hour(self, hour: int, amount: str, **values: object) -> FundingLogEntry:
         """Append what Kraken books half a second after a full hour."""
-        named: dict[str, object] = {"contract": _BTC, "funding": Decimal(amount)}
-        return self.add(_at(hour, 0, 0.488), "USD", **(named | values))
+        money, funding = self.money, Decimal(amount)
+        self.money = money + funding
+        entry = self.add(
+            _at(hour, 0, 0.488),
+            "USD",
+            kind="funding rate change",
+            old_balance=money,
+            funding=funding,
+        )
+        self.entries[-1] = replace(entry, **values)
+        return self.entries[-1]
 
 
 def _judge(
-    log: _Log, executed: dict[str, Decimal], until: datetime = _LATER, *, finished: bool = True
+    log: _Log, executed: dict[str, OwnExecution], until: datetime = _LATER, *, finished: bool = True
 ) -> FundingVerdict:
-    """Judge a log for a round in the first contract."""
-    return judge_round_funding(log.entries, RoundTrades(_BTC, executed, finished), until)
+    """Judge the funding of a round in the first contract, without naming its executions."""
+    trades = RoundTrades(_BTC, executed, finished)
+    return replace(judge_round_funding(log.entries, trades, until), executions=None)
 
 
-def _round(side: int = 1) -> tuple[_Log, dict[str, Decimal]]:
+def _round(side: int = 1) -> tuple[_Log, dict[str, OwnExecution]]:
     """Build a round that was open at 17:00, 18:00 and 19:00 and closed 16 seconds later."""
     log = _Log()
     executed = {"open": log.trade(_at(16, 1), "open", f"{side * Decimal('0.0003')}")}
@@ -180,8 +206,8 @@ def test_funding_booked_with_a_trade_counts_once() -> None:
     Then: The closing is one booking, named by its money entry, and the opening is none.
     """
     log = _Log()
-    executed = {"a": log.trade(_at(9, 5), "a", "0.0002", "0")}
-    executed["b"] = log.trade(_at(9, 50), "b", "-0.0002", "-0.0003")
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0002", funding="0")}
+    executed["b"] = log.trade(_at(9, 50), "b", "-0.0002", funding="-0.0003")
     log.entries[-1] = replace(log.entries[-1], funding=Decimal("-0.00030"))
 
     verdict = _judge(log, executed)
@@ -222,31 +248,177 @@ def test_every_full_hour_of_an_open_position_needs_a_booking(
     assert verdict.funding_usd == _ZERO
 
 
-def test_orders_next_to_a_full_hour_prove_nothing_about_it() -> None:
-    """Nobody can say whether a trade came before or after the booking of the same second.
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"booked_at": _at(9, 40)},
+        {"booked_at": _at(9, 59, 54)},
+        {"booked_at": _at(10, 2, 1)},
+        {"kind": "futures trade"},
+        {"asset": _BTC, "old_balance": _ZERO, "new_balance": _ZERO},
+    ],
+)
+def test_zero_that_is_no_booking_of_the_hour_fills_no_gap(values: dict[str, object]) -> None:
+    """Nothing else can stand in for a missing hour.
 
-    Given: A round that opened two seconds before a full hour and closed one second after
-        another, and no booking for both.
+    Given: A round that was open at 10:00, and instead of the booking of that hour an entry
+        with a zero of another time, kind or asset.
     When: The log is judged.
-    Then: It is complete.
+    Then: The hour is missing.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
+    log.hour(10, "0", **values)
+    executed["b"] = log.trade(_at(10, 50), "b", "-0.0003", funding="-0.0003")
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.reason) == ("partial", "hour_missing")
+    assert verdict.funding_usd == Decimal("-0.0003")
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"booked_at": _at(17, 30)},
+        {"kind": "interest payment"},
+        {"asset": _BTC, "old_balance": _ZERO, "new_balance": _ZERO},
+        {"funding": None},
+        {"new_balance": Decimal(60)},
+    ],
+)
+def test_unclear_amount_is_not_counted_but_keeps_the_reading_partial(
+    values: dict[str, object],
+) -> None:
+    """Whoever reads the sum has to know that the log holds something else.
+
+    Given: A finished round and one more entry for its contract that is no proper booking of a
+        full hour: another time, kind or asset, an amount that isn't named as funding, or a
+        balance that changes by something else.
+    When: The log is judged.
+    Then: The sum has only the proper bookings, and the reading stays partial.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(16, 1), "a", "0.0003")}
+    log.hour(17, "-0.0004")
+    log.hour(17, "-0.0009", **values)
+    executed["b"] = log.trade(_at(17, 40), "b", "-0.0003")
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.reason) == ("partial", "entry_unclear")
+    assert verdict.funding_usd == Decimal("-0.0004")
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize(
+    ("first", "last", "expected"),
+    [
+        ("0.03", "0", ("complete", "")),
+        ("0.0301", "-0.0001", ("complete", "")),
+        ("0.0302", "0", ("partial", "entry_unclear")),
+        ("0.03", "-0.0012", ("partial", "entry_unclear")),
+    ],
+)
+def test_profit_has_to_be_the_one_of_the_prices(
+    side: int, first: str, last: str, expected: tuple[str, str]
+) -> None:
+    """An amount inside the profit would be explained and still be missing in the sum.
+
+    Given: A long or a short round with two openings at 94000 and 94300, which make an average
+        of 94200, one closing 300 dollars away from it and one exactly there.
+    When: The log is judged.
+    Then: It is complete if both profits are right to the last step that Kraken books.
+    """
+
+    def signed(amount: str) -> str:
+        """Turn the sign for a short round."""
+        return str(side * Decimal(amount))
+
+    log = _Log()
+    executed = {"a": log.trade(_at(9, 1), "a", signed("0.0001"), price="94000")}
+    executed["b"] = log.trade(_at(9, 1), "b", signed("0.0002"), price="94300")
+    executed["c"] = log.trade(
+        _at(9, 5), "c", signed("-0.0001"), price=str(94200 + side * 300), profit=first
+    )
+    executed["d"] = log.trade(_at(9, 9), "d", signed("-0.0002"), price="94200", profit=last)
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.reason) == expected
+
+
+def test_hour_that_rounds_to_nothing_is_booked() -> None:
+    """Kraken can't book less than 0.0001 dollars, and may not name such an amount.
+
+    Given: A round that was open at 10:00, and a booking of that hour that leaves the balance
+        as it was and names no amount.
+    When: The log is judged.
+    Then: It is complete with zero.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
+    log.hour(10, "0", funding=None)
+    executed["b"] = log.trade(_at(10, 50), "b", "-0.0003")
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.funding_usd) == ("complete", _ZERO)
+
+
+@pytest.mark.parametrize(
+    ("second", "named", "expected"),
+    [
+        (1, {"funding": "-0.0004"}, "complete"),
+        (5, {"funding": "-0.0004"}, "complete"),
+        (6, {"funding": "-0.0004"}, "partial"),
+        (1, {}, "partial"),
+    ],
+)
+def test_closing_right_after_a_full_hour_can_book_that_hour(
+    second: int, named: dict[str, str], expected: str
+) -> None:
+    """A closing can come before the booking of the hour that has just ended.
+
+    Given: A round that opened two seconds before 17:00 and closed some seconds after 18:00,
+        and no booking for both hours.
+    When: The log is judged.
+    Then: Only 18:00 matters, and a closing in its first seconds that names funding covers it.
     """
     log = _Log()
     executed = {"a": log.trade(_at(16, 59, 58), "a", "0.0003")}
-    executed["b"] = log.trade(_at(18, 0, 1), "b", "-0.0003")
-    log.entries.insert(2, replace(log.entries[0], entry_id=400, execution="", asset="USD"))
+    executed["b"] = log.trade(_at(18, 0, second), "b", "-0.0003", **named)
 
-    assert _judge(log, executed).status == "complete"
+    verdict = _judge(log, executed)
+
+    assert verdict.status == expected
+    assert verdict.reason == ("" if expected == "complete" else "hour_missing")
 
 
-def test_missing_trade_leaves_the_funding_unknown() -> None:
-    """Without every execution the log can't tell whose bookings these are.
+def test_entries_before_the_round_are_left_out() -> None:
+    """What was booked before the first order belongs to somebody else.
 
-    Given: A log that misses the closing trade.
+    Given: A complete log, and an amount for the contract that came before the round.
+    When: The log is judged.
+    Then: The verdict stays the same.
+    """
+    log, executed = _round()
+    plain = _judge(log, executed)
+    log.entries.insert(0, replace(log.entries[3], entry_id=400, booked_at=_at(16)))
+
+    assert _judge(log, executed) == plain
+
+
+@pytest.mark.parametrize("missing", [slice(-2, None), slice(-2, -1), slice(-1, None)])
+def test_missing_entry_of_a_trade_leaves_the_funding_unknown(missing: slice) -> None:
+    """Without both entries of every execution the log can't tell what was booked.
+
+    Given: A log that misses the closing trade, or only its entry in money or its position.
     When: It is judged for the whole round.
     Then: The reading is partial and has no amount.
     """
     log, executed = _round()
-    del log.entries[-2:]
+    del log.entries[missing]
 
     verdict = _judge(log, executed)
 
@@ -263,7 +435,7 @@ def test_gap_in_the_position_leaves_the_funding_unknown() -> None:
     """
     log, executed = _round()
     log.entries[-1] = replace(
-        log.entries[-1], old_size=Decimal("0.0004"), new_size=Decimal("0.0001")
+        log.entries[-1], old_balance=Decimal("0.0004"), new_balance=Decimal("0.0001")
     )
 
     assert _judge(log, executed) == FundingVerdict("partial", "entry_missing")
@@ -302,6 +474,21 @@ def test_foreign_trade_during_the_round_makes_it_unassigned(execution: str) -> N
     assert _judge(log, executed) == FundingVerdict("unassigned", "foreign_trade")
 
 
+def test_half_of_a_foreign_trade_is_enough() -> None:
+    """A trade of somebody else shows even if its change of the position is missing.
+
+    Given: A log in which a trade by hand during the round has only its entry in money.
+    When: The log is judged.
+    Then: The funding is unassigned.
+    """
+    log, executed = _round()
+    foreign = replace(log.entries[0], execution="somebody", booked_at=_at(18, 30))
+    log.entries.insert(4, foreign)
+    log.entries = [replace(item, entry_id=index) for index, item in enumerate(log.entries, 1)]
+
+    assert _judge(log, executed) == FundingVerdict("unassigned", "foreign_trade")
+
+
 def test_position_left_after_the_round_makes_it_unassigned() -> None:
     """A finished round has to end with no position.
 
@@ -317,34 +504,72 @@ def test_position_left_after_the_round_makes_it_unassigned() -> None:
     assert _judge(log, executed) == FundingVerdict("unassigned", "position_left")
 
 
+@pytest.mark.parametrize("index", [0, 3, -2])
 @pytest.mark.parametrize(
-    "values", [{"asset": "EUR"}, {"collateral": "EUR"}, {"asset": "XBT", "collateral": ""}]
+    "values",
+    [
+        {"asset": "EUR"},
+        {"collateral": "EUR"},
+        {"asset": "EUR", "collateral": "USD"},
+        {"asset": "", "collateral": ""},
+    ],
 )
-def test_other_currency_is_never_converted(values: dict[str, object]) -> None:
-    """Only funding in US dollars counts.
+def test_other_currency_is_never_converted(index: int, values: dict[str, object]) -> None:
+    """Only entries in US dollars count, and nothing may speak against the dollar.
 
-    Given: A booking whose currency isn't the US dollar.
+    Given: An opening, an hour or a closing whose currency isn't only the US dollar.
     When: The log is judged.
     Then: The funding is unassigned.
     """
     log, executed = _round()
-    log.entries[3] = replace(log.entries[3], **values)
+    log.entries[index] = replace(log.entries[index], **values)
 
     assert _judge(log, executed) == FundingVerdict("unassigned", "other_currency")
 
 
-def test_trade_without_a_money_entry_has_no_currency() -> None:
-    """An amount without a currency is no US dollar amount.
+@pytest.mark.parametrize(
+    ("index", "values"),
+    [
+        (-2, {"contract": _ETH}),
+        (-1, {"contract": _ETH}),
+        (-2, {"kind": "futures liquidation"}),
+        (-1, {"kind": "futures liquidation"}),
+        (-1, {"old_balance": Decimal("0.0002")}),
+        (-1, {"funding": Decimal("-0.0001")}),
+        (-1, {"asset": "USD"}),
+        (-2, {"asset": _BTC}),
+        (-2, {"new_balance": Decimal(50)}),
+        (-2, {"fee": _ZERO}),
+        (-2, {"funding": Decimal("-0.0005")}),
+    ],
+)
+def test_trade_with_contradicting_entries_proves_nothing(
+    index: int, values: dict[str, object]
+) -> None:
+    """Both entries have to tell the same execution, and the balance has to agree with them.
 
-    Given: A closing trade whose only entry is the one of the position, with an amount.
+    Given: A closing trade whose entry names another contract, kind, size, amount or asset, or
+        whose balance changes by something else than its profit, fee and funding.
     When: The log is judged.
     Then: The funding is unassigned.
     """
     log, executed = _round()
-    log.entries[-1] = replace(log.entries[-1], funding=Decimal("-0.0001"))
-    del log.entries[-2]
+    log.entries[index] = replace(log.entries[index], **values)
 
-    assert _judge(log, executed) == FundingVerdict("unassigned", "other_currency")
+    assert _judge(log, executed) == FundingVerdict("unassigned", "trade_unclear")
+
+
+def test_trade_with_a_third_entry_proves_nothing() -> None:
+    """Two amounts for one execution could both be right.
+
+    Given: A closing trade with two entries in money.
+    When: The log is judged.
+    Then: The funding is unassigned.
+    """
+    log, executed = _round()
+    log.entries.append(replace(log.entries[-2], entry_id=601))
+
+    assert _judge(log, executed) == FundingVerdict("unassigned", "trade_unclear")
 
 
 def test_booking_without_a_contract_makes_it_unassigned() -> None:
@@ -364,11 +589,30 @@ def test_booking_without_a_contract_makes_it_unassigned() -> None:
     assert _judge(log, executed).status == "complete"
 
 
+def test_position_can_name_the_contract_for_the_money() -> None:
+    """One of the two entries of a trade is enough to tell its contract.
+
+    Given: Trades of the round and of another contract whose entries in money name none.
+    When: The log is judged.
+    Then: Only the amounts of the round count.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0002")}
+    for asset, contract in (("USD", ""), (_ETH, _ETH)):
+        log.add(_at(9, 20), asset, contract=contract, execution="other", funding=Decimal("-0.0007"))
+    executed["b"] = log.trade(_at(9, 50), "b", "-0.0002", funding="-0.0003")
+    log.entries[-2] = replace(log.entries[-2], contract="")
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.funding_usd) == ("complete", Decimal("-0.0003"))
+
+
 def test_other_contracts_and_other_entries_are_left_out() -> None:
     """Only bookings of the round's contract count.
 
-    Given: Bookings and trades of another contract, a transfer, and an entry of the position
-        that changes no size.
+    Given: Bookings of another contract, a transfer, and an entry of the position that changes
+        no size and books nothing.
     When: The log is judged.
     Then: The sum is the one of the round alone.
     """
@@ -379,11 +623,10 @@ def test_other_contracts_and_other_entries_are_left_out() -> None:
         replace(first, entry_id=601, contract=_ETH),
         replace(first, entry_id=602, contract="", asset=_ETH),
         replace(first, entry_id=603, contract="", funding=None),
-        replace(first, entry_id=604, asset=_BTC),
+        replace(first, entry_id=604, asset=_BTC, funding=None, new_balance=first.old_balance),
     ]
     log.entries.sort(key=lambda entry: entry.booked_at)
-    renumbered = [replace(item, entry_id=index) for index, item in enumerate(log.entries, 1)]
-    log.entries = renumbered
+    log.entries = [replace(item, entry_id=index) for index, item in enumerate(log.entries, 1)]
 
     verdict = _judge(log, executed)
 
@@ -445,6 +688,42 @@ def test_hour_that_two_rounds_share_can_be_unassigned() -> None:
     assert _judge(log, second) == FundingVerdict("unassigned", "shared_hour")
 
 
+def test_shared_hour_without_an_amount_disturbs_nobody() -> None:
+    """Nothing has to be given to anyone when Kraken booked nothing.
+
+    Given: Two rounds that both ended before 18:00, and a booking of zero at 18:00.
+    When: The log is judged for the first one.
+    Then: It is complete and doesn't claim that booking.
+    """
+    log = _Log()
+    first = {"a": log.trade(_at(17, 1), "a", "0.0003"), "b": log.trade(_at(17, 5), "b", "-0.0003")}
+    log.trade(_at(17, 20), "c", "0.0002")
+    log.trade(_at(17, 30), "d", "-0.0002")
+    log.hour(18, "0")
+
+    assert _judge(log, first) == FundingVerdict("complete", "", ())
+
+
+def test_late_booking_is_shared_by_everyone_who_traded_in_its_hour() -> None:
+    """A booking stands for its full hour and not for the hour before its own time.
+
+    Given: Another round that ended 30 seconds after 17:00, one that ended at 17:20, and a
+        booking for 18:00 that comes almost two minutes late.
+    When: The log is judged for the second round.
+    Then: The funding is unassigned, because the first one has a part in it.
+    """
+    log = _Log()
+    log.trade(_at(16, 50), "x", "0.0003")
+    log.trade(_at(17, 0, 30), "y", "-0.0003")
+    executed = {
+        "a": log.trade(_at(17, 10), "a", "0.0003"),
+        "b": log.trade(_at(17, 20), "b", "-0.0003"),
+    }
+    log.hour(18, "-0.0001", booked_at=_at(18, 1, 50))
+
+    assert _judge(log, executed) == FundingVerdict("unassigned", "shared_hour")
+
+
 def test_hour_belongs_to_the_round_that_is_open_at_its_end() -> None:
     """Kraken books an hour for the position that is open at its end.
 
@@ -462,27 +741,50 @@ def test_hour_belongs_to_the_round_that_is_open_at_its_end() -> None:
     assert _judge(log, second).funding_usd == Decimal("0.0001")
 
 
-def test_contradicting_entries_prove_nothing() -> None:
-    """Two different values for the same thing end the reading.
+def test_entry_with_two_contents_ends_the_reading() -> None:
+    """Two different values for the same ID mean that the log can't be trusted at all.
 
-    Given: One ID with two amounts, one trade with two amounts, and a trade with another size.
-    When: Each log is judged.
-    Then: Each one is refused.
+    Given: One ID with two amounts.
+    When: The log is judged.
+    Then: It is refused.
     """
     log, executed = _round()
     log.entries.append(replace(log.entries[3], funding=Decimal("0.5")))
+
     with pytest.raises(FundingLogError, match="different values"):
         _judge(log, executed)
 
-    log, executed = _round()
-    log.entries[-2] = replace(log.entries[-2], funding=Decimal("-0.1"))
-    log.entries[-1] = replace(log.entries[-1], funding=Decimal("-0.2"))
-    with pytest.raises(FundingLogError, match="different funding"):
-        _judge(log, executed)
 
-    log, executed = _round()
-    with pytest.raises(FundingLogError, match="another size"):
-        _judge(log, executed | {"close": Decimal("0.0003")})
+@pytest.mark.parametrize("is_alone", [True, False])
+def test_confirmed_executions_keep_the_booked_fee(is_alone: bool) -> None:
+    """The log proves what was traded even if the funding can't be given to the round.
+
+    Given: A round whose closing has another fee in the history of executions than in the
+        account log, alone or next to a trade by hand.
+    When: The log is judged.
+    Then: Both executions are there, oldest first, with the fee that was booked.
+    """
+    log = _Log()
+    executed = {"b": log.trade(_at(9, 5), "b", "0.0002", price="94010.5")}
+    if not is_alone:
+        log.trade(_at(9, 20), "somebody", "0.0001")
+        log.trade(_at(9, 30), "somebody else", "-0.0001")
+    closing = log.trade(_at(9, 50), "a", "-0.0002", price="94010.5", fee="-0.0019")
+    executed = {"a": replace(closing, fee=Decimal("0.0094"))} | executed
+
+    verdict = judge_round_funding(log.entries, RoundTrades(_BTC, executed, True), _LATER)
+
+    assert verdict.status == ("complete" if is_alone else "unassigned")
+    price = Decimal("94010.5")
+    size = Decimal("0.0002")
+    assert verdict.executions == (
+        RoundExecution(
+            "b", "order-b", TradeSideEnum.BUY, _at(9, 5), size, price, Decimal("0.0141")
+        ),
+        RoundExecution(
+            "a", "order-a", TradeSideEnum.SELL, _at(9, 50), size, price, Decimal("-0.0019")
+        ),
+    )
 
 
 def test_names_and_hours() -> None:

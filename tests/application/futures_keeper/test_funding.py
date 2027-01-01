@@ -20,6 +20,7 @@ from snapper.application.futures_keeper.funding import next_reading
 from snapper.core.futures_keeper_funding import FundingPosting
 from snapper.core.futures_keeper_funding import FundingVerdict
 from snapper.core.futures_keeper_funding import RoundFunding
+from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
@@ -189,7 +190,7 @@ async def test_every_pass_reads_the_round_that_waited_longest(desk: _Desk) -> No
     """
     await store_records(desk.repository, [*closed_strategy_round(), *open_operator_round()])
     round_ = _round(open_operator_round())
-    await store_round_funding(desk.repository, _reading(round_, _PARTIAL, _DUE))
+    await store_round_funding(desk.repository, _reading(round_, _PARTIAL, _DUE), None)
     desk.source = _Source(_COMPLETE, _PARTIAL)
     desk.now = _DUE + timedelta(hours=1)
 
@@ -215,6 +216,33 @@ async def test_nothing_is_read_without_a_reason(desk: _Desk) -> None:
 
     desk.now = KEEPER_START + timedelta(days=14, minutes=4)
     assert await desk.passes() == []
+
+
+@pytest.mark.parametrize(("ended", "expected"), [(10, [_CLOSED]), (15, [])])
+async def test_long_round_is_read_until_two_weeks_after_its_end(
+    desk: _Desk, ended: int, expected: list[str]
+) -> None:
+    """The journal is found by the first day of a round, which says nothing about its end.
+
+    Given: A round that lasted ten days and ended some days ago.
+    When: A pass is made.
+    Then: It is read if it ended less than two weeks ago, although it began before that.
+    """
+    records = closed_strategy_round()
+    await store_records(
+        desk.repository,
+        [
+            (
+                replace(record, happened_at=record.happened_at + timedelta(days=10))
+                if record.order.purpose == "close" or record.event == FINISHED
+                else record
+            )
+            for record in records
+        ],
+    )
+    desk.now = KEEPER_START + timedelta(days=10 + ended)
+
+    assert await desk.passes() == expected
 
 
 async def test_failed_reading_waits_longer_every_time(desk: _Desk, log_messages: list[str]) -> None:
@@ -271,7 +299,7 @@ async def test_reading_that_lost_a_booking_is_refused(desk: _Desk, log_messages:
     assert await desk.stored(_OPEN) == _PARTIAL
     assert log_messages[-2:] == [
         f"Futures funding: round {_OPEN} is partial round_open",
-        f"Futures funding: round {_OPEN} lost a booking, kept the earlier",
+        f"Futures funding: round {_OPEN} keeps what was proven before",
     ]
 
 
@@ -329,23 +357,30 @@ async def test_source_reads_only_for_the_proven_account(
     assert log_messages == ["Futures funding: the executor hasn't proved its Kraken account yet"]
 
 
-async def test_late_answer_is_not_stored_over_a_newer_one(desk: _Desk) -> None:
+@pytest.mark.parametrize("is_known", [True, False])
+async def test_late_answer_is_not_stored_over_another_one(desk: _Desk, is_known: bool) -> None:
     """Two executors can overlap during a restart.
 
-    Given: A reading that another task stored while this one waited for Kraken.
-    When: The own, older answer arrives.
-    Then: The newer one stays.
+    Given: A round with or without a stored reading, and another task that stores one with a
+        further booking while this one waits for Kraken.
+    When: The own answer arrives, which is later but lacks that booking.
+    Then: The reading of the other task stays.
     """
     await store_records(desk.repository, open_operator_round())
     round_ = _round(open_operator_round())
-    newer = _reading(round_, _PARTIAL, _DUE + timedelta(seconds=5))
+    first = _reading(round_, _PARTIAL, _DUE)
+    if is_known:
+        await store_round_funding(desk.repository, first, None)
+    further = FundingPosting(42, _FULL_HOUR + timedelta(hours=1), Decimal("0.0001"))
+    desk.now = _DUE + timedelta(hours=1)
+    other = _reading(round_, FundingVerdict("partial", "round_open", (*_BOOKED, further)), desk.now)
 
     async def answer(asked: KeeperRound, now: datetime) -> RoundFunding:
-        """Store the newer reading first."""
-        await store_round_funding(desk.repository, newer)
-        return replace(newer, observed_at=now)
+        """Let the other task store its reading first."""
+        assert await store_round_funding(desk.repository, other, first if is_known else None)
+        return _reading(asked, _PARTIAL, now + timedelta(seconds=5))
 
     desk.reader = KeeperFundingReader(desk.repository, KEEPER_WALLET, answer, lambda: desk.now)
     await desk.reader.make_pass()
 
-    assert await load_round_fundings(desk.repository, [_OPEN]) == {_OPEN: newer}
+    assert await load_round_fundings(desk.repository, [_OPEN]) == {_OPEN: other}

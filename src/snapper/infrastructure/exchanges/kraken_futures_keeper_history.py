@@ -1,6 +1,6 @@
 """Read fee and funding evidence on Kraken Futures' separate history budget.
 
-The documented execution response nests the execution UID, quantity, order and fee
+The documented execution response nests the execution UID, quantity, price, order and fee
 under ``event.execution.execution``. The order has an account UID, tradeable, direction
 and client ID. The execution example shows no fee currency.
 https://docs.kraken.com/api-reference/account-history/get-execution-events
@@ -50,11 +50,11 @@ from snapper.core.futures_target_keeper import MAX_CLOCK_GAP
 from snapper.core.futures_target_keeper import SETTLE_TIME
 from snapper.core.futures_target_keeper import KeeperOrderState
 from snapper.core.futures_target_keeper import KeeperRound
-from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import BOOKING_DELAY
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingLogEntry
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingLogError
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import OwnExecution
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import RoundTrades
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import full_hour_from
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import is_contract
@@ -69,11 +69,24 @@ _MAX_EXECUTION_PAGES = 4
 _LOG_COUNT = 50
 _FUNDING_LOG_COUNT = 500
 _MAX_FUNDING_LOG_PAGES = 10
-_SIZE_DECIMALS = 8
+_BALANCE_DECIMALS = 8
+_REFUSALS = frozenset(
+    {
+        "accountInactive",
+        "apiLimitExceeded",
+        "nonceBelowThreshold",
+        "nonceDuplicate",
+        "requiredArgumentMissing",
+        "Server Error",
+        "Unavailable",
+        "unknownError",
+    }
+)
 _MAX_WINDOW = timedelta(hours=48)
 _PADDING = SETTLE_TIME + MAX_CLOCK_GAP
 _LOOKUP_TIMEOUT = 15.0
 _HOUR = timedelta(hours=1)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _ZERO = Decimal(0)
 
 
@@ -110,15 +123,6 @@ class _Window:
     symbol: str
 
 
-@dataclass(frozen=True, slots=True)
-class _Execution:
-    """The fee and filled quantity attributed to one keeper client order ID."""
-
-    client_id: str
-    quantity: Decimal
-    fee: Decimal
-
-
 def _object(raw: object) -> dict[str, object]:
     """Require a JSON object at the next level of the response."""
     if not isinstance(raw, dict):
@@ -131,6 +135,11 @@ def _text(raw: object) -> str:
     if not isinstance(raw, str) or not raw:
         raise _IncompleteHistoryError("a text is missing")
     return raw
+
+
+def _refusal(raw: object) -> str:
+    """Repeat only a documented code, because any other text can hold private values."""
+    return raw if isinstance(raw, str) and raw in _REFUSALS else "another reason"
 
 
 def _decimal(raw: object) -> Decimal:
@@ -202,7 +211,7 @@ class _History:
             if page.get("error") == "authenticationError":
                 raise HistoryAccessDeniedError
             if response.status_code != HTTPStatus.OK:
-                raise _IncompleteHistoryError(f"Kraken refused the request: {page.get('error')}")
+                raise _IncompleteHistoryError(f"Kraken refused: {_refusal(page.get('error'))}")
             account = _text(page.get("accountUid"))
             if keeper_account_digest(account, self.environment) != self.account_digest:
                 raise _IncompleteHistoryError("another account answered")
@@ -240,7 +249,7 @@ def _orders(round_: KeeperRound) -> dict[str, KeeperOrderState]:
 
 def _matching_execution(
     row: object, account: str, window: _Window, orders: dict[str, KeeperOrderState]
-) -> tuple[str, _Execution] | None:
+) -> tuple[str, OwnExecution] | None:
     """Return a matching execution UID and fill, omitting other accounts and orders."""
     event = _object(_object(row).get("event"))
     execution = _object(_object(event.get("execution")).get("execution"))
@@ -253,11 +262,19 @@ def _matching_execution(
     if order.get("direction") != orders[client_id].side.value.capitalize():
         return None
     stamp = execution.get("timestamp")
-    quantity = _decimal(execution.get("quantity"))
-    if type(stamp) is not int or not window.since <= stamp < window.before or quantity <= 0:
-        raise _IncompleteHistoryError("an execution has a wrong time or size")
-    fee = _decimal(_object(execution.get("orderData")).get("fee"))
-    return _text(execution.get("uid")), _Execution(client_id, quantity, fee)
+    size, price = (_decimal(execution.get(key)) for key in ("quantity", "price"))
+    if type(stamp) is not int or not window.since <= stamp < window.before:
+        raise _IncompleteHistoryError("an execution has a wrong time")
+    if size <= 0 or price <= 0:
+        raise _IncompleteHistoryError("an execution has a wrong size or price")
+    return _text(execution.get("uid")), OwnExecution(
+        order_id=client_id,
+        side=orders[client_id].side,
+        executed_at=_EPOCH + timedelta(milliseconds=stamp),
+        size=size,
+        price=price,
+        fee=_decimal(_object(execution.get("orderData")).get("fee")),
+    )
 
 
 def _collect_executions(
@@ -265,7 +282,7 @@ def _collect_executions(
     account: str,
     window: _Window,
     orders: dict[str, KeeperOrderState],
-    found: dict[str, _Execution],
+    found: dict[str, OwnExecution],
 ) -> None:
     """Merge Kraken execution IDs across pages and reject contradictory duplicates."""
     for row in rows:
@@ -278,7 +295,7 @@ def _collect_executions(
 
 async def _executions(
     history: _History, window: _Window, orders: dict[str, KeeperOrderState]
-) -> dict[str, _Execution]:
+) -> dict[str, OwnExecution]:
     """Read a bounded sequence of execution pages and fail if it cannot be exhausted."""
     params: dict[str, str | int] = {
         "since": window.since,
@@ -287,7 +304,7 @@ async def _executions(
         "tradeable": window.symbol,
         "count": _EXECUTION_COUNT,
     }
-    found: dict[str, _Execution] = {}
+    found: dict[str, OwnExecution] = {}
     tokens: set[str] = set()
     for _ in range(_MAX_EXECUTION_PAGES):
         page, account, token = await history.get("executions", params)
@@ -308,15 +325,15 @@ async def _executions(
     raise _IncompleteHistoryError("there are too many executions")
 
 
-def _covers_orders(found: dict[str, _Execution], orders: dict[str, KeeperOrderState]) -> bool:
+def _covers_orders(found: dict[str, OwnExecution], orders: dict[str, KeeperOrderState]) -> bool:
     """Require each order's full recorded fill, including explicit zero-fill outcomes."""
     totals = dict.fromkeys(orders, _ZERO)
     for fill in found.values():
-        totals[fill.client_id] += fill.quantity
+        totals[fill.order_id] += fill.size
     return bool(found) and all(totals[key] == order.executed for key, order in orders.items())
 
 
-async def _usd_fees(history: _History, window: _Window, found: dict[str, _Execution]) -> Decimal:
+async def _usd_fees(history: _History, window: _Window, found: dict[str, OwnExecution]) -> Decimal:
     """Verify the currency of every execution fee using a complete futures trade log page."""
     page, _, token = await history.get(
         "account-log",
@@ -395,16 +412,21 @@ def _name(raw: object) -> str:
     return _text(raw).upper() if raw else ""
 
 
-def _size(raw: object, asset: str) -> Decimal:
-    """Read the size of a position without the noise of a binary fraction.
+def _amount(raw: object) -> Decimal:
+    """Read an optional amount, zero without one."""
+    return _ZERO if raw is None else _decimal(raw)
 
-    Balances of money aren't needed, so they stay unread.
+
+def _balance(raw: object, asset: str) -> Decimal:
+    """Read a balance, or the size of a position, without the noise of a binary fraction.
+
+    Only a position has to name it in every entry. Money without it stays unexplained.
     """
-    return round(_decimal(raw), _SIZE_DECIMALS) if is_contract(asset) else _ZERO
+    return round(_decimal(raw) if is_contract(asset) else _amount(raw), _BALANCE_DECIMALS)
 
 
 def _log_entry(raw: object) -> FundingLogEntry:
-    """Read the fields of one account log entry that tell its funding."""
+    """Read the fields of one account log entry that tell its funding and its owner."""
     row = _object(raw)
     entry_id, execution, funding = (row.get(key) for key in ("id", "execution", "realized_funding"))
     booked_at = datetime.fromisoformat(_text(row.get("date")))
@@ -414,12 +436,15 @@ def _log_entry(raw: object) -> FundingLogEntry:
     return FundingLogEntry(
         entry_id=entry_id,
         booked_at=booked_at.astimezone(UTC),
+        kind=_text(row.get("info")).lower(),
         contract=_name(row.get("contract")),
         asset=asset,
         collateral=_name(row.get("collateral")),
         execution=_text(execution) if execution else "",
-        old_size=_size(row.get("old_balance"), asset),
-        new_size=_size(row.get("new_balance"), asset),
+        old_balance=_balance(row.get("old_balance"), asset),
+        new_balance=_balance(row.get("new_balance"), asset),
+        profit=_amount(row.get("realized_pnl")),
+        fee=_amount(row.get("fee")),
         funding=None if funding is None else _decimal(funding),
     )
 
@@ -427,7 +452,8 @@ def _log_entry(raw: object) -> FundingLogEntry:
 async def _account_log(history: _History, window: _Window) -> list[FundingLogEntry]:
     """Read the whole account log of a window and fail if it can't be exhausted.
 
-    Kraken names no continuation for it, so the next page begins after the last ID.
+    Kraken names no continuation for it, so the next page begins after the last ID. That
+    needs a full page in rising order, and a next page that doesn't go back behind it.
     """
     params: dict[str, str | int] = {
         "since": window.since,
@@ -436,15 +462,22 @@ async def _account_log(history: _History, window: _Window) -> list[FundingLogEnt
         "count": _FUNDING_LOG_COUNT,
     }
     found: list[FundingLogEntry] = []
+    cursor = 0
     for _ in range(_MAX_FUNDING_LOG_PAGES):
         page, _, token = await history.get("account-log", params)
         rows = [_log_entry(raw) for raw in _rows(page, "logs")]
+        ids = [row.entry_id for row in rows]
         if token is not None:
             raise _IncompleteHistoryError("the account log has pages of another kind")
+        if min(ids, default=cursor) < cursor:
+            raise _IncompleteHistoryError("the account log goes back")
         found.extend(rows)
         if len(rows) < _FUNDING_LOG_COUNT:
             return found
-        params["from"] = max(row.entry_id for row in found) + 1
+        if ids != sorted(ids):
+            raise _IncompleteHistoryError("a full page of the account log isn't in order")
+        cursor = ids[-1] + 1
+        params["from"] = cursor
     raise _IncompleteHistoryError("the account log is too long")
 
 
@@ -453,17 +486,10 @@ async def _judge_funding(
 ) -> FundingVerdict:
     """Read the round's executions and the account log, and judge what they prove."""
     window, orders = _window(since, until, round_), _orders(round_)
-    fills = await _executions(history, window, orders)
-    if not _covers_orders(fills, orders):
+    executions = await _executions(history, window, orders)
+    if not _covers_orders(executions, orders):
         return FundingVerdict("partial", "execution_missing")
-    executed = {
-        uid: round(
-            (fill.quantity if orders[fill.client_id].side == TradeSideEnum.BUY else -fill.quantity),
-            _SIZE_DECIMALS,
-        )
-        for uid, fill in fills.items()
-    }
-    trades = RoundTrades(window.symbol, executed, round_.finished_at is not None)
+    trades = RoundTrades(window.symbol, executions, round_.finished_at is not None)
     return judge_round_funding(await _account_log(history, window), trades, until)
 
 

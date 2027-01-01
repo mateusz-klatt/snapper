@@ -2019,21 +2019,44 @@ key that may read the account history, like `round-fee`.
     The first full hour after the end of a round brings its last booking. One
     pass per minute reads one round, which uses about 4 of the 100 tokens that
     Kraken grants for history requests in 10 minutes.
-- **What counts:** only bookings in USD that Kraken's log names for the contract
-    while the round held the position. Every execution in the log has to match the
-    executions of the round's own orders, and the position has to start and end
-    at zero. Otherwise the amount stays `partial` or `unassigned`.
+- **What counts:** only funding in USD that Kraken's log names for the contract
+    while the round held the position. The position has to start and end at zero,
+    and nobody else may trade the contract in between.
+- **When it is complete:** every execution has its entry in money and its entry for
+    the position. Profit, fee and funding explain each change of the balance, the
+    profit is the one that the prices give, and every full hour of the open
+    position has its own booking. Otherwise the amount stays `partial` or
+    `unassigned`. Kraken keeps the balance with four decimals, so it doesn't book
+    funding below that when a position closes, and it isn't counted here either.
 - **Where:** `futures_keeper_round_funding` holds one row per round with Kraken's
-    ID and time of every booking, and the part of the log that was read. A
-    complete reading is final. A failed one changes nothing.
+    ID and time of every booking, the executions with their prices and booked
+    fees, and the part of the log that was read. A complete reading is final. A
+    failed one changes nothing.
 - **After a failure** the task waits 10 minutes, then twice as long each time, at
     most 320 minutes. Rounds that ended within the last 14 days are caught up,
     also after a restart.
 
 The rounds show the amount in `GET /api/orders/futures-keeper-rounds`, on the
-Orders page and in the MCP tool `list_futures_keeper_rounds`. The log line
+Orders page and in the MCP tool `list_futures_keeper_rounds`. The loss guard
+doesn't use the funding. The log line
 `Futures funding: round <ID> is <status> <reason>` names what is missing, without
-an amount. The loss guard doesn't use the funding.
+an amount:
+
+| Status | Reason | Meaning |
+| --- | --- | --- |
+| `partial` | `round_open` | The round still holds its position. |
+| `partial` | `hour_open` | The first full hour after the end isn't over yet. |
+| `partial` | `hour_missing` | A full hour of the open position has no booking. |
+| `partial` | `execution_missing` | Kraken's history lacks an execution of our orders. |
+| `partial` | `entry_missing` | The log lacks an entry of a trade. |
+| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, or a profit that the prices don't give. |
+| `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution. |
+| `unassigned` | `other_currency` | An amount isn't in USD. |
+| `unassigned` | `contract_missing` | Funding names no contract. |
+| `unassigned` | `position_before` | There was a position before the round. |
+| `unassigned` | `foreign_trade` | Somebody else traded the contract during the round. |
+| `unassigned` | `position_left` | There is a position after the round. |
+| `unassigned` | `shared_hour` | Another position has a part in the last booking. |
 
 [kraken-history-budget]: https://docs.kraken.com/exchange/guides/futures/ratelimits
 

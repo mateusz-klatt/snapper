@@ -31,6 +31,7 @@ def upgrade() -> None:
         sa.Column("reason", sa.String(32), nullable=False),
         sa.Column("funding_usd", sa.Text(), nullable=True),
         sa.Column("postings", sa.JSON(none_as_null=True), nullable=True),
+        sa.Column("executions", sa.JSON(none_as_null=True), nullable=True),
         sa.Column("covered_from", TZDateTime(), nullable=False),
         sa.Column("covered_until", TZDateTime(), nullable=False),
         sa.Column("observed_at", TZDateTime(), nullable=False),

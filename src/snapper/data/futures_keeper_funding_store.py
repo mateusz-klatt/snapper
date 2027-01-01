@@ -1,12 +1,14 @@
 """Store the funding that Kraken's account log proved for the rounds of the futures keeper.
 
-There is one row per round, and it holds the last proven reading with every single booking.
+There is one row per round, and it holds the last proven reading with every single booking
+and every confirmed execution.
 It is no part of the keeper's journal. The loop never reads it, so a damaged row can't keep
 it from closing a position.
 
-A complete reading is final. Every other one gives way to a later one, never to an older
-one that arrives late. A failed reading stores nothing, so the last proven one stays, with
-its time and the part of the log that it covers.
+A complete reading is final. Every other one gives way to a later one, but only if that one
+was compared with exactly the stored row. So nothing that was proven gets lost when two
+executors overlap. A failed reading stores nothing, so the last proven one stays, with its
+time and the part of the log that it covers.
 """
 
 from collections.abc import Collection
@@ -15,16 +17,18 @@ from decimal import Decimal
 from typing import TypedDict
 from typing import cast
 
-from sqlalchemy import and_
 from sqlalchemy import select
+from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from snapper.core.futures_keeper_funding import FundingPosting
 from snapper.core.futures_keeper_funding import FundingReadingStatus
 from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundExecution
 from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.json_types import JsonObject
+from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import KeeperRepository
 from snapper.data.models import FuturesKeeperRoundFunding
 
@@ -37,7 +41,19 @@ class _Posting(TypedDict):
     amount_usd: str
 
 
-def _to_json(posting: FundingPosting) -> _Posting:
+class _Execution(TypedDict):
+    """One execution in the JSON column."""
+
+    id: str
+    order_id: str
+    side: str
+    executed_at: str
+    size: str
+    price_usd: str
+    fee_usd: str
+
+
+def _posting_to_json(posting: FundingPosting) -> _Posting:
     """Write a booking with its exact amount."""
     return {
         "id": posting.posting_id,
@@ -46,7 +62,7 @@ def _to_json(posting: FundingPosting) -> _Posting:
     }
 
 
-def _from_json(stored: JsonObject) -> FundingPosting:
+def _posting_from_json(stored: JsonObject) -> FundingPosting:
     """Read a booking back."""
     posting = cast(_Posting, stored)
     return FundingPosting(
@@ -56,62 +72,105 @@ def _from_json(stored: JsonObject) -> FundingPosting:
     )
 
 
+def _execution_to_json(execution: RoundExecution) -> _Execution:
+    """Write an execution with its exact amounts."""
+    return {
+        "id": execution.execution_id,
+        "order_id": execution.order_id,
+        "side": execution.side.value,
+        "executed_at": execution.executed_at.isoformat(),
+        "size": format(execution.size, "f"),
+        "price_usd": format(execution.price_usd, "f"),
+        "fee_usd": format(execution.fee_usd, "f"),
+    }
+
+
+def _execution_from_json(stored: JsonObject) -> RoundExecution:
+    """Read an execution back."""
+    execution = cast(_Execution, stored)
+    return RoundExecution(
+        execution_id=execution["id"],
+        order_id=execution["order_id"],
+        side=TradeSideEnum(execution["side"]),
+        executed_at=datetime.fromisoformat(execution["executed_at"]),
+        size=Decimal(execution["size"]),
+        price_usd=Decimal(execution["price_usd"]),
+        fee_usd=Decimal(execution["fee_usd"]),
+    )
+
+
 def _to_reading(row: FuturesKeeperRoundFunding) -> RoundFunding:
     """Turn a row back into the reading that it holds."""
-    postings = None if row.postings is None else tuple(map(_from_json, row.postings))
+    postings, executions = row.postings, row.executions
     return RoundFunding(
         round_public_id=row.round_public_id,
         wallet_public_id=row.wallet_public_id,
         instrument=row.instrument,
         account_digest=row.account_digest,
-        verdict=FundingVerdict(cast(FundingReadingStatus, row.status), row.reason, postings),
+        verdict=FundingVerdict(
+            cast(FundingReadingStatus, row.status),
+            row.reason,
+            None if postings is None else tuple(map(_posting_from_json, postings)),
+            None if executions is None else tuple(map(_execution_from_json, executions)),
+        ),
         covered_from=row.covered_from,
         covered_until=row.covered_until,
         observed_at=row.observed_at,
     )
 
 
-async def store_round_funding(repository: KeeperRepository, reading: RoundFunding) -> bool:
-    """Keep a reading and commit, unless a later or a complete one is stored already.
+async def store_round_funding(
+    repository: KeeperRepository, reading: RoundFunding, earlier: RoundFunding | None
+) -> bool:
+    """Keep a reading and commit, unless the stored row has changed in the meantime.
 
     Args:
         repository: Database of the readings.
         reading: What Kraken's account log proved.
+        earlier: The stored reading that :meth:`RoundFunding.may_replace` allowed to
+            replace, or None if the round had none.
 
     Returns:
-        True if the reading is stored now.
+        True if the reading is stored now. False if another executor was faster.
     """
-    model = FuturesKeeperRoundFunding
-    verdict = reading.verdict
-    funding = verdict.funding_usd
+    model, verdict = FuturesKeeperRoundFunding, reading.verdict
+    funding, postings, executions = verdict.funding_usd, verdict.postings, verdict.executions
     values = {
         "account_digest": reading.account_digest,
         "status": verdict.status,
         "reason": verdict.reason,
         "funding_usd": None if funding is None else format(funding, "f"),
-        "postings": None if verdict.postings is None else list(map(_to_json, verdict.postings)),
+        "postings": None if postings is None else list(map(_posting_to_json, postings)),
+        "executions": None if executions is None else list(map(_execution_to_json, executions)),
         "covered_from": reading.covered_from,
         "covered_until": reading.covered_until,
         "observed_at": reading.observed_at,
     }
     async with repository.session() as session:
-        insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
-        statement = insert(model).values(
-            round_public_id=reading.round_public_id,
-            wallet_public_id=reading.wallet_public_id,
-            instrument=reading.instrument,
-            **values,
-        )
-        stored = await session.scalar(
-            statement.on_conflict_do_update(
-                index_elements=[model.round_public_id],
-                set_={name: statement.excluded[name] for name in values},
-                where=and_(
+        if earlier is None:
+            is_postgresql = session.get_bind().dialect.name == "postgresql"
+            stored = await session.scalar(
+                (pg_insert if is_postgresql else sqlite_insert)(model)
+                .values(
+                    round_public_id=reading.round_public_id,
+                    wallet_public_id=reading.wallet_public_id,
+                    instrument=reading.instrument,
+                    **values,
+                )
+                .on_conflict_do_nothing(index_elements=[model.round_public_id])
+                .returning(model.round_public_id)
+            )
+        else:
+            stored = await session.scalar(
+                update(model)
+                .where(
+                    model.round_public_id == reading.round_public_id,
+                    model.observed_at == earlier.observed_at,
                     model.status != "complete",
-                    statement.excluded.observed_at > model.observed_at,
-                ),
-            ).returning(model.round_public_id)
-        )
+                )
+                .values(**values)
+                .returning(model.round_public_id)
+            )
         await session.commit()
     return stored is not None
 

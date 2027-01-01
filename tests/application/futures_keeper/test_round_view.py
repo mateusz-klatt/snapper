@@ -270,7 +270,7 @@ async def test_list_adds_the_stored_funding_of_each_round(tmp_path: Path) -> Non
     await repository.create_all()
     try:
         await store_records(repository, [*closed_strategy_round(), *open_operator_round()])
-        await store_round_funding(repository, keeper_funding(keeper_order(0)))
+        await store_round_funding(repository, keeper_funding(keeper_order(0)), None)
 
         rows = await list_keeper_rounds(
             repository, KeeperRoundQuery((KEEPER_WALLET,), _NOW, days=30, limit=50)

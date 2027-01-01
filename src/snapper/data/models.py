@@ -4809,7 +4809,9 @@ class FuturesKeeperRoundFunding(Base):
 
     ``postings`` holds every booking with Kraken's ID, Kraken's time and the exact amount,
     and ``funding_usd`` is their sum. Both are empty while the log doesn't prove which
-    bookings belong to the round. The keeper itself never reads this table.
+    bookings belong to the round. ``executions`` holds every execution of the round's orders
+    with its time, price and booked fee, or nothing while the log doesn't confirm them all.
+    The keeper itself never reads this table.
     """
 
     __tablename__ = "futures_keeper_round_funding"
@@ -4830,6 +4832,7 @@ class FuturesKeeperRoundFunding(Base):
     reason: Mapped[str] = mapped_column(String(32))
     funding_usd: Mapped[str | None] = mapped_column(Text)
     postings: Mapped[list[JsonObject] | None] = mapped_column(JSON(none_as_null=True))
+    executions: Mapped[list[JsonObject] | None] = mapped_column(JSON(none_as_null=True))
     covered_from: Mapped[datetime] = mapped_column(TZDateTime())
     covered_until: Mapped[datetime] = mapped_column(TZDateTime())
     observed_at: Mapped[datetime] = mapped_column(TZDateTime())

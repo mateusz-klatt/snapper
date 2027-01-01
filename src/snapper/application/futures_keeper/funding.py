@@ -43,6 +43,9 @@ PAUSE: Final[float] = 60.0
 READ_FOR: Final[timedelta] = timedelta(days=14)
 """How long after its end a round is still read. What is missing then stays missing."""
 
+LONGEST_ROUND: Final[timedelta] = timedelta(days=14)
+"""The journal is found by the day on which a round began, which can be so long before its end."""
+
 RETRY_AFTER: Final[timedelta] = timedelta(minutes=10)
 """Wait after a failed reading. It doubles with every further failure, five times at most."""
 
@@ -167,7 +170,7 @@ class KeeperFundingReader:
         """Read the one round that has waited longest, if any is due."""
         now = self._clock()
         async with asyncio.timeout(DATABASE_PATIENCE):
-            since = (now - READ_FOR).date()
+            since = (now - READ_FOR - LONGEST_ROUND).date()
             records = await load_wallet_records(self._repository, [self._wallet], since, "live")
             rounds = {
                 item.first.client_order_id: item
@@ -222,7 +225,7 @@ class KeeperFundingReader:
         verdict = reading.verdict
         logger.info("Futures funding: round {} is {} {}", round_id, verdict.status, verdict.reason)
         if earlier is not None and not reading.may_replace(earlier):
-            logger.warning("Futures funding: round {} lost a booking, kept the earlier", round_id)
+            logger.warning("Futures funding: round {} keeps what was proven before", round_id)
             return False
         async with asyncio.timeout(DATABASE_PATIENCE):
-            return await store_round_funding(self._repository, reading)
+            return await store_round_funding(self._repository, reading, earlier)

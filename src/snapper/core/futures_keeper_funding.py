@@ -5,7 +5,8 @@ own bookings from the account log, never an estimate from a rate. A positive amo
 that we received.
 
 A reading holds every booking of one round with Kraken's own ID and time, so the sum can
-always be built again, and reading the same log twice counts nothing twice.
+always be built again, and reading the same log twice counts nothing twice. It also holds
+the executions of the round that the log confirms, with the fee that Kraken really booked.
 """
 
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Final
 from typing import Literal
+
+from snapper.core.types import TradeSideEnum
 
 type FundingReadingStatus = Literal["complete", "partial", "unassigned"]
 type FundingStatus = FundingReadingStatus | Literal["unknown", "none"]
@@ -41,6 +44,29 @@ class FundingPosting:
 
 
 @dataclass(frozen=True, slots=True)
+class RoundExecution:
+    """One execution of a round's order that the account log confirms.
+
+    Attributes:
+        execution_id: Kraken's ID.
+        order_id: Client order ID, which names the order in the keeper's journal.
+        side: Side of the order.
+        executed_at: Kraken's time.
+        size: Executed size, above zero.
+        price_usd: Price.
+        fee_usd: Fee that the log books in US dollars, below zero when we received one.
+    """
+
+    execution_id: str
+    order_id: str
+    side: TradeSideEnum
+    executed_at: datetime
+    size: Decimal
+    price_usd: Decimal
+    fee_usd: Decimal
+
+
+@dataclass(frozen=True, slots=True)
 class FundingVerdict:
     """What one reading of the account log proves about a round.
 
@@ -51,11 +77,14 @@ class FundingVerdict:
         reason: What keeps it from being complete, as a short code. Empty when it is.
         postings: The bookings that certainly belong to the round, oldest first. None when
             the log doesn't even prove that.
+        executions: Every execution of the round's orders so far, oldest first. None when the
+            log doesn't confirm them all.
     """
 
     status: FundingReadingStatus
     reason: str = ""
     postings: tuple[FundingPosting, ...] | None = None
+    executions: tuple[RoundExecution, ...] | None = None
 
     @property
     def funding_usd(self) -> Decimal | None:
@@ -94,16 +123,21 @@ class RoundFunding:
     observed_at: datetime
 
     def may_replace(self, earlier: RoundFunding) -> bool:
-        """Report whether nothing that was proven earlier gets lost or changes.
+        """Report whether this reading is newer and nothing proven gets lost or changes.
 
         Args:
             earlier: The stored reading of the same round.
 
         Returns:
-            True if every earlier booking is here with the same time and amount, and also
-            when this reading shows that the bookings can't be given to the round at all.
+            False for an older reading, and after a complete one. True if every earlier
+            execution and booking is here with the same values. Bookings may also go when this
+            reading shows that they can't be given to the round at all.
         """
-        known = earlier.verdict.postings
-        if known is None or self.verdict.status == "unassigned":
-            return True
-        return set(known) <= set(self.verdict.postings or ())
+        known, found = earlier.verdict, self.verdict
+        if known.status == "complete" or self.observed_at <= earlier.observed_at:
+            return False
+        if not set(known.executions or ()) <= set(found.executions or ()):
+            return False
+        return found.status == "unassigned" or set(known.postings or ()) <= set(
+            found.postings or ()
+        )
