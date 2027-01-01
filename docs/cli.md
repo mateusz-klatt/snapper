@@ -420,8 +420,10 @@ receipt with the scope, the retired ids, that instant and the count. A second
 run with the same ids refuses at check 3, because those ids are no longer
 current.
 
-Closed accruals stop counting for recovery certification and for P&L read at or
-after the closure; a P&L read as known before the closure still returns them.
+Closed accruals stop counting for recovery certification from the closure on.
+The P&L timeline reads none of these estimates, current or closed and at any
+knowledge horizon: it charges a live Kraken spot position only the rollover fees
+Kraken posted to the account ledger.
 The coordinator certifies the shard at its next start, so recreate the API
 container after a retirement. Durable evidence that the wallet used margin is
 kept on purpose: retirement does not change the reconciliation method.

@@ -269,7 +269,14 @@ A newly matched fill above the frozen witness bound can leave published
 samples below the cursor stale until the next generation reads the fill.
 
 A backdated accrual committed between chunks can reach the remaining chunks
-without an invalidation of previously committed minutes.
+without an invalidation of previously committed minutes. A rollover fee that
+Kraken posted to a live spot account is the regular case of this, because the
+ledger collector stores the posting after its ledger minute. Samples already
+committed for that minute and the minutes after it are not recomputed for the
+fee; samples computed later include it. The series read places the fee at its
+ledger minute. A posting at or before the minute of a stored opening checkpoint
+changes the checkpoint's accrual prefix fingerprint, so that checkpoint is
+retired and the chunk is replayed from the anchor.
 
 Price reference and display identity decisions use revisions known through
 the generation tip. A revision later in the generation can therefore
@@ -532,7 +539,9 @@ limit for the entire process, including startup memory.
 checkpoint minute, and the cold and resumed comparisons start one minute
 later. Capture and cold replay still process the history needed to reconstruct
 opening state. Row caps count the actual execution, fill, accrual, and candle
-queries at their read horizons, including FX candles for fees. The count and
+queries at their read horizons, including FX candles for fees. The accrual cap
+counts `accrual_ledger` rows only: the rollover postings that a live Kraken
+spot read projects from `venue_ledger_entries` are not counted. The count and
 load share a read snapshot pinned at transaction start. Each budgeted read
 adds up to one bounded scan for the count. Allow for about twice the candle
 scan work when setting `--max-runtime-seconds` and the outer timeout.
