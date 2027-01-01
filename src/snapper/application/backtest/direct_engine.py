@@ -10,8 +10,6 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from time import monotonic
-from typing import Any
-from typing import cast
 
 from loguru import logger
 
@@ -19,6 +17,8 @@ from snapper.application.backtest.batch_processor import CandleEvent
 from snapper.application.backtest.batch_processor import candle_row_to_data
 from snapper.application.backtest.batch_processor import process_time_batch
 from snapper.application.backtest.cancel import CancelProbe
+from snapper.application.backtest.candle_stream import CandleReadWindow
+from snapper.application.backtest.candle_stream import declared_warmup_bars
 from snapper.application.backtest.candle_stream import merge_sorted_streams
 from snapper.application.backtest.candle_stream import stream_candles_for_instrument
 from snapper.application.backtest.config import BacktestConfig
@@ -29,6 +29,7 @@ from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.core.types import BacktestRunStatusEnum
+from snapper.core.types import ExchangeEnum
 from snapper.data.backtest_repository import BacktestRepository
 from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -50,6 +51,8 @@ async def iter_sorted_candle_chunks(
     config: BacktestConfig,
     repository: Repository,
     snapshot_as_of: datetime,
+    *,
+    warmup_bars: int | None = None,
 ) -> AsyncIterator[list[CandleEvent]]:
     """Stream candle batches per timestamp via k-way merge.
 
@@ -68,19 +71,23 @@ async def iter_sorted_candle_chunks(
         config: Backtest configuration with instruments and date range.
         repository: Database repository for candle queries.
         snapshot_as_of: Temporal snapshot for all reads.
+        warmup_bars: Pre-start bars per instrument, or None for full history.
 
     Yields:
         Lists of ``CandleEvent`` sharing one ``open_at``, ordered
         ``(exchange, instrument)``.
     """
+    window = (
+        CandleReadWindow(snapshot_as_of, config.end_date)
+        if warmup_bars is None
+        else CandleReadWindow(snapshot_as_of, config.end_date, config.start_date, warmup_bars)
+    )
     streams = [
         stream_candles_for_instrument(
             repository=repository,
-            exchange=exchange,
-            instrument=instrument,
+            source=(exchange, instrument),
             timeframe=config.timeframe,
-            end_date=config.end_date,
-            snapshot_as_of=snapshot_as_of,
+            window=window,
         )
         for exchange, instruments in config.instruments.items()
         for instrument in instruments
@@ -171,7 +178,7 @@ class DirectDbEngine:
                 strategy_class=config.strategy_class,
                 inputs=[f"candles.{first_exchange}.synthetic.{config.timeframe}"],
                 outputs=resolve_strategy_outputs(config),
-                exchange=cast(Any, "paper"),
+                exchange=ExchangeEnum.PAPER,
                 params=strategy_only_params(config.strategy_params),
             )
         )
@@ -181,7 +188,10 @@ class DirectDbEngine:
         tracker = SequenceTracker()
 
         async for batch in iter_sorted_candle_chunks(
-            config, self._repository, self._snapshot_as_of
+            config,
+            self._repository,
+            self._snapshot_as_of,
+            warmup_bars=declared_warmup_bars(strategy),
         ):
             if not batch:
                 continue

@@ -2325,9 +2325,12 @@ async def test_monitor_native_processes_triggers_completion(
 ) -> None:
     """Verify native process monitor triggers completion handler on exit.
 
-    Given a ProcessLauncherService with a running native process,
-    When the process exits and _monitor_native_processes detects it,
-    Then the completion handler is called and the process is removed.
+    Given: Two native processes in a single monitor snapshot.
+    When: The first exit handler removes both tracked instances.
+    Then: The monitor handles the first exit and skips the stale snapshot entry.
+
+    Args:
+        monkeypatch: Fixture for simulating native exits and advancing the monitor.
     """
     launcher = ProcessLauncherService(_settings())
     proc = ProcessInstanceInfo(
@@ -2340,6 +2343,15 @@ async def test_monitor_native_processes_triggers_completion(
     )
     launcher.started_processes["native"] = proc
 
+    launcher.started_processes["superseded"] = ProcessInstanceInfo(
+        name="superseded",
+        pid=3,
+        started_at=proc.started_at,
+        config={},
+        process=MagicMock(returncode=0),
+        spawner=launcher.spawner,
+    )
+
     def mock_get_status(name: str) -> SpawnerStatusSnapshot:
         return SpawnerStatusSnapshot(name=name, running=False)
 
@@ -2349,6 +2361,7 @@ async def test_monitor_native_processes_triggers_completion(
     async def fake_handle(name: str, info: ProcessInstanceInfo) -> None:
         called.append(name)
         launcher.started_processes.pop(name, None)
+        launcher.started_processes.pop("superseded", None)
 
     monkeypatch.setattr(launcher, "_handle_process_completion", fake_handle)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))

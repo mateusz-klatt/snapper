@@ -7,6 +7,7 @@ from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_loss_risk import LIVE_LOSS_REFUSAL_CODES
+from snapper.core.live_margin_residual import LIVE_MARGIN_RESIDUAL_REFUSAL_CODES
 from snapper.core.live_wallet_risk import LIVE_SPOT_FINANCING_CONFLICT
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -34,6 +35,7 @@ LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT = "live_protective_replacement_not_curre
 LIVE_SUBMIT_REFUSAL_CODES = (
     LIVE_HALT_REFUSAL_CODES
     | LIVE_LOSS_REFUSAL_CODES
+    | LIVE_MARGIN_RESIDUAL_REFUSAL_CODES
     | frozenset(
         {
             LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,

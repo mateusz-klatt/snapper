@@ -727,6 +727,28 @@ make docker-migrate-dev
 docker compose up -d
 ```
 
+### Upgrading a Docker deployment
+
+1. Keep the existing data volume and runtime environment. For a schema-only
+   upgrade of an initialized database, run
+   `docker compose run --rm --no-deps snapper db-init` with the replacement image.
+2. Keep the read-only strategy mounts on both Compose services. The shipped
+   Compose file already sets `STRATEGY_EXTRA_PACKAGES=strategies` and points
+   `PYTHONPATH` at the mounted checkout's `src` directory. Custom Compose files
+   need the same settings on `snapper` (schema discovery, mount at
+   `/app/proprietary-strategies`) and `snapper-strategies` (execution, mount at
+   `/app/proprietary`). Recreate both services when deploying the replacement
+   image and confirm in their startup logs that the package was discovered.
+3. If you seed the database, put the complete profile in `data/seed/` before
+   running `make docker-migrate-prod`, or keep it in the checkout's
+   `proprietary/data/seed/` for the target to mount read-only. The container
+   user (UID 888 in production) needs directory traversal and file read
+   access. The target validates the profile before migrating. Use the same
+   profile access for one-shot seed readers such as `android-push-apply`.
+
+The image can run with bundled strategies alone. Startup logs report when
+extra strategy packages are unconfigured or unavailable.
+
 ### Compose topology
 
 The compose stack runs seven application services on the internal
@@ -754,8 +776,8 @@ behind the `delegate` profile and is not part of the default stack.
 - `snapper-strategies` — dedicated strategies container
   (`PROCESS_AUTOSTART_PROFILE=strategy`, `command: ["strategies-engine"]`).
   Runs role-STRATEGY processes THREAD-mode with the same boot scope
-  enforcement and watchdog they had in the backend; mounts
-  `./proprietary` read-only and imports `STRATEGY_EXTRA_PACKAGES` so
+  enforcement and watchdog they had in the backend. Both services mount
+  `./proprietary` read-only and import `STRATEGY_EXTRA_PACKAGES` so
   out-of-tree strategies register. The backend sets
   `STRATEGIES_EMBEDDED=false` so the same strategy can never run twice.
 - `snapper-egress` — WireGuard + SOCKS5 sidecar for outbound publisher

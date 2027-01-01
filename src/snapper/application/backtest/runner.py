@@ -14,6 +14,7 @@ import traceback
 from datetime import UTC
 from datetime import datetime
 from typing import Any
+from typing import Literal
 from typing import cast
 from uuid import UUID
 
@@ -31,20 +32,27 @@ from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.progress import PublishFn
 from snapper.application.backtest.progress import noop_publish
+from snapper.application.backtest.progress import publish_worker_progress
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.backtest.zmq_engine import ZmqReplayEngine
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.registry import register_process
+from snapper.config.bootstrap import is_managed_backtest_worker
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.types import AllExchange
 from snapper.core.types import BacktestRunStatusEnum
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.backtest_conflict import is_single_running_conflict
 from snapper.data.backtest_repository import BacktestRepository
+from snapper.data.backtest_repository import BacktestRunArtifacts
+from snapper.data.backtest_repository import BacktestRunTransition
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
+from snapper.data.repository_types import BacktestEventInsertRow
 from snapper.data.repository_types import BacktestResultInsertRow
 from snapper.data.repository_types import BacktestRunRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -84,7 +92,7 @@ async def _count_expected_batches(
                     timeframe=config.timeframe,
                     start=config.start_date,
                     end=config.end_date,
-                    exchange=cast(Any, exchange),
+                    exchange=cast(AllExchange, exchange),
                     as_of=snapshot_as_of,
                     order="asc",
                     complete=True,
@@ -129,7 +137,7 @@ def run_to_config_dict(run: BacktestRunRow) -> dict[str, Any]:
         stored = run["instrument_public_id"]
         try:
             UUID(str(stored))
-        except (ValueError, AttributeError, TypeError):
+        except ValueError, AttributeError, TypeError:
             instrument = stored
         else:
             raise ValueError(
@@ -163,7 +171,7 @@ def run_to_config_dict(run: BacktestRunRow) -> dict[str, Any]:
     role=ProcessRoleEnum.BACKTEST,
     tags=("backtest", "strategy", "analysis"),
     enabled=False,
-    mode=ProcessModeEnum.THREAD,
+    mode=ProcessModeEnum.PROCESS,
 )
 class BacktestRunnerProcess(RegisterableProcess):
     """Orchestrates a single backtest run.
@@ -175,14 +183,16 @@ class BacktestRunnerProcess(RegisterableProcess):
     def __init__(
         self,
         run_public_id: str,
-        db_url: str,
+        db_url: str | None = None,
         progress_publish: PublishFn | None = None,
+        worker_name: str | None = None,
     ) -> None:
         """Initialize the runner.
 
         Args:
             run_public_id: Public ID of the backtest run to execute.
-            db_url: Database URL for repository access.
+            db_url: Optional database URL override for direct callers.
+                By default the worker loads its bootstrap settings locally.
             progress_publish: Optional override for the WS
                 progress publisher. When supplied (typically by tests)
                 the runner uses it verbatim. When ``None`` (the
@@ -194,9 +204,11 @@ class BacktestRunnerProcess(RegisterableProcess):
                 ``start()`` ``finally`` block. Passing
                 ``noop_publish`` explicitly opts out of the live
                 publisher for tests that only care about lifecycle.
+            worker_name: Reserved process occurrence for managed worker transitions.
         """
         self._run_public_id = run_public_id
         self._db_url = db_url
+        self._worker_name = worker_name
         self._tracker = SequenceTracker()
         self._progress_publish_override: PublishFn | None = progress_publish
         self._owned_zmq_context: zmq.asyncio.Context | None = None
@@ -232,6 +244,15 @@ class BacktestRunnerProcess(RegisterableProcess):
         self._last_status_time = current
         return current
 
+    def _status_transition(self, when: datetime) -> BacktestRunTransition:
+        """Allocate the next status revision for the worker's run."""
+        return BacktestRunTransition(
+            self._run_public_id,
+            when,
+            self._tracker.session_id,
+            self._tracker.next_sequence(_BT_STATUS_STREAM),
+        )
+
     def _resolve_progress_publish(self) -> PublishFn:
         """Return the PublishFn the emitter will use.
 
@@ -243,6 +264,8 @@ class BacktestRunnerProcess(RegisterableProcess):
         """
         if self._progress_publish_override is not None:
             return self._progress_publish_override
+        if is_managed_backtest_worker():
+            return publish_worker_progress
         bootstrap = get_bootstrap_settings()
         broker_addr = bootstrap.zmq_broker_xsub
         try:
@@ -291,90 +314,23 @@ class BacktestRunnerProcess(RegisterableProcess):
         self._owned_message_publisher = None
 
     async def start(self) -> None:
-        """Execute the backtest lifecycle.
-
-        Transitions: pending → running → completed | failed | cancelled.
-        On success, persists signals, trades, equity, and result metrics.
-        On failure, records error details as an event.
-        On cancellation (asyncio.CancelledError), transitions to cancelled.
-        """
-        repository = get_repository(self._db_url)
-        bt_repo = BacktestRepository(cast(Any, repository).session_factory)
-        now = self._next_status_time()
-
-        run = await bt_repo.get_run(self._run_public_id, as_of=now)
+        """Claim and execute the backtest lifecycle for this worker."""
+        db_url = self._db_url if self._db_url is not None else get_bootstrap_settings().db_url
+        repository = get_repository(db_url)
+        bt_repo = BacktestRepository(cast(SQLAlchemyRepository, repository).session_factory)
+        run = await bt_repo.get_current_run(self._run_public_id)
         if run is None:
             logger.error("Backtest run {} not found — aborting", self._run_public_id[:8])
             return
 
-        if run["status"] == BacktestRunStatusEnum.CANCEL_REQUESTED:
-            logger.info(
-                "Backtest {} cancel_requested before runner start — short-circuiting "
-                "to cancelled without starting engine",
-                self._run_public_id[:8],
-            )
-            await bt_repo.update_run_status(
-                public_id=run["public_id"],
-                new_status=BacktestRunStatusEnum.CANCELLED,
-                bus_time=now,
-                session_id=self._tracker.session_id,
-                sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
-                completed_at=now,
-            )
+        now = self._next_status_time()
+        if not await self._claim_pending_run(bt_repo, run, now):
             return
 
-        publish_fn = self._resolve_progress_publish()
         emitter: BacktestProgressEmitter | None = None
         try:
             config = BacktestConfig.model_validate(run_to_config_dict(run))
-
-            evt_sid = self._tracker.session_id
-            evt_seq = self._tracker.next_sequence(_BT_EVENTS_STREAM)
-            await bt_repo.insert_event(
-                row={
-                    "run_public_id": run["public_id"],
-                    "event_type": "run_started",
-                    "detail": {"strategy": config.strategy_class},
-                    "session_id": evt_sid,
-                    "sequence_id": evt_seq,
-                    "timestamp": now,
-                },
-                bus_time=now,
-                session_id=evt_sid,
-                sequence_id=evt_seq,
-            )
-            try:
-                await bt_repo.update_run_status(
-                    public_id=run["public_id"],
-                    new_status="running",
-                    bus_time=now,
-                    session_id=self._tracker.session_id,
-                    sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
-                    started_at=now,
-                )
-            except IntegrityError as e:
-                if not is_single_running_conflict(e):
-                    raise
-                fail_now = self._next_status_time()
-                conflict_task = asyncio.create_task(
-                    bt_repo.update_run_status(
-                        public_id=run["public_id"],
-                        new_status="failed",
-                        bus_time=fail_now,
-                        session_id=self._tracker.session_id,
-                        sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
-                        completed_at=fail_now,
-                        error="another backtest is already running (uq_bt_single_running)",
-                    )
-                )
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(conflict_task)
-                logger.info(
-                    "Backtest {} rejected: another run in progress",
-                    run["public_id"][:8],
-                )
-                return
-
+            await self._record_started(bt_repo, config, now)
             cancel_probe = CancelProbe(
                 bt_repo=bt_repo,
                 run_public_id=run["public_id"],
@@ -386,7 +342,7 @@ class BacktestRunnerProcess(RegisterableProcess):
                 wallet_public_id=run["wallet_public_id"],
                 total_candles=total_candles,
                 tracker=self._tracker,
-                publish=publish_fn,
+                publish=self._resolve_progress_publish(),
             )
             await emitter.on_started()
             engine: DirectDbEngine | ZmqReplayEngine
@@ -398,17 +354,10 @@ class BacktestRunnerProcess(RegisterableProcess):
                 engine = DirectDbEngine(repository, now, cancel_probe=cancel_probe, emitter=emitter)
             collector = ResultCollector()
             await engine.run(run["public_id"], config, collector)
-            await self._persist_artifacts(bt_repo, run["public_id"], collector, config)
-            final_now = self._next_status_time()
-            await bt_repo.update_run_status(
-                public_id=run["public_id"],
-                new_status="completed",
-                bus_time=final_now,
-                session_id=self._tracker.session_id,
-                sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
-                completed_at=final_now,
-            )
-            await emitter.on_terminal("completed")
+            if not await self._persist_artifacts(bt_repo, run["public_id"], collector, config):
+                await self._finish_cancellation(bt_repo, emitter, claimed=True)
+                return
+            await self._publish_terminal(emitter, "completed")
             logger.info(
                 "Backtest {} completed: {} trades, {} equity points",
                 self._run_public_id[:8],
@@ -416,66 +365,139 @@ class BacktestRunnerProcess(RegisterableProcess):
                 len(collector.equity_points),
             )
         except asyncio.CancelledError:
-            cancel_now = self._next_status_time()
-            cancel_task = asyncio.create_task(
-                bt_repo.update_run_status(
-                    public_id=run["public_id"],
-                    new_status="cancelled",
-                    bus_time=cancel_now,
-                    session_id=self._tracker.session_id,
-                    sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
+            cancelled = await asyncio.shield(
+                self._finish_cancellation(
+                    bt_repo, emitter, claimed=True, allow_running=self._worker_name is None
                 )
             )
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.shield(cancel_task)
-            if emitter is not None:
-                with contextlib.suppress(Exception):
-                    await emitter.on_terminal("cancelled")
-            logger.info("Backtest {} cancelled", self._run_public_id[:8])
-            raise
+            if not (cancelled and self._worker_name is not None):
+                raise
         except Exception as exc:
-            fail_now = self._next_status_time()
-            error_msg = str(exc)[:1024]
-            fail_evt_sid = self._tracker.session_id
-            fail_evt_seq = self._tracker.next_sequence(_BT_EVENTS_STREAM)
-            event_task = asyncio.create_task(
-                bt_repo.insert_event(
-                    row={
-                        "run_public_id": run["public_id"],
-                        "event_type": "run_failed",
-                        "detail": {
-                            "error": str(exc),
-                            "traceback": traceback.format_exc()[:4096],
-                        },
-                        "session_id": fail_evt_sid,
-                        "sequence_id": fail_evt_seq,
-                        "timestamp": fail_now,
-                    },
-                    bus_time=fail_now,
-                    session_id=fail_evt_sid,
-                    sequence_id=fail_evt_seq,
-                )
-            )
-            status_task = asyncio.create_task(
-                bt_repo.update_run_status(
-                    public_id=run["public_id"],
-                    new_status="failed",
-                    bus_time=fail_now,
-                    session_id=self._tracker.session_id,
-                    sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
-                    error=error_msg,
-                )
-            )
-            for task in (event_task, status_task):
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.shield(task)
-            if emitter is not None:
-                with contextlib.suppress(Exception):
-                    await emitter.on_terminal("failed")
-            logger.error("Backtest {} failed: {}", self._run_public_id[:8], error_msg)
-            raise
+            cancelled = await self._record_failure(bt_repo, exc, emitter)
+            if not (cancelled and self._worker_name is not None):
+                raise
         finally:
             self._teardown_owned_publisher()
+
+    async def _record_started(
+        self, bt_repo: BacktestRepository, config: BacktestConfig, now: datetime
+    ) -> None:
+        """Record the engine start only after this worker owns the running revision."""
+        event_session = self._tracker.session_id
+        event_sequence = self._tracker.next_sequence(_BT_EVENTS_STREAM)
+        await bt_repo.insert_event(
+            row={
+                "run_public_id": self._run_public_id,
+                "event_type": "run_started",
+                "detail": {"strategy": config.strategy_class},
+                "session_id": event_session,
+                "sequence_id": event_sequence,
+                "timestamp": now,
+            },
+            bus_time=now,
+            session_id=event_session,
+            sequence_id=event_sequence,
+        )
+
+    async def _record_failure(
+        self, bt_repo: BacktestRepository, exc: Exception, emitter: BacktestProgressEmitter | None
+    ) -> bool:
+        """Persist a fault only while owning the run, honoring accepted cancellation."""
+        failure_time = self._next_status_time()
+        error = str(exc)[:1024]
+        outcome = await bt_repo.record_worker_failure(
+            self._status_transition(failure_time),
+            error=error,
+            worker_name=self._worker_name,
+            failure_event={
+                "run_public_id": self._run_public_id,
+                "event_type": "run_failed",
+                "detail": {"error": error, "traceback": traceback.format_exc()[:4096]},
+                "session_id": self._tracker.session_id,
+                "sequence_id": self._tracker.next_sequence(_BT_EVENTS_STREAM),
+                "timestamp": failure_time,
+            },
+        )
+        if outcome is not None:
+            await self._publish_terminal(emitter, outcome)
+        if outcome == "failed":
+            logger.error("Backtest {} failed: {}", self._run_public_id[:8], error)
+        return outcome == "cancelled"
+
+    async def _claim_pending_run(
+        self, bt_repo: BacktestRepository, run: BacktestRunRow, now: datetime
+    ) -> bool:
+        """Reserve the run before performing work or acknowledge an accepted cancellation."""
+        try:
+            if run["status"] == BacktestRunStatusEnum.PENDING and await bt_repo.start_run(
+                public_id=self._run_public_id,
+                bus_time=now,
+                session_id=self._tracker.session_id,
+                sequence_id=self._tracker.next_sequence(_BT_STATUS_STREAM),
+                worker_name=self._worker_name,
+            ):
+                return True
+        except asyncio.CancelledError:
+            if self._worker_name is None:
+                await asyncio.shield(
+                    self._finish_cancellation(bt_repo, claimed=True, allow_running=True)
+                )
+            raise
+        except IntegrityError as exc:
+            if not is_single_running_conflict(exc):
+                raise
+            await self._reject_pending_run(bt_repo, run)
+            return False
+        await self._finish_cancellation(bt_repo)
+        return False
+
+    async def _reject_pending_run(self, bt_repo: BacktestRepository, run: BacktestRunRow) -> None:
+        """Close this attempt when the database already has a running backtest."""
+        error = "another backtest is already running (uq_bt_single_running)"
+        transition = self._status_transition(self._next_status_time())
+        if self._worker_name is None:
+            await bt_repo.reject_worker_start(
+                transition,
+                error,
+                pending_session_id=run["session_id"],
+                pending_sequence_id=run["sequence_id"],
+            )
+        else:
+            await bt_repo.record_worker_failure(
+                transition,
+                error,
+                worker_name=self._worker_name,
+            )
+
+    @staticmethod
+    async def _publish_terminal(
+        emitter: BacktestProgressEmitter | None,
+        status: Literal["completed", "cancelled", "failed"],
+    ) -> None:
+        """Treat loss of terminal progress as a notification failure only."""
+        if emitter is not None:
+            with contextlib.suppress(Exception):
+                await emitter.on_terminal(status)
+
+    async def _finish_cancellation(
+        self,
+        bt_repo: BacktestRepository,
+        emitter: BacktestProgressEmitter | None = None,
+        *,
+        claimed: bool = False,
+        allow_running: bool = False,
+    ) -> bool:
+        """Settle a request or record cancellation initiated by the direct caller."""
+        cancelled = await bt_repo.finish_cancelled(
+            self._status_transition(self._next_status_time()),
+            worker_name=self._worker_name,
+            claimed=claimed,
+            allow_running=allow_running,
+        )
+        if cancelled:
+            await self._publish_terminal(emitter, "cancelled")
+            logger.info("Backtest {} cancelled", self._run_public_id[:8])
+        return cancelled
 
     async def _persist_artifacts(
         self,
@@ -483,39 +505,19 @@ class BacktestRunnerProcess(RegisterableProcess):
         run_public_id: str,
         collector: ResultCollector,
         config: BacktestConfig,
-    ) -> None:
-        """Persist all collected artifacts and computed metrics.
+    ) -> bool:
+        """Persist artifacts and terminal success in one transaction.
 
         Args:
             bt_repo: Backtest repository.
             run_public_id: Run identifier.
             collector: Filled result collector.
             config: Backtest configuration (for initial_balance).
+
+        Returns:
+            Whether the still-running backtest accepted the result.
         """
-        now = datetime.now(UTC)
-
-        if collector.signals:
-            await bt_repo.insert_signals_batch(
-                collector.signals,
-                bus_time=now,
-                session_id=self._tracker.session_id,
-                sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
-            )
-        if collector.trades:
-            await bt_repo.insert_trades_batch(
-                collector.trades,
-                bus_time=now,
-                session_id=self._tracker.session_id,
-                sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
-            )
-        if collector.equity_points:
-            await bt_repo.insert_equity_points_batch(
-                collector.equity_points,
-                bus_time=now,
-                session_id=self._tracker.session_id,
-                sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
-            )
-
+        now = self._next_status_time()
         metrics = compute_metrics(
             collector.equity_points,
             collector.trades,
@@ -547,23 +549,25 @@ class BacktestRunnerProcess(RegisterableProcess):
             sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
             timestamp=now,
         )
-        await bt_repo.insert_result(
-            result_row,
-            bus_time=now,
-            session_id=self._tracker.session_id,
-            sequence_id=self._tracker.next_sequence(_BT_ARTIFACTS_STREAM),
-        )
-        for warning in [*metrics.warnings, *collector.market_warnings]:
-            await bt_repo.insert_event(
-                row={
-                    "run_public_id": run_public_id,
-                    "event_type": "metric_warning",
-                    "detail": {"metric": warning.metric, "reason": warning.reason},
-                    "session_id": self._tracker.session_id,
-                    "sequence_id": self._tracker.next_sequence(_BT_EVENTS_STREAM),
-                    "timestamp": now,
-                },
-                bus_time=now,
+        events = [
+            BacktestEventInsertRow(
+                run_public_id=run_public_id,
+                event_type="metric_warning",
+                detail={"metric": warning.metric, "reason": warning.reason},
                 session_id=self._tracker.session_id,
                 sequence_id=self._tracker.next_sequence(_BT_EVENTS_STREAM),
+                timestamp=now,
             )
+            for warning in [*metrics.warnings, *collector.market_warnings]
+        ]
+        return await bt_repo.complete_run(
+            self._status_transition(now),
+            BacktestRunArtifacts(
+                result=result_row,
+                signals=collector.signals,
+                trades=collector.trades,
+                equity_points=collector.equity_points,
+                events=events,
+            ),
+            worker_name=self._worker_name,
+        )

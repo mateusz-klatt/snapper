@@ -102,10 +102,11 @@ def _latest_postings(
 
 
 def _final_total(rows: list[VenueLedgerEntryRecord]) -> Decimal:
-    """Check that all tied final rows say the same ordinary Spot currency balance."""
+    """Check that all tied final rows are Spot trades or rewards and name one balance."""
     totals: set[Decimal] = set()
     for row in rows:
-        if (row.ledger_type, row.subtype, row.aclass) != ("trade", "tradespot", "currency"):
+        traded = (row.ledger_type, row.subtype, row.aclass) == ("trade", "tradespot", "currency")
+        if not (traded or row.is_staking_reward):
             raise _OpeningLedgerRefusalError("cash_opening_ledger_posting_unsupported")
         totals.add(_decimal(row.balance_text, _BALANCE_INVALID))
     if len(totals) != 1:

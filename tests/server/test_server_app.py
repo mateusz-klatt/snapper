@@ -40,6 +40,7 @@ from snapper.infrastructure.rest.tracker import reset_rest_call_tracker_for_test
 from snapper.interface.websocket.models import ConnectionStats
 from snapper.interface.websocket.models import WsStatsSnapshot
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.server import app as app_module
 from snapper.server import process_runner
 from snapper.server.app import _CACHE_CANDLE_SESSION_ID
 from snapper.server.app import _build_strategy_payload
@@ -4636,10 +4637,40 @@ class TestReconcileStaleBacktests:
     """Tests for _reconcile_stale_backtests boot helper."""
 
     @pytest.mark.asyncio
+    async def test_shared_api_retries_expired_worker_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reconcile expired workers for the full lifetime of a shared API server.
+
+        Given: A shared API instance and a clock advanced by one recovery interval.
+        When: Recovery starts, runs its periodic check and leaves the server lifespan.
+        Then: Both sweeps use the expiration cutoff and the periodic task stops.
+
+        Args:
+            monkeypatch: Fixture for the recovery clock and database sweep.
+        """
+        sweep = AsyncMock()
+        sleep = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+        monkeypatch.setattr(app_module, "_reconcile_stale_backtests", sweep)
+        monkeypatch.setattr(
+            app_module,
+            "asyncio",
+            SimpleNamespace(sleep=sleep, create_task=asyncio.create_task, gather=asyncio.gather),
+        )
+        app = FastAPI()
+        async with app_module._backtest_recovery(app, shared_api=True):
+            await asyncio.sleep(0)
+        assert [call.kwargs for call in sweep.await_args_list] == [
+            {"expired_only": True},
+            {"expired_only": True},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("expired_only", [False, True])
     @patch("snapper.server.app.get_repository_dependency")
     @patch("snapper.server.app.BacktestRepository")
     async def test_reconciles_stale_runs(
-        self, mock_bt_cls: MagicMock, mock_get_repo: MagicMock
+        self, mock_bt_cls: MagicMock, mock_get_repo: MagicMock, expired_only: bool
     ) -> None:
         """Calls reconcile_stale_runs and logs when count > 0."""
         mock_repo = MagicMock()
@@ -4653,9 +4684,11 @@ class TestReconcileStaleBacktests:
         app = FastAPI()
         app.state.rest_tracker = SequenceTracker()
 
-        await _reconcile_stale_backtests(app)
+        await _reconcile_stale_backtests(app, expired_only=expired_only)
 
-        mock_bt.reconcile_stale_runs.assert_called_once()
+        mock_bt.reconcile_stale_runs.assert_awaited_once()
+        cutoff = mock_bt.reconcile_stale_runs.await_args.kwargs["expired_before"]
+        assert (cutoff is not None) == expired_only
 
     @pytest.mark.asyncio
     @patch("snapper.server.app.get_repository_dependency")

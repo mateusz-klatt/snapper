@@ -866,18 +866,21 @@ async def test_end_of_data_persists_unfilled_count_and_calendar_warning(
         _strategy([[_buy(key[1])]]),
     )
     artifacts = AsyncMock(spec=BacktestRepository)
-    await BacktestRunnerProcess("run", "sqlite+aiosqlite://")._persist_artifacts(
+    artifacts.complete_run.return_value = True
+    assert await BacktestRunnerProcess("run", "sqlite+aiosqlite://")._persist_artifacts(
         artifacts, "run", collector, config
     )
 
     assert collector.trades == []
     assert collector.pending_fills == {}
-    result = artifacts.insert_result.await_args.args[0]
+    artifacts.complete_run.assert_awaited_once()
+    transition, stored = artifacts.complete_run.await_args.args
+    assert transition.public_id == "run"
+    result = stored.result
     assert result["extra_metrics"] == {
         "annualization_calendar_warnings": 1,
         "unfilled_orders_at_end": 1,
     }
-    warnings = [call.kwargs["row"] for call in artifacts.insert_event.await_args_list]
     assert any(
         item["event_type"] == "metric_warning"
         and item["detail"]
@@ -885,7 +888,7 @@ async def test_end_of_data_persists_unfilled_count_and_calendar_warning(
             "metric": "periods_per_year",
             "reason": "Unclassified Polygon feed AAPL. Using US equity sessions.",
         }
-        for item in warnings
+        for item in stored.events
     )
     assert "Backtest run has unfilled orders at end of data (count=1)" in caplog.text
 

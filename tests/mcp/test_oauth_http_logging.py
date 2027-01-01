@@ -598,15 +598,21 @@ def test_double_encoded_question_mark_redacts_only_the_literal_query() -> None:
         ("/api/mcp/authorizex?state=s", "/api/mcp/authorizex?[REDACTED]"),
         ("/api/mcpx?state=s", "/api/mcpx?state=s"),
         ("/api/mcp-oauthx?x=1", "/api/mcp-oauthx?x=1"),
+        ("/api/ai-reviews/agent-usage?usage=60", "/api/ai-reviews/agent-usage?[REDACTED]"),
+        (
+            "/api/ai-reviews/%61gent-usage/answers/review/id?usage=60",
+            "/api/ai-reviews/%61gent-usage/answers/review/id?[REDACTED]",
+        ),
+        ("/api/ai-reviews/agent-usage-test?x=1", "/api/ai-reviews/agent-usage-test?x=1"),
     ],
 )
-def test_only_oauth_surface_queries_are_redacted(target: str, expected: str) -> None:
-    """Every OAuth surface path has its query replaced while sibling/non-OAuth queries stay intact.
+def test_private_surface_queries_are_redacted(target: str, expected: str) -> None:
+    """Replace queries on private HTTP surfaces and preserve other targets.
 
     Given a request target.
     When it is prepared for the access log.
-    Then OAuth surface targets replace their query with ``[REDACTED]``, while
-        queryless paths, non-OAuth paths, and boundary-bypass siblings stay unchanged.
+    Then private surface targets replace their query with ``[REDACTED]``, while
+        queryless paths and siblings stay unchanged.
 
     Args:
         target: Raw request target passed to the redactor.

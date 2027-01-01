@@ -464,6 +464,7 @@ def test_manifest_cannot_omit_or_duplicate_ledger_ids() -> None:
         replace(_LEGS[0].entry, ledger_time_text="120.01"),
         replace(_LEGS[0].entry, subtype="unknown"),
         replace(_LEGS[0].entry, subtype=""),
+        replace(_LEGS[0].entry, ledger_type="staking", subtype=""),
         replace(_LEGS[0].entry, ledger_time_text="110.124"),
         replace(_LEGS[0].entry, refid="unknown"),
         replace(_LEGS[0].entry, balance_text="1.0000000001"),
@@ -779,3 +780,773 @@ def test_leveraged_and_cash_round_trips_can_share_a_ledger() -> None:
     assert (result.status, result.reason) == ("matched", None)
     total = Decimal("101.93")
     assert result.comparisons[1] == CashComparison(_EUR, total, total, total)
+
+
+def test_malformed_rollover_and_conversion_timestamps_report_margin_rollover_unproven() -> None:
+    """Classify malformed rollover and rollover-ref conversion timestamps as contradictory.
+
+    Given: A certified replay with (1) a rollover row having an empty or non-decimal
+        timestamp, (2) a collateral conversion sharing a rollover's refid with a non-decimal
+        timestamp, and (3) a non-rollover margin row with a non-decimal timestamp.
+    When: ``evaluate_cash_replay`` evaluates each replay.
+    Then: Both rollover-related cases refuse with ``margin_rollover_unproven`` while the
+        non-rollover margin row preserves ``invalid_decimal``.
+    """
+    for bad_time in ("", "-1", "not-a-decimal"):
+        base = _posting("r-bad", "ref-1", bad_time, _EUR, ("0.0000", "0.0200", "99.9800"))
+        bad_roll = replace(base, entry=replace(base.entry, ledger_type="rollover", subtype=""))
+        replay = replace(
+            _MARGIN_TRIP,
+            interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("r-bad",)),
+            postings=(bad_roll,),
+        )
+        assert evaluate_cash_replay(replay).reason == "margin_rollover_unproven"
+
+    for bad_amount, bad_fee in (("", "0.0200"), ("0.0000", "")):
+        base_af = _posting("r-af", "ref-1", "115", _EUR, (bad_amount, bad_fee, "99.9800"))
+        bad_af_roll = replace(
+            base_af, entry=replace(base_af.entry, ledger_type="rollover", subtype="")
+        )
+        af_replay = replace(
+            _MARGIN_TRIP,
+            interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("r-af",)),
+            postings=(bad_af_roll,),
+        )
+        assert evaluate_cash_replay(af_replay).reason == "margin_rollover_unproven"
+
+    good_roll = replace(
+        _posting("r-ok", "ref-1", "115", _EUR, ("0.0000", "0.0200", "99.9800")),
+        entry=replace(
+            _posting("r-ok", "ref-1", "115", _EUR, ("0.0000", "0.0200", "99.9800")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    bad_conv = replace(
+        _posting("c-bad", "ref-1", "bad-ts", _EUR, ("-0.0200", "0.0000", "99.9600")),
+        entry=replace(
+            _posting("c-bad", "ref-1", "bad-ts", _EUR, ("-0.0200", "0.0000", "99.9600")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    conv_replay = replace(
+        _MARGIN_TRIP,
+        interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("r-ok", "c-bad")),
+        postings=(good_roll, bad_conv),
+    )
+    assert evaluate_cash_replay(conv_replay).reason == "margin_rollover_unproven"
+
+    bad_margin = replace(
+        _MARGIN_TRIP.postings[0],
+        entry=replace(_MARGIN_TRIP.postings[0].entry, ledger_time_text="bad-ts"),
+    )
+    margin_replay = replace(
+        _MARGIN_TRIP,
+        interval=replace(
+            _MARGIN_TRIP.interval, venue_ledger_ids=(bad_margin.entry.venue_ledger_id,)
+        ),
+        postings=(bad_margin,),
+    )
+    assert evaluate_cash_replay(margin_replay).reason == "invalid_decimal"
+
+
+def test_unmatched_tradespot_respects_earlier_rollover_timeline_in_cash_replay() -> None:
+    """Queue unmatched ``trade/tradespot`` postings on the rollover timeline after balance checks.
+
+    Given: ``_MARGIN_TRIP`` with a rollover at ``14510.125`` (over-cap ``0.0402`` vs valid
+        ``0.0200``), close at ``14511``, and an unmatched ``trade/tradespot`` posting on an
+        unknown refid at ``14512`` with valid running balances through a closing cut at ``15000``.
+    When: Evaluated by ``evaluate_cash_replay``.
+    Then: The earlier over-cap rollover refuses with ``margin_rollover_unproven`` ahead of the
+        later unmatched cash row, while the valid-rollover control refuses with
+        ``unattributed_trade_legs`` at ``14512``.
+    """
+    m1 = _MARGIN_TRIP.postings[0]
+    for fee_text, roll_bal, close_bal, extra_bal, expected in (
+        ("0.0402", "99.9398", "100.9098", "101.9098", "margin_rollover_unproven"),
+        ("0.0200", "99.9600", "100.9300", "101.9300", "unattributed_trade_legs"),
+    ):
+        roll_base = _posting("r1", "buy", "14510.125", _EUR, ("0.0000", fee_text, roll_bal))
+        roll = replace(
+            roll_base, entry=replace(roll_base.entry, ledger_type="rollover", subtype="")
+        )
+        m2 = replace(
+            _MARGIN_TRIP.postings[1],
+            entry=replace(
+                _MARGIN_TRIP.postings[1].entry,
+                ledger_time_text="14511",
+                balance_text=close_bal,
+            ),
+        )
+        extra_spot = _posting("t-extra", "unknown", "14512", _EUR, ("1.0000", "0.0000", extra_bal))
+        replay = replace(
+            _MARGIN_TRIP,
+            current=replace(
+                _MARGIN_TRIP.current,
+                time_text="15000",
+                balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, extra_bal)),
+            ),
+            interval=replace(
+                _MARGIN_TRIP.interval,
+                venue_ledger_ids=("m1", "r1", "m2", "t-extra"),
+            ),
+            postings=(m1, roll, m2, extra_spot),
+        )
+        assert evaluate_cash_replay(replay).reason == expected
+
+    neg_fee_spot = _posting("t-neg", "unknown", "14512", _EUR, ("1.0000", "-0.0001", "101.9099"))
+    overcap_roll = replace(
+        _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0402", "99.9398")),
+        entry=replace(
+            _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0402", "99.9398")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_over = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9098",
+        ),
+    )
+    neg_over_replay = replace(
+        _MARGIN_TRIP,
+        current=replace(
+            _MARGIN_TRIP.current,
+            time_text="15000",
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "101.9099")),
+        ),
+        interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("m1", "r1", "m2", "t-neg")),
+        postings=(m1, overcap_roll, m2_over, neg_fee_spot),
+    )
+    assert evaluate_cash_replay(neg_over_replay).reason == "margin_rollover_unproven"
+
+    valid_roll = replace(
+        _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9600")),
+        entry=replace(
+            _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9600")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_ok = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9300",
+        ),
+    )
+    neg_fee_ok = _posting("t-neg", "unknown", "14512", _EUR, ("1.0000", "-0.0001", "101.9301"))
+    neg_ok_replay = replace(
+        _MARGIN_TRIP,
+        current=replace(
+            _MARGIN_TRIP.current,
+            time_text="15000",
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "101.9301")),
+        ),
+        interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("m1", "r1", "m2", "t-neg")),
+        postings=(m1, valid_roll, m2_ok, neg_fee_ok),
+    )
+    assert evaluate_cash_replay(neg_ok_replay).reason == "unsupported_fee"
+
+
+def test_off_grid_and_malformed_rollover_conversion_and_leading_zero_fill_only() -> None:
+    """Reject off-grid/malformed rollover conversion debits and keep fill-only leading zeros.
+
+    Given: (1) A EURC rollover at 14510.125 paid with an 11-decimal XXBT debit under a
+        10-decimal XXBT rule; (2) the same EURC rollover group with empty ``amount_text`` or
+        ``fee_text`` on its conversion debit; and (3) fill-only ``_ROUND_TRIP`` with leading-
+        zero buy timestamps ``0110.125``.
+    When: Evaluated by ``evaluate_cash_replay``.
+    Then: Cases (1) and (2) refuse with ``margin_rollover_unproven``, while case (3) matches
+        identically to #1306.
+    """
+    eurc = CashAsset("spot", "currency", "EURC")
+    rules = (*_MARGIN_TRIP.interval.posting_rules, CashHalfUpPolicy(eurc, 6, 6))
+    assert _MARGIN_TRIP.anchor is not None and _MARGIN_TRIP.current is not None
+    anchor = replace(
+        _MARGIN_TRIP.anchor,
+        balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "100"), CashBalance(eurc, "0")),
+    )
+    current = replace(
+        _MARGIN_TRIP.current,
+        time_text="15000",
+        balances=(
+            CashBalance(_BTC, "0.99979999999"),
+            CashBalance(_EUR, "100.9500"),
+            CashBalance(eurc, "0"),
+        ),
+    )
+    conv_credit = replace(
+        _posting("cc", "buy", "14510.125", eurc, ("0.020000", "0.000000", "0.020000")),
+        entry=replace(
+            _posting("cc", "buy", "14510.125", eurc, ("0.020000", "0.000000", "0.020000")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    conv_debit = replace(
+        _posting("cd", "buy", "14510.125", _BTC, ("-0.00020000001", "0", "0.99979999999")),
+        entry=replace(
+            _posting(
+                "cd", "buy", "14510.125", _BTC, ("-0.00020000001", "0", "0.99979999999")
+            ).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    eurc_roll = replace(
+        _posting("rr", "buy", "14510.125", eurc, ("0.000000", "0.020000", "0.000000")),
+        entry=replace(
+            _posting("rr", "buy", "14510.125", eurc, ("0.000000", "0.020000", "0.000000")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2 = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(_MARGIN_TRIP.postings[1].entry, ledger_time_text="14511"),
+    )
+    off_grid_replay = replace(
+        _MARGIN_TRIP,
+        anchor=anchor,
+        current=current,
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=rules,
+            venue_ledger_ids=("m1", "cc", "cd", "rr", "m2"),
+        ),
+        postings=(_MARGIN_TRIP.postings[0], conv_credit, conv_debit, eurc_roll, m2),
+    )
+    assert evaluate_cash_replay(off_grid_replay).reason == "margin_rollover_unproven"
+
+    for field_name in ("amount_text", "fee_text"):
+        bad_debit = replace(conv_debit, entry=replace(conv_debit.entry, **{field_name: ""}))
+        bad_replay = replace(
+            off_grid_replay,
+            postings=(_MARGIN_TRIP.postings[0], conv_credit, bad_debit, eurc_roll, m2),
+        )
+        assert evaluate_cash_replay(bad_replay).reason == "margin_rollover_unproven"
+
+    leading_zero_postings = tuple(
+        (
+            replace(p, entry=replace(p.entry, ledger_time_text="0110.125"))
+            if p.entry.ledger_time_text == "110.125"
+            else p
+        )
+        for p in _ROUND_TRIP.postings
+    )
+    assert evaluate_cash_replay(replace(_ROUND_TRIP, postings=leading_zero_postings)).status == (
+        "matched"
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "reason"),
+    [
+        (("0.000000", "0.010000", "0.010000"), ("0.000000", "0.010000"), None),
+        (
+            ("0.0000001", "0.010000", "0.0099999"),
+            ("-0.0000001", "0.0100001"),
+            "posting_scale_mismatch",
+        ),
+        (
+            ("0.000000", "0.0100001", "0.0100001"),
+            ("0.000000", "0.010000"),
+            "margin_conversion_unproven",
+        ),
+    ],
+)
+def test_direct_rollover_replay_requires_on_grid_closing_results_and_credits(
+    first: tuple[str, str, str],
+    last: tuple[str, str],
+    reason: str | None,
+) -> None:
+    """Require the closing results and EURC credits to sit on the certified grid.
+
+    Given: Two partial closes with offsetting results and a rollover between them.
+    When: Direct cash replay checks balanced native postings with six-decimal EURC rules.
+    Then: The on-grid replay matches and off-grid results or credits withhold comparison.
+    """
+    eurc = CashAsset("spot", "currency", "EURC")
+    buy, sell = _MARGIN_TRIP.fills
+    balances = (*_ANCHOR.balances, CashBalance(eurc, "0"))
+    first_result, first_fee, first_credit = first
+    last_result, last_credit = last
+    rows = (
+        (
+            _posting("c1", "sell", "120", eurc, (first_credit, "0", first_credit)),
+            "collateralconversion",
+        ),
+        (_posting("d1", "sell", "120", _EUR, ("-0.0100", "0", "99.9700")), "collateralconversion"),
+        (_posting("m2", "sell", "120", eurc, (first_result, first_fee, "0")), "margin"),
+        (_posting("rr", "buy", "14510.125", _EUR, ("0", "0.0200", "99.9500")), "rollover"),
+        (
+            _posting("c2", "last", "14511", eurc, (last_credit, "0", last_credit)),
+            "collateralconversion",
+        ),
+        (
+            _posting("d2", "last", "14511", _EUR, ("-0.0100", "0", "99.9400")),
+            "collateralconversion",
+        ),
+        (_posting("m3", "last", "14511", eurc, (last_result, "0.010000", "0")), "margin"),
+    )
+    postings = (_MARGIN_TRIP.postings[0],) + tuple(
+        replace(posting, entry=replace(posting.entry, ledger_type=kind, subtype=""))
+        for posting, kind in rows
+    )
+    replay = replace(
+        _MARGIN_TRIP,
+        anchor=replace(_ANCHOR, balances=balances),
+        current=replace(
+            _CURRENT,
+            time_text="15000",
+            source_watermark=10,
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "99.9400"), CashBalance(eurc, "0")),
+        ),
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=(*_INTERVAL.posting_rules, CashHalfUpPolicy(eurc, 6, 6)),
+            venue_ledger_ids=tuple(posting.entry.venue_ledger_id for posting in postings),
+        ),
+        postings=postings,
+        fills=(
+            replace(buy, size_text="2", counter_amount_text="200"),
+            replace(sell, counter_amount_text="100", fee_text="0.01"),
+            replace(
+                sell, scope_sequence=10, refid="last", counter_amount_text="100", fee_text="0.01"
+            ),
+        ),
+    )
+    result = evaluate_cash_replay(replay)
+    assert (result.status, result.reason) == ("matched" if reason is None else "incomplete", reason)
+
+
+def test_round5_fill_conv_grid_known_neg_fee_shifted_conv_and_fill_only_sign() -> None:
+    """Enforce fill conversion grid, defer known negative fees, keep shifted rollover reason, and preserve fill-only sign parity.
+
+    Given: (1) A rollover interval whose opening EURC fill conversion takes an 11-decimal
+        XXBT debit; (2) a known unleveraged spot buy at 14512 with a ``-0.0001`` ZEUR fee
+        after either an over-cap or valid rollover at 14510.125; (3) a shifted rollover
+        conversion at 14510.126 with an empty ``fee_text``; and (4) fill-only ``_ROUND_TRIP``
+        with negative timestamp ``"-110.125"``.
+    When: Evaluated by ``evaluate_cash_replay``.
+    Then: Case (1) returns ``margin_conversion_unproven``; case (2) returns
+        ``margin_rollover_unproven`` when over-cap and ``unsupported_fee`` when valid;
+        case (3) returns ``margin_rollover_unproven``; and case (4) returns
+        ``native_ordering_unproven`` identically to #1306.
+    """
+    eurc = CashAsset("spot", "currency", "EURC")
+    rules = (*_MARGIN_TRIP.interval.posting_rules, CashHalfUpPolicy(eurc, 6, 6))
+    assert _MARGIN_TRIP.anchor is not None and _MARGIN_TRIP.current is not None
+    anchor_grid = replace(
+        _MARGIN_TRIP.anchor,
+        balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "100"), CashBalance(eurc, "0")),
+    )
+    current_grid = replace(
+        _MARGIN_TRIP.current,
+        time_text="15000",
+        balances=(
+            CashBalance(_BTC, "0.99979999999"),
+            CashBalance(_EUR, "100.9500"),
+            CashBalance(eurc, "0"),
+        ),
+    )
+    open_cc = replace(
+        _posting("cc", "buy", "110.125", eurc, ("0.020000", "0.000000", "0.020000")),
+        entry=replace(
+            _posting("cc", "buy", "110.125", eurc, ("0.020000", "0.000000", "0.020000")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    open_cd = replace(
+        _posting("cd", "buy", "110.125", _BTC, ("-0.00020000001", "0", "0.99979999999")),
+        entry=replace(
+            _posting("cd", "buy", "110.125", _BTC, ("-0.00020000001", "0", "0.99979999999")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    open_m1 = replace(
+        _posting("m1", "buy", "110.125", eurc, ("0.000000", "0.020000", "0.000000")),
+        entry=replace(
+            _posting("m1", "buy", "110.125", eurc, ("0.000000", "0.020000", "0.000000")).entry,
+            ledger_type="margin",
+            subtype="",
+        ),
+    )
+    zeur_roll = replace(
+        _posting("rr", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9800")),
+        entry=replace(
+            _posting("rr", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9800")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_grid = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9500",
+        ),
+    )
+    fill_off_grid = replace(
+        _MARGIN_TRIP,
+        anchor=anchor_grid,
+        current=current_grid,
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=rules,
+            venue_ledger_ids=("cc", "cd", "m1", "rr", "m2"),
+        ),
+        postings=(open_cc, open_cd, open_m1, zeur_roll, m2_grid),
+    )
+    assert evaluate_cash_replay(fill_off_grid).reason == "margin_conversion_unproven"
+
+    m1 = _MARGIN_TRIP.postings[0]
+    spot_fill = CashFill(
+        _MARGIN_TRIP.anchor.wallet_public_id,
+        10,
+        "spot",
+        _BTC,
+        _EUR,
+        "buy",
+        "1",
+        "1",
+        "0",
+        _EUR,
+        leverage=None,
+    )
+    spot_btc = _posting("s-btc", "spot", "14512", _BTC, ("1", "0", "1"))
+    overcap_roll = replace(
+        _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0402", "99.9398")),
+        entry=replace(
+            _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0402", "99.9398")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_over = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9098",
+        ),
+    )
+    spot_eur_over = _posting("s-eur", "spot", "14512", _EUR, ("-1.0000", "-0.0001", "99.9099"))
+    known_neg_over = replace(
+        _MARGIN_TRIP,
+        current=replace(
+            _MARGIN_TRIP.current,
+            time_text="15000",
+            source_watermark=10,
+            balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "99.9099")),
+        ),
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            venue_ledger_ids=("m1", "r1", "m2", "s-btc", "s-eur"),
+        ),
+        fills=(*_MARGIN_TRIP.fills, spot_fill),
+        postings=(m1, overcap_roll, m2_over, spot_btc, spot_eur_over),
+    )
+    assert evaluate_cash_replay(known_neg_over).reason == "margin_rollover_unproven"
+
+    valid_roll = replace(
+        _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9600")),
+        entry=replace(
+            _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9600")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_ok = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9300",
+        ),
+    )
+    spot_eur_ok = _posting("s-eur", "spot", "14512", _EUR, ("-1.0000", "-0.0001", "99.9301"))
+    known_neg_ok = replace(
+        known_neg_over,
+        current=replace(
+            known_neg_over.current,
+            balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "99.9301")),
+        ),
+        postings=(m1, valid_roll, m2_ok, spot_btc, spot_eur_ok),
+    )
+    assert evaluate_cash_replay(known_neg_ok).reason == "unsupported_fee"
+
+    anchor_shift = replace(
+        _MARGIN_TRIP.anchor,
+        balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "100"), CashBalance(eurc, "0.020000")),
+    )
+    current_shift = replace(
+        _MARGIN_TRIP.current,
+        time_text="15000",
+        balances=(
+            CashBalance(_BTC, "0.9998"),
+            CashBalance(_EUR, "100.9500"),
+            CashBalance(eurc, "0.020000"),
+        ),
+    )
+    eurc_roll = replace(
+        _posting("rr", "buy", "14510.125", eurc, ("0.000000", "0.020000", "0.000000")),
+        entry=replace(
+            _posting("rr", "buy", "14510.125", eurc, ("0.000000", "0.020000", "0.000000")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    shifted_cc = replace(
+        _posting("cc", "buy", "14510.126", eurc, ("0.020000", "0.000000", "0.020000")),
+        entry=replace(
+            _posting("cc", "buy", "14510.126", eurc, ("0.020000", "0.000000", "0.020000")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    shifted_cd = replace(
+        _posting("cd", "buy", "14510.126", _BTC, ("-0.0002000000", "", "0.9998")),
+        entry=replace(
+            _posting("cd", "buy", "14510.126", _BTC, ("-0.0002000000", "", "0.9998")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    shifted_replay = replace(
+        _MARGIN_TRIP,
+        anchor=anchor_shift,
+        current=current_shift,
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=rules,
+            venue_ledger_ids=("m1", "rr", "cc", "cd", "m2"),
+        ),
+        postings=(m1, eurc_roll, shifted_cc, shifted_cd, m2_grid),
+    )
+    assert evaluate_cash_replay(shifted_replay).reason == "margin_rollover_unproven"
+
+    negative_time_postings = (
+        replace(
+            _ROUND_TRIP.postings[0],
+            entry=replace(_ROUND_TRIP.postings[0].entry, ledger_time_text="-110.125"),
+        ),
+        *_ROUND_TRIP.postings[1:],
+    )
+    assert evaluate_cash_replay(replace(_ROUND_TRIP, postings=negative_time_postings)).reason == (
+        "native_ordering_unproven"
+    )
+
+
+def _typed(posting: CashPosting, ledger_type: str) -> CashPosting:
+    """Book a posting under a type that has no subtype."""
+    return replace(posting, entry=replace(posting.entry, ledger_type=ledger_type, subtype=""))
+
+
+def _booked(
+    replay: CashReplay, postings: tuple[CashPosting, ...], totals: tuple[str, str]
+) -> CashReplay:
+    """Give an interval another ledger and the closing totals in bitcoin and euros."""
+    return replace(
+        replay,
+        current=replace(
+            replay.current,
+            time_text=postings[-1].entry.ledger_time_text,
+            balances=(CashBalance(_BTC, totals[0]), CashBalance(_EUR, totals[1])),
+        ),
+        interval=replace(
+            replay.interval, venue_ledger_ids=tuple(row.entry.venue_ledger_id for row in postings)
+        ),
+        postings=postings,
+    )
+
+
+_REWARD = _typed(
+    _posting("r1", "reward", "120", _BTC, ("1.0000000001", "0.0000000001", "1.0000000000")),
+    "staking",
+)
+_HELD_TRIP = _booked(
+    _MARGIN_TRIP,
+    (
+        _MARGIN_TRIP.postings[0],
+        _typed(_posting("c1", "buy", "14510.125", _EUR, ("0", "0.0200", "99.9600")), "rollover"),
+        _typed(_posting("m2", "sell", "14511", _EUR, ("1", "0.0300", "100.9300")), "margin"),
+    ),
+    ("0", "100.9300"),
+)
+
+
+def _rewarded(replay: CashReplay, refid: str = "reward") -> CashReplay:
+    """End an interval with a reward of as many coins as the purchase, for the same fee."""
+    when = replay.current.time_text
+    reward = replace(_REWARD, entry=replace(_REWARD.entry, refid=refid, ledger_time_text=when))
+    return _booked(replay, (*replay.postings, reward), ("1", replay.current.balances[1].total_text))
+
+
+@pytest.mark.parametrize("refid", ["reward", "another"])
+@pytest.mark.parametrize(
+    ("asset", "values", "totals"),
+    [
+        (_BTC, ("0.0000000102", "0.0000000020", "1.0000000082"), ("1.0000000082", "100")),
+        (_EUR, ("0.0003", "0.0000", "100.0003"), ("1", "100.0003")),
+    ],
+)
+def test_every_reward_of_an_interval_is_credited(
+    refid: str, asset: CashAsset, values: tuple[str, str, str], totals: tuple[str, str]
+) -> None:
+    """Count each reward once, whatever its asset and its refid are.
+
+    Given an account without bitcoin that gets a reward in bitcoin,
+    When a later reward in the same or another asset has the same or another refid,
+    Then the closing balances contain both of them.
+    """
+    second = _typed(_posting("r2", refid, "120.5", asset, values), "staking")
+    result = evaluate_cash_replay(_booked(_EMPTY, (_REWARD, second), totals))
+    assert (result.status, result.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize("balance", ["0.0000000000", "1.0000000001"])
+def test_a_reward_needs_a_fitting_running_balance(balance: str) -> None:
+    """Check the balance of a reward like that of any other posting.
+
+    Given a reward whose running balance leaves out the credit or only its fee,
+    When the closing balance has the right total,
+    Then the chain of native balances is still broken.
+    """
+    wrong = replace(_REWARD, entry=replace(_REWARD.entry, balance_text=balance))
+    _assert_incomplete(_booked(_EMPTY, (wrong,), ("1", "100")), "native_balance_chain_break")
+
+
+@pytest.mark.parametrize("actual", ["0.0000000000", "1.0000000001"])
+def test_a_closing_balance_without_the_reward_or_its_fee_mismatches(actual: str) -> None:
+    """Compare the credit after its fee with the venue's own total.
+
+    Given a reward with a fee and a fitting running balance,
+    When the closing balance leaves out the credit or only the fee,
+    Then the difference is reported with all three totals.
+    """
+    result = evaluate_cash_replay(_booked(_EMPTY, (_REWARD,), (actual, "100")))
+    assert (result.status, result.reason) == ("mismatched", "closing_balance_mismatch")
+    assert result.comparisons[0] == CashComparison(_BTC, Decimal(1), Decimal(1), Decimal(actual))
+
+
+@pytest.mark.parametrize(
+    ("refid", "fills", "reason"),
+    [
+        ("reward", (_SELL,), "missing_executions"),
+        ("reward", (replace(_SELL, scope_sequence=8),), "unattributed_trade_legs"),
+        ("buy", (replace(_SELL, scope_sequence=8),), "unattributed_trade_legs"),
+        ("reward", (_BUY, _SELL, replace(_BUY, scope_sequence=10)), "duplicate_execution"),
+        (
+            "reward",
+            (_BUY, _SELL, replace(_BUY, scope_sequence=10, refid="again")),
+            "unattributed_trade_legs",
+        ),
+        (
+            "reward",
+            (replace(_BUY, size_text="2.0000000001"), _SELL),
+            "execution_ledger_mismatch",
+        ),
+        (
+            "reward",
+            (replace(_BUY, counter_amount_text="10.31"), _SELL),
+            "execution_ledger_mismatch",
+        ),
+        ("reward", (replace(_BUY, fee_text="0.0000000002"), _SELL), "execution_ledger_mismatch"),
+    ],
+    ids=[
+        "not supplied",
+        "never recorded",
+        "never recorded, and the reward has its refid",
+        "doubled",
+        "doubled under another refid",
+        "amount off by the reward",
+        "other cost",
+        "other fee",
+    ],
+)
+def test_a_reward_never_makes_up_for_a_wrong_fill(
+    refid: str, fills: tuple[CashFill, ...], reason: str
+) -> None:
+    """Keep the result that the local fills have without the reward.
+
+    Given a purchase that is missing, doubled or changed in the local fills,
+    When a reward brings as many coins for the same fee, even under the missing purchase's refid,
+    Then the refusal or the difference stays exactly the same.
+    """
+    current = replace(_CURRENT, source_watermark=fills[-1].scope_sequence)
+    wrong = replace(_ROUND_TRIP, current=current, fills=fills)
+    without, beside = (evaluate_cash_replay(x) for x in (wrong, _rewarded(wrong, refid)))
+    assert without.reason == beside.reason == reason
+    assert without.status == beside.status != "matched"
+    assert [row.expected - row.actual for row in without.comparisons] == [
+        row.expected - row.actual for row in beside.comparisons
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "total"),
+    [
+        ({"amount_text": "-0.5000"}, "99.5000"),
+        ({"amount_text": "0.0000"}, "100.0000"),
+        ({"fee_text": "-0.5000"}, "101.0000"),
+        ({"fee_text": "0.5000"}, "100.0000"),
+        ({"amount_text": "5e-1"}, "100.5000"),
+        ({"subtype": "stakingfromspot"}, "100.5000"),
+        ({"ledger_type": "transfer"}, "100.5000"),
+        ({"aclass": "tokenized_asset"}, "100.5000"),
+    ],
+)
+def test_what_only_looks_like_a_reward_stays_unsupported(
+    changes: dict[str, str], total: str
+) -> None:
+    """Credit nothing but the exact shape of a reward.
+
+    Given a posting that differs from a reward in a single field,
+    When its running balance and the closing balance fit,
+    Then it is refused like any other unexplained posting.
+    """
+    reward = _typed(_posting("r1", "reward", "120", _EUR, ("0.5000", "0.0000", total)), "staking")
+    changed = replace(reward, entry=replace(reward.entry, **changes))
+    _assert_incomplete(_booked(_EMPTY, (changed,), ("0", total)), "unsupported_posting")
+
+
+@pytest.mark.parametrize("trip", [_MARGIN_TRIP, _HELD_TRIP], ids=["leverage", "rollover"])
+def test_a_reward_is_credited_beside_a_trade_with_leverage(trip: CashReplay) -> None:
+    """Keep a reward out of the evaluation of trades with leverage.
+
+    Given a closed trade with leverage, with or without a charge for holding it,
+    When the account also gets a reward,
+    Then the fees, the result and the reward explain the closing balances.
+    """
+    result = evaluate_cash_replay(_rewarded(trip))
+    assert (result.status, result.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize(
+    "trip",
+    [
+        _ROUND_TRIP,
+        replace(_ROUND_TRIP, fills=(replace(_BUY, size_text="2.0000000001"), _SELL)),
+        _MARGIN_TRIP,
+        _HELD_TRIP,
+    ],
+    ids=["cash", "changed amount", "leverage", "rollover"],
+)
+def test_a_reward_cannot_carry_the_refid_of_a_local_fill(trip: CashReplay) -> None:
+    """Refuse an entry that looks like a reward but belongs to a trade.
+
+    Given a purchase and a sale that are both among the local fills,
+    When a reward with fitting balances has the refid of the purchase,
+    Then it is refused as an unsupported posting.
+    """
+    _assert_incomplete(_rewarded(trip, "buy"), "unsupported_posting")

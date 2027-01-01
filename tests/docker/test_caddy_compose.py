@@ -104,6 +104,26 @@ def test_caddy_redacts_sensitive_values_in_access_and_error_logs() -> None:
         assert "resp_headers>Location delete" in block
 
 
+def test_caddy_skips_public_access_logs_for_agent_usage() -> None:
+    """Keep telemetry URLs out of Caddy access logs.
+
+    Given: The public Caddy site with access logging enabled,
+    When: Its logging matcher is inspected,
+    Then: The exact usage route and its subpaths skip access logging.
+    """
+    public = _CADDY_FILE.read_text(encoding="utf-8").split(":8300 {", 1)[0].split(":8000 {", 1)[1]
+    matcher = next(line for line in public.splitlines() if "@agent_usage_private path" in line)
+
+    assert matcher.split() == [
+        "@agent_usage_private",
+        "path",
+        "/api/ai-reviews/agent-usage",
+        "/api/ai-reviews/agent-usage/*",
+    ]
+    assert "log_skip @agent_usage_private" in public.split("\n\troute {", 1)[0]
+    assert "\n\tlog {" in public
+
+
 def test_caddy_spa_fallback_serves_the_consent_route() -> None:
     """The catch-all serves index.html, so ``/oauth/authorize`` reaches the SPA.
 

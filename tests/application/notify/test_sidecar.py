@@ -42,6 +42,7 @@ from snapper.application.notify.apns_client import _map_result
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.live_halt_paging import build_live_halt_alert_row
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
+from snapper.application.notify.margin_residual_paging import MARGIN_RESIDUAL_INCIDENT_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
@@ -2167,7 +2168,7 @@ class TestPersistOutageRetry:
         sender = MagicMock()
 
         async def _send_calling_admitted(
-            _fid: str, _hint: object, admitted: Callable[[], Awaitable[bool]]
+            _fid: str, _hint: object, admitted: Callable[[], Awaitable[object]]
         ) -> object:
             await admitted()
             return object()
@@ -2176,7 +2177,9 @@ class TestPersistOutageRetry:
         real_fcm = FcmDeliveryService(repo, sender, SequenceTracker(), MagicMock())
         monkeypatch.setattr(real_fcm, "_admitted", AsyncMock(return_value=True))
         monkeypatch.setattr(repo, "begin_delivery_attempt", AsyncMock(return_value=1))
-        fake_target = MagicMock(firebase_installation_id="fid-1")
+        fake_target = MagicMock(
+            firebase_installation_id="fid-1", android_preview_key_encrypted=None
+        )
         monkeypatch.setattr(
             "snapper.application.notify.fcm_delivery.AndroidDeviceStore.delivery_target",
             AsyncMock(return_value=fake_target),
@@ -2979,6 +2982,7 @@ class TestSidecarStart:
             "admin.user_deactivated",
             "admin.membership_revoked",
             LIVE_WALLET_SAFETY_TOPIC,
+            MARGIN_RESIDUAL_INCIDENT_TOPIC,
             RECOVERY_REFUSAL_TOPIC,
             UNMATCHED_FILL_TOPIC,
         }

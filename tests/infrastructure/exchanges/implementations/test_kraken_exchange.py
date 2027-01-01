@@ -52,6 +52,7 @@ from snapper.infrastructure.exchanges.contracts import OpenPositionSnapshot
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
@@ -3403,8 +3404,13 @@ class TestKrakenCoverageImprovement:
         mock_native_to_ccxt: MagicMock,
         kraken_client: KrakenExchangeClient,
     ) -> None:
-        """Verify cancel order fallback to native api."""
-        mock_native_to_ccxt.return_value = "AAPL/USD"
+        """Use the native cancel path for an unmapped symbol and keep the final fill.
+
+        Given: A native-only instrument with a partially filled order.
+        When: The symbol lookup fails before any CCXT request.
+        Then: The native path cancels once and returns the verified fill total.
+        """
+        mock_native_to_ccxt.side_effect = ValueError("Unknown native symbol")
         trade_client = MagicMock()
         read_back = ExchangeOrderSnapshot(
             id="ABC123",
@@ -3422,15 +3428,12 @@ class TestKrakenCoverageImprovement:
         )
         read_order = AsyncMock(return_value=read_back)
         with (
-            patch.object(
-                kraken_client,
-                "_with_retry",
-                side_effect=ValueError("Unknown native symbol"),
-            ),
+            patch.object(kraken_client, "_with_retry", new_callable=AsyncMock) as ccxt_call,
             patch.object(kraken_client, "_get_trade_client", return_value=trade_client),
             patch.object(kraken_client, "_get_order_native", read_order),
         ):
             result = await kraken_client.cancel_order("ABC123", "AAPL-USD")
+        ccxt_call.assert_not_awaited()
         trade_client.cancel_order.assert_called_once_with(txid="ABC123")
         read_order.assert_awaited_once_with("ABC123", "AAPL-USD")
         assert result is read_back
@@ -7452,7 +7455,12 @@ class TestKrakenFallbackToNativeAPI:
     async def test_cancel_order_native_read_back_failure_raises(
         self, kraken_client: KrakenExchangeClient
     ) -> None:
-        """Verify a failed native read-back is not replaced with a fake cancel."""
+        """Keep a native cancel unresolved when the follow-up order lookup fails.
+
+        Given: A native-only order whose cancel returns an acknowledgement.
+        When: The lookup after the cancel returns malformed orders-info.
+        Then: The client reports an ambiguous outcome after exactly one cancel request.
+        """
         with (
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.native_to_ccxt",
@@ -7470,7 +7478,7 @@ class TestKrakenFallbackToNativeAPI:
             mock_trade_client = MagicMock()
             mock_trade_class.return_value = mock_trade_client
             mock_trade_client.cancel_order.return_value = {"count": 1}
-            with pytest.raises(RuntimeError, match="malformed orders-info"):
+            with pytest.raises(AmbiguousOrderCancelError, match="order could not be verified"):
                 await kraken_client.cancel_order("ORDER123", symbol="AAPLx-USD")
         mock_trade_client.cancel_order.assert_called_once_with(txid="ORDER123")
 
@@ -7510,6 +7518,28 @@ class TestKrakenFallbackToNativeAPI:
                 pytest.raises(ValueError, match="Unknown native symbol"),
             ):
                 await kraken_client.cancel_order("ORDER123", symbol=None)
+
+    async def test_cancel_order_does_not_fall_back_after_symbol_lookup_error(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """Propagate a symbol-lookup failure that does not prove a native-only instrument.
+
+        Given: A symbol lookup that raises an unexpected validation error.
+        When: The adapter prepares a cancel request.
+        Then: Neither CCXT nor the native client is invoked.
+        """
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken.native_to_ccxt",
+                side_effect=ValueError("Lookup failed"),
+            ),
+            patch.object(kraken_client, "_with_retry", new_callable=AsyncMock) as ccxt_call,
+            patch.object(kraken_client, "_get_trade_client") as native,
+            pytest.raises(ValueError, match="Lookup failed"),
+        ):
+            await kraken_client.cancel_order("ORDER123", symbol="BTC-EUR")
+        ccxt_call.assert_not_awaited()
+        native.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_get_trade_client_lazy_initialization(

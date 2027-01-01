@@ -463,6 +463,20 @@ to `caps_enforcer_getter` at registration.
     Surfaces `order_not_found` for inaccessible wallets
     (anti-enumeration).
 
+- **`list_futures_keeper_rounds(wallet_public_id?, mode?, days=30,
+    limit=50)`** — read-only rounds of the futures loop (the futures
+    target keeper on Kraken Futures), newest first. The loop keeps its own
+    journal and creates no trade commands, so these orders are not in
+    `list_orders`, and `cancel_order` can't cancel them: every row has
+    `source="futures_keeper"` and `cancelable=false`. A row names contract,
+    side, size, average entry and exit price, fee (`fee_source` is
+    `estimated` while an execution carries the assumed taker fee), result
+    after fees without funding (`null` while `in_progress` or `unknown`),
+    times, and `initiator` (`strategy` for round 0 of a day, `operator` for
+    a test started by hand). Requires `READ_ORDERS` (OAuth `snapper.read`)
+    and covers the same wallets as `list_orders`, with the same
+    `order_not_found` for inaccessible wallets.
+
 - **`get_order_status(command_public_id: str)`** — single-order
     lookup keyed by the trade-command public id returned from
     `submit_manual_order`. Requires `READ_ORDERS`; unknown or
@@ -711,6 +725,30 @@ to `caps_enforcer_getter` at registration.
     grants on every call, and fails closed on any cap violation.
     The required `idempotency_key` accepts at most 64 characters, matching REST;
     longer keys fail validation before persistence.
+    A retry with the same `idempotency_key` never sends a second order. A
+    refusal returns `success: false` with `error_code`, `message` and
+    `details.outcome`:
+
+    - Same arguments: the first try's stored outcome, which is
+        `order_already_submitted` (`outcome: sent`, with `command_public_id`
+        and its status), its stored refusal code (`refused_before_sending`,
+        a new try needs a new key), or `order_outcome_unknown`.
+    - Other arguments: `idempotency_key_reused` with `payload_matches: false`.
+        This request sent nothing; the first order with this key may be out.
+    - A plan that can't be read, belongs to another user, or was stored
+        without a request digest (every plan stored before digests existed):
+        one identical `idempotency_key_reused` answer with
+        `payload_matches: null`.
+    - A refusal of the checks that run first (permission, scope, venue,
+        modifiers, instrument, tradability, instrument specification):
+        unchanged when no plan holds the key; the stored outcome when the plan
+        is the caller's own and every access check passed; otherwise the
+        refusal's code and reason with `outcome: unknown`.
+
+    Every `outcome: unknown` answer carries `send_again: false`: check
+    `list_orders` before you use a new key. Only a stored refusal, or no plan
+    at all for the key, lets an answer say `refused_before_sending` or ask for
+    a new key.
     Validates order params with the same evaluator rule as REST:
     `price` is required for `limit`/`stop_limit` and `stop_price` is
     required for `stop`/`stop_limit` order types.
@@ -1324,6 +1362,7 @@ Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 | `list_positions` | `read:positions` | Active positions across accessible wallets |
 | `get_position_cycle` | `read:positions` | Open-to-close audit trail for a position cycle |
 | `list_orders` | `read:orders` | Paged order history across accessible wallets |
+| `list_futures_keeper_rounds` | `read:orders` | Read-only futures loop rounds across the wallets of `list_orders`; not cancelable |
 | `get_order_status` | `read:orders` | Single-order state and execution history |
 | `list_recent_signals` | `read:signals` | Strategy signals fired after a UTC `since` timestamp |
 | `list_ai_reviews` | `read:signals` | Finished AI reviews that `get_ai_review_aftermath` would open, without prompt and signal |
@@ -1734,3 +1773,66 @@ token or bridge entry directly.)
 - `docs/operations.md` — multi-instance trade coordinator and
     static-hash shard partitioning.
 - `docs/api.md` — full REST surface.
+
+## Subscription telemetry
+
+Agents can report model, effort, and rate-limit observations with their existing
+review or research bearer token. Submit a report to
+`POST /api/ai-reviews/agent-usage` after answering and every 15 minutes while
+running. The server derives the reporting identity from the token. Reuse
+`report_public_id` when retrying the same reading. If a provider read fails,
+send an empty `windows` array for that observation so an earlier reading from
+the agent no longer supplies current quota.
+
+The private delegate control listener on port `8300` forwards only the exact
+telemetry `POST`. The Snapper server still authenticates the bearer and checks
+its reporting capability. Send telemetry in the authenticated JSON body.
+
+```json
+{
+  "report_public_id": "018ef404-1234-7000-8000-000000000001",
+  "observed_at": "2026-12-29T00:00:00Z",
+  "provider": "codex",
+  "limit_id": "codex",
+  "pool_id": "d02c0c81af3e51a6",
+  "model": "gpt-6-luna",
+  "effort": "low",
+  "windows": [
+    {
+      "duration_minutes": 300,
+      "used_percent": 60,
+      "resets_at": "2026-12-29T05:00:00Z"
+    }
+  ]
+}
+```
+
+Derive the opaque pool ID on the agent machine. Encode the three strings
+`[provider, accountId, limitId]` as compact UTF-8 JSON with no insignificant
+whitespace, using the same normalized provider sent in the report. Use the
+first 16 lowercase hex characters of the SHA-256 digest. Send `null` if the
+account ID is unavailable. Leave raw account identifiers and balances on the
+agent machine. The audit record keeps the outcome of the reporting request.
+Snapper omits the body, route query strings, and exception details from its
+request logs. The public Caddy listener skips access logs for telemetry
+routes. Responses carry `Cache-Control: no-store`.
+
+`GET /api/ai-reviews/agent-usage` requires global AI integration read access.
+It groups known shared subscriptions once and reports each agent's model,
+effort, and last reported waiting-signal count separately. Used and free
+percentages describe the pool. The server reads persisted reports. Missing,
+expired, and stale windows have status `unknown`. A window becomes stale
+after 30 minutes. The overview has status `unknown` when no window is current,
+including before the first report. Clients can show unknown for agents absent
+from the response. Forecasts need at least two days of observations and skip
+reset transitions. The server publishes a hint and leaves model selection to
+the operator.
+
+A reviewer may include `answer_public_id` for a terminal review they resolved.
+The server verifies the responding delegate and records the actual answer time.
+`answered_at` is the recorded completion time and `observed_at` is the time
+the agent read its quota after answering.
+`GET /api/ai-reviews/agent-usage/answers/{role}/{answer_public_id}` returns
+`unknown` when the answer has no verified telemetry. Research agents can report
+their subscription periodically. Research answer linkage and per-answer cost
+remain unavailable until the server can verify their inputs.

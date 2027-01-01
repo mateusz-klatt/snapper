@@ -112,11 +112,6 @@
         "PLR0913": 10
       }
     },
-    "src/snapper/application/backtest/candle_stream.py": {
-      "stream_candles_for_instrument": {
-        "PLR0913": 6
-      }
-    },
     "src/snapper/application/backtest/direct_engine.py": {
       "DirectDbEngine.__init__": {
         "PLR0913": 6
@@ -139,12 +134,6 @@
       },
       "ResultCollector.record_trade": {
         "PLR0913": 7
-      }
-    },
-    "src/snapper/application/backtest/runner.py": {
-      "BacktestRunnerProcess.start": {
-        "C901": 11,
-        "PLR0915": 71
       }
     },
     "src/snapper/application/engine/guard_scanner.py": {
@@ -1126,7 +1115,7 @@
       "lifespan": {
         "C901": 12,
         "PLR0912": 13,
-        "PLR0915": 144
+        "PLR0915": 143
       }
     },
     "src/snapper/server/authenticated_websocket.py": {
@@ -1272,10 +1261,10 @@
     },
     "tests/application/backtest/test_runner.py": {
       "TestBacktestRunnerProcess.test_artifacts_persisted_with_cross_asset_blocked_fill_metrics": {
-        "PLR0915": 55
+        "PLR0915": 51
       },
       "TestBacktestRunnerProcess.test_artifacts_persisted_with_metrics": {
-        "PLR0915": 64
+        "PLR0915": 59
       }
     },
     "tests/application/data_quality/test_candle_audit.py": {

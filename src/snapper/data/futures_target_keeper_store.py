@@ -5,6 +5,7 @@ changes nothing. When two processes store the same order at the same time, only 
 is told that its record is new, and only that one may send the order.
 """
 
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
@@ -18,6 +19,7 @@ from typing import Literal
 from typing import Protocol
 from typing import TypedDict
 from typing import cast
+from uuid import UUID
 
 from sqlalchemy import Table
 from sqlalchemy import select
@@ -34,6 +36,7 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.types import TradeSideEnum
+from snapper.data.models import FuturesKeeperLossRound
 from snapper.data.models import FuturesKeeperRecord
 
 _CURRENT_DAYS: Final[timedelta] = timedelta(days=2)
@@ -198,6 +201,51 @@ async def load_records(
     return _by_scope(rows)
 
 
+async def load_wallet_records(
+    repository: KeeperRepository,
+    wallet_public_ids: Collection[str] | None,
+    since: date,
+    mode: KeeperMode | None = None,
+) -> dict[KeeperScope, list[KeeperRecord]]:
+    """Read the records of some wallets whose rounds began on or after a day, for display.
+
+    It only reads and takes no lock, so it never holds up the loop. All orders of a round
+    share its trading day, so the day bound never splits a round.
+
+    Args:
+        repository: Database of the records.
+        wallet_public_ids: Wallets to read, or None for every wallet. An ID that is no UUID
+            can't name a keeper wallet and is left out.
+        since: First trading day to read.
+        mode: ``live`` or ``dry_run``, or None for both.
+
+    Returns:
+        The records per wallet, mode and contract, oldest first.
+    """
+    query = select(FuturesKeeperRecord).where(FuturesKeeperRecord.trading_day >= since)
+    if wallet_public_ids is not None:
+        wanted = sorted(_canonical_wallets(wallet_public_ids))
+        if not wanted:
+            return {}
+        query = query.where(FuturesKeeperRecord.wallet_public_id.in_(wanted))
+    if mode is not None:
+        query = query.where(FuturesKeeperRecord.mode == mode)
+    async with repository.session() as session:
+        rows = (await session.scalars(query.order_by(FuturesKeeperRecord.happened_at))).all()
+    return _by_scope(rows)
+
+
+def _canonical_wallets(wallet_public_ids: Iterable[str]) -> set[str]:
+    """Write wallet IDs the way the keeper stores them, and drop what is no UUID."""
+    found: set[str] = set()
+    for wallet in wallet_public_ids:
+        try:
+            found.add(str(UUID(wallet)))
+        except ValueError:
+            continue
+    return found
+
+
 async def load_keeper_scope_rounds(
     session: AsyncSession, wallet_public_id: str, mode: KeeperMode
 ) -> tuple[KeeperRound, ...]:
@@ -217,6 +265,40 @@ async def load_keeper_scope_rounds(
     )
     rows = (await session.scalars(query)).all()
     return tuple(round_ for records in _by_scope(rows).values() for round_ in read_rounds(records))
+
+
+async def load_keeper_fee_round(
+    session: AsyncSession, opening: KeeperOrder
+) -> tuple[KeeperRound | None, str | None]:
+    """Read one journal round and its existing account binding for fee reporting.
+
+    Args:
+        session: Read session for the keeper journal and round evidence.
+        opening: First opening order of the selected wallet, mode, contract and round.
+
+    Returns:
+        The reconstructed round and its account digest, when available.
+    """
+    scope = opening.scope
+    query = select(FuturesKeeperRecord).where(
+        FuturesKeeperRecord.wallet_public_id == scope.wallet_public_id,
+        FuturesKeeperRecord.mode == scope.mode,
+        FuturesKeeperRecord.instrument == scope.instrument,
+        FuturesKeeperRecord.trading_day == opening.trading_day,
+        FuturesKeeperRecord.round_number == opening.round_number,
+    )
+    rounds = read_rounds(_to_record(row) for row in (await session.scalars(query)).all())
+    if not rounds:
+        return None, None
+    round_ = rounds[0]
+    digest = await session.scalar(
+        select(FuturesKeeperLossRound.account_digest).where(
+            FuturesKeeperLossRound.wallet_public_id == scope.wallet_public_id,
+            FuturesKeeperLossRound.mode == scope.mode,
+            FuturesKeeperLossRound.round_public_id == round_.first.client_order_id,
+        )
+    )
+    return round_, digest
 
 
 async def load_current_rounds(

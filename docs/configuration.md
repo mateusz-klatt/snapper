@@ -359,9 +359,9 @@ Required sections, all validated when the profile is parsed:
     mis-copied file fails loud instead of claiming to describe a state it
     does not seed. `tier` records where the profile is *authored* to live
     and is deliberately not cross-checked against the tier it resolved
-    from: the container image copies the proprietary tier-2 profiles into
-    the package-bundled tier-3 slot, so one authored file legitimately
-    resolves from different tiers depending on packaging.
+    from: a deployment may keep a copy of a proprietary tier-2 profile in
+    `data/seed`, so one authored file legitimately resolves from
+    different tiers.
 - `[runtime_owned]` with `user_roles` — the roles whose users, memberships
     and caps are minted at runtime rather than declared by any profile. An
     empty list is a deliberate statement; an absent section is an omission
@@ -454,7 +454,13 @@ Seed profiles are resolved in three tiers:
 then the package-bundled `src/snapper/data/seed/{profile}.toml`. The
 bundled `dev.toml` seeds an open-source paper wallet with a paper
 credential; maintainers may have a proprietary override with live
-wallet credentials. On a fresh database, `db-seed` creates every declared
+wallet credentials. The container image contains only the bundled
+`dev.toml`. `make docker-migrate-dev` and `make docker-migrate-prod`
+mount an existing checkout directory `proprietary/data/seed` read-only
+for `db-seed`. Both targets validate the selected profile before `db-init`.
+The container user needs to traverse the profile's directories and read the
+file. If an override cannot be accessed, the check reports the error and
+stops. On a fresh database, `db-seed` creates every declared
 `[[operators]]` entry with its exact label and description, every
 `[[wallets]]` entry, nested `[[wallets.credentials]]` rows, each requested
 live reconciliation-method config, and exactly the user/operator
@@ -1032,7 +1038,7 @@ loop reads them in every pass, so a change needs no restart.
 | --- | ------- | ----------- |
 | `futures_keeper_switch` | not set | `off`, `dry_run` or `on`. Anything else counts as `off`, also a missing value. |
 | `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
-| `futures_keeper_request` | not set | The last request of an operator with real money as JSON: a test by hand, or no position. |
+| `futures_keeper_request` | not set | The last live `flat` (no-position) request of an operator as JSON. Live manual opening tests and durable keyed closes are stored in the `futures_keeper_requests` table (bound to the wallet and verified Kraken Futures account identity); any legacy live opening test left in `futures_keeper_request` is ignored. |
 | `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. As long as it is not set, a `dry_run` request that an older version stored in `futures_keeper_request` still counts. |
 
 - **`off`:** nothing is opened. A position that is already open is still closed

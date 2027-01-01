@@ -332,6 +332,10 @@ class ExchangeOrderRequest:
             checked amount and limit price as ceilings.
         venue_deadline: Latest time at which the venue may still accept the
             order. It does not limit how long an accepted order works.
+        close_remaining_margin: When True on a verified below-minimum Kraken
+            Spot leveraged reduce-only close, send Kraken's documented
+            ``volume="0"`` while retaining the exact positive verified
+            remaining quantity in ``amount``.
     """
 
     symbol: str
@@ -351,6 +355,7 @@ class ExchangeOrderRequest:
     preserve_limit_price: bool = False
     enforce_notional_bound: bool = False
     venue_deadline: datetime | None = None
+    close_remaining_margin: bool = False
 
     def __post_init__(self) -> None:
         """Refuse an order that cannot be correlated back to its command.

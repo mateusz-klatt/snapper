@@ -7,12 +7,32 @@ for ``coordinator_outbox_max_scan_rows`` (``str | None`` on bootstrap →
 """
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
 
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.types import ProcessAutostartProfileEnum
+
+
+def test_managed_worker_skips_file_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load only the managed worker's supplied settings.
+
+    Given: A managed worker environment with canonical database settings.
+    When: Bootstrap validates its configuration.
+    Then: The deployment file validator is bypassed and the worker retains its own database URL.
+
+    Args:
+        monkeypatch: Fixture for the worker environment and file-validation spy.
+    """
+    validate = Mock()
+    monkeypatch.setattr("snapper.config.bootstrap.validate_env_file", validate)
+    monkeypatch.setenv("SNAPPER_MANAGED_BACKTEST_WORKER", "1")
+    monkeypatch.setenv("DB_URL", "sqlite+aiosqlite:///:memory:")
+    settings = BootstrapSettingsLoader(_env_file=None)
+    assert settings.db_url == "sqlite+aiosqlite:///:memory:"
+    validate.assert_not_called()
 
 
 class TestSnapperEnvironment:

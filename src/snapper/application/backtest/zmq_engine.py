@@ -35,6 +35,7 @@ from loguru import logger
 
 from snapper.application.backtest.batch_processor import process_time_batch
 from snapper.application.backtest.cancel import CancelProbe
+from snapper.application.backtest.candle_stream import declared_warmup_bars
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.config import resolve_strategy_outputs
 from snapper.application.backtest.drain import DrainCoordinator
@@ -44,6 +45,7 @@ from snapper.application.backtest.options import strategy_only_params
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.portfolio.models import PortfolioTracker
+from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.publishers.replay_publisher import ReplayPublisher
@@ -194,7 +196,7 @@ class ZmqReplayEngine:
         publisher_task: asyncio.Task[None] | None = None
         try:
             broker, endpoints = await allocate_replay_endpoints()
-            drain = DrainCoordinator()
+            drain = DrainCoordinator(cancel_probe=self._cancel_probe)
             expected_topics = frozenset(
                 replay_candle_topic(exchange, instr, config.timeframe)
                 for exchange, instruments in config.instruments.items()
@@ -206,7 +208,7 @@ class ZmqReplayEngine:
                 strategy_class=config.strategy_class,
                 inputs=sorted(expected_topics),
                 outputs=resolve_strategy_outputs(config),
-                exchange=cast(Any, "paper"),
+                exchange=ExchangeEnum.PAPER,
                 params=strategy_only_params(config.strategy_params),
             )
 
@@ -246,7 +248,13 @@ class ZmqReplayEngine:
                 drain=drain,
                 subscriber_ready=state.subscriber_ready,
             )
-            publisher_task = asyncio.create_task(publisher.start())
+            warmup_bars = declared_warmup_bars(strategy)
+            publishing = (
+                publisher.start()
+                if warmup_bars is None
+                else publisher.start(warmup_bars=warmup_bars)
+            )
+            publisher_task = asyncio.create_task(publishing)
 
             listen_task = strategy._listen_task
             assert listen_task is not None

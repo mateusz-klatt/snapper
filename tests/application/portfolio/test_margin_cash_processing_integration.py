@@ -2,6 +2,8 @@
 
 import json
 from collections.abc import AsyncIterator
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -9,14 +11,26 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import tzinfo
 from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from uuid import uuid7
 
+import ccxt
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio import kraken_margin_ledger
+from snapper.application.portfolio import margin_cash_observation
 from snapper.application.portfolio import margin_cash_processing
+from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
+from snapper.application.portfolio.margin_cash_cycle import MarginCashCycle
+from snapper.application.portfolio.margin_cash_cycle import MarginCashMethod
+from snapper.application.portfolio.margin_cash_observation import MarginCashObservation
+from snapper.application.portfolio.margin_cash_observation import run_margin_cash_observation
 from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.margin_cash_processing import process_margin_cash_receipt
@@ -25,7 +39,11 @@ from snapper.application.portfolio.margin_cash_writer import prepare_pending_mar
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.config.bootstrap import BootstrapSettingsLoader
+from snapper.config.credentials import CredentialVersion
+from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.data import repository as repository_module
+from snapper.data.margin_capture_binding import MarginCaptureIdentity
 from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
@@ -45,13 +63,20 @@ from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationState
 from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueAccountAttemptRow
+from snapper.data.venue_ledger_store import VenueLedgerCursorRecord
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
 from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
+from snapper.infrastructure.exchanges import kraken_ledger
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
+from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
+from tests.application.portfolio.test_kraken_margin_ledger_observer import _entry as _kraken_entry
 from tests.data.test_margin_cash_verdict_store import _account_observation
 from tests.data.test_margin_cash_verdict_store import _account_state
 from tests.data.test_margin_cash_verdict_store import _seed_scope
@@ -566,6 +591,26 @@ async def test_two_cycles_publish_an_authoritative_match_for_the_exact_pending_i
     assert view.actual == {"assets": {"ZEUR": {"total": "10.0000", "ledger_total": "10.0000"}}}
 
 
+async def test_reward_between_two_cuts_matches_on_the_original_loan_looks(run: _Run) -> None:
+    """Count a staking reward as a credit that needs no local fill.
+
+    Given: An opening, then a reward of 1.0000 with a fee of 0.0100 before the next quiet band.
+    When: The next account poll is compared with that opening.
+    Then: It matches exactly and still rests on the two original looks at the loan pages.
+    """
+    first = await _record_cycle(run, _Cycle(1, 90, 0, 105))
+    assert await _process(
+        run, first.receipt, first.pending.public_id, 1
+    ) == MarginCashProcessingResult("opening_recorded")
+    reward = _Posting(110, "10.9900", "staking", "")
+    last = await _record_cycle(
+        run, _Cycle(2, 180, 105, 195, "10.9900", "10.9900", posting=reward), first
+    )
+    result = await _process(run, last.receipt, last.pending.public_id, 2)
+    assert result.status == "matched", result.reason
+    await _assert_closing_evidence(run, first, last)
+
+
 @pytest.mark.parametrize(
     ("observed_total", "opens_position", "agrees"),
     [(_BALANCE_TOTAL, False, True), ("20.0000", False, False), (_BALANCE_TOTAL, True, False)],
@@ -858,3 +903,500 @@ async def test_delisted_zero_and_futures_results_open_match_and_promote_checkpoi
     view = build_portfolio_reconciliation_view(context, current_time)
     assert view.effective_status == "matched" and view.is_authoritative
     assert view.anchor_public_id == second.pending.public_id
+
+
+class _FrozenCapture:
+    """One Spot poll with a controlled UTC clock and physical ledger-call trace."""
+
+    def __init__(self, run: _Run, opening: _RecordedCycle, old_end: int) -> None:
+        self.run = run
+        self.opening = opening
+        self.at = run.origin + timedelta(seconds=old_end + 60)
+        self.interrupted = False
+        self.client = MagicMock(spec=KrakenExchangeClient)
+        self.client.private_rest_busy.return_value = False
+        scope = run.scope
+        self.key = CredentialVersion(
+            scope.credential_public_id,
+            scope.wallet_public_id,
+            "kraken",
+            "api_key_secret",
+            scope.credential_timestamp,
+        )
+        self.client.execution_client_selection.return_value = ExecutionClientSelection(
+            wallet_public_id=scope.wallet_public_id,
+            exchange="kraken",
+            mode="live",
+            environment="production",
+            credential_public_id=scope.credential_public_id,
+            credential_timestamp=scope.credential_timestamp,
+            public_api_origin="https://api.kraken.com",
+        )
+        self.client.read_cut_account_id.return_value = scope.account_scope
+        self.client.read_wallet_account_id.return_value = scope.account_scope
+        trade = KrakenTradeBalance(_BALANCE_TOTAL, _BALANCE_TOTAL, "0", "0", "0", "0", None, "0")
+        self.client.read_trade_balance.return_value = trade
+        self.client.read_cut_trade_balance.return_value = trade
+        self.client.read_account_reply.side_effect = self.account_reply
+        self.mark = LedgerBoundaryMark(run.origin, 0, run.evaluation_session_id, 2)
+        self.calls: list[tuple[int, int, str | None]] = []
+        self.answers: list[KrakenLedgerCursorPage | Exception] = []
+        self.after_read: Callable[[int], Awaitable[None]] | None = None
+        self.client.read_venue_ledger_cursor_page.side_effect = self.page
+
+    @staticmethod
+    async def account_reply(endpoint: str) -> dict[str, object]:
+        """Serve the cash capture without contacting a venue."""
+        return {
+            "BalanceEx": {"ZEUR": {"balance": _BALANCE_TOTAL, "hold_trade": "0"}},
+            "OpenPositions": {},
+            "OpenOrders": {"open": {}},
+        }[endpoint]
+
+    async def page(self, start: int, end: int, token: str | None) -> KrakenLedgerCursorPage:
+        """Record each dispatched page, including any lost physical attempt."""
+        self.calls.append((start, end, token))
+        self.at += timedelta(milliseconds=100)
+        if self.after_read is not None:
+            await self.after_read(len(self.calls))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def order_changed(self) -> bool:
+        """Keep the sticky order generation for the original capture."""
+        return self.interrupted
+
+    async def wait(self, seconds: float) -> None:
+        """Finish the injected settlement wait without sleeping in real time."""
+        self.at += timedelta(seconds=seconds)
+
+    async def freeze(self) -> MarginLedgerPass:
+        """Lose an earlier cycle's first physical page and retain the frozen bounds."""
+        request = MarginLedgerObservationRequest(
+            self.run.repository,
+            self.client,
+            self.run.scope.wallet_public_id,
+            "kraken",
+            "live",
+            self.mark,
+            self.at,
+            False,
+            credential_revision=self.key,
+            clock=lambda: self.at,
+        )
+        self.answers = [TimeoutError()]
+        receipt = await run_kraken_margin_ledger_observation(request)
+        assert receipt is not None and receipt.evidence_status == "ledger_backlog"
+        self.calls.clear()
+        self.client.reset_mock()
+        self.answers = [KrakenLedgerCursorPage((), None), KrakenLedgerCursorPage((), None)]
+        return receipt
+
+    async def request(self) -> MarginCashObservation:
+        """Retain the new account version and use the real pending-capture writer."""
+        account = self.run.origin + timedelta(seconds=220)
+        attempt = _ordinary_attempt(self.run, 2, account, _BALANCE_TOTAL)
+        state = await self.run.repository.record_venue_account_snapshot(attempt)
+        identity = MarginCaptureIdentity(
+            self.run.scope.wallet_public_id, state, self.run.evaluation_session_id, 2, self.key
+        )
+        method = MarginCashMethod(
+            self.run.scope.method_config_public_id, self.run.scope.method_config_revision_id
+        )
+        self.at = account + timedelta(seconds=2)
+        cycle = MarginCashCycle(self.run.repository, identity, method, account, lambda: self.at)
+        return MarginCashObservation(
+            self.run.repository,
+            self.client,
+            identity,
+            self.mark,
+            self.order_changed,
+            cycle.append,
+            lambda: self.order_changed,
+            clock=lambda: self.at,
+            sleep=self.wait,
+        )
+
+
+async def _frozen_capture(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, *, old_end: int = 150, enabled: bool = True
+) -> tuple[_FrozenCapture, MarginLedgerPass]:
+    """Establish a real opening and load the continuation flag from its environment alias."""
+    flag = "KRAKEN_SPOT_LEDGER_CONTINUATION_ENABLED"
+    if enabled:
+        monkeypatch.setenv(flag, "true")
+    else:
+        monkeypatch.delenv(flag, raising=False)
+    settings = BootstrapSettingsLoader()
+    assert settings.kraken_spot_ledger_continuation_enabled is enabled
+    monkeypatch.setattr(margin_cash_observation, "get_bootstrap_settings", lambda: settings)
+    opening = await _record_cycle(run, _Cycle(1, 90, 0, 105))
+    assert (
+        await _process(run, opening.receipt, opening.pending.public_id, 1)
+    ).status == "opening_recorded"
+    await _ledger_receipt(run, _Cycle(1, 90, 105, 125), opening)
+    capture = _FrozenCapture(run, opening, old_end)
+    return capture, await capture.freeze()
+
+
+async def _ledger_receipts(run: _Run) -> list[VenueLedgerWindowObservation]:
+    """Read immutable evidence from a fresh transaction in chronological order."""
+    async with run.repository.session() as session:
+        return list(
+            await session.scalars(
+                select(VenueLedgerWindowObservation).order_by(
+                    VenueLedgerWindowObservation.started_at
+                )
+            )
+        )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_frozen_ledger_continuation_matches_only_when_enabled(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """Keep the original call count unless the operator opts in.
+
+    Given: An earlier timeout and a newer balance with a still-valid opening.
+    When: The old window drains with one physical ledger request left.
+    Then: The enabled path independently proves the current cut and matches.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch, enabled=enabled)
+    request = await capture.request()
+    overlap = replace(
+        _kraken_entry("derivatives-overlap", frozen.window_end_second),
+        ledger_type="derivativesfuturestrade",
+        asset="ZUSD",
+    )
+    capture.answers = [KrakenLedgerCursorPage((overlap,), None)] * 2
+    if not enabled:
+        monkeypatch.setattr(kraken_margin_ledger, "_now", lambda: capture.at)
+        monkeypatch.setattr(kraken_ledger, "_native_page_clock", lambda: capture.at)
+    before = await _ledger_receipts(run)
+    result = await run_margin_cash_observation(request)
+    after = await _ledger_receipts(run)
+    assert result.receipt is not None and result.pending is not None
+    capture.client.read_wallet_account_id.assert_awaited_once_with(queue=False)
+    capture.client.read_trade_balance.assert_awaited_once_with()
+    assert [(row.observation_id, row.pages_json) for row in after[:3]] == [
+        (row.observation_id, row.pages_json) for row in before
+    ]
+    old_call = capture.calls[0]
+    assert old_call == (frozen.window_end_second - 26, frozen.window_end_second, None)
+    if not enabled:
+        assert result.reason == "cut_window_before_balance"
+        assert capture.calls == [old_call] and len(after) == 4
+        assert after[-1].observation_id == result.receipt.observation_id
+        return
+    assert result.reason is None and len(after) == 5
+    resumed, closing = after[-2:]
+    assert capture.calls == [old_call, (resumed.window_end - 1, closing.window_end, None)]
+    assert closing.previous_observation_id is None
+    assert resumed.completed_at == closing.started_at < closing.completed_at == capture.at
+    assert resumed.started_at < closing.started_at
+    pages = json.loads(closing.pages_json)["pages"]
+    assert pages[0]["entries"] == json.loads(resumed.pages_json)["pages"][0]["entries"]
+    assert [row["venue_ledger_id"] for row in pages[0]["entries"]] == [overlap.venue_ledger_id]
+    assert pages[0]["requested_at"] == closing.started_at.isoformat()
+    assert pages[0]["completed_at"] == closing.completed_at.isoformat()
+    assert result.receipt.observation_id == closing.observation_id
+
+    class CashClock(datetime):
+        """Use the same injected clock for the normal processing and live writer."""
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Keep the proof writer at the terminal instant."""
+            return capture.at.astimezone(tz) if tz is not None else capture.at.replace(tzinfo=None)
+
+    monkeypatch.setattr(margin_cash_processing, "datetime", CashClock)
+    monkeypatch.setattr(repository_module, "datetime", CashClock)
+    outcome = await _process(run, result.receipt, result.pending.public_id, 2)
+    assert outcome.status == "matched", outcome.reason
+
+
+@pytest.mark.parametrize("after_timeout", [False, True])
+async def test_frozen_ledger_has_no_continuation_after_two_physical_attempts(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, after_timeout: bool
+) -> None:
+    """Debit every physical ledger attempt from the same six points.
+
+    Given: A frozen window that requires two physical calls to finish.
+    When: Those calls read two pages or recover a timed-out first attempt.
+    Then: No budget remains for another window.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+    capture.answers[0] = (
+        ccxt.RequestTimeout() if after_timeout else KrakenLedgerCursorPage((), "next")
+    )
+    collector = AsyncMock(wraps=kraken_margin_ledger._collect)
+    monkeypatch.setattr(kraken_margin_ledger, "_collect", collector)
+    result = await run_margin_cash_observation(request)
+    assert result.reason == "cut_window_before_balance"
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    assert [token for _, _, token in capture.calls] == [None, None if after_timeout else "next"]
+    collector.assert_awaited_once()
+    cursor = await run.repository.get_venue_ledger_cursor(
+        run.scope.wallet_public_id, "kraken", "live"
+    )
+    assert cursor is not None and cursor.api_points_used == 6
+    assert cursor.observation_id == result.receipt.observation_id
+
+
+@pytest.mark.parametrize("event", ["waiting", "arrives", "deadline"])
+async def test_frozen_ledger_continuation_yields_to_orders_and_deadline(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Keep the first receipt when continuation loses permission to proceed.
+
+    Given: A terminal old window and one unused physical call.
+    When: An order waits or arrives, or the capture runs out of dispatch time.
+    Then: The optional window cannot advance the committed cursor.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+
+    async def interrupt(calls: int) -> None:
+        """Place the interruption after the first or the second dispatched read."""
+        if event == "waiting" and calls == 1:
+            capture.client.private_rest_busy.return_value = True
+        if event == "arrives" and calls == 2:
+            capture.interrupted = True
+        if event == "deadline" and calls == 1:
+            capture.at = run.origin + timedelta(seconds=518)
+
+    capture.after_read = interrupt
+    result = await run_margin_cash_observation(request)
+    assert result.reason == (
+        "settlement_interrupted" if event == "arrives" else "cut_window_before_balance"
+    )
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    assert len(capture.calls) == (2 if event == "arrives" else 1)
+    assert len(await _ledger_receipts(run)) == 4
+
+
+@pytest.mark.parametrize("event", ["late_band", "timeout", "short", "malformed"])
+async def test_frozen_ledger_continuation_refuses_unproven_current_windows(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Keep the old receipt when the current window cannot establish the quiet cut.
+
+    Given: An eligible continuation with one physical call left.
+    When: Its bounds start too late or its venue reply fails to prove coverage.
+    Then: The stale first receipt and its committed cursor remain the final evidence.
+    """
+    capture, frozen = await _frozen_capture(
+        run, monkeypatch, old_end=161 if event == "late_band" else 150
+    )
+    request = await capture.request()
+    capture.answers[1] = {
+        "late_band": KrakenLedgerCursorPage((), None),
+        "timeout": ccxt.RequestTimeout(),
+        "short": KrakenLedgerCursorPage((), "missing-terminal"),
+        "malformed": ValueError("Invalid ledger reply"),
+    }[event]
+    result = await run_margin_cash_observation(request)
+    assert result.reason == "cut_window_before_balance"
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    assert len(capture.calls) == (1 if event == "late_band" else 2)
+    assert len(await _ledger_receipts(run)) == 4
+    cursor = await run.repository.get_venue_ledger_cursor(
+        run.scope.wallet_public_id, "kraken", "live"
+    )
+    assert cursor is not None and cursor.observation_id == result.receipt.observation_id
+
+
+async def test_frozen_ledger_continuation_does_not_replace_a_competing_cursor(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep concurrent cursor progress.
+
+    Given: The current window starts from the committed old cursor.
+    When: Another collector changes the cursor while the second page is outstanding.
+    Then: The provisional continuation receipt rolls back and the competing commit wins.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+    competing: MarginLedgerPass | None = None
+
+    async def advance(calls: int) -> None:
+        """Commit a competing receipt while the continuation's page is outstanding."""
+        nonlocal competing
+        if calls != 2:
+            return
+        old = (await _ledger_receipts(run))[-1]
+        assert old.window_end == frozen.window_end_second
+        first = replace(
+            frozen,
+            observation_id=old.observation_id,
+            pass_started_at=old.started_at,
+            observed_at=old.completed_at,
+            evidence_status=None,
+        )
+        competing = await _ledger_receipt(
+            run, _Cycle(3, 220, 150, 224), _RecordedCycle(capture.opening.pending, first)
+        )
+
+    capture.after_read = advance
+    result = await run_margin_cash_observation(request)
+    assert result.reason == "cut_window_before_balance"
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    cursor = await run.repository.get_venue_ledger_cursor(
+        run.scope.wallet_public_id, "kraken", "live"
+    )
+    assert competing is not None and cursor is not None
+    assert cursor.observation_id == competing.observation_id
+    assert [row.observation_id for row in (await _ledger_receipts(run))[-2:]] == [
+        result.receipt.observation_id,
+        competing.observation_id,
+    ]
+
+
+@pytest.mark.parametrize("event", ["missing_overlap", "extra_overlap", "quiet_posting"])
+async def test_frozen_ledger_continuation_rolls_back_unproven_terminal_pages(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Reject terminal replies that contradict the independently required evidence.
+
+    Given: A second window with timing that could prove a quiet cut.
+    When: Its posting membership disagrees with the old window or shows activity in the band.
+    Then: The terminal reply cannot move the cursor.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+    end = frozen.window_end_second
+    boundary_posting = _kraken_entry("overlap", end)
+    if event == "missing_overlap":
+        capture.answers[0] = KrakenLedgerCursorPage((boundary_posting,), None)
+    elif event == "extra_overlap":
+        capture.answers[1] = KrakenLedgerCursorPage((boundary_posting,), None)
+    else:
+        capture.answers[1] = KrakenLedgerCursorPage(
+            (_kraken_entry("movement", ledger_unix_second(run.origin) + 219),), None
+        )
+    result = await run_margin_cash_observation(request)
+    assert result.reason == "cut_window_before_balance"
+    assert result.receipt is not None and result.receipt.window_end_second == end
+    assert len(capture.calls) == 2 and len(await _ledger_receipts(run)) == 4
+    cursor = await run.repository.get_venue_ledger_cursor(
+        run.scope.wallet_public_id, "kraken", "live"
+    )
+    assert cursor is not None and cursor.observation_id == result.receipt.observation_id
+
+
+@pytest.mark.parametrize("event", ["incomplete", "no_pending", "cursor_replaced", "clock_reversed"])
+async def test_frozen_ledger_continuation_requires_a_current_committed_predecessor(
+    run: _Run, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    """Require both a committed terminal receipt and the current bound capture.
+
+    Given: A timed-out window and a later account poll.
+    When: The resumed pass or its capture, cursor or clock cannot support continuation.
+    Then: The observer makes no second physical ledger call.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+    if event == "incomplete":
+        capture.answers[0] = TimeoutError()
+    if event == "no_pending":
+        request = replace(request, append=AsyncMock(return_value=True))
+    get_cursor = run.repository.get_venue_ledger_cursor
+
+    async def reread(wallet: str, exchange: str, mode: str) -> VenueLedgerCursorRecord | None:
+        """Observe a replaced cursor or clock reversal on the continuation read."""
+        cursor = await get_cursor(wallet, exchange, mode)
+        if cursor is None or cursor.evidence_status is not None:
+            return cursor
+        if event == "cursor_replaced":
+            return replace(cursor, observation_id=str(uuid7()))
+        if event == "clock_reversed":
+            capture.at -= timedelta(milliseconds=50)
+        return cursor
+
+    monkeypatch.setattr(run.repository, "get_venue_ledger_cursor", reread)
+    result = await run_margin_cash_observation(request)
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    assert len(capture.calls) == 1 and len(await _ledger_receipts(run)) == 4
+    assert (
+        result.reason
+        == {
+            "incomplete": "ledger_backlog",
+            "no_pending": "cut_window_before_balance",
+            "cursor_replaced": "cut_window_before_balance",
+            "clock_reversed": "settlement_interrupted",
+        }[event]
+    )
+
+
+async def test_frozen_ledger_continuation_rechecks_order_room_before_commit(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give an order priority while revalidating the staged proof.
+
+    Given: The optional ledger page and its staged evidence both pass the proof checks.
+    When: A private order caller begins waiting during the final prefix check.
+    Then: The proof and cursor write roll back together.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+    read_tip = margin_cash_observation.margin_execution_tip
+    reads = 0
+
+    async def wait_on_validation(session: AsyncSession, wallet: str) -> int:
+        """Introduce a waiter on the final validation of the capture's prefix."""
+        nonlocal reads
+        reads += 1
+        tip = await read_tip(session, wallet)
+        if reads == 3:
+            capture.client.private_rest_busy.return_value = True
+        return tip
+
+    monkeypatch.setattr(margin_cash_observation, "margin_execution_tip", wait_on_validation)
+    result = await run_margin_cash_observation(request)
+    assert result.reason == "cut_window_before_balance"
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    assert len(capture.calls) == 2 and reads == 3
+    assert len(await _ledger_receipts(run)) == 4
+
+
+async def test_frozen_ledger_continuation_revalidates_the_capture_in_its_write(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original cursor when the current account binding is replaced.
+
+    Given: The optional window starts with a valid capture.
+    When: A newer account version with the same balance is written during the venue read.
+    Then: The committing transaction refuses to advance for the superseded capture.
+    """
+    capture, frozen = await _frozen_capture(run, monkeypatch)
+    request = await capture.request()
+
+    async def replace_account(calls: int) -> None:
+        """Supersede the bound account while the continuation is in flight."""
+        if calls == 2:
+            await run.repository.record_venue_account_snapshot(
+                _ordinary_attempt(run, 3, capture.at, _BALANCE_TOTAL)
+            )
+
+    capture.after_read = replace_account
+    result = await run_margin_cash_observation(request)
+    assert result.reason == "cut_window_before_balance"
+    assert (
+        result.receipt is not None and result.receipt.window_end_second == frozen.window_end_second
+    )
+    assert len(capture.calls) == 2 and len(await _ledger_receipts(run)) == 4

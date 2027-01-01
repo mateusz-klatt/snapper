@@ -16,9 +16,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from snapper.application.backtest.batch_processor import CandleEvent
+from snapper.application.backtest.candle_stream import CandleReadWindow
+from snapper.application.backtest.candle_stream import declared_warmup_bars
 from snapper.application.backtest.candle_stream import merge_sorted_streams
 from snapper.application.backtest.candle_stream import stream_candles_for_instrument
 from snapper.data.repository_types import CandleRow
+from snapper.strategies.base import BaseStrategy
 
 NOW = datetime(2026, 5, 8, 12, 0, 0, tzinfo=UTC)
 
@@ -68,11 +71,9 @@ class TestStreamCandlesForInstrument:
         out: list[CandleEvent] = []
         async for ev in stream_candles_for_instrument(
             repository=repo,
-            exchange="kraken",
-            instrument="BTC-USD",
+            source=("kraken", "BTC-USD"),
             timeframe="1h",
-            end_date=t2,
-            snapshot_as_of=NOW,
+            window=CandleReadWindow(NOW, t2),
         ):
             out.append(ev)
         assert len(out) == 2
@@ -91,7 +92,9 @@ class TestStreamCandlesForInstrument:
         """
         repo = AsyncMock()
         repo.get_candles.return_value = []
-        async for _ in stream_candles_for_instrument(repo, "kraken", "BTC-USD", "1h", NOW, NOW):
+        async for _ in stream_candles_for_instrument(
+            repo, ("kraken", "BTC-USD"), "1h", CandleReadWindow(NOW, NOW)
+        ):
             pass
         query = repo.get_candles.await_args.kwargs
         assert query["start"] < NOW
@@ -107,11 +110,9 @@ class TestStreamCandlesForInstrument:
         out: list[CandleEvent] = []
         async for ev in stream_candles_for_instrument(
             repository=repo,
-            exchange="kraken",
-            instrument="BTC-USD",
+            source=("kraken", "BTC-USD"),
             timeframe="1h",
-            end_date=None,
-            snapshot_as_of=NOW,
+            window=CandleReadWindow(NOW, None),
         ):
             out.append(ev)
         assert out == []
@@ -124,17 +125,99 @@ class TestStreamCandlesForInstrument:
 
         async for _ in stream_candles_for_instrument(
             repository=repo,
-            exchange="kraken",
-            instrument="BTC-USD",
+            source=("kraken", "BTC-USD"),
             timeframe="1h",
-            end_date=None,
-            snapshot_as_of=NOW,
+            window=CandleReadWindow(NOW, None),
         ):
             pass
         repo.get_candles.assert_awaited_once()
         kwargs = repo.get_candles.await_args.kwargs
         assert kwargs["order"] == "asc"
         assert kwargs["start"] is None
+
+    @pytest.mark.asyncio
+    async def test_declared_warmup_reads_latest_bars_across_gaps(self) -> None:
+        """Fetch only the requested completed pre-start bars and emit them chronologically."""
+        older = NOW - timedelta(days=14)
+        latest = NOW - timedelta(days=2)
+        repo = AsyncMock()
+        repo.get_candles.side_effect = [[_row(latest, 3), _row(older, 2)], [_row(NOW, 4)]]
+        events = [
+            event
+            async for event in stream_candles_for_instrument(
+                repo, ("kraken", "BTC-USD"), "1h", CandleReadWindow(NOW, NOW, NOW, 2)
+            )
+        ]
+        assert [event.open_at for event in events] == [older, latest, NOW]
+        warmup, period = (call.kwargs for call in repo.get_candles.await_args_list)
+        assert (warmup["limit"], warmup["order"], warmup["complete"]) == (2, "desc", True)
+        assert warmup["end"] == NOW - timedelta(microseconds=1)
+        assert warmup["as_of"] == period["as_of"] == NOW
+        assert period["start"] == NOW
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start,bars", [(NOW, 0), (datetime.min.replace(tzinfo=UTC), 4)])
+    async def test_no_prestart_query_when_no_warmup_is_possible(
+        self, start: datetime, bars: int
+    ) -> None:
+        """Skip the extra read for zero bars or the earliest representable start.
+
+        Args:
+            start: Inclusive start of the requested candle period.
+            bars: Declared per-instrument warmup size.
+        """
+        repo = AsyncMock()
+        repo.get_candles.return_value = []
+        events = [
+            event
+            async for event in stream_candles_for_instrument(
+                repo, ("kraken", "BTC-USD"), "1h", CandleReadWindow(NOW, NOW, start, bars)
+            )
+        ]
+        assert events == []
+        repo.get_candles.assert_awaited_once()
+        assert repo.get_candles.await_args.kwargs["start"] == start
+
+
+class _UndeclaredStrategy(BaseStrategy):
+    """A strategy that only inherits the live warmup default."""
+
+    async def reset(self) -> None:
+        """Reset the stateless fixture."""
+
+
+def test_base_default_does_not_declare_backtest_history() -> None:
+    """Keep the full history for a strategy with no warmup declaration.
+
+    Given: A strategy that does not declare its warmup.
+    When: The declared number of bars is read.
+    Then: No limit is returned.
+    """
+    strategy = object.__new__(_UndeclaredStrategy)
+    assert declared_warmup_bars(strategy) is None
+
+
+class _AlignedStrategy(_UndeclaredStrategy):
+    """A per-leg count cannot describe this strategy's complete aligned window."""
+
+    def required_candle_history(self) -> int:
+        """Return the number of matched bars."""
+        return 2
+
+    def requires_aligned_warmup(self) -> bool:
+        """Require both legs to contribute a bar at the same timestamp."""
+        return True
+
+
+def test_aligned_strategies_keep_full_history() -> None:
+    """Keep the full history when the latest bars may fall on different dates.
+
+    Given: A strategy that needs both legs at the same timestamp.
+    When: The declared number of bars is read.
+    Then: No limit is returned.
+    """
+    strategy = object.__new__(_AlignedStrategy)
+    assert declared_warmup_bars(strategy) is None
 
 
 class TestMergeSortedStreams:

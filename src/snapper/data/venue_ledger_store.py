@@ -25,12 +25,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.live_loss_risk import is_staking_reward
 from snapper.data.models import VenueLedgerCursor
 from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
 
 _ENTRY_CONFLICT = ("wallet_public_id", "exchange", "mode", "venue_ledger_id")
-_NATIVE_FORMAT = "kraken_native_cursor_v1"
+NATIVE_FORMAT = "kraken_native_cursor_v1"
 
 
 class VenueLedgerPostingChangedError(ValueError):
@@ -229,6 +230,17 @@ class VenueLedgerEntryRecord:
     balance_text: str
     observed_at: datetime
     observation_id: str
+
+    @property
+    def is_staking_reward(self) -> bool:
+        """Tell whether the posting credits a staking reward to Spot cash.
+
+        Returns:
+            The answer of :func:`snapper.core.live_loss_risk.is_staking_reward`.
+        """
+        return is_staking_reward(
+            self.ledger_type, self.subtype, self.aclass, self.amount_text, self.fee_text
+        )
 
 
 def _canonical_entry(row: VenueLedgerInsertRow) -> VenueLedgerInsertRow:
@@ -451,7 +463,7 @@ def _native_page_evidence(
     """Encode native evidence independently of the legacy offset receipt fields."""
     scope = window.scope
     return {
-        "format": _NATIVE_FORMAT,
+        "format": NATIVE_FORMAT,
         "scope": {
             "account_id": scope.account_id,
             "credential_public_id": scope.credential_public_id,
@@ -512,7 +524,7 @@ async def fetch_ledger_cursor(
 def _native_resume(receipt: VenueLedgerWindowObservation) -> VenueLedgerNativeResume | None:
     """Restore native scope and bounds, including terminal and restarted windows."""
     evidence: object = json.loads(receipt.pages_json)
-    if not isinstance(evidence, dict) or evidence.get("format") != _NATIVE_FORMAT:
+    if not isinstance(evidence, dict) or evidence.get("format") != NATIVE_FORMAT:
         return None
     token: object = evidence.get("next_token")
     fields: object = evidence.get("scope")
@@ -527,6 +539,28 @@ def _native_resume(receipt: VenueLedgerWindowObservation) -> VenueLedgerNativeRe
         or not all(isinstance(item, str) and item.strip() for item in seen)
     ):
         raise ValueError("Malformed native venue ledger receipt")
+    return VenueLedgerNativeResume(
+        native_ledger_scope(fields),
+        start,
+        receipt.window_start,
+        receipt.window_end,
+        token,
+        tuple(seen),
+    )
+
+
+def native_ledger_scope(fields: dict[str, object]) -> VenueLedgerNativeScope:
+    """Decode a native receipt's scope independently of its retained pages.
+
+    Args:
+        fields: The scope object from the receipt.
+
+    Returns:
+        Account and credential revision that observed the postings.
+
+    Raises:
+        ValueError: If the receipt cannot identify the account or credential revision.
+    """
     account: object = fields.get("account_id")
     credential: object = fields.get("credential_public_id")
     timestamp: object = fields.get("credential_timestamp")
@@ -539,14 +573,7 @@ def _native_resume(receipt: VenueLedgerWindowObservation) -> VenueLedgerNativeRe
     revision = datetime.fromisoformat(timestamp)
     if not account.strip() or not credential.strip() or revision.utcoffset() is None:
         raise ValueError("Malformed native venue ledger scope")
-    return VenueLedgerNativeResume(
-        VenueLedgerNativeScope(account, credential, revision),
-        start,
-        receipt.window_start,
-        receipt.window_end,
-        token,
-        tuple(seen),
-    )
+    return VenueLedgerNativeScope(account, credential, revision)
 
 
 async def fetch_ledger_entries(

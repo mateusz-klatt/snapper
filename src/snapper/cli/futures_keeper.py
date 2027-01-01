@@ -12,6 +12,8 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Annotated
 from uuid import UUID
 
@@ -19,6 +21,7 @@ import typer
 from pydantic import ValidationError
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.fees import describe_round_fee
 from snapper.application.futures_keeper.requests import KEEPER_MODES
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
@@ -28,12 +31,18 @@ from snapper.application.services.settings import SettingsService
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.roles import UserRole
+from snapper.cli.operator_support import RefusingParser
+from snapper.cli.operator_support import UsageError
 from snapper.cli.operator_support import database_identity
 from snapper.cli.operator_support import failure_text
 from snapper.cli.operator_support import refuse
 from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.futures_keeper_requests import KeeperRequestValidationError
+from snapper.core.futures_keeper_requests import normalize_idempotency_key
 from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.json_types import JsonObject
 from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
 from snapper.data.repository import Repository
@@ -59,11 +68,9 @@ _AcceptRounds = Annotated[
     list[UUID] | None,
     typer.Option("--accept-round", help="Finished round UUID from status. Repeat for each round."),
 ]
-_Side = Annotated[str, typer.Option(help="buy or sell")]
-_Size = Annotated[str, typer.Option(help="Size in BTC or ETH. The plan can only lower it")]
-_RealMoney = Annotated[
-    bool,
-    typer.Option("--confirm-real-money", help="Trade live. Without it the test is only played"),
+_IdempotencyKey = Annotated[
+    str | None,
+    typer.Option("--idempotency-key", help="Stable key so retries return the same live request"),
 ]
 
 
@@ -149,6 +156,45 @@ def _parse(document: JsonObject) -> KeeperRequest:
         refuse(f"refused: {'; '.join(item['msg'] for item in error.errors())}")
 
 
+async def _round_fee_report(opening: KeeperOrder) -> str:
+    """Compare fees from the journal and the wallet's Kraken history."""
+    bootstrap = get_bootstrap_settings()
+    repository = get_repository(bootstrap.db_url)
+    try:
+        settings = SettingsService(bootstrap.db_url, bootstrap.zmq_broker_xsub)
+        return json.dumps(await describe_round_fee(repository, settings, opening), indent=2)
+    finally:
+        await dispose_repositories()
+
+
+@futures_keeper_app.command("round-fee")
+def round_fee(
+    wallet: _Wallet,
+    instrument: _Instrument,
+    day: Annotated[datetime, typer.Option(formats=["%Y-%m-%d"], help="Keeper trading day")],
+    round_number: Annotated[
+        int, typer.Option(min=0, help="0 for strategy, or manual round number")
+    ] = 0,
+) -> None:
+    """Compare a finished live round's estimated fee with Kraken's verified USD fee.
+
+    Args:
+        wallet: Public UUID of the keeper wallet.
+        instrument: Canonical keeper contract name.
+        day: The round's trading day in the keeper plan's time zone.
+        round_number: Zero for a strategy round or the number of a manual round.
+    """
+    scope = KeeperScope(str(wallet), "live", instrument)
+    opening = KeeperOrder(scope, day.date(), round_number, "open", 1)
+    try:
+        result = asyncio.run(_round_fee_report(opening))
+    except KeeperRequestError as error:
+        refuse(str(error))
+    except Exception as error:
+        refuse(f"Could not read the futures keeper round fee: {failure_text(error)}")
+    typer.echo(result)
+
+
 @futures_keeper_app.command("status")
 def status() -> None:
     """Show switch, targets, last request, open positions and results as JSON.
@@ -168,8 +214,36 @@ def status() -> None:
     _run(read)
 
 
+def _parse_idempotency_key(raw: str | None) -> str | None:
+    """Validate an optional caller idempotency key before touching the database."""
+    if raw is None:
+        return None
+    try:
+        return normalize_idempotency_key(raw)
+    except KeeperRequestValidationError as error:
+        refuse(f"refused: {error}")
+
+
+def _parse_reference_price(raw: str | None) -> Decimal | None:
+    """Parse an optional positive finite USD reference price before touching the database."""
+    if raw is None:
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        refuse("refused: reference price must be a valid decimal")
+    if not value.is_finite() or value <= 0:
+        refuse("refused: reference price must be finite and greater than 0")
+    return value
+
+
 @futures_keeper_app.command("flat")
-def flat(instrument: _Instrument, mode: _Mode, operator: _Operator) -> None:
+def flat(
+    instrument: _Instrument,
+    mode: _Mode,
+    operator: _Operator,
+    idempotency_key: _IdempotencyKey = None,
+) -> None:
     """Close what the loop holds in one contract, and wait until it is closed.
 
     It also works while the switch is off. In the mode live it sends a closing order.
@@ -178,9 +252,18 @@ def flat(instrument: _Instrument, mode: _Mode, operator: _Operator) -> None:
         instrument: Canonical name of the contract.
         mode: The mode whose position ends.
         operator: Public id or username of an admin.
+        idempotency_key: Optional stable key for durable live close retries.
     """
+    parsed_key = _parse_idempotency_key(idempotency_key)
     document: JsonObject = {"instrument": instrument, "mode": mode, "side": None, "size": None}
-    _ask(operator, document, KeeperDesk.close)
+    if parsed_key is None:
+        _ask(operator, document, KeeperDesk.close)
+        return
+    _ask(
+        operator,
+        document,
+        lambda desk, request: desk.close(request, idempotency_key=parsed_key),
+    )
 
 
 @futures_keeper_app.command("reset-loss")
@@ -241,26 +324,53 @@ def _parse_expected_trip(values: list[str]) -> datetime | None:
     return timestamp
 
 
-@futures_keeper_app.command("test-target")
-def test_target(
-    instrument: _Instrument,
-    side: _Side,
-    size: _Size,
-    operator: _Operator,
-    real_money: _RealMoney = False,
-) -> None:
+@futures_keeper_app.command(
+    "test-target",
+    context_settings={
+        "allow_extra_args": True,
+        "ignore_unknown_options": True,
+        "allow_interspersed_args": False,
+        "help_option_names": [],
+    },
+)
+def test_target(ctx: typer.Context) -> None:
     """Let the loop open one small position that ends after an hour.
 
     The command waits up to five and a half minutes. It says whether the test holds something,
     or why not, also if the strategy was faster.
 
     Args:
-        instrument: Canonical name of the contract.
-        side: Side of the position.
-        size: Wanted size.
-        operator: Public id or username of an admin.
-        real_money: Send real orders. Otherwise the loop plays the test in ``dry_run``.
+        ctx: Contract, side, size, operator, and optional live confirmation,
+            idempotency key, and USD reference price.
     """
-    mode = "live" if real_money else "dry_run"
-    document: JsonObject = {"instrument": instrument, "mode": mode, "side": side, "size": size}
-    _ask(operator, document, KeeperDesk.start_test)
+    parser = RefusingParser(prog="snapper futures-keeper test-target", allow_abbrev=False)
+    parser.add_argument("--instrument", required=True, help="BTC-USD-PERP or ETH-USD-PERP")
+    parser.add_argument("--side", required=True, help="buy or sell")
+    parser.add_argument("--size", required=True, help="Size in BTC or ETH")
+    parser.add_argument("--operator", required=True, help="Public id or username of an admin")
+    parser.add_argument("--confirm-real-money", action="store_true", default=False)
+    parser.add_argument("--idempotency-key", default=None)
+    parser.add_argument("--reference-price", default=None)
+    try:
+        args = parser.parse_args(ctx.args)
+    except UsageError as error:
+        refuse(f"refused: {error}")
+    parsed_key = _parse_idempotency_key(args.idempotency_key)
+    parsed_price = _parse_reference_price(args.reference_price)
+    mode = "live" if args.confirm_real_money else "dry_run"
+    document: JsonObject = {
+        "instrument": args.instrument,
+        "mode": mode,
+        "side": args.side,
+        "size": args.size,
+    }
+    if parsed_key is None and parsed_price is None:
+        _ask(args.operator, document, KeeperDesk.start_test)
+        return
+    _ask(
+        args.operator,
+        document,
+        lambda desk, request: desk.start_test(
+            request, idempotency_key=parsed_key, reference_price=parsed_price
+        ),
+    )

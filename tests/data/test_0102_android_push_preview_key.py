@@ -6,14 +6,14 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
-_MIGRATION = import_module("snapper.data.migrations.versions.0100_android_push_preview_key")
+_MIGRATION = import_module("snapper.data.migrations.versions.0102_android_push_preview_key")
 
 
-def test_0100_adds_nullable_preview_storage_and_preserves_existing_binding() -> None:
-    """Exercise revision 0100 without turning on previews for existing bindings.
+def test_0102_adds_nullable_preview_storage_and_preserves_existing_binding() -> None:
+    """Exercise revision 0102 without turning on previews for existing bindings.
 
     Given: A database with an existing Android notification binding.
-    When: Revision 0100 upgrades and then downgrades the notification device table.
+    When: Revision 0102 upgrades and then downgrades the notification device table.
     Then: The binding retains its identity and the new storage initially contains no key.
     """
     engine = sa.create_engine("sqlite://")

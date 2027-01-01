@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.portfolio import margin_cash_processing as processing
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
@@ -158,7 +159,7 @@ async def _fallback(
     async with run.repository.session() as session:
         state = await session.get(VenueAccountState, cycle.pending.venue_account_state_id)
         assert state is not None
-    return await record_margin_cash_fallback(
+    result = await record_margin_cash_fallback(
         run.repository,
         MarginCashFallback(
             run.scope.wallet_public_id,
@@ -171,6 +172,7 @@ async def _fallback(
         ),
         now,
     )
+    return None if isinstance(result, PreservedMarginCashVerdict) else result
 
 
 def _request(run: _Run, cycle: _RecordedCycle, sequence: int) -> processing._Processing:
@@ -235,6 +237,125 @@ async def _assert_reopening(
         assert loan is not None and loan.baseline_public_id == baseline_id
         assert await load_margin_cash_opening_promotion(session, cut) is None
         assert await margin_cash_checkpoint_sources_are_current(session, cut)
+
+
+async def _poll(
+    run: _Run, cycle: _Cycle, prior: _RecordedCycle
+) -> tuple[_RecordedCycle, MarginCashProcessingResult]:
+    """Record one account poll and process it a second after its ledger page."""
+    recorded = await _record_cycle(run, cycle, prior)
+    now = recorded.receipt.observed_at + timedelta(seconds=1)
+    with (
+        patch.object(processing, "datetime", wraps=datetime) as app_clock,
+        patch("snapper.data.repository.datetime", wraps=datetime) as writer_clock,
+    ):
+        app_clock.now.return_value = writer_clock.now.return_value = now
+        result = await _process(run, recorded.receipt, recorded.pending.public_id, cycle.attempt)
+    return recorded, result
+
+
+async def _refused_reward(run: _Run, head: _RecordedCycle, cutoff: int) -> _RecordedCycle:
+    """Store a reward right after the cutoff and the refusal an older version wrote for it."""
+    reward = _Posting(cutoff + 5, "10.9900", "staking", "")
+    cycle = _Cycle(3, cutoff + 75, cutoff, cutoff + 90, "10.9900", "10.9900", posting=reward)
+    refused = await _record_cycle(run, cycle, head)
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
+    return refused
+
+
+async def _assert_matched(
+    run: _Run, result: MarginCashProcessingResult, closing: _RecordedCycle, opening: _RecordedCycle
+) -> None:
+    """Confirm a match with this opening that still rests on the original loan looks."""
+    assert result.status == "matched", result.reason
+    assert result.evaluation is not None
+    assert result.evaluation["anchor_public_id"] == opening.pending.public_id
+    async with run.repository.session() as session, session.begin():
+        loan = await get_margin_cash_cut_loan_evidence(session, closing.pending.public_id)
+        assert loan is not None and loan.baseline_public_id == run.baseline_id
+
+
+async def test_checkpoints_roll_forward_across_a_reward(checkpoint: _Checkpoint) -> None:
+    """Keep promoting checkpoints when a reward falls into their interval.
+
+    Given:
+        A promoted checkpoint and a reward five seconds after its cutoff.
+    When:
+        One poll follows at once, one six hours later and one right after that.
+    Then:
+        All match on the original looks, and the second becomes the next checkpoint.
+    """
+    run, begin = checkpoint.run, _SIX_HOURS + 195
+    previous = head = checkpoint.promoted
+    postings = (_Posting(begin + 5, "10.9900", "staking", ""),)
+    for attempt, seconds in ((3, 90), (4, _SIX_HOURS), (5, 90)):
+        end = begin + seconds
+        cycle = _Cycle(attempt, end - 15, begin, end, "10.9900", "10.9900", postings=postings)
+        closing, result = await _poll(run, cycle, previous)
+        await _assert_matched(run, result, closing, head)
+        head = closing if seconds == _SIX_HOURS else head
+        await _assert_head(run, head)
+        begin, previous, postings = end, closing, ()
+
+
+@pytest.mark.parametrize("promoted", [False, True], ids=["opening", "checkpoint"])
+async def test_reward_refused_by_an_older_version_heals_on_the_next_poll(
+    run: _Run, promoted: bool
+) -> None:
+    """Recover by itself from a refusal that an older version stored because of a reward.
+
+    Given:
+        An opening or a promoted checkpoint, a reward after it and the stored refusal.
+    When:
+        The new version processes a poll twelve hours after the cutoff, without new looks.
+    Then:
+        It matches the old opening on the original looks and becomes the next checkpoint.
+    """
+    head, cutoff = await _open(run), 105
+    if promoted:
+        cutoff += _SIX_HOURS
+        head, result = await _poll(run, _Cycle(2, cutoff - 15, 105, cutoff), head)
+        assert result.status == "matched", result.reason
+    refused = await _refused_reward(run, head, cutoff)
+    await _assert_head(run, head)
+    end = cutoff + 2 * _SIX_HOURS
+    cycle = _Cycle(4, end - 15, cutoff + 90, end, "10.9900", "10.9900")
+    closing, result = await _poll(run, cycle, refused)
+    await _assert_matched(run, result, closing, head)
+    await _assert_head(run, closing)
+
+
+@pytest.mark.parametrize("balance", ["10.9900", "11.9800"], ids=["before-looks", "after-look"])
+async def test_reward_refused_for_over_a_day_needs_two_new_looks(
+    checkpoint: _Checkpoint, balance: str
+) -> None:
+    """Show the way back when the new version starts too late for a comparison.
+
+    Given:
+        A checkpoint, a reward after it and the refusal an older version stored for it.
+    When:
+        The next poll ends a second more than a day after the checkpoint, and two new looks
+        follow, with or without another reward after the first of them.
+    Then:
+        The long history is refused, the new looks open again and the next poll matches.
+    """
+    run, head, cutoff = checkpoint.run, checkpoint.promoted, _SIX_HOURS + 195
+    refused = await _refused_reward(run, head, cutoff)
+    end = cutoff + 86_401
+    cycle = _Cycle(4, end - 15, cutoff + 90, end, "10.9900", "10.9900")
+    late, result = await _poll(run, cycle, refused)
+    assert result == MarginCashProcessingResult("incomplete", "witness_outside_window")
+    await _assert_head(run, head)
+    assert await _fallback(run, late, "witness_outside_window", late.receipt.observed_at)
+    baseline_id = await _new_looks(run, end + 5)
+    another = (_Posting(end + 6, balance, "staking", ""),) if balance == "11.9800" else ()
+    cycle = _Cycle(5, end + 85, end, end + 100, balance, balance, postings=another)
+    reopened, result = await _poll(run, cycle, late)
+    assert result == MarginCashProcessingResult("opening_recorded")
+    await _assert_reopening(run, reopened, head, baseline_id, balance)
+    cycle = _Cycle(6, end + 175, end + 100, end + 190, balance, balance)
+    _, result = await _poll(run, cycle, reopened)
+    assert result.status == "matched", result.reason
 
 
 @pytest.mark.parametrize("balance", ["11.0000", "11.5000"], ids=["deposit", "deposit-and-drift"])
@@ -318,6 +439,67 @@ async def test_deposit_on_or_after_first_new_look_stays_refused(
     assert await _process(run, closing.receipt, closing.pending.public_id, 3) == (
         MarginCashProcessingResult("incomplete", "unsupported_posting")
     )
+    await _assert_head(run, first)
+
+
+@pytest.mark.parametrize("second", [112, 115, 124], ids=["on-first-look", "between", "after"])
+@pytest.mark.parametrize(
+    ("ledger_type", "subtype", "opens"),
+    [("staking", "", True), ("earn", "reward", False), ("margin", "", False)],
+    ids=["staking-reward", "earn-reward", "margin"],
+)
+async def test_only_a_staking_reward_may_follow_the_first_new_look(
+    run: _Run, second: int, ledger_type: str, subtype: str, opens: bool
+) -> None:
+    """Open again although a reward arrives, but not when anything else does.
+
+    Given:
+        A deposit before two new looks and another posting on or after the first of them.
+    When:
+        A clean later capture tries to open again.
+    Then:
+        Only a staking reward lets it, and any other type keeps the original refusal.
+    """
+    first = await _open(run)
+    refusal = MarginCashProcessingResult("incomplete", "unsupported_posting")
+    postings = (
+        _Posting(110, "10.9900", "deposit", ""),
+        _Posting(second, "11.9800", ledger_type, subtype),
+    )
+    cycle = _Cycle(2, 150, 105, 165, "11.9800", "11.9800", postings=postings)
+    refused, result = await _poll(run, cycle, first)
+    assert result == refusal
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
+    baseline_id = await _new_looks(run, 112)
+    closing, result = await _poll(run, _Cycle(3, 185, 125, 200, "11.9800", "11.9800"), refused)
+    if opens:
+        assert result == MarginCashProcessingResult("opening_recorded")
+        await _assert_reopening(run, closing, first, baseline_id, "11.9800")
+    else:
+        assert result == refusal
+        await _assert_head(run, first)
+
+
+async def test_reward_does_not_hide_an_unattributed_fill(run: _Run) -> None:
+    """Refuse a trade without a local fill also when a reward is in the same interval.
+
+    Given:
+        A reward and a Spot trade with the same reference that no local fill explains.
+    When:
+        Two new looks start before both of them and a clean later capture follows.
+    Then:
+        Both polls are refused because of the trade, and the opening is not replaced.
+    """
+    first = await _open(run)
+    refusal = MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
+    postings = (_Posting(112, "10.9900", "staking", ""), _Posting(113, "11.9800"))
+    cycle = _Cycle(2, 175, 105, 185, "11.9800", "11.9800", postings=postings)
+    refused, result = await _poll(run, cycle, first)
+    assert result == refusal
+    assert await _fallback(run, refused, "unattributed_trade_legs", refused.receipt.observed_at)
+    await _new_looks(run, 110)
+    _, result = await _poll(run, _Cycle(3, 195, 115, 205, "11.9800", "11.9800"), refused)
+    assert result == refusal
     await _assert_head(run, first)
 
 
