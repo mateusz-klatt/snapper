@@ -57,6 +57,7 @@ What can't be seen
   0.0001.
 - A booking that Kraken writes later than two minutes after the first full hour that follows
   the end of the round, or so late that it looks like the one of another hour.
+- A booking that names another contract than the one that it is for.
 - Two mistakes of the log that cancel each other, like two missing bookings that add up to
   zero.
 
