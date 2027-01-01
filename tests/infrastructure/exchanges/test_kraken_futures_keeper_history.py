@@ -1,6 +1,7 @@
 """Verify finished-round fee evidence with invented Kraken Futures responses."""
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -14,7 +15,11 @@ import pytest
 from httpx import ConnectError
 from httpx import Request
 from httpx import Response
+from loguru import logger
 
+from snapper.core.futures_keeper_funding import FundingPosting
+from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FINISHED
@@ -30,6 +35,7 @@ from snapper.infrastructure.exchanges import kraken_futures_keeper_history as hi
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import HistoryAccessDeniedError
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryCredential
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
+from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 
 _WALLET = "12345678-1000-4000-8000-000000000001"
 _ACCOUNT = "12345678-1000-4000-8000-000000000002"
@@ -500,3 +506,294 @@ async def test_history_denial_has_no_private_details(
     assert error.value.__cause__ is None
     assert _SECRET not in caplog.text + repr(credential) + repr(error.value) + repr(session.calls)
     assert _KEY not in repr(credential)
+
+
+_NOW = _AT + timedelta(hours=5)
+_BINDING = keeper_account_digest(_ACCOUNT, "demo")
+
+
+@pytest.fixture
+def log_messages() -> Iterator[list[str]]:
+    """Collect what is logged, one text per message."""
+    lines: list[str] = []
+    sink = logger.add(lambda line: lines.append(line.rstrip("\n")), format="{message}")
+    try:
+        yield lines
+    finally:
+        logger.remove(sink)
+
+
+def _booking(entry_id: int, minute: float, **values: object) -> dict[str, object]:
+    """Build one account log entry with every field that Kraken documents."""
+    entry: dict[str, object] = {
+        "id": entry_id,
+        "date": (_AT + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z"),
+        "asset": "usd",
+        "info": "futures trade",
+        "booking_uid": f"invented-{entry_id}",
+        "margin_account": "flex",
+        "old_balance": 12.5,
+        "new_balance": 12.25,
+        "old_average_entry_price": None,
+        "new_average_entry_price": None,
+        "trade_price": None,
+        "mark_price": None,
+        "realized_pnl": None,
+        "fee": None,
+        "execution": "",
+        "collateral": None,
+        "contract": "pf_ethusd",
+        "funding_rate": None,
+        "realized_funding": None,
+    }
+    return entry | values
+
+
+def _traded(entry_id: int, minute: float, uid: str, old: float, new: float) -> list[object]:
+    """Build both entries of one execution, first the money and then the position."""
+    size = {"asset": "pf_ethusd", "old_balance": old, "new_balance": new}
+    return [
+        _booking(entry_id, minute, execution=uid),
+        _booking(entry_id + 1, minute, execution=uid, **size),
+    ]
+
+
+def _whole_log() -> list[object]:
+    """Build the log of the finished round, with a booking in its last minute."""
+    return [
+        _booking(70, -50, info="cross-exchange transfer", contract=None, asset="eur"),
+        *_traded(71, 0, "fill-alpha", 0, 0.013),
+        *_traded(73, 0, "fill-beta", 0.013, 0.021000000000000001),
+        _booking(75, 9, info="funding rate change", realized_funding=-0.00125, funding_rate=-0.7),
+        *_traded(76, 10, "fill-gamma", 0.021, 0),
+    ]
+
+
+async def _funding(
+    round_: KeeperRound, now: datetime = _NOW, secret: str = _SECRET
+) -> RoundFunding | None:
+    """Read the funding with a fake key and a demo-bound account digest."""
+    credential = KrakenHistoryCredential(KrakenHistoryEnvironment.DEMO, _KEY, secret)
+    return await history.read_round_funding(round_, _BINDING, credential, now)
+
+
+async def test_funding_reads_every_page_of_the_log(
+    monkeypatch: pytest.MonkeyPatch, round_: KeeperRound, fills: list[dict[str, object]]
+) -> None:
+    """A finished round gets every booking, with the covered part of the log.
+
+    Given: A round inside one hour and a log that Kraken answers in three pages.
+    When: The funding is read hours later.
+    Then: Every page starts after the last ID, and the reading is complete.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session and a small page.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+    """
+    monkeypatch.setattr(history, "_FUNDING_LOG_COUNT", 4)
+    log = _whole_log()
+    session = _Session([_events(fills), _Page(json.dumps(_logs(log[:4])))])
+    session.pages += [_Page(json.dumps(_logs(log[4:]))), _Page(json.dumps(_logs([])))]
+    _install_transport(monkeypatch, session)
+
+    reading = await _funding(round_)
+
+    until = _AT + timedelta(hours=1, minutes=2)
+    assert reading == RoundFunding(
+        round_public_id=round_.first.client_order_id,
+        wallet_public_id=_WALLET,
+        instrument="ETH-USD-PERP",
+        account_digest=_BINDING,
+        verdict=FundingVerdict(
+            "complete",
+            "",
+            (FundingPosting(75, _AT + timedelta(minutes=9), Decimal("-0.00125")),),
+        ),
+        covered_from=_AT - timedelta(hours=1),
+        covered_until=until,
+        observed_at=_NOW,
+    )
+    executions, *pages = (dict(call.url.params) for call in session.calls)
+    bounds = {
+        "since": str(_TIME - 3_600_000),
+        "before": str(int(until.timestamp() * 1000) + 1),
+        "sort": "asc",
+        "count": "4",
+    }
+    assert executions == bounds | {"tradeable": "PF_ETHUSD", "count": "100"}
+    assert pages == [bounds, bounds | {"from": "74"}, bounds | {"from": "78"}]
+
+
+def _logs(entries: list[object], **extra: object) -> dict[str, object]:
+    """Wrap account log entries in the documented page."""
+    return {"accountUid": _ACCOUNT, "logs": entries} | extra
+
+
+async def test_funding_of_an_open_short_round_is_read_until_now(
+    monkeypatch: pytest.MonkeyPatch, round_: KeeperRound
+) -> None:
+    """A round that isn't finished shows what is booked so far.
+
+    Given: A short round that is still open half an hour after a full hour.
+    When: The funding is read.
+    Then: The sizes are negative, the log is read until now, and the reading is partial.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Finished round, whose opening is turned into an open short one.
+    """
+    now = _AT + timedelta(minutes=90)
+    opening = replace(round_.openings[0], side=TradeSideEnum.SELL)
+    opened = replace(round_, openings=(opening,), closings=(), finished_at=None)
+    fill = {
+        "uid": "fill-short",
+        "order": {
+            "accountUid": _ACCOUNT,
+            "tradeable": "PF_ETHUSD",
+            "direction": "Sell",
+            "clientId": opening.order.client_order_id,
+        },
+        "quantity": "0.021",
+        "timestamp": _TIME,
+        "orderData": {"fee": "0.03"},
+    }
+    log = [
+        *_traded(5, 0, "fill-short", 0, -0.021),
+        _booking(7, 60.01, info="funding rate change", realized_funding="0.002"),
+    ]
+    session = _Session([_events([fill]), _Page(json.dumps(_logs(log)))])
+    _install_transport(monkeypatch, session)
+
+    reading = await _funding(opened, now)
+
+    assert reading is not None
+    assert (reading.verdict.status, reading.verdict.reason) == ("partial", "round_open")
+    assert reading.verdict.funding_usd == Decimal("0.002")
+    assert reading.covered_until == reading.observed_at == now
+
+
+async def test_funding_needs_every_execution(
+    monkeypatch: pytest.MonkeyPatch, round_: KeeperRound, fills: list[dict[str, object]]
+) -> None:
+    """The bookings can't be given to the round before its executions are known.
+
+    Given: An execution history that misses the closing.
+    When: The funding is read.
+    Then: The reading is partial without an amount, and the log isn't asked for.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+    """
+    session = _Session([_events(fills[:2])])
+    _install_transport(monkeypatch, session)
+
+    reading = await _funding(round_)
+
+    assert reading is not None
+    assert reading.verdict == FundingVerdict("partial", "execution_missing")
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        (_Page("private-error", status=429), "_IncompleteHistoryError"),
+        (ConnectError("invented connection failure"), "ConnectError"),
+        (TimeoutError(), "TimeoutError"),
+        (AllRoutesQuarantinedError("invented"), "AllRoutesQuarantinedError"),
+        (_Page(json.dumps(_logs([], accountUid=_FOREIGN))), "_IncompleteHistoryError"),
+        (_Page(json.dumps(_logs([], continuationToken="more"))), "_IncompleteHistoryError"),
+        (_Page(json.dumps(_logs([_booking(1, 0, id="1")]))), "_IncompleteHistoryError"),
+        (_Page(json.dumps(_logs([_booking(1, 0, date=None)]))), "_IncompleteHistoryError"),
+        (_Page(json.dumps(_logs([_booking(1, 0, date="today")]))), "ValueError"),
+        (
+            _Page(json.dumps(_logs([_booking(1, 0, date="2026-08-24T10:00:00")]))),
+            "_IncompleteHistoryError",
+        ),
+        (
+            _Page(json.dumps(_logs([_booking(1, 0, asset="pf_ethusd", old_balance=None)]))),
+            "_IncompleteHistoryError",
+        ),
+        (
+            _Page(json.dumps(_logs([_booking(1, 0), _booking(1, 1)]))),
+            "one log entry came with different values",
+        ),
+    ],
+)
+async def test_funding_that_cannot_be_read_is_no_reading(
+    monkeypatch: pytest.MonkeyPatch,
+    log_messages: list[str],
+    round_: KeeperRound,
+    fills: list[dict[str, object]],
+    failure: tuple[_Page | BaseException, str],
+) -> None:
+    """A failure or a contradiction stores nothing.
+
+    Given: Complete executions, and an account log that fails, is damaged or contradicts
+        itself.
+    When: The funding is read.
+    Then: There is no reading, and the log says why.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        log_messages: What was logged.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+        failure: The answer for the account log, and how the problem is named.
+    """
+    page, logged = failure
+    _install_transport(monkeypatch, _Session([_events(fills), page]))
+
+    assert await _funding(round_) is None
+    assert log_messages == [
+        f"Futures funding: reading {round_.first.client_order_id} failed: {logged}"
+    ]
+
+
+async def test_funding_gives_up_on_an_endless_log(
+    monkeypatch: pytest.MonkeyPatch, round_: KeeperRound, fills: list[dict[str, object]]
+) -> None:
+    """A log that never ends isn't read for ever.
+
+    Given: An account log whose pages are always full.
+    When: The funding is read.
+    Then: The reading stops at the page limit without a result.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session and small limits.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+    """
+    monkeypatch.setattr(history, "_FUNDING_LOG_COUNT", 1)
+    monkeypatch.setattr(history, "_MAX_FUNDING_LOG_PAGES", 2)
+    pages = [_Page(json.dumps(_logs([_booking(index, 0)]))) for index in (1, 2)]
+    session = _Session([_events(fills), *pages])
+    _install_transport(monkeypatch, session)
+
+    assert await _funding(round_) is None
+    assert len(session.calls) == 3
+
+
+async def test_funding_tells_a_refused_key_from_a_failure(
+    monkeypatch: pytest.MonkeyPatch, round_: KeeperRound
+) -> None:
+    """A key without access to the history needs a person, a damaged one is a failure.
+
+    Given: An answer that refuses the key, and a secret that can't be decoded.
+    When: The funding is read.
+    Then: The first is raised, the second is no reading and no request.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Finished round with its journal.
+    """
+    session = _Session([_Page("", status=403)])
+    _install_transport(monkeypatch, session)
+    with pytest.raises(HistoryAccessDeniedError):
+        await _funding(round_)
+
+    assert await _funding(round_, secret="invalid base64!") is None
+    assert len(session.calls) == 1

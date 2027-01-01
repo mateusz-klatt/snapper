@@ -2008,6 +2008,33 @@ Keeper order requests and fill recovery use the separate derivatives budget.
 The fee comparison is read-only and serves operator review. Trading and loss
 accounting continue to use their existing journal evidence.
 
+#### Funding of the live rounds
+
+Kraken books funding at every full hour while a position is open. The Kraken
+Futures executor reads these bookings in a task of its own, apart from the
+keeper's loop. It sends no order, and no order waits for it. The task needs a
+key that may read the account history, like `round-fee`.
+
+- **When:** two minutes after every full hour, for each live round that was open.
+    The first full hour after the end of a round brings its last booking. One
+    pass per minute reads one round, which uses about 4 of the 100 tokens that
+    Kraken grants for history requests in 10 minutes.
+- **What counts:** only bookings in USD that Kraken's log names for the contract
+    while the round held the position. Every execution in the log has to match the
+    executions of the round's own orders, and the position has to start and end
+    at zero. Otherwise the amount stays `partial` or `unassigned`.
+- **Where:** `futures_keeper_round_funding` holds one row per round with Kraken's
+    ID and time of every booking, and the part of the log that was read. A
+    complete reading is final. A failed one changes nothing.
+- **After a failure** the task waits 10 minutes, then twice as long each time, at
+    most 320 minutes. Rounds that ended within the last 14 days are caught up,
+    also after a restart.
+
+The rounds show the amount in `GET /api/orders/futures-keeper-rounds`, on the
+Orders page and in the MCP tool `list_futures_keeper_rounds`. The log line
+`Futures funding: round <ID> is <status> <reason>` names what is missing, without
+an amount. The loss guard doesn't use the funding.
+
 [kraken-history-budget]: https://docs.kraken.com/exchange/guides/futures/ratelimits
 
 The guard applies one limit across all keeper contracts in each wallet and mode.

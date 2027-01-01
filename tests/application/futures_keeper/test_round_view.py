@@ -1,16 +1,26 @@
 """Tests for the read-only view of the futures keeper rounds (#1420)."""
 
 from dataclasses import asdict
+from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 
+from snapper.application.futures_keeper.round_view import KeeperRoundQuery
+from snapper.application.futures_keeper.round_view import add_funding
 from snapper.application.futures_keeper.round_view import describe_rounds
+from snapper.application.futures_keeper.round_view import list_keeper_rounds
+from snapper.core.futures_keeper_funding import FundingVerdict
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
+from snapper.data.futures_keeper_funding_store import store_round_funding
+from snapper.data.futures_target_keeper_store import store_records
+from snapper.data.repository import SQLAlchemyRepository
 from tests.helpers.keeper_rounds import KEEPER_START
 from tests.helpers.keeper_rounds import KEEPER_WALLET
 from tests.helpers.keeper_rounds import closed_strategy_round
+from tests.helpers.keeper_rounds import keeper_funding
 from tests.helpers.keeper_rounds import keeper_order
 from tests.helpers.keeper_rounds import keeper_record
 from tests.helpers.keeper_rounds import open_operator_round
@@ -188,3 +198,87 @@ def test_rounds_are_newest_first_across_contracts_and_modes() -> None:
     ]
     assert rows[-1].trading_day < rows[-2].trading_day
     assert all(set(asdict(row)) >= {"initiator", "fee_source", "outcome"} for row in rows)
+
+
+def test_complete_funding_gives_a_result_of_its_own() -> None:
+    """Funding never changes the result that the loss limit knows.
+
+    Given: A closed round with the result 0.0017 and paid funding of 0.0004.
+    When: The reading of its funding is added.
+    Then: ``result_usd`` stays, and the other result contains the funding.
+    """
+    [row] = describe_rounds(_by_scope(*closed_strategy_round()), _NOW)
+    assert (row.funding_usd, row.funding_status) == (None, "unknown")
+    assert row.result_with_funding_usd is None
+
+    found = add_funding(row, keeper_funding(keeper_order(0)))
+
+    assert (found.funding_usd, found.funding_status) == ("-0.0004", "complete")
+    assert (found.result_usd, found.result_with_funding_usd) == ("0.0017", "0.0013")
+
+
+def test_funding_that_is_not_final_gives_no_result() -> None:
+    """A sum with a missing part would look like a result.
+
+    Given: A closed round, one whose executions don't add up, and an open one.
+    When: A partial reading, a complete one, and one without an amount are added.
+    Then: The booked funding is visible as far as it is known, and no result contains it.
+    """
+    [closed] = describe_rounds(_by_scope(*closed_strategy_round()), _NOW)
+    [unknown] = describe_rounds(_by_scope(*unknown_round()), _NOW)
+    [opened] = describe_rounds(_by_scope(*open_operator_round()), _NOW)
+    complete, partial = (
+        keeper_funding(keeper_order(0), is_complete=final) for final in (True, False)
+    )
+    unassigned = replace(complete, verdict=FundingVerdict("unassigned", "foreign_trade"))
+
+    rows = [
+        add_funding(closed, partial),
+        add_funding(unknown, complete),
+        add_funding(opened, unassigned),
+    ]
+
+    assert [(row.funding_usd, row.funding_status) for row in rows] == [
+        ("-0.0004", "partial"),
+        ("-0.0004", "complete"),
+        (None, "unassigned"),
+    ]
+    assert {row.result_with_funding_usd for row in rows} == {None}
+
+
+def test_rehearsal_and_refused_round_have_no_funding() -> None:
+    """Kraken books nothing for an order that it never executed.
+
+    Given: A rehearsal and a round whose opening Kraken refused.
+    When: They are described, and somebody adds a reading.
+    Then: Their status is ``none``, which differs from an unknown amount, and it stays.
+    """
+    rows = describe_rounds(_by_scope(*open_operator_round("dry_run"), *refused_round()), _NOW)
+
+    assert {row.funding_status for row in rows} == {"none"}
+    assert [add_funding(row, keeper_funding(keeper_order(0))) for row in rows] == rows
+
+
+async def test_list_adds_the_stored_funding_of_each_round(tmp_path: Path) -> None:
+    """The list reads the stored bookings and never asks Kraken.
+
+    Given: Two stored rounds, one of them with a stored reading.
+    When: The rounds are listed.
+    Then: Each row has its own funding.
+    """
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'v.db').as_posix()}")
+    await repository.create_all()
+    try:
+        await store_records(repository, [*closed_strategy_round(), *open_operator_round()])
+        await store_round_funding(repository, keeper_funding(keeper_order(0)))
+
+        rows = await list_keeper_rounds(
+            repository, KeeperRoundQuery((KEEPER_WALLET,), _NOW, days=30, limit=50)
+        )
+    finally:
+        await repository.engine.dispose()
+
+    assert [(row.funding_status, row.result_with_funding_usd) for row in rows] == [
+        ("unknown", None),
+        ("complete", "0.0013"),
+    ]

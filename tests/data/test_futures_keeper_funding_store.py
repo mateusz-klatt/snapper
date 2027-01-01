@@ -1,0 +1,191 @@
+"""Store readings of a round's funding in SQLite, and in PostgreSQL when it is offered (#1431)."""
+
+import os
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import delete
+from sqlalchemy import insert
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+
+from snapper.core.futures_keeper_funding import FundingPosting
+from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundFunding
+from snapper.data.futures_keeper_funding_store import load_round_fundings
+from snapper.data.futures_keeper_funding_store import store_round_funding
+from snapper.data.models import FuturesKeeperRoundFunding
+from snapper.data.repository import SQLAlchemyRepository
+
+_PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
+_POSTGRESQL = pytest.param(
+    "postgresql", marks=pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")
+)
+_AT = datetime(2026, 8, 24, 18, 0, 0, 488000, tzinfo=UTC)
+_BOOKED = (
+    FundingPosting(901, _AT, Decimal("-0.000400000000000001")),
+    FundingPosting(907, _AT + timedelta(hours=1), Decimal("0.0000001")),
+)
+
+
+@pytest.fixture(params=["sqlite", _POSTGRESQL])
+async def repository(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide an empty SQLite file, or the PostgreSQL scratch database."""
+    if request.param == "sqlite":
+        url = f"sqlite+aiosqlite:///{(tmp_path / 'funding.db').as_posix()}"
+    else:
+        parsed = make_url(_PG_URL).set(drivername="postgresql+asyncpg")
+        assert (parsed.database or "").endswith(("_witness", "_scratch"))
+        url = parsed.render_as_string(hide_password=False)
+    created = SQLAlchemyRepository(url)
+    if request.param == "sqlite":
+        await created.create_all()
+    try:
+        yield created
+    finally:
+        async with created.session() as session:
+            await session.execute(delete(FuturesKeeperRoundFunding))
+            await session.commit()
+        await created.engine.dispose()
+
+
+@pytest.fixture
+def reading() -> RoundFunding:
+    """Build a partial reading with one booking."""
+    return RoundFunding(
+        round_public_id=str(uuid7()),
+        wallet_public_id=str(uuid7()),
+        instrument="BTC-USD-PERP",
+        account_digest="a" * 64,
+        verdict=FundingVerdict("partial", "round_open", _BOOKED[:1]),
+        covered_from=_AT - timedelta(hours=2),
+        covered_until=_AT,
+        observed_at=_AT + timedelta(minutes=2),
+    )
+
+
+async def _stored(repository: SQLAlchemyRepository, reading: RoundFunding) -> RoundFunding:
+    """Read the stored reading of the same round."""
+    return (await load_round_fundings(repository, [reading.round_public_id]))[
+        reading.round_public_id
+    ]
+
+
+async def test_reading_comes_back_exactly(
+    repository: SQLAlchemyRepository, reading: RoundFunding
+) -> None:
+    """Every booking keeps Kraken's ID, time and exact amount.
+
+    Given: A complete reading with small amounts, and one that proves no amount.
+    When: Both are stored and read back.
+    Then: Nothing has changed, and an unknown round has no reading.
+    """
+    complete = replace(reading, verdict=FundingVerdict("complete", "", _BOOKED))
+    unknown = replace(
+        reading,
+        round_public_id=str(uuid7()),
+        verdict=FundingVerdict("unassigned", "foreign_trade"),
+    )
+
+    assert await store_round_funding(repository, complete)
+    assert await store_round_funding(repository, unknown)
+
+    wanted = [complete.round_public_id, unknown.round_public_id, str(uuid7())]
+    assert await load_round_fundings(repository, wanted) == {
+        complete.round_public_id: complete,
+        unknown.round_public_id: unknown,
+    }
+    assert await load_round_fundings(repository, []) == {}
+
+
+async def test_older_reading_never_replaces_a_newer_one(
+    repository: SQLAlchemyRepository, reading: RoundFunding
+) -> None:
+    """A slow answer can arrive after a faster, newer one.
+
+    Given: A stored partial reading.
+    When: An older, an equally old and a newer one follow.
+    Then: Only the newer one is stored.
+    """
+    assert await store_round_funding(repository, reading)
+    older = replace(
+        reading,
+        verdict=FundingVerdict("partial", "round_open", ()),
+        observed_at=reading.observed_at - timedelta(seconds=1),
+    )
+    same = replace(older, observed_at=reading.observed_at)
+
+    assert not await store_round_funding(repository, older)
+    assert not await store_round_funding(repository, same)
+    assert await _stored(repository, reading) == reading
+
+    newer = replace(
+        reading,
+        verdict=FundingVerdict("partial", "hour_open", _BOOKED),
+        covered_until=_AT + timedelta(hours=1),
+        observed_at=_AT + timedelta(hours=1, minutes=2),
+    )
+    assert await store_round_funding(repository, newer)
+    assert await _stored(repository, reading) == newer
+
+
+async def test_complete_reading_is_final(
+    repository: SQLAlchemyRepository, reading: RoundFunding
+) -> None:
+    """Nothing can follow after a complete reading.
+
+    Given: A complete reading.
+    When: A later one follows, whatever it says.
+    Then: The complete one stays.
+    """
+    complete = replace(reading, verdict=FundingVerdict("complete", "", _BOOKED))
+    assert await store_round_funding(repository, complete)
+
+    for verdict in (FundingVerdict("partial", "hour_missing", ()), FundingVerdict("unassigned")):
+        later = replace(
+            reading, verdict=verdict, observed_at=reading.observed_at + timedelta(days=1)
+        )
+        assert not await store_round_funding(repository, later)
+
+    assert await _stored(repository, reading) == complete
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"status": "final"},
+        {"status": "complete", "funding_usd": None},
+        {"status": "unassigned", "funding_usd": "0.1"},
+    ],
+)
+async def test_database_refuses_an_amount_that_contradicts_the_status(
+    repository: SQLAlchemyRepository, reading: RoundFunding, values: dict[str, str | None]
+) -> None:
+    """A complete reading has an amount, and an unassigned one has none.
+
+    Given: A row that says something else, or has an unknown status.
+    When: It is written without the store.
+    Then: The database refuses it.
+    """
+    row: dict[str, object] = {
+        "round_public_id": reading.round_public_id,
+        "wallet_public_id": reading.wallet_public_id,
+        "instrument": reading.instrument,
+        "account_digest": reading.account_digest,
+        "reason": "",
+        "covered_from": reading.covered_from,
+        "covered_until": reading.covered_until,
+        "observed_at": reading.observed_at,
+    }
+    async with repository.session() as session:
+        with pytest.raises(IntegrityError):
+            await session.execute(insert(FuturesKeeperRoundFunding).values(**row, **values))

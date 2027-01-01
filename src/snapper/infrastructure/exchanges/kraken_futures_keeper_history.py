@@ -1,4 +1,4 @@
-"""Read fee evidence on Kraken Futures' separate history budget.
+"""Read fee and funding evidence on Kraken Futures' separate history budget.
 
 The documented execution response nests the execution UID, quantity, order and fee
 under ``event.execution.execution``. The order has an account UID, tradeable, direction
@@ -8,6 +8,8 @@ https://docs.kraken.com/api-reference/account-history/get-execution-events
 The REST account log example shows ``execution``, ``fee`` and ``collateral``; the
 account-log feed documents ``collateral`` as the entry's currency and ``execution``
 as the associated execution UID. Require corroborating USD futures trade entries.
+Entries of the account log that Kraken sent us named the currency as ``asset`` instead.
+:mod:`snapper.infrastructure.exchanges.kraken_futures_funding_log` judges the funding.
 https://docs.kraken.com/api-reference/account-history/get-account-log
 https://docs.kraken.com/exchange/api-reference/futures-websocket/account_log
 
@@ -21,8 +23,12 @@ import asyncio
 import json
 from base64 import b64decode
 from base64 import b64encode
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from decimal import DecimalException
@@ -36,12 +42,23 @@ from urllib.parse import urlencode
 
 from httpx import HTTPError
 from httpx import Request
+from loguru import logger
 
+from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import MAX_CLOCK_GAP
 from snapper.core.futures_target_keeper import SETTLE_TIME
 from snapper.core.futures_target_keeper import KeeperOrderState
 from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import BOOKING_DELAY
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingLogEntry
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingLogError
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import RoundTrades
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import full_hour_from
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import is_contract
+from snapper.infrastructure.exchanges.kraken_futures_funding_log import judge_round_funding
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
 
@@ -50,9 +67,13 @@ _SYMBOL = {"BTC-USD-PERP": "PF_XBTUSD", "ETH-USD-PERP": "PF_ETHUSD"}
 _EXECUTION_COUNT = 100
 _MAX_EXECUTION_PAGES = 4
 _LOG_COUNT = 50
+_FUNDING_LOG_COUNT = 500
+_MAX_FUNDING_LOG_PAGES = 10
+_SIZE_DECIMALS = 8
 _MAX_WINDOW = timedelta(hours=48)
 _PADDING = SETTLE_TIME + MAX_CLOCK_GAP
 _LOOKUP_TIMEOUT = 15.0
+_HOUR = timedelta(hours=1)
 _ZERO = Decimal(0)
 
 
@@ -191,6 +212,32 @@ class _History:
         return page, account, token
 
 
+@asynccontextmanager
+async def _open_history(
+    credential: KrakenHistoryCredential, account_digest: str
+) -> AsyncIterator[_History]:
+    """Open the read-only session, with one time limit for everything that it reads."""
+    secret = b64decode(credential.secret, validate=True)
+    async with (
+        asyncio.timeout(_LOOKUP_TIMEOUT),
+        PooledAsyncTransport(
+            default_exchange_tag="kraken_futures", traffic_class="private"
+        ) as transport,
+    ):
+        yield _History(transport, credential.environment, credential.key, secret, account_digest)
+
+
+def _window(since: datetime, until: datetime, round_: KeeperRound) -> _Window:
+    """Write the bounds in Kraken's milliseconds, including the last one."""
+    symbol = _SYMBOL[round_.first.scope.instrument]
+    return _Window(int(since.timestamp() * 1000), int(until.timestamp() * 1000) + 1, symbol)
+
+
+def _orders(round_: KeeperRound) -> dict[str, KeeperOrderState]:
+    """Return every order of a round by the ID that Kraken got with it."""
+    return {state.order.client_order_id: state for state in (*round_.openings, *round_.closings)}
+
+
 def _matching_execution(
     row: object, account: str, window: _Window, orders: dict[str, KeeperOrderState]
 ) -> tuple[str, _Execution] | None:
@@ -323,7 +370,7 @@ async def read_round_fee(
     finished = round_.finished_at
     if finished is None or round_.first.scope.mode != "live":
         return None
-    orders = {state.order.client_order_id: state for state in (*round_.openings, *round_.closings)}
+    orders = _orders(round_)
     since = min(state.sent_at for state in orders.values()) - _PADDING
     before = max(finished, round_.last_sent_at) + _PADDING
     if before - since > _MAX_WINDOW:
@@ -332,22 +379,140 @@ async def read_round_fee(
         return None
     if round_.has_unknown_result:
         return None
-    symbol = _SYMBOL[round_.first.scope.instrument]
-    window = _Window(int(since.timestamp() * 1000), int(before.timestamp() * 1000) + 1, symbol)
+    window = _window(since, before, round_)
     try:
-        secret = b64decode(credential.secret, validate=True)
-        async with (
-            asyncio.timeout(_LOOKUP_TIMEOUT),
-            PooledAsyncTransport(
-                default_exchange_tag="kraken_futures", traffic_class="private"
-            ) as transport,
-        ):
-            history = _History(
-                transport, credential.environment, credential.key, secret, account_digest
-            )
+        async with _open_history(credential, account_digest) as history:
             found = await _executions(history, window, orders)
             return (
                 await _usd_fees(history, window, found) if _covers_orders(found, orders) else None
             )
     except AllRoutesQuarantinedError, HTTPError, DecimalException, TimeoutError, ValueError:
         return None
+
+
+def _name(raw: object) -> str:
+    """Read an optional name in capital letters, empty without one."""
+    return _text(raw).upper() if raw else ""
+
+
+def _size(raw: object, asset: str) -> Decimal:
+    """Read the size of a position without the noise of a binary fraction.
+
+    Balances of money aren't needed, so they stay unread.
+    """
+    return round(_decimal(raw), _SIZE_DECIMALS) if is_contract(asset) else _ZERO
+
+
+def _log_entry(raw: object) -> FundingLogEntry:
+    """Read the fields of one account log entry that tell its funding."""
+    row = _object(raw)
+    entry_id, execution, funding = (row.get(key) for key in ("id", "execution", "realized_funding"))
+    booked_at = datetime.fromisoformat(_text(row.get("date")))
+    if type(entry_id) is not int or booked_at.tzinfo is None:
+        raise _IncompleteHistoryError
+    asset = _name(row.get("asset"))
+    return FundingLogEntry(
+        entry_id=entry_id,
+        booked_at=booked_at.astimezone(UTC),
+        contract=_name(row.get("contract")),
+        asset=asset,
+        collateral=_name(row.get("collateral")),
+        execution=_text(execution) if execution else "",
+        old_size=_size(row.get("old_balance"), asset),
+        new_size=_size(row.get("new_balance"), asset),
+        funding=None if funding is None else _decimal(funding),
+    )
+
+
+async def _account_log(history: _History, window: _Window) -> list[FundingLogEntry]:
+    """Read the whole account log of a window and fail if it can't be exhausted.
+
+    Kraken names no continuation for it, so the next page begins after the last ID.
+    """
+    params: dict[str, str | int] = {
+        "since": window.since,
+        "before": window.before,
+        "sort": "asc",
+        "count": _FUNDING_LOG_COUNT,
+    }
+    found: list[FundingLogEntry] = []
+    for _ in range(_MAX_FUNDING_LOG_PAGES):
+        page, _, token = await history.get("account-log", params)
+        rows = [_log_entry(raw) for raw in _rows(page, "logs")]
+        if token is not None:
+            raise _IncompleteHistoryError
+        found.extend(rows)
+        if len(rows) < _FUNDING_LOG_COUNT:
+            return found
+        params["from"] = max(row.entry_id for row in found) + 1
+    raise _IncompleteHistoryError
+
+
+async def _judge_funding(
+    history: _History, round_: KeeperRound, since: datetime, until: datetime
+) -> FundingVerdict:
+    """Read the round's executions and the account log, and judge what they prove."""
+    window, orders = _window(since, until, round_), _orders(round_)
+    fills = await _executions(history, window, orders)
+    if not _covers_orders(fills, orders):
+        return FundingVerdict("partial", "execution_missing")
+    executed = {
+        uid: round(
+            (fill.quantity if orders[fill.client_id].side == TradeSideEnum.BUY else -fill.quantity),
+            _SIZE_DECIMALS,
+        )
+        for uid, fill in fills.items()
+    }
+    trades = RoundTrades(window.symbol, executed, round_.finished_at is not None)
+    return judge_round_funding(await _account_log(history, window), trades, until)
+
+
+async def read_round_funding(
+    round_: KeeperRound, account_digest: str, credential: KrakenHistoryCredential, now: datetime
+) -> RoundFunding | None:
+    """Read the funding that Kraken has booked for a live round so far.
+
+    The log is read from the full hour before the first order on, and for a finished round
+    until the first full hour after its end. Another round or somebody else can have traded
+    the contract in these hours.
+
+    Args:
+        round_: The round as the journal knows it. At least one order executed something.
+        account_digest: Existing binding of the executor's Kraken account and environment.
+        credential: Stored Kraken Futures credential and its selected environment.
+        now: Our clock before the first request.
+
+    Returns:
+        What the log proves, or None when Kraken didn't answer, answered for another account,
+        or contradicted itself.
+
+    Raises:
+        HistoryAccessDeniedError: Kraken rejected authentication or access to history.
+    """
+    first, finished = round_.first, round_.finished_at
+    begin = min(state.sent_at for state in round_.openings) - MAX_CLOCK_GAP
+    since = full_hour_from(begin) - _HOUR
+    until = now if finished is None else min(now, full_hour_from(finished) + BOOKING_DELAY)
+    try:
+        async with _open_history(credential, account_digest) as history:
+            verdict = await _judge_funding(history, round_, since, until)
+    except (
+        AllRoutesQuarantinedError,
+        HTTPError,
+        DecimalException,
+        TimeoutError,
+        ValueError,
+    ) as error:
+        detail = str(error) if isinstance(error, FundingLogError) else type(error).__name__
+        logger.warning("Futures funding: reading {} failed: {}", first.client_order_id, detail)
+        return None
+    return RoundFunding(
+        round_public_id=first.client_order_id,
+        wallet_public_id=first.scope.wallet_public_id,
+        instrument=first.scope.instrument,
+        account_digest=account_digest,
+        verdict=verdict,
+        covered_from=since,
+        covered_until=until,
+        observed_at=now,
+    )

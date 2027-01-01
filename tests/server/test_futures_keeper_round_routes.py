@@ -19,6 +19,7 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.json_types import JsonObject
+from snapper.data.futures_keeper_funding_store import store_round_funding
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import TradeCommand
@@ -30,6 +31,8 @@ from tests.helpers.keeper_rounds import KEEPER_START
 from tests.helpers.keeper_rounds import KEEPER_WALLET
 from tests.helpers.keeper_rounds import OTHER_KEEPER_WALLET
 from tests.helpers.keeper_rounds import closed_strategy_round
+from tests.helpers.keeper_rounds import keeper_funding
+from tests.helpers.keeper_rounds import keeper_order
 from tests.helpers.keeper_rounds import open_operator_round
 from tests.helpers.keeper_rounds import refused_round
 
@@ -125,6 +128,7 @@ async def test_lists_rounds_read_only_and_writes_nothing(repository: SQLAlchemyR
         the trade commands change.
     """
     await _journal(repository, *closed_strategy_round(), *open_operator_round(), *refused_round())
+    assert await store_round_funding(repository, keeper_funding(keeper_order(0)))
     before = await _counts(repository)
 
     rows = _rows(await _get(repository))
@@ -148,6 +152,12 @@ async def test_lists_rounds_read_only_and_writes_nothing(repository: SQLAlchemyR
     assert (closed["result_usd"], closed["fee_source"]) == ("0.0017", "recorded")
     assert closed["trading_day"] == "2026-12-31"
     assert (rows[0]["result_usd"], rows[0]["exit_price"]) == (None, None)
+    funding = ("funding_usd", "funding_status", "result_with_funding_usd")
+    assert [tuple(row[name] for name in funding) for row in rows] == [
+        (None, "unknown", None),
+        ("-0.0004", "complete", "0.0013"),
+        (None, "none", None),
+    ]
 
 
 async def test_filters_by_mode_days_and_limit(repository: SQLAlchemyRepository) -> None:
@@ -238,3 +248,11 @@ def test_openapi_describes_a_read_only_list() -> None:
     assert {"result_usd", "fee_usd", "entry_price", "exit_price", "updated_at"} <= set(
         item["properties"]
     )
+    assert {"funding_usd", "funding_status", "result_with_funding_usd"} <= set(item["required"])
+    assert set(item["properties"]["funding_status"]["enum"]) == {
+        "complete",
+        "partial",
+        "unassigned",
+        "unknown",
+        "none",
+    }

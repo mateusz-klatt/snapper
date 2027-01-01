@@ -39,6 +39,8 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from snapper.core.futures_keeper_funding import CK_FUTURES_KEEPER_FUNDING_AMOUNT
+from snapper.core.futures_keeper_funding import CK_FUTURES_KEEPER_FUNDING_STATUS
 from snapper.core.futures_keeper_requests import MAX_AMOUNT_TEXT_LENGTH
 from snapper.core.futures_keeper_requests import MAX_REFUSAL_CODE_LENGTH
 from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
@@ -4800,6 +4802,37 @@ class FuturesKeeperLossRound(Base):
     accepted_at: Mapped[datetime | None] = mapped_column(TZDateTime())
     accepted_by: Mapped[str | None] = mapped_column(UUIDColumn())
     acceptance_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class FuturesKeeperRoundFunding(Base):
+    """Last proven reading of the funding that Kraken booked for one live round.
+
+    ``postings`` holds every booking with Kraken's ID, Kraken's time and the exact amount,
+    and ``funding_usd`` is their sum. Both are empty while the log doesn't prove which
+    bookings belong to the round. The keeper itself never reads this table.
+    """
+
+    __tablename__ = "futures_keeper_round_funding"
+    __table_args__ = (
+        CheckConstraint(
+            CK_FUTURES_KEEPER_FUNDING_STATUS, name="ck_futures_keeper_round_funding_status"
+        ),
+        CheckConstraint(
+            CK_FUTURES_KEEPER_FUNDING_AMOUNT, name="ck_futures_keeper_round_funding_amount"
+        ),
+    )
+
+    round_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    instrument: Mapped[str] = mapped_column(String(64))
+    account_digest: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(32))
+    funding_usd: Mapped[str | None] = mapped_column(Text)
+    postings: Mapped[list[JsonObject] | None] = mapped_column(JSON(none_as_null=True))
+    covered_from: Mapped[datetime] = mapped_column(TZDateTime())
+    covered_until: Mapped[datetime] = mapped_column(TZDateTime())
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime())
 
 
 class FuturesKeeperRequest(Base):
