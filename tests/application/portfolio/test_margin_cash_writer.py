@@ -377,6 +377,7 @@ def test_persistable_capture_roundtrip_preserves_scope_clock_and_observation() -
     assert pending.venue_account_state_id == _ATTEMPT.venue_account_state_id
     assert pending.venue_account_observation_id == _ATTEMPT.venue_account_observation_id
     assert pending.raw_evidence["balances_json"] == _CAPTURE.balances_json
+    assert "open_inventory_v1" not in pending.raw_evidence
     assert pending.authoritative_until == _AUTHORITY
     assert (
         settle_pending_margin_cash_capture(

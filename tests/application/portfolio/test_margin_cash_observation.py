@@ -280,7 +280,85 @@ async def test_open_margin_position_is_not_flat(cycle: _Cycle) -> None:
     """
     cycle.client.read_cut_trade_balance.return_value = replace(_FLAT, m="1")
     result = await run_margin_cash_observation(cycle.request)
-    assert result.reason == "account_capture_checks_failed"
+    assert result.reason == "account_capture_position_not_flat"
+    assert not await cycle.stored()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "reply", "reason", "retained"),
+    [
+        ("OpenPositions", {"T1": {"vol": "1.0"}}, "account_capture_position_not_flat", True),
+        ("OpenOrders", {"open": {"O2": {}}}, "account_capture_open_orders_not_excluded", True),
+        (
+            "BalanceEx",
+            {"ZEUR": {"balance": "20", "hold_trade": "0", "credit_used": "1"}},
+            "account_capture_credit_not_excluded",
+            False,
+        ),
+    ],
+)
+async def test_open_activity_retains_evidence_without_settlement(
+    cycle: _Cycle, endpoint: str, reply: dict[str, object], reason: str, retained: bool
+) -> None:
+    """Archive rejected open activity while continuing ordinary ledger ingestion.
+
+    Given: A complete native reply proves an open position, order or unresolved credit.
+    When: A quiet account capture is attempted.
+    Then: The exact refusal is returned and only open activity without credit is archived.
+    """
+
+    async def read(which: str) -> dict[str, object]:
+        return reply if which == endpoint else await cycle.read(which)
+
+    cycle.client.read_account_reply.side_effect = read
+    result = await run_margin_cash_observation(cycle.request)
+    assert result.reason == reason
+    assert result.pending is None
+    assert bool(await cycle.stored()) is retained
+    assert cycle.sleeps == []
+    assert cycle.passes == [_START]
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), observer._RefusedError("capture_superseded")])
+async def test_failed_open_evidence_archive_keeps_the_refusal(
+    cycle: _Cycle, failure: Exception
+) -> None:
+    """Keep the contradictory verdict when the optional evidence write fails.
+
+    Given: An open position and an eligible account reading.
+    When: The observer cannot write the diagnostic row.
+    Then: The position refusal survives without settling or storing a candidate.
+    """
+
+    async def read(endpoint: str) -> dict[str, object]:
+        return {"T1": {}} if endpoint == "OpenPositions" else await cycle.read(endpoint)
+
+    cycle.client.read_account_reply.side_effect = read
+    append = AsyncMock(side_effect=failure)
+    result = await run_margin_cash_observation(replace(cycle.request, append=append))
+    assert result.reason == "account_capture_position_not_flat"
+    assert result.pending is None
+    assert not await cycle.stored()
+    append.assert_awaited_once()
+
+
+async def test_oversize_inventory_keeps_the_refusal(cycle: _Cycle) -> None:
+    """Refuse open activity even when the complete inventory cannot be retained.
+
+    Given: A bounded network reply with more lots than the archive allows.
+    When: The observer receives the reply.
+    Then: The whole archive is omitted and the exact refusal survives.
+    """
+
+    async def read(endpoint: str) -> dict[str, object]:
+        if endpoint == "OpenPositions":
+            return {f"T{i}": {"vol": "1.0", "ordertxid": "O1"} for i in range(2_000)}
+        return await cycle.read(endpoint)
+
+    cycle.client.read_account_reply.side_effect = read
+    result = await run_margin_cash_observation(cycle.request)
+    assert result.reason == "account_capture_position_not_flat"
+    assert result.pending is None
     assert not await cycle.stored()
 
 
@@ -533,7 +611,9 @@ async def test_failing_ledger_pass_is_not_restarted(
     ledger = AsyncMock(side_effect=TimeoutError)
     monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", ledger)
     result = await run_margin_cash_observation(cycle.request)
-    assert result.reason == ("account_capture_checks_failed" if rejected else "observation_failed")
+    assert result.reason == (
+        "account_capture_position_not_flat" if rejected else "observation_failed"
+    )
     assert (result.pending is None) is rejected
     assert len(cycle.watches) == 1
     ledger.assert_awaited_once()
