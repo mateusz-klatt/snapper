@@ -2,7 +2,7 @@
 
 The projection turns stored ``rollover`` ledger postings into the accrual rows
 the P&L timeline charges. The pure rules are checked without a database. The
-loader runs on SQLite.
+loader and the two repository reads that merge its rows run on SQLite.
 """
 
 import hashlib
@@ -20,6 +20,7 @@ import pytest
 from sqlalchemy import event
 from sqlalchemy.dialects import sqlite
 
+from snapper.data.models import AccrualLedger
 from snapper.data.models import Base
 from snapper.data.models import Execution
 from snapper.data.models import Order
@@ -807,3 +808,265 @@ async def test_loader_reads_the_ledger_once_and_the_fills_only_for_a_charge(
     assert fill_read.startswith(
         "SELECT DISTINCT venue_ledger_entries.refid, orders.instrument_public_id"
     )
+
+
+def _accrual(row_id: int, at: datetime, **changes: str) -> AccrualLedger:
+    """Build a stored accrual row; by default a live Kraken Spot rollover estimate.
+
+    The row ID is also the amount, so a returned amount names its row.
+    """
+    fields: dict[str, str] = {
+        "mode": "live",
+        "exchange": "kraken",
+        "accrual_type": "rollover",
+        "instrument_public_id": _XRP_EUR,
+        **changes,
+    }
+    return AccrualLedger(
+        id=row_id,
+        timestamp=at,
+        session_id="s1",
+        sequence_id=row_id,
+        wallet_public_id=_WALLET,
+        accrued_at=at,
+        amount=float(row_id),
+        amount_asset="EUR",
+        rate=0.0002,
+        notional=20.0,
+        position_quantity_at_accrual=10.0,
+        **fields,
+    )
+
+
+def _futures_funding(row_id: int, at: datetime) -> AccrualLedger:
+    """Build a stored live Kraken Futures funding accrual, which every read keeps."""
+    return _accrual(row_id, at, exchange="kraken_futures", accrual_type="funding")
+
+
+async def test_accrual_read_charges_venue_rollovers_and_never_adds_the_estimate(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A live Kraken Spot position is charged what the venue posted, and only that.
+
+    Given: a live wallet with a stored Kraken Spot rollover estimate, a Kraken
+        Futures funding accrual, a Kraken Spot borrow accrual and a rollover
+        accrual of another venue, a paper rollover estimate of the same wallet,
+        one rollover posting a fill explains and one that no fill explains,
+    When: the live and the paper accruals are read, twice each,
+    Then: the live read returns the three other stored rows and the explained
+        posting as a positive cost, ordered by time, but neither the estimate nor
+        the unexplained posting; the paper read returns its estimate as before and
+        no venue posting; repeated reads are equal.
+    """
+    hour = timedelta(hours=1)
+    await _store(
+        repository,
+        [
+            _accrual(1, _T0),
+            _futures_funding(2, _T0 - hour),
+            _accrual(3, _T0 + hour, accrual_type="borrow"),
+            _accrual(4, _T0, mode="paper"),
+            _accrual(5, _T0 + hour / 2, exchange="kraken_equities"),
+            *_fill(1, _XRP_TRADE, _XRP_EUR),
+            _stored(_posting("L1", _T0)),
+            _stored(_posting("L2", _T0, "TGHOST-AAAAA-BBBBBB")),
+        ],
+    )
+    known = _T0 + 2 * hour
+
+    live = await repository.get_accruals_for_pnl(_WALLET, "live", known)
+    paper = await repository.get_accruals_for_pnl(_WALLET, "paper", known)
+
+    assert [(row["exchange"], row["accrual_type"], row["amount"]) for row in live] == [
+        ("kraken_futures", "funding", 2.0),
+        ("kraken", "rollover", 0.002),
+        ("kraken_equities", "rollover", 5.0),
+        ("kraken", "borrow", 3.0),
+    ]
+    assert live[1] == {
+        "instrument_public_id": _XRP_EUR,
+        "exchange": "kraken",
+        "mode": "live",
+        "accrual_type": "rollover",
+        "accrued_at": _T0,
+        "amount": 0.002,
+        "amount_asset": "EUR",
+    }
+    assert [(row["mode"], row["accrual_type"], row["amount"]) for row in paper] == [
+        ("paper", "rollover", 4.0)
+    ]
+    assert await repository.get_accruals_for_pnl(_WALLET, "live", known) == live
+    assert await repository.get_accruals_for_pnl(_WALLET, "paper", known) == paper
+
+
+async def test_accrual_read_bounds_venue_rollovers_like_stored_rows(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Venue postings obey the bounds of the read and the knowledge horizon.
+
+    Given: a stored funding accrual and a rollover posting at each of three
+        instants, every posting observed 90 seconds after its ledger time,
+    When: the live accruals are read with each combination of bounds and as
+        known just before the second posting was observed,
+    Then: both kinds obey ``after_exclusive < time <= through``, and the earlier
+        horizon returns the second funding accrual without its posting.
+    """
+    first, second, third = _T0, _T0 + timedelta(hours=4), _T0 + timedelta(hours=8)
+    rows: list[Base] = [*_fill(1, _XRP_TRADE, _XRP_EUR)]
+    for index, at in enumerate((first, second, third), start=1):
+        rows.extend([_futures_funding(index, at), _stored(_posting(f"L{index}", at))])
+    await _store(repository, rows)
+    known = third + _LAG
+
+    async def read(
+        as_of: datetime, after: datetime | None = None, through: datetime | None = None
+    ) -> list[tuple[datetime, str]]:
+        """Return time and type of the rows one bounded read returns."""
+        found = await repository.get_accruals_for_pnl(
+            _WALLET, "live", as_of, after_exclusive=after, through=through
+        )
+        return [(row["accrued_at"], row["accrual_type"]) for row in found]
+
+    both = ["funding", "rollover"]
+    assert await read(known) == [(at, kind) for at in (first, second, third) for kind in both]
+    assert await read(known, after=first) == [(at, kind) for at in (second, third) for kind in both]
+    assert await read(known, through=second) == [
+        (at, kind) for at in (first, second) for kind in both
+    ]
+    assert await read(known, after=first, through=second) == [(second, kind) for kind in both]
+    assert await read(second + _LAG - timedelta(microseconds=1)) == [
+        (first, "funding"),
+        (first, "rollover"),
+        (second, "funding"),
+    ]
+
+
+async def test_late_posting_at_or_before_the_checkpoint_changes_the_fingerprint(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A resumed replay cannot keep a prefix that lacks a fee that arrived late.
+
+    Given: an anchor, a checkpoint minute, and rollover postings for a minute
+        inside the prefix, for the checkpoint minute itself, for the anchor
+        instant and for the first instant after the checkpoint, all stored by
+        the collector only after the checkpoint was captured,
+    When: the prefix fingerprint is computed at the capture's horizon and at a
+        later horizon,
+    Then: the capture's horizon still yields the empty aggregate; the later
+        horizon counts exactly the two postings in ``(anchor, checkpoint]``,
+        carries their latest observation, and equals the aggregate of the rows
+        the accrual read returns for the same bounds.
+    """
+    anchor, checkpoint = _T0, _T0 + timedelta(minutes=10)
+    captured_at = checkpoint + timedelta(minutes=1)
+    arrived = captured_at + timedelta(minutes=5)
+    times = {
+        "L1": anchor + timedelta(minutes=3),
+        "L2": checkpoint,
+        "L3": anchor,
+        "L4": checkpoint + timedelta(microseconds=1),
+    }
+    postings = [
+        replace(_posting(ledger_id, at), observed_at=arrived + timedelta(seconds=index))
+        for index, (ledger_id, at) in enumerate(times.items())
+    ]
+    await _store(repository, [*_fill(1, _XRP_TRADE, _XRP_EUR), *(_stored(row) for row in postings)])
+    resumed_at = arrived + timedelta(minutes=1)
+
+    captured = await repository.get_pnl_accrual_prefix_fingerprint(
+        _WALLET, "live", anchor, checkpoint, captured_at
+    )
+    resumed = await repository.get_pnl_accrual_prefix_fingerprint(
+        _WALLET, "live", anchor, checkpoint, resumed_at
+    )
+    charged = await repository.get_accruals_for_pnl(
+        _WALLET, "live", resumed_at, after_exclusive=anchor, through=checkpoint
+    )
+    window = NativeRolloverWindow(_WALLET, "live", resumed_at, anchor, checkpoint)
+
+    assert captured == IdAggregate(0, 0, 0, None)
+    assert resumed.count == 2
+    assert resumed.max_timestamp == arrived + timedelta(seconds=1)
+    assert [row["accrued_at"] for row in charged] == [times["L1"], times["L2"]]
+    assert resumed == holding_cost_fingerprint((await _load(repository, window)).assigned)
+    assert (
+        await repository.get_pnl_accrual_prefix_fingerprint(
+            _WALLET, "live", anchor, checkpoint, resumed_at
+        )
+        == resumed
+    )
+
+
+async def test_fingerprint_counts_exactly_the_rows_the_read_charges(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """The fingerprint folds venue costs into the row aggregate and skips what is not charged.
+
+    Given: inside the prefix a live Kraken Futures funding accrual, a stored live
+        Kraken Spot rollover estimate, a paper rollover estimate, a posting a
+        fill explains and a posting whose fill is booked only later,
+    When: the live and the paper fingerprints are computed before and after the
+        late fill is known,
+    Then: the live fingerprint is the funding row's ID folded with the explained
+        posting's identity, without the estimate and the unexplained posting;
+        the paper fingerprint is its estimate's row ID as before; and once the
+        late fill is known the live fingerprint counts its posting too.
+    """
+    anchor, checkpoint = _T0 - timedelta(minutes=1), _T0 + timedelta(minutes=10)
+    known = checkpoint + timedelta(minutes=1)
+    late_order, late_fill = _fill(2, _SOL_TRADE, _SOL_EUR)
+    late_fill.timestamp = known + timedelta(minutes=1)
+    await _store(
+        repository,
+        [
+            _futures_funding(7, _T0 + timedelta(minutes=2)),
+            _accrual(8, _T0 + timedelta(minutes=3)),
+            _accrual(9, _T0 + timedelta(minutes=4), mode="paper"),
+            *_fill(1, _XRP_TRADE, _XRP_EUR),
+            late_order,
+            late_fill,
+            _stored(_posting("L1", _T0)),
+            _stored(_posting("L2", _T0, _SOL_TRADE)),
+        ],
+    )
+    venue_cost = holding_cost_fingerprint([_cost("L1", _XRP_EUR)])
+
+    live = await repository.get_pnl_accrual_prefix_fingerprint(
+        _WALLET, "live", anchor, checkpoint, known
+    )
+    paper = await repository.get_pnl_accrual_prefix_fingerprint(
+        _WALLET, "paper", anchor, checkpoint, known
+    )
+    later = await repository.get_pnl_accrual_prefix_fingerprint(
+        _WALLET, "live", anchor, checkpoint, late_fill.timestamp
+    )
+
+    assert venue_cost.max_timestamp == _T0 + _LAG
+    assert live == IdAggregate(
+        2, 7 + venue_cost.id_sum, venue_cost.max_id, _T0 + timedelta(minutes=2)
+    )
+    assert paper == IdAggregate(1, 9, 9, _T0 + timedelta(minutes=4))
+    assert later.count == 3
+    assert later.id_sum == live.id_sum + holding_cost_fingerprint([_cost("L2", _SOL_EUR)]).id_sum
+
+
+async def test_unreadable_stored_posting_stops_the_live_reads_only(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A corrupt rollover posting fails the live reads and leaves paper alone.
+
+    Given: a stored rollover posting whose fee is not a number,
+    When: the accruals and the fingerprint are read for live and for paper,
+    Then: both live reads name the posting and refuse; both paper reads answer.
+    """
+    await _store(repository, [_stored(replace(_posting("L-BAD", _T0), fee_text="n/a"))])
+    known = _T0 + _LAG
+
+    with pytest.raises(NativeRolloverPostingError, match="venue_ledger_id=L-BAD field=fee_text"):
+        await repository.get_accruals_for_pnl(_WALLET, "live", known)
+    with pytest.raises(NativeRolloverPostingError, match="venue_ledger_id=L-BAD field=fee_text"):
+        await repository.get_pnl_accrual_prefix_fingerprint(_WALLET, "live", _T0 - _LAG, _T0, known)
+    assert await repository.get_accruals_for_pnl(_WALLET, "paper", known) == []
+    assert await repository.get_pnl_accrual_prefix_fingerprint(
+        _WALLET, "paper", _T0 - _LAG, _T0, known
+    ) == IdAggregate(0, 0, 0, None)

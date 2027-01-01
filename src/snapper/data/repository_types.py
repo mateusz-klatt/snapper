@@ -1754,8 +1754,9 @@ class PnlTimelineAccrualRow(TypedDict):
     by ``accrued_at`` ascending. ``amount`` is the NATIVE accrual amount in
     ``amount_asset`` (the notional asset); the API layer converts it into the
     valuation currency before feeding the pure builder's signed ``amount_usd``
-    input. Live spot data currently carries no funding, so this read is normally
-    empty.
+    input. A positive amount is a cost to the holder. Rows come from
+    ``accrual_ledger`` and, for a live Kraken Spot account, from the rollover
+    charges the venue posted (:class:`VenueHoldingCostRow`).
     """
 
     instrument_public_id: str
