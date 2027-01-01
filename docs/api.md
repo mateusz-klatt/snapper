@@ -1185,8 +1185,8 @@ zero when it was received. It is never estimated from a rate.
 | `funding_status` | Meaning |
 |---|---|
 | `complete` | the round is closed and no booking can follow |
-| `partial` | the round is open, the next full hour isn't over, or a booking or an execution is missing |
-| `unassigned` | somebody else traded or held the same contract, or Kraken booked another currency |
+| `partial` | the round is open, the next full hour isn't over, a booking or an execution is missing, or the log has an amount that nothing explains |
+| `unassigned` | somebody else traded or held the same contract, Kraken booked another currency or funding without a contract, or the log contradicts an execution |
 | `unknown` | there is no reading yet |
 | `none` | a rehearsal, or a round that never opened |
 

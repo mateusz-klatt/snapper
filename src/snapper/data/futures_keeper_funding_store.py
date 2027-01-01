@@ -9,14 +9,19 @@ A complete reading is final. Every other one gives way to a later one, but only 
 was compared with exactly the stored row. So nothing that was proven gets lost when two
 executors overlap. A failed reading stores nothing, so the last proven one stays, with its
 time and the part of the log that it covers.
+
+A row that can't be read counts as missing, so it hides neither the other rounds on the page
+nor keeps them from being read. It stays until somebody looks at it.
 """
 
 from collections.abc import Collection
+from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
 from typing import TypedDict
 from typing import cast
 
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -119,6 +124,18 @@ def _to_reading(row: FuturesKeeperRoundFunding) -> RoundFunding:
     )
 
 
+def _readable(rows: Iterable[FuturesKeeperRoundFunding]) -> dict[str, RoundFunding]:
+    """Turn rows back into readings, and leave out a damaged one."""
+    found: dict[str, RoundFunding] = {}
+    for row in rows:
+        try:
+            found[row.round_public_id] = _to_reading(row)
+        except (ArithmeticError, LookupError, TypeError, ValueError) as error:
+            name = type(error).__name__
+            logger.warning("Futures funding: row {} is damaged: {}", row.round_public_id, name)
+    return found
+
+
 async def store_round_funding(
     repository: KeeperRepository, reading: RoundFunding, earlier: RoundFunding | None
 ) -> bool:
@@ -185,7 +202,7 @@ async def load_round_fundings(
         round_public_ids: Client order IDs of the first opening orders.
 
     Returns:
-        The readings by round. A round without one is missing.
+        The readings by round. A round without a readable one is missing.
     """
     if not round_public_ids:
         return {}
@@ -194,4 +211,4 @@ async def load_round_fundings(
         rows = await session.scalars(
             select(model).where(model.round_public_id.in_(round_public_ids))
         )
-        return {row.round_public_id: _to_reading(row) for row in rows}
+        return _readable(rows)

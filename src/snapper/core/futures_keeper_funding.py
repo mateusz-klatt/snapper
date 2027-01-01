@@ -73,7 +73,7 @@ class FundingVerdict:
     Attributes:
         status: ``complete`` when nothing can follow any more, ``partial`` while the round is
             open or something is missing, ``unassigned`` when the bookings can't be given to
-            this round alone.
+            this round alone or the log contradicts itself.
         reason: What keeps it from being complete, as a short code. Empty when it is.
         postings: The bookings that certainly belong to the round, oldest first. None when
             the log doesn't even prove that.
@@ -129,15 +129,16 @@ class RoundFunding:
             earlier: The stored reading of the same round.
 
         Returns:
-            False for an older reading, and after a complete one. True if every earlier
-            execution and booking is here with the same values. Bookings may also go when this
-            reading shows that they can't be given to the round at all.
+            False for an older reading, and after a complete one. True if this one shows that
+            the log contradicts itself or the round, because the earlier sum only misleads
+            then. Otherwise True if every earlier execution and booking is here with the same
+            values.
         """
         known, found = earlier.verdict, self.verdict
         if known.status == "complete" or self.observed_at <= earlier.observed_at:
             return False
-        if not set(known.executions or ()) <= set(found.executions or ()):
-            return False
-        return found.status == "unassigned" or set(known.postings or ()) <= set(
-            found.postings or ()
-        )
+        if found.status == "unassigned":
+            return True
+        return set(known.executions or ()) <= set(found.executions or ()) and set(
+            known.postings or ()
+        ) <= set(found.postings or ())

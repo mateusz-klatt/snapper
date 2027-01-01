@@ -103,18 +103,19 @@ def test_later_reading_may_not_lose_a_booking(
         ("partial", (_OPENED, _CLOSED), True),
         ("partial", (_OPENED,), True),
         ("partial", None, False),
-        ("unassigned", None, False),
+        ("unassigned", None, True),
         ("partial", (replace(_OPENED, fee_usd=Decimal("0.0142")), _CLOSED), False),
     ],
 )
 def test_later_reading_may_not_lose_an_execution(
     status: FundingReadingStatus, executions: tuple[RoundExecution, ...] | None, expected: bool
 ) -> None:
-    """What the log has confirmed once can't become unknown.
+    """What the log has confirmed once can't become unknown, unless the log contradicts it.
 
-    Given: A reading with one confirmed execution.
+    Given: A reading of an open round with one confirmed execution.
     When: A later one has it too, doesn't confirm it any more, or has another fee.
-    Then: It may replace the earlier one only with the same execution.
+    Then: It may replace the earlier one with the same execution, or if it shows a
+        contradiction. Otherwise a closed round could keep the sum of an open one for ever.
     """
     stored = _reading(FundingVerdict("partial", "round_open", (), (_OPENED,)))
 

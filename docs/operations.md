@@ -2057,7 +2057,8 @@ key that may read the account history, like `round-fee`.
 - **Where:** `futures_keeper_round_funding` holds one row per round with Kraken's
     ID and time of every booking, the executions with their prices and booked
     fees, and the part of the log that was read. A complete reading is final. A
-    failed one changes nothing.
+    failed one changes nothing. If the log contradicts the round, the earlier sum
+    goes, because it would only mislead.
 - **After a failure** the task waits 10 minutes, then twice as long each time, at
     most 320 minutes. Rounds that ended within the last 14 days are caught up,
     also after a restart.

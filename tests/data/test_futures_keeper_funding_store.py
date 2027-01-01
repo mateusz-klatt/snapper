@@ -12,8 +12,10 @@ from pathlib import Path
 from uuid import uuid7
 
 import pytest
+from loguru import logger
 from sqlalchemy import delete
 from sqlalchemy import insert
+from sqlalchemy import update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
@@ -197,10 +199,57 @@ async def test_complete_reading_is_final(
     complete = replace(reading, verdict=FundingVerdict("complete", "", _BOOKED))
     assert await store_round_funding(repository, complete, None)
 
-    for verdict in (FundingVerdict("partial", "hour_missing", ()), FundingVerdict("unassigned")):
+    for verdict in (FundingVerdict("partial", "balance_gap", ()), FundingVerdict("unassigned")):
         assert not await store_round_funding(repository, _later(complete, 1440, verdict), complete)
 
     assert await _stored(repository, reading) == complete
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [
+        ({"postings": [{"id": 1}]}, "KeyError"),
+        ({"postings": [{"id": 1, "booked_at": "noon", "amount_usd": "1"}]}, "ValueError"),
+        (
+            {"postings": [{"id": 1, "booked_at": "2026-08-24", "amount_usd": "much"}]},
+            "InvalidOperation",
+        ),
+        ({"executions": [None]}, "TypeError"),
+    ],
+)
+async def test_damaged_row_counts_as_missing(
+    repository: SQLAlchemyRepository,
+    reading: RoundFunding,
+    damage: dict[str, list[object]],
+    error: str,
+) -> None:
+    """One row that can't be read may not hide the readings of all the other rounds.
+
+    Given: Two stored readings, one of which has got a booking or an execution without its
+        values, or with values that are none.
+    When: Both are loaded.
+    Then: Only the other one comes back, and the log names the damaged one.
+    """
+    damaged = replace(reading, round_public_id=str(uuid7()))
+    for stored in (reading, damaged):
+        assert await store_round_funding(repository, stored, None)
+    model = FuturesKeeperRoundFunding
+    async with repository.session() as session:
+        await session.execute(
+            update(model).where(model.round_public_id == damaged.round_public_id).values(**damage)
+        )
+        await session.commit()
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(message.record["message"]), level="WARNING")
+    try:
+        found = await load_round_fundings(
+            repository, [reading.round_public_id, damaged.round_public_id]
+        )
+    finally:
+        logger.remove(sink)
+
+    assert found == {reading.round_public_id: reading}
+    assert messages == [f"Futures funding: row {damaged.round_public_id} is damaged: {error}"]
 
 
 @pytest.mark.parametrize(

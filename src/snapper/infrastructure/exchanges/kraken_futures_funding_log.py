@@ -39,9 +39,11 @@ A complete reading is final, so nothing in it may be a guess:
 - From the opening on, every entry in US dollars begins with the balance that the one before
   left. So no booking is missing. A balance that Kraken doesn't name proves nothing.
 - Every other amount for the contract is the booking of a full hour. It was made at that hour,
-  and the funding alone explains it.
+  and the funding alone explains it. A booking at another time may be late and belong to an
+  earlier round.
 
-Everything else ends as ``partial`` or ``unassigned``, with the reason.
+Everything else ends as ``partial`` or ``unassigned``, with the reason. What is less than
+0.0001 US dollars in one trade can't be seen this way, because Kraken rounds it.
 """
 
 from collections.abc import Iterable
