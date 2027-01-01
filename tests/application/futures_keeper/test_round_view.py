@@ -1,13 +1,22 @@
 """Tests for the read-only view of the futures keeper rounds (#1420)."""
 
 from dataclasses import asdict
+from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
+from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
+import pytest
+
+from snapper.application.futures_keeper import closed_pnl
 from snapper.application.futures_keeper.round_view import describe_rounds
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.types import TradeSideEnum
 from tests.helpers.keeper_rounds import KEEPER_START
 from tests.helpers.keeper_rounds import KEEPER_WALLET
 from tests.helpers.keeper_rounds import closed_strategy_round
@@ -26,6 +35,117 @@ def _by_scope(*records: KeeperRecord) -> dict[KeeperScope, list[KeeperRecord]]:
     for record in records:
         found.setdefault(record.order.scope, []).append(record)
     return found
+
+
+@pytest.mark.parametrize("estimate", [False, True])
+async def test_closed_keeper_prices_use_native_fills(
+    monkeypatch: pytest.MonkeyPatch, estimate: bool
+) -> None:
+    """Use native prices and close time even when the acknowledgement is also stored.
+
+    Given: A complete round with the same opening fill ingested twice.
+    When: Reading the closed price result at the closing fill's effective time.
+    Then: The gain is counted once and the fee provenance follows the selected fills.
+    """
+    records = closed_strategy_round()
+    if estimate:
+        records = [
+            replace(record, fee=None) if record.event.startswith(FILL_PREFIX) else record
+            for record in records
+        ]
+    records.append(records[1])
+    load = AsyncMock(return_value=_by_scope(*records, *open_operator_round()))
+    monkeypatch.setattr(closed_pnl, "load_wallet_records", load)
+    repo = Mock()
+    close_at = KEEPER_START + timedelta(minutes=2)
+    result = await closed_pnl.read_closed_keeper_pnl(
+        repo, KEEPER_WALLET, KEEPER_START, close_at, _NOW
+    )
+    assert result is not None
+    assert result["closed_round_count"] == 1
+    assert result["last_close_at"] == close_at.isoformat()
+    assert Decimal(str(result["realized_price"])) == Decimal("0.03")
+    assert result["fee_source"] == ("estimated" if estimate else "recorded")
+    assert Decimal(str(result["execution_fee"])) == Decimal("0.028215" if estimate else "0.0283")
+    assert Decimal(str(result["result_before_funding"])) == Decimal(
+        "0.001785" if estimate else "0.0017"
+    )
+    load.assert_awaited_once_with(
+        repo, (KEEPER_WALLET,), (KEEPER_START - timedelta(days=1)).date(), "live", as_of=_NOW
+    )
+
+
+async def test_closed_keeper_prices_preserve_short_sign(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short loses value when its closing price is higher.
+
+    Given: Complete native fills for a short that closed above its entry.
+    When: The keeper contribution is read.
+    Then: The price result is negative independently of the fee.
+    """
+    records = [
+        replace(
+            record, side=TradeSideEnum.SELL if record.order.purpose == "open" else TradeSideEnum.BUY
+        )
+        for record in closed_strategy_round()
+    ]
+    monkeypatch.setattr(
+        closed_pnl, "load_wallet_records", AsyncMock(return_value=_by_scope(*records))
+    )
+    result = await closed_pnl.read_closed_keeper_pnl(
+        Mock(), KEEPER_WALLET, KEEPER_START, _NOW, _NOW
+    )
+    assert result is not None
+    assert Decimal(str(result["realized_price"])) == Decimal("-0.03")
+
+
+@pytest.mark.parametrize(
+    "gap",
+    [
+        "unknown",
+        "ack_only",
+        "before_start",
+        "before_close",
+        "invalid_time",
+        "reused_id",
+        "bad_side",
+        "rounded",
+    ],
+)
+async def test_closed_keeper_prices_require_proof(
+    monkeypatch: pytest.MonkeyPatch, gap: str
+) -> None:
+    """Unavailable native evidence cannot produce a closed contribution.
+
+    Given: An unproven execution, a duplicate ID across orders, or a clipped effective window.
+    When: Reading the journal for a closed-round contribution.
+    Then: No numbers are returned for that round.
+    """
+    records = closed_strategy_round()
+    since, until = KEEPER_START, _NOW
+    if gap == "unknown":
+        records = unknown_round()
+    elif gap == "ack_only":
+        records[4] = replace(records[4], event=ACCEPTED)
+    elif gap == "before_start":
+        since += timedelta(seconds=1)
+    elif gap == "before_close":
+        until = KEEPER_START + timedelta(minutes=1)
+    elif gap == "invalid_time":
+        records[4] = replace(records[4], happened_at=KEEPER_START - timedelta(seconds=1))
+    elif gap == "reused_id":
+        records[4] = replace(records[4], event=records[1].event)
+    elif gap == "bad_side":
+        records[4] = replace(records[4], side=TradeSideEnum.BUY)
+    else:
+        records[4] = replace(
+            records[4], price=Decimal("94100.123456789012345678901234567890123456789")
+        )
+    monkeypatch.setattr(
+        closed_pnl, "load_wallet_records", AsyncMock(return_value=_by_scope(*records))
+    )
+    assert (
+        await closed_pnl.read_closed_keeper_pnl(Mock(), KEEPER_WALLET, since, until, _NOW) is None
+    )
 
 
 def test_empty_journal_has_no_rounds() -> None:
