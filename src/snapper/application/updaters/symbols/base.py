@@ -1252,6 +1252,6 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
             try:
                 self._cleanup_zmq()
             finally:
-                self.repository = None
                 if repository is not None:
                     repository.dispose()
+                self.repository = None
