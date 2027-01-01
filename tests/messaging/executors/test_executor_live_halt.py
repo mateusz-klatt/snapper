@@ -2085,8 +2085,9 @@ async def test_stop_rehearsal_sends_the_exit_before_the_other_cancels(
         out each cancel, but the reply is lost, so each one takes its limit of five seconds.
     When: An exit is accepted at :21, while the first cancel is under way.
     Then: It leaves at :25, exactly once, and fills. The other cancels follow it. Behind them
-        it would have been refused, because five lost replies stop the client for a minute.
-        The cancels that don't leave because of this are failed, so the stop repeats them.
+        the client would have refused it, because after five lost replies it sends nothing
+        for a minute. This now only meets the last two cancels. They count as failed, so the
+        stop repeats them.
     """
     start = datetime(2026, 12, 28, 17, 36, 16, tzinfo=UTC)
     resting = [f"resting-{number}" for number in range(8)]
@@ -2095,6 +2096,18 @@ async def test_stop_rehearsal_sends_the_exit_before_the_other_cancels(
     monkeypatch.setattr(rehearsal_executor, "_publish_order_status", AsyncMock(return_value=True))
     monkeypatch.setattr(rehearsal_executor, "_publish_execution", fill)
     client = rehearsal_executor._require_exchange_client()
+    client._ccxt_client.set_markets(
+        [
+            {
+                "id": "XXBTZUSD",
+                "symbol": "BTC/USD",
+                "base": "BTC",
+                "quote": "USD",
+                "spot": True,
+                "precision": {"amount": 1e-8, "price": 0.1},
+            }
+        ]
+    )
     with freeze_time_around_running_loop(start) as clock:
 
         def note(order_id: str) -> None:
@@ -2110,14 +2123,13 @@ async def test_stop_rehearsal_sends_the_exit_before_the_other_cancels(
             clock.tick(KRAKEN_CANCEL_TIMEOUT_S - 1)
             raise ccxt.RequestTimeout("lost CancelOrder reply")
 
-        async def accept(order: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        def accept(*_: object) -> dict[str, object]:
             """Accept the exit at once."""
-            assert order.client_order_id is not None
-            note(order.client_order_id)
-            return _snapshot(order.client_order_id)
+            note("manual-exit")
+            return {"id": "venue-manual-exit", "status": "open", "amount": 1.0, "price": 100.0}
 
         monkeypatch.setattr(client._ccxt_client, "cancel_order", lost_cancel)
-        monkeypatch.setattr(client, "create_order", accept)
+        monkeypatch.setattr(client._ccxt_client, "create_order", accept)
         await seed_position(halt_repo, 1.0, leverage=2)
         for client_id in resting:
             order = halt_order(client_id, side="buy")
@@ -2137,11 +2149,12 @@ async def test_stop_rehearsal_sends_the_exit_before_the_other_cancels(
         (14, "venue-resting-2"),
         (19, "venue-resting-3"),
         (24, "venue-resting-4"),
+        (29, "venue-resting-5"),
     ]
     fill.assert_awaited_once()
     attempts = [await _command(halt_repo, cancel.command_public_id) for cancel in cancels]
-    assert [attempt.status for attempt in attempts] == ["dispatched"] * 5 + ["failed"] * 3
-    assert {attempt.last_error for attempt in attempts[5:]} == {"Circuit breaker open"}
+    assert [attempt.status for attempt in attempts] == ["dispatched"] * 6 + ["failed"] * 2
+    assert {attempt.last_error for attempt in attempts[6:]} == {"Circuit breaker open"}
 
 
 async def test_refused_cancel_with_an_unread_order_lets_the_exit_leave_once(
