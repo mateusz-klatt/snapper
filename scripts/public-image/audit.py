@@ -1,0 +1,225 @@
+"""Check the exact OCI archive used for the native public-image smoke test."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+from pathlib import PurePosixPath
+from typing import IO
+from typing import Any
+
+_GITLEAKS = "ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+_PRIVATE_PATHS = frozenset({"proprietary", "proprietary-strategies", ".git", ".ssh", ".secrets"})
+_CREDENTIAL_FILE = re.compile(
+    r"\.env(?:\..*)?|prod\.toml|\.netrc|\.git-credentials|id_(?:rsa|ed25519).*"
+)
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_INDEX = "application/vnd.oci.image.index.v1+json"
+
+
+def member(archive: tarfile.TarFile, name: str) -> IO[bytes]:
+    """Only process regular archive members and leave all image paths unextracted."""
+    entry = archive.getmember(name)
+    if not entry.isfile():
+        raise ValueError(f"Expected a regular OCI blob at {name}")
+    stream = archive.extractfile(entry)
+    if stream is None:
+        raise ValueError(f"Missing OCI blob at {name}")
+    return stream
+
+
+def blob_path(digest: str) -> str:
+    """Convert a validated OCI sha256 descriptor to its archive path."""
+    kind, _, value = digest.partition(":")
+    if kind != "sha256" or not _SHA256.fullmatch(value):
+        raise ValueError("Invalid OCI sha256 descriptor")
+    return f"blobs/sha256/{value}"
+
+
+def read_json(archive: tarfile.TarFile, name: str) -> dict[str, Any]:
+    """Read an external OCI JSON object at the archive boundary."""
+    with member(archive, name) as stream:
+        obj = json.load(stream)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected an OCI JSON object")
+    return obj
+
+
+def unsafe_name(name: str) -> bool:
+    """Recognize private repository and credential paths in every historical layer."""
+    path = PurePosixPath(name)
+    return bool(_PRIVATE_PATHS.intersection(path.parts) or _CREDENTIAL_FILE.fullmatch(path.name))
+
+
+def stage_layer(archive: tarfile.TarFile, digest: str, staged: Path) -> int:
+    """Keep every layer's regular files separate, without extracting any links or devices."""
+    entries = 0
+    with (
+        member(archive, blob_path(digest)) as source,
+        tarfile.open(fileobj=source, mode="r|*") as layer,
+    ):
+        for entry in layer:
+            entries += 1
+            path = PurePosixPath(entry.name)
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError(f"Invalid file path in OCI layer {digest}")
+            if unsafe_name(entry.name) or (
+                (entry.islnk() or entry.issym()) and unsafe_name(entry.linkname)
+            ):
+                raise ValueError(f"Private or credential path in OCI layer {digest}")
+            if entry.isfile():
+                target = staged.joinpath(*path.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                content = layer.extractfile(entry)
+                if content is None:
+                    raise ValueError(f"Unreadable file in OCI layer {digest}")
+                with content, target.open("xb") as output:
+                    shutil.copyfileobj(content, output)
+    return entries
+
+
+def write_json(path: Path, value: object) -> None:
+    """Write portable evidence without staging the underlying image."""
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def write_provenance(results: Path, provenance: dict[str, Any]) -> None:
+    """Record the base digests from the actual build's attestation."""
+    write_json(results / "provenance.json", provenance)
+    materials = provenance["predicate"]["materials"]
+    bases = [item for item in materials if item["uri"].startswith("pkg:docker/")]
+    names = {base["uri"].partition("@")[0].rsplit("/", 1)[-1] for base in bases}
+    if not {"python", "node", "caddy"} <= names or not all(
+        _SHA256.fullmatch(base["digest"].get("sha256", "")) for base in bases
+    ):
+        raise ValueError("Missing resolved Python, Node or Caddy base image digest")
+    write_json(results / "base-images.json", bases)
+
+
+def attestations(
+    archive: tarfile.TarFile,
+    descriptors: list[dict[str, Any]],
+    manifest_digest: str,
+    results: Path,
+) -> None:
+    """Export provenance and SPDX for this platform's exact image manifest."""
+    sboms = []
+    provenances = []
+    for descriptor in descriptors:
+        if descriptor.get("annotations", {}).get("vnd.docker.reference.digest") != manifest_digest:
+            continue
+        reference = read_json(archive, blob_path(descriptor["digest"]))
+        for item in reference["layers"]:
+            statement = read_json(archive, blob_path(item["digest"]))
+            if not any(
+                subject.get("digest", {}).get("sha256") == manifest_digest.split(":", 1)[1]
+                for subject in statement.get("subject", [])
+            ):
+                raise ValueError("Attestation subject differs from the native image manifest")
+            predicate = statement["predicate"]
+            match statement["predicateType"]:
+                case "https://slsa.dev/provenance/v0.2":
+                    provenances.append(statement)
+                case "https://spdx.dev/Document":
+                    sboms.append(predicate)
+    if len(provenances) != 1 or not sboms:
+        raise ValueError("Expected BuildKit provenance and SPDX for the native image manifest")
+    write_provenance(results, provenances[0])
+    packages = [package for sbom in sboms for package in sbom.get("packages", [])]
+    if not any(
+        package.get("name") == "react"
+        and package.get("licenseDeclared") not in {None, "", "NONE", "NOASSERTION"}
+        for package in packages
+    ):
+        raise ValueError("Frontend package and licence metadata is missing from SPDX")
+    for index, sbom in enumerate(sboms, 1):
+        write_json(results / f"sbom-{index}.spdx.json", sbom)
+
+
+def audit(image: Path, results: Path, arch: str, revision: str, config_digest: str) -> None:
+    """Match the loaded image to the audited OCI manifest, then inspect every layer."""
+    with tarfile.open(image) as archive, tempfile.TemporaryDirectory() as work:
+        scan_input = Path(work)
+        descriptors = read_json(archive, "index.json")["manifests"]
+        if len(descriptors) == 1 and descriptors[0]["mediaType"] == _INDEX:
+            descriptors = read_json(archive, blob_path(descriptors[0]["digest"]))["manifests"]
+        (selected,) = [
+            item
+            for item in descriptors
+            if item.get("platform", {}).get("os") == "linux"
+            and item.get("platform", {}).get("architecture") == arch
+        ]
+        digest = selected["digest"]
+        manifest = read_json(archive, blob_path(digest))
+        if manifest["config"]["digest"] != config_digest:
+            raise ValueError("Loaded image config differs from the archive")
+        config = read_json(archive, blob_path(config_digest))
+        labels = config["config"]["Labels"]
+        if labels.get("org.opencontainers.image.revision") != revision or not all(
+            labels.get(f"org.opencontainers.image.{label}")
+            for label in ("source", "licenses", "version")
+        ):
+            raise ValueError("Required OCI labels are missing or inconsistent")
+        write_json(scan_input / "image-config.json", config)
+        attestations(archive, descriptors, digest, results)
+        layers = [
+            {
+                "digest": layer["digest"],
+                "entries": stage_layer(archive, layer["digest"], scan_input / f"layer-{index}"),
+            }
+            for index, layer in enumerate(manifest["layers"], 1)
+        ]
+        write_json(
+            results / "image-layers.json",
+            {"manifest": digest, "config": config_digest, "layers": layers},
+        )
+        scan = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--read-only",
+                "--network",
+                "none",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "--mount",
+                f"type=bind,source={scan_input},target=/scan,readonly",
+                _GITLEAKS,
+                "dir",
+                "--redact=100",
+                "--ignore-gitleaks-allow",
+                "--max-archive-depth=2",
+                "/scan",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=600,
+        )
+        write_json(
+            results / "secret-scan.json", {"scanner": _GITLEAKS, "exit_code": scan.returncode}
+        )
+        if scan.returncode != 0:
+            raise RuntimeError(f"The all-layer secret scan failed (exit {scan.returncode})")
+        print(f"Audited {len(layers)} layers and the configuration of {digest}")
+
+
+def main() -> None:
+    """Read workflow arguments and propagate any check failure."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("results", type=Path)
+    parser.add_argument("arch", choices=("amd64", "arm64"))
+    parser.add_argument("revision")
+    parser.add_argument("config_digest")
+    args = parser.parse_args()
+    audit(args.archive, args.results, args.arch, args.revision, args.config_digest)
+
+
+if __name__ == "__main__":
+    main()
