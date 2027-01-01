@@ -50008,7 +50008,9 @@ class DatabaseRepository:
         ).scalar_one_or_none()
 
     @staticmethod
-    def acquire_symbol_updater_lock_sync(session: SyncSession) -> None:
+    def acquire_symbol_updater_lock_sync(
+        session: SyncSession, *, lock_timeout_ms: int | None = None
+    ) -> None:
         """Acquire the catalog-wide transaction-scoped lock for symbol updaters.
 
         All exchange symbol updaters serialize on the single shared catalog
@@ -50024,6 +50026,8 @@ class DatabaseRepository:
 
         Args:
             session: Caller-owned synchronous SQLAlchemy session.
+            lock_timeout_ms: Optional upper bound on PostgreSQL lock waits until the transaction
+                ends. A tighter existing timeout is preserved.
 
         Raises:
             TypeError: If a SQLite session does not expose a ``sqlite3.Connection``.
@@ -50032,6 +50036,16 @@ class DatabaseRepository:
         dialect = session.get_bind().dialect.name
         if dialect == "postgresql":
             _enter_pg_read_committed_sync(session)
+            if lock_timeout_ms is not None:
+                session.execute(
+                    text(
+                        "SELECT set_config('lock_timeout', CASE WHEN "
+                        "current_setting('lock_timeout')::interval = interval '0' OR "
+                        "current_setting('lock_timeout')::interval > CAST(:timeout AS interval) "
+                        "THEN CAST(:timeout AS text) ELSE current_setting('lock_timeout') END, true)"
+                    ),
+                    {"timeout": f"{lock_timeout_ms}ms"},
+                )
             session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:identity))"),
                 {"identity": SYMBOL_UPDATER_LOCK_IDENTITY},
