@@ -176,7 +176,9 @@ class FuturesKeeperOwnerStateResponse(StrictBody):
     Attributes:
         web_enabled: Whether live browser mutations are enabled (disabled until drill passes).
         switch: Current ``futures_keeper_switch`` setting (``off``, ``dry_run``, or ``on``).
-        live_obstacle: Platform-level obstacle preventing live opens, or None.
+        live_obstacle: What prevents every live opening of this wallet now, or None.
+        live_obstacle_code: Stable code of ``live_obstacle``, or None. A conflict of the
+            opening route carries the same code.
         binding: Verified live Kraken Futures account binding, or None when unavailable.
         binding_error: Safe failure detail when live binding could not be verified.
         wallet_result_usd: Cumulative realized live keeper result in USD for the
@@ -190,6 +192,7 @@ class FuturesKeeperOwnerStateResponse(StrictBody):
     web_enabled: bool
     switch: Literal["off", "dry_run", "on"]
     live_obstacle: str | None = None
+    live_obstacle_code: str | None = None
     binding: FuturesKeeperBindingView | None = None
     binding_error: str | None = None
     wallet_result_usd: str | None = None

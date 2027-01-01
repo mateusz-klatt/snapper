@@ -1,5 +1,6 @@
-"""Verify #1150 Part 3 owner browser REST routes for the live futures keeper."""
+"""Verify the owner browser REST routes for the live futures keeper."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
+from threading import Event
 from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -77,6 +79,8 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossState
+from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 from snapper.data.futures_keeper_request_store import bind_open_round
 from snapper.data.futures_keeper_request_store import claim_next_request
 from snapper.data.futures_keeper_request_store import enqueue_open_request
@@ -450,6 +454,7 @@ def test_disabled_by_default_gate_and_state_preview(
         harness.settings.values[FUTURES_KEEPER_OWNER_WEB_ENABLED] = raw
         state = harness.client.get("/api/futures-keeper/live/state")
         assert state.status_code == 200
+        assert state.headers["Cache-Control"] == "private, no-store"
         body = state.json()
         assert body["web_enabled"] is False
         assert body["binding"]["wallet_public_id"] == harness.binding.wallet_public_id
@@ -779,26 +784,12 @@ def test_close_under_halt_idempotent_replay_and_status_poll(harness: _Harness) -
     assert harness.client.get("/api/futures-keeper/live/requests/not-a-uuid").status_code == 422
 
 
-def test_state_and_status_hide_another_owners_request(harness: _Harness) -> None:
-    """Keep another owner's durable request out of the state and status responses.
-
-    Given: Two active owners and one live request for the first owner.
-    When: The second owner reads state and polls the first owner's exact request UUID.
-    Then: The shared binding remains visible, the request is absent from state, and polling
-        returns the same 404 as an unknown UUID.
-    """
-    payload = harness.open_body()
-    created = harness.client.post(
-        "/api/futures-keeper/live/open", json=payload, headers=harness.cookie_headers()
-    )
-    assert created.status_code == 202
-    request_path = f"/api/futures-keeper/live/requests/{created.json()['request']['public_id']}"
-    assert harness.client.get(request_path).status_code == 200
-
+def _add_owner(harness: _Harness) -> str:
+    """Add a second active admin owner without another binding and return its identity."""
     other_owner_id = str(uuid7())
 
     async def insert_other_owner() -> None:
-        """Add a second active admin owner without creating another binding."""
+        """Store the owner in one transaction."""
         async with harness.repo.session() as session:
             session.add(
                 User(
@@ -816,7 +807,26 @@ def test_state_and_status_hide_another_owners_request(harness: _Harness) -> None
             await session.commit()
 
     anyio.run(insert_other_owner)
-    harness.verify_mock.return_value = _claims(other_owner_id)
+    return other_owner_id
+
+
+def test_state_and_status_hide_another_owners_request(harness: _Harness) -> None:
+    """Keep another owner's durable request out of the state and status responses.
+
+    Given: Two active owners and one live request for the first owner.
+    When: The second owner reads state and polls the first owner's exact request UUID.
+    Then: The shared binding remains visible, the request is absent from state, and polling
+        returns the same 404 as an unknown UUID.
+    """
+    payload = harness.open_body()
+    created = harness.client.post(
+        "/api/futures-keeper/live/open", json=payload, headers=harness.cookie_headers()
+    )
+    assert created.status_code == 202
+    request_path = f"/api/futures-keeper/live/requests/{created.json()['request']['public_id']}"
+    assert harness.client.get(request_path).status_code == 200
+
+    harness.verify_mock.return_value = _claims(_add_owner(harness))
     response = harness.client.get("/api/futures-keeper/live/state")
     assert response.status_code == 200
     state = response.json()
@@ -1008,6 +1018,157 @@ def test_open_readiness_conflicts_stale_binding_and_validation_errors(harness: _
         ).json()["detail"]["error_code"]
         == LIVE_HALT_LATCHED
     )
+
+
+@pytest.mark.parametrize(
+    ("condition", "wallet_result", "expected_code"),
+    [
+        ("reset", Decimal("-20"), None),
+        ("trip", Decimal(0), "loss_limit_reached"),
+        ("account_mismatch", Decimal(0), "loss_account_mismatch"),
+        ("foreign", Decimal(0), "loss_foreign_position"),
+        ("unknown", Decimal(0), "loss_result_unknown"),
+        ("fallback_cap", Decimal("-8"), "loss_limit_reached"),
+        ("sibling_cap", Decimal("-5"), "loss_limit_reached"),
+        ("bad_sibling", Decimal(0), "bad_settings"),
+    ],
+)
+def test_state_and_open_share_the_wallet_loss_guard(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    condition: str,
+    wallet_result: Decimal,
+    expected_code: str | None,
+) -> None:
+    """Use durable wallet risk for browser readiness and keep cumulative results visible.
+
+    Given: A verified wallet with a scoped loss state, or an applicable wallet-wide ceiling.
+    When: The owner reads readiness, requests confirmation, and submits signed opening terms.
+    Then: The routes agree on the block and the preview retains the cumulative realized result.
+    """
+    now = harness.now
+    wallet = harness.binding.wallet_public_id
+    trip = KeeperLossTrip(wallet, "live", now, Decimal("-20"), Decimal("8"), "a" * 64)
+    states = {
+        "reset": KeeperLossState(None, reset_at=now, baseline_usd=wallet_result),
+        "trip": KeeperLossState(trip),
+        "account_mismatch": KeeperLossState(None, unknown_since=now, account_mismatch=True),
+        "foreign": KeeperLossState(None, foreign_position_since=now),
+        "unknown": KeeperLossState(None, unknown_since=now),
+    }
+    read_loss = AsyncMock(return_value=states.get(condition, KeeperLossState(None)))
+    monkeypatch.setattr(KeeperTables, "read_loss_state", read_loss)
+    rate = Decimal("1.10") if condition == "sibling_cap" else None
+    monkeypatch.setattr(KeeperTables, "read_loss_usd_rate", AsyncMock(return_value=rate))
+    monkeypatch.setattr(routes, "_wallet_live_result", lambda _records, _wallet: wallet_result)
+    if condition in {"sibling_cap", "bad_sibling"}:
+        harness.settings.values[FUTURES_KEEPER_TARGETS] = {
+            ETH: TARGET,
+            BTC: {**TARGET, "loss_limit_usd": "5" if condition == "sibling_cap" else "bad"},
+        }
+
+    state_response = harness.client.get("/api/futures-keeper/live/state")
+    assert state_response.status_code == 200
+    state = state_response.json()
+    assert Decimal(state["wallet_result_usd"]) == wallet_result
+    assert (state["live_obstacle"] is None) is (expected_code is None)
+    assert state["live_obstacle_code"] == expected_code
+    eth = next(preview for preview in state["contracts"] if preview["instrument"] == ETH)
+    assert eth["loss_limit_reached"] is (expected_code == "loss_limit_reached")
+
+    body = harness.open_body()
+    terms = {
+        key: value for key, value in body.items() if key in FuturesKeeperLiveOpenTerms.model_fields
+    }
+    path = "/api/futures-keeper/live/open"
+    headers = harness.cookie_headers()
+    confirmation = harness.client.post(f"{path}/confirmation", json=terms, headers=headers)
+    submitted = harness.client.post(path, json=body, headers=headers)
+    if condition != "bad_sibling":
+        assert read_loss.await_count == 3
+        read_loss.assert_awaited_with(wallet, "live")
+    if expected_code is None:
+        assert confirmation.status_code == 200 and submitted.status_code == 202
+    else:
+        for response in (confirmation, submitted):
+            assert response.status_code == 409
+            assert response.json()["detail"]["error_code"] == expected_code
+        assert harness.client.get("/api/futures-keeper/live/state").json()["active_requests"] == []
+
+
+@pytest.mark.parametrize("lookup", ["read_loss_state", "read_loss_usd_rate"])
+def test_unreadable_loss_guard_blocks_openings_but_shows_the_open_request(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, lookup: str
+) -> None:
+    """Refuse a new opening without hiding the request that the owner may have to close.
+
+    Given: An accepted opening, and a loss guard or a rate that can't be read.
+    When: The owner reads the state and submits another opening.
+    Then: The state names the obstacle and still has the request, and the opening is refused.
+    """
+    path = "/api/futures-keeper/live/open"
+    first = harness.client.post(path, json=harness.open_body(), headers=harness.cookie_headers())
+    assert first.status_code == 202
+    monkeypatch.setattr(KeeperTables, lookup, AsyncMock(side_effect=TimeoutError("db")))
+
+    state = harness.client.get("/api/futures-keeper/live/state")
+    assert state.status_code == 200
+    assert state.json()["live_obstacle_code"] == "loss_result_unknown"
+    assert [row["public_id"] for row in state.json()["active_requests"]] == [
+        first.json()["request"]["public_id"]
+    ]
+    refused = harness.client.post(path, json=harness.open_body(), headers=harness.cookie_headers())
+    assert refused.status_code == 503
+    assert refused.json()["detail"]["error_code"] == "request_outcome_unknown"
+
+
+@pytest.mark.parametrize(
+    ("obstacle", "code", "answer"),
+    [
+        ("stop", LIVE_HALT_LATCHED, (409, LIVE_HALT_LATCHED)),
+        ("switch", "switch_off", (409, "switch_off")),
+        ("trading", "live_trading_disabled", (409, "live_trading_disabled")),
+        ("unreadable", "instructions_unreadable", (503, "request_outcome_unknown")),
+    ],
+)
+def test_state_names_the_platform_obstacle_of_an_opening(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    obstacle: str,
+    code: str,
+    answer: tuple[int, str],
+) -> None:
+    """Give the browser a stable code for the obstacle that an opening would meet.
+
+    Given: The stop, the switch, the trading mode or an unreadable input blocks openings.
+    When: The owner reads the state and submits an opening.
+    Then: The state names the code, and the opening isn't accepted.
+    """
+
+    async def latch_stop() -> None:
+        """Latch the live stop."""
+        async with harness.repo.session() as session:
+            await latch_live_halt(session, "stop", SYSTEM_ACTOR)
+            await session.commit()
+
+    if obstacle == "stop":
+        anyio.run(latch_stop)
+    elif obstacle == "switch":
+        harness.settings.values[FUTURES_KEEPER_SWITCH] = "off"
+    elif obstacle == "trading":
+        harness.settings.values[LIVE_TRADING_MODE] = "halted"
+    else:
+        monkeypatch.setattr(
+            KeeperTables, "_read_durable_flat_cutoffs", AsyncMock(side_effect=TimeoutError("db"))
+        )
+
+    state = harness.client.get("/api/futures-keeper/live/state").json()
+    assert state["live_obstacle_code"] == code and state["live_obstacle"]
+    submitted = harness.client.post(
+        "/api/futures-keeper/live/open", json=harness.open_body(), headers=harness.cookie_headers()
+    )
+    assert (submitted.status_code, submitted.json()["detail"]["error_code"]) == answer
+    assert harness.client.get("/api/futures-keeper/live/state").json()["active_requests"] == []
 
 
 def test_uncertain_database_and_missing_settings_service_return_503(
@@ -1271,6 +1432,147 @@ def test_recover_exact_receipt_after_confirmation_expires_and_web_switch_is_off(
         assert missing.headers["Cache-Control"] == "private, no-store"
 
 
+def _confirmation_end(key: JsonValue) -> datetime:
+    """Return the first moment at which no process can accept a key any more."""
+    issued_at = datetime.fromtimestamp(UUID(str(key)).time / 1000, UTC)
+    return issued_at + timedelta(minutes=2, seconds=30)
+
+
+def _open_through_keeper(harness: _Harness) -> str:
+    """Fill one browser opening at the synthetic venue and return its request."""
+    clock = FakeClock(harness.now)
+    tables = KeeperTables(harness.repo, harness.settings, selection=_selection(harness.binding))
+    venue = _LedgerVenue(tables, clock)
+    keeper = FuturesTargetKeeper(tables, venue, harness.binding.wallet_public_id, clock)
+    opening = harness.client.post(
+        "/api/futures-keeper/live/open", json=harness.open_body(), headers=harness.cookie_headers()
+    )
+    assert opening.status_code == 202
+    anyio.run(keeper.make_pass)
+    return str(opening.json()["request"]["public_id"])
+
+
+@pytest.mark.parametrize(
+    ("action", "late_code"), [("open", "stale_reference_price"), ("close", "confirmation_expired")]
+)
+def test_lost_submission_is_denied_only_once_it_cannot_be_accepted(
+    harness: _Harness, action: str, late_code: str
+) -> None:
+    """Give a final answer about a lost submission only after its confirmation has ended.
+
+    Given: The owner has a confirmation, but the submission didn't reach the server.
+    When: The owner asks for its key just before and just after the confirmation has ended.
+    Then: The early answer leaves it open, the late one is final, and a late submission is refused.
+    """
+    parent = _open_through_keeper(harness) if action == "close" else None
+    body = harness.open_body() if parent is None else harness.close_body(parent)
+    end = _confirmation_end(body["idempotency_key"])
+    active = harness.client.get("/api/futures-keeper/live/state").json()["active_requests"]
+
+    harness.now = end - timedelta(microseconds=1)
+    early = harness.recover(body["idempotency_key"])
+    assert early.status_code == 404
+    assert early.json() == {"detail": "Live futures keeper request not found"}
+
+    harness.now = end
+    final = harness.recover(body["idempotency_key"])
+    assert final.status_code == 410
+    assert final.json()["detail"]["error_code"] == "request_never_accepted"
+    assert final.headers["Cache-Control"] == "private, no-store"
+
+    late = harness.client.post(
+        f"/api/futures-keeper/live/{action}", json=body, headers=harness.cookie_headers()
+    )
+    assert late.status_code == 409 and late.json()["detail"]["error_code"] == late_code
+    assert harness.client.get("/api/futures-keeper/live/state").json()["active_requests"] == active
+    assert harness.recover(body["idempotency_key"]).status_code == 410
+
+
+@pytest.mark.parametrize("asker", ["wallet", "owner"])
+def test_key_of_an_accepted_request_is_never_denied(harness: _Harness, asker: str) -> None:
+    """Don't deny an accepted request to an asker who may not see it.
+
+    Given: An accepted opening, and a lookup with another wallet or in another owner's session.
+    When: The lookup comes after the confirmation has ended.
+    Then: The answer is the plain 404 of an unknown request, so the asker stays careful.
+    """
+    body = harness.open_body()
+    accepted = harness.client.post(
+        "/api/futures-keeper/live/open", json=body, headers=harness.cookie_headers()
+    )
+    assert accepted.status_code == 202
+    harness.now = _confirmation_end(body["idempotency_key"])
+    if asker == "owner":
+        harness.verify_mock.return_value = _claims(_add_owner(harness))
+    hidden = harness.recover(body["idempotency_key"], str(uuid7()) if asker == "wallet" else None)
+    assert hidden.status_code == 404
+    assert hidden.headers["Cache-Control"] == "private, no-store"
+
+
+def test_recovery_waits_for_a_submission_that_is_still_committing(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Return the receipt of a slow submission instead of a premature denial.
+
+    Given: A submission has passed its last expiry check but hasn't committed.
+    When: The owner asks for its key after the confirmation has ended.
+    Then: The answer waits for the commit and is the receipt.
+    """
+    body = harness.open_body()
+    checked, release = Event(), Event()
+    original = KeeperTables._verify_new_owner_request
+
+    async def verify_slowly(
+        tables: KeeperTables,
+        session: AsyncSession,
+        request: NewKeeperOpenRequest,
+        expires_at: datetime,
+        clock: Callable[[], datetime],
+    ) -> None:
+        """Keep the transaction open after the last check until the test lets it go on."""
+        await original(tables, session, request, expires_at, clock)
+        checked.set()
+        assert await asyncio.to_thread(release.wait, 4)
+
+    monkeypatch.setattr(KeeperTables, "_verify_new_owner_request", verify_slowly)
+    with ThreadPoolExecutor(max_workers=2) as browser:
+        submission = browser.submit(
+            harness.client.post,
+            "/api/futures-keeper/live/open",
+            json=body,
+            headers=harness.cookie_headers(),
+        )
+        assert checked.wait(10)
+        harness.now = _confirmation_end(body["idempotency_key"])
+        lookup = browser.submit(harness.recover, body["idempotency_key"])
+        with pytest.raises(TimeoutError):
+            lookup.result(timeout=0.5)
+        release.set()
+        accepted, recovered = submission.result(timeout=10), lookup.result(timeout=10)
+    assert accepted.status_code == 202
+    assert recovered.status_code == 200
+    assert recovered.json() == accepted.json()
+
+
+def test_unreadable_key_lookup_keeps_the_outcome_unknown(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deny nothing when the locked read fails.
+
+    Given: A lost submission whose confirmation has ended.
+    When: The database doesn't answer the lookup under the lock of the key.
+    Then: The route answers 503 and leaves the outcome unknown.
+    """
+    body = harness.open_body()
+    harness.now = _confirmation_end(body["idempotency_key"])
+    monkeypatch.setattr(
+        KeeperTables, "idempotency_key_is_unused", AsyncMock(side_effect=TimeoutError("db"))
+    )
+    answer = harness.recover(body["idempotency_key"])
+    assert answer.status_code == 503
+    assert answer.json()["detail"]["error_code"] == "request_outcome_unknown"
+
+
 async def _rotate_credential(
     harness: _Harness,
     account_id: str,
@@ -1421,7 +1723,57 @@ def test_scoped_close_survives_restart_only_on_original_account(
         assert venue.sizes[ETH] > 0
 
 
-@pytest.mark.parametrize("change", ["keeper", "trading", "owner", "web", "flat"])
+@pytest.mark.parametrize("web_enabled", [True, False])
+def test_close_is_accepted_after_a_proven_credential_rotation(
+    harness: _Harness, web_enabled: bool
+) -> None:
+    """Let the owner close an open round that was opened with an earlier credential.
+
+    Given: A filled browser opening, then a verified new credential of the same account.
+    When: The owner first asks for the close after the rotation, with openings on or off.
+    Then: The close is accepted, and the restarted keeper reduces the position to zero.
+    """
+    binding = harness.binding
+    clock = FakeClock(harness.now)
+    tables = KeeperTables(harness.repo, harness.settings, selection=_selection(binding))
+    venue = _LedgerVenue(tables, clock)
+    opening = harness.client.post(
+        "/api/futures-keeper/live/open", json=harness.open_body(), headers=harness.cookie_headers()
+    )
+    assert opening.status_code == 202
+    anyio.run(FuturesTargetKeeper(tables, venue, binding.wallet_public_id, clock).make_pass)
+    assert venue.sizes[ETH] > 0
+
+    async def rotate() -> ExecutionClientSelection:
+        """Install a verified new credential of the same account."""
+        return await _rotate_credential(harness, binding.native_account_id, "production")
+
+    rotated = KeeperTables(harness.repo, harness.settings, selection=anyio.run(rotate))
+    harness.settings.values[FUTURES_KEEPER_OWNER_WEB_ENABLED] = web_enabled
+    terms = {
+        "wallet_public_id": binding.wallet_public_id,
+        "parent_open_public_id": opening.json()["request"]["public_id"],
+    }
+    issued = harness.client.post(
+        "/api/futures-keeper/live/close/confirmation", json=terms, headers=harness.cookie_headers()
+    )
+    close = harness.client.post(
+        "/api/futures-keeper/live/close",
+        json=terms | _confirm_fields(issued, "confirmed_close"),
+        headers=harness.cookie_headers(),
+    )
+    assert close.status_code == 202
+
+    clock.now += ORDER_PAUSE * 2
+    venue.ledger = rotated
+    anyio.run(FuturesTargetKeeper(rotated, venue, binding.wallet_public_id, clock).make_pass)
+    assert [record.order.purpose for record in venue.sent] == ["open", "close"]
+    assert venue.sizes[ETH] == 0
+
+
+@pytest.mark.parametrize(
+    "change", ["keeper", "mode", "trading", "stop", "owner", "web", "flat", "credential"]
+)
 def test_browser_open_revalidates_current_authority_after_claim(
     harness: _Harness,
     change: str,
@@ -1429,7 +1781,8 @@ def test_browser_open_revalidates_current_authority_after_claim(
     """Stop a claimed opening when an operator or owner setting changes before delivery.
 
     Given: A valid browser opening has committed its claim to the journal.
-    When: A fresh setting, newer operator flat, or deactivation arrives before the send.
+    When: A fresh setting or mode, the stop, a newer operator flat, a deactivation or another
+        credential arrives before the send.
     Then: The guarded venue receives no opening.
     """
     clock = FakeClock(harness.now)
@@ -1444,6 +1797,12 @@ def test_browser_open_revalidates_current_authority_after_claim(
                     update(User).where(User.public_id == harness.owner_id).values(is_active=False)
                 )
                 await session.commit()
+        elif change == "stop":
+            async with harness.repo.session() as session:
+                await latch_live_halt(session, "test stop", SYSTEM_ACTOR)
+                await session.commit()
+        elif change == "credential":
+            await _rotate_credential(harness, harness.binding.native_account_id, "production")
         elif change == "flat":
             clock.now += timedelta(seconds=1)
             harness.settings.values[FUTURES_KEEPER_REQUEST] = KeeperRequest(
@@ -1457,6 +1816,7 @@ def test_browser_open_revalidates_current_authority_after_claim(
         else:
             setting, value = {
                 "keeper": (FUTURES_KEEPER_SWITCH, "off"),
+                "mode": (FUTURES_KEEPER_SWITCH, "dry_run"),
                 "trading": (LIVE_TRADING_MODE, "halted"),
                 "web": (FUTURES_KEEPER_OWNER_WEB_ENABLED, False),
             }[change]
@@ -1602,6 +1962,53 @@ def test_open_and_close_replays_reject_signed_key_collisions(
     )
     assert closed.status_code == 409
     assert closed.json()["detail"]["error_code"] == "request_idempotency_conflict"
+
+
+@pytest.mark.parametrize("winner_price", [Decimal("3000"), Decimal("3001")])
+def test_locked_open_replay_checks_the_winners_exact_signed_terms(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch, winner_price: Decimal
+) -> None:
+    """Recheck a same-key row committed after the route's initial lookup.
+
+    Given: The signed opening initially has no receipt.
+    When: A competing opening with the same key commits just before the SQLite writer runs.
+    Then: The receipt is returned only if the winner's quote matches the signed terms.
+    """
+    enqueue = KeeperTables.enqueue_live_open
+
+    async def commit_winner(
+        tables: KeeperTables,
+        request: NewKeeperOpenRequest,
+        *,
+        expires_at: datetime,
+        clock: Callable[[], datetime],
+    ) -> LiveManualRequest:
+        """Let a real competing transaction win, then call the original locked writer."""
+        winner = await enqueue(
+            tables,
+            replace(request, reference_price=winner_price),
+            expires_at=expires_at,
+            clock=clock,
+        )
+        replay = await enqueue(tables, request, expires_at=expires_at, clock=clock)
+        assert replay.public_id == winner.public_id and replay.reference_price == winner_price
+        return replay
+
+    monkeypatch.setattr(KeeperTables, "enqueue_live_open", commit_winner)
+    body = harness.open_body(reference_price="3000")
+    response = harness.client.post(
+        "/api/futures-keeper/live/open", json=body, headers=harness.cookie_headers()
+    )
+    receipt = harness.recover(body["idempotency_key"])
+    assert receipt.status_code == 200
+    stored = receipt.json()["request"]
+    assert Decimal(stored["reference_price"]) == winner_price
+    if winner_price == Decimal("3000"):
+        assert response.status_code == 202
+        assert response.json()["request"]["public_id"] == stored["public_id"]
+    else:
+        assert response.status_code == 409
+        assert response.json()["detail"]["error_code"] == "request_idempotency_conflict"
 
 
 def test_owner_read_and_confirmation_refusals_are_scoped(

@@ -1508,7 +1508,8 @@ async def test_manual_open_waits_for_repair_of_unreadable_flat(
 
 
 @pytest.mark.parametrize(
-    "failure", ["malformed", "read_error", "settings_unreadable", "sync_error", "stop"]
+    "failure",
+    ["malformed", "read_error", "settings_unreadable", "sync_error", "stop", "opening_row"],
 )
 async def test_durable_close_survives_instruction_and_sync_errors(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
@@ -1518,7 +1519,8 @@ async def test_durable_close_survives_instruction_and_sync_errors(
     """Dispatch a durable close using readable evidence during a partial failure.
 
     Given: A filled manual opening and a durable keyed close with no ordinary flat.
-    When: A flat setting or sync fails, or live trading stops before the next pass.
+    When: A flat setting or sync fails, live trading stops, or the row of the opening is
+        damaged before the next pass.
     Then: The existing durable close still sends a reduction.
     """
     repo, settings, _ = live_db
@@ -1543,6 +1545,12 @@ async def test_durable_close_survives_instruction_and_sync_errors(
         monkeypatch.setattr(settings, "get_setting_fresh", AsyncMock(side_effect=TimeoutError))
     elif failure == "sync_error":
         monkeypatch.setattr(tables, "sync_manual_requests", AsyncMock(side_effect=TimeoutError))
+    elif failure == "opening_row":
+        async with repo.session() as session:
+            await session.execute(
+                text("UPDATE futures_keeper_requests SET size = 'damaged' WHERE action = 'open'")
+            )
+            await session.commit()
     else:
         async with repo.session() as session:
             await latch_live_halt(session, "test stop", LiveHaltActor("operator", "test", "cli"))

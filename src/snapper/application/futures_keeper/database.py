@@ -113,6 +113,7 @@ from snapper.data.futures_keeper_request_store import enqueue_close_request
 from snapper.data.futures_keeper_request_store import enqueue_open_request
 from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
 from snapper.data.futures_keeper_request_store import get_request_by_id
+from snapper.data.futures_keeper_request_store import idempotency_key_is_unused
 from snapper.data.futures_keeper_request_store import mark_request_closed
 from snapper.data.futures_keeper_request_store import mark_request_closing
 from snapper.data.futures_keeper_request_store import mark_request_expired
@@ -1333,7 +1334,7 @@ class KeeperTables:
         Args:
             request: Validated live browser request and its exact verified account binding.
             expires_at: Deadline of the signed owner confirmation.
-            clock: UTC clock reread inside the account and wallet locks.
+            clock: UTC clock reread inside the account, wallet and key locks.
 
         Returns:
             A detached snapshot of the committed or idempotently replayed request.
@@ -1348,7 +1349,7 @@ class KeeperTables:
                 )
 
             async def verify() -> None:
-                """Check the unused confirmation after acquiring the account and wallet locks."""
+                """Check the unused confirmation after acquiring the account, wallet and key locks."""
                 await self._verify_new_owner_request(session, request, expires_at, clock)
 
             row = await enqueue_open_request(session, request, now=clock(), verify_new=verify)
@@ -1364,7 +1365,7 @@ class KeeperTables:
         Args:
             request: Validated close request bound to the owner and its exact opening.
             expires_at: Deadline of the signed owner confirmation.
-            clock: UTC clock reread inside the account and wallet locks.
+            clock: UTC clock reread inside the account, wallet and key locks.
 
         Returns:
             A detached snapshot of the committed or idempotently replayed request.
@@ -1377,7 +1378,7 @@ class KeeperTables:
             await begin_scd2_write(session)
 
             async def verify() -> None:
-                """Check the unused confirmation after acquiring the account and wallet locks."""
+                """Check the unused confirmation after acquiring the account, wallet and key locks."""
                 await self._verify_new_owner_request(session, request, expires_at, clock)
 
             row = await enqueue_close_request(session, request, now=clock(), verify_new=verify)
@@ -1418,6 +1419,19 @@ class KeeperTables:
                 session, actor_user_public_id, idempotency_key
             )
             return _snapshot(row) if row is not None and row.mode == "live" else None
+
+    async def idempotency_key_is_unused(self, idempotency_key: str) -> bool:
+        """Wait for an insert with this key that is under way, then look for its request.
+
+        Args:
+            idempotency_key: Exact key that the server issued for the submission.
+
+        Returns:
+            True when no request of anybody has the key. After the confirmation of the key is
+            over, that is final.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            return await idempotency_key_is_unused(session, idempotency_key)
 
     async def get_live_request(
         self, public_id: str, *, actor_user_public_id: str

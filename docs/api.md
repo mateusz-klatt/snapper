@@ -1886,7 +1886,11 @@ gates new browser openings. After the operator drill, it can be set to JSON
 
 - `GET /api/futures-keeper/live/state` returns the wallet binding, limits,
     readiness and the owner's active requests. The owner's requests remain
-    visible if verification of the account binding fails.
+    visible if verification of the account binding fails or the loss guard
+    can't be read. `live_obstacle` says what blocks every opening of the
+    wallet now, and `live_obstacle_code` is its stable code. A `409` of the
+    opening route has the same code. The loss guard is the one of the keeper,
+    with its reset baseline and its stop.
 - `POST /api/futures-keeper/live/open/confirmation` issues a signed,
     two-minute confirmation of the exact opening terms and a UUID to use as
     the idempotency key. Submit those terms, the UUID, the proof and
@@ -1906,13 +1910,18 @@ gates new browser openings. After the operator drill, it can be set to JSON
 - `GET /api/futures-keeper/live/requests/by-idempotency-key` reads the exact
     receipt using the original `Idempotency-Key` header and
     `wallet_public_id` query parameter. A missing or out-of-scope receipt
-    returns `404`. Receipts are private and uncached.
+    returns `404`. Once nobody can use the confirmation any more, a key
+    without any request returns `410` with the code
+    `request_never_accepted`. Receipts are private and uncached.
 
 HTTP `202` confirms the request committed. After an uncertain response,
 keep the original wallet and idempotency key and use the read-only lookup.
-An absent receipt can coexist with a submission that is still committing.
-Receipt recovery is available after confirmation expiry and while browser
-openings are disabled.
+A `404` settles nothing, because the submission may still be committing. Only
+`410` with `request_never_accepted` says that the request wasn't accepted and
+can't be any more. It comes at the earliest 30 seconds after the confirmation
+has expired: the server then waits for a submission with this key that is
+still under way, and looks again. The lookup also works while browser openings
+are disabled.
 
 ## Portfolio P&L
 

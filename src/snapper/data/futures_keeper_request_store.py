@@ -11,6 +11,11 @@ Every write operation serializes under a fixed global lock order:
    the exact same lock.
 3. Canonical wallet advisory lock on PostgreSQL:
    ``pg_advisory_xact_lock(hashtext('futures_keeper_wallet'), hashtext(wallet))``.
+4. Key advisory lock on PostgreSQL, for a new request only:
+   ``pg_advisory_xact_lock(hashtext('futures_keeper_request_key'), hashtext(key))``.
+   An insert holds it from its last expiry check to its commit.
+   :func:`idempotency_key_is_unused` takes only this one, so it needs neither the account
+   nor the wallet, and can't form a cycle with the others.
 
 Callers own the outer transaction and commit after the store flushes. Unknown
 and in-flight requests retain their slot across restarts until explicitly
@@ -70,6 +75,9 @@ _ACCOUNT_LOCK_SQL = text(
 _WALLET_LOCK_SQL = text(
     "SELECT pg_advisory_xact_lock(hashtext('futures_keeper_wallet'), hashtext(:wallet_id))"
 )
+_KEY_LOCK_SQL = text(
+    "SELECT pg_advisory_xact_lock(hashtext('futures_keeper_request_key'), hashtext(:key))"
+)
 
 
 def _is_uuid(value: str) -> bool:
@@ -116,6 +124,12 @@ async def _lock_account_and_wallet(
     """Acquire the fixed global lock order: native account slot first, wallet second."""
     await _lock_account(session, slot)
     await _lock_wallet(session, wallet_public_id)
+
+
+async def _lock_key(session: AsyncSession, idempotency_key: str) -> None:
+    """Acquire the advisory lock of one idempotency key on PostgreSQL as the last lock."""
+    if session.get_bind().dialect.name == "postgresql":
+        await session.execute(_KEY_LOCK_SQL, {"key": idempotency_key})
 
 
 def _slot_of(row: FuturesKeeperRequest) -> KeeperAccountSlot:
@@ -224,6 +238,31 @@ async def find_request_by_idempotency_key(
     return await _find_by_idempotency_key(session, str(UUID(actor_user_public_id)), cleaned)
 
 
+async def idempotency_key_is_unused(session: AsyncSession, idempotency_key: str) -> bool:
+    """Tell for good whether no request has an idempotency key, whoever asked for it.
+
+    An insert holds the lock of its key from its last expiry check to its commit. So this
+    read waits for an insert that is under way and sees its row. An insert that gets the lock
+    later checks the expiry later. Once the confirmation of a key is over, True therefore
+    means that no request with this key was accepted and that none can be. Nothing is written.
+
+    Args:
+        session: Caller-owned database session without an open transaction.
+        idempotency_key: Exact key of the submission.
+
+    Returns:
+        True when no request of any owner, wallet or mode has the key.
+    """
+    await _ensure_write_transaction(session)
+    await _lock_key(session, idempotency_key)
+    holder = await session.scalar(
+        select(FuturesKeeperRequest.public_id)
+        .where(FuturesKeeperRequest.idempotency_key == idempotency_key)
+        .limit(1)
+    )
+    return holder is None
+
+
 def _resolve_open_replay(
     existing: FuturesKeeperRequest, request: NewKeeperOpenRequest
 ) -> FuturesKeeperRequest:
@@ -261,7 +300,7 @@ async def enqueue_open_request(
         session: Caller-owned transaction session.
         request: Validated manual open request.
         now: Optional explicit aware UTC timestamp for deterministic testing.
-        verify_new: Validate an unused confirmation under the account and wallet locks.
+        verify_new: Validate an unused confirmation under the account, wallet and key locks.
 
     Returns:
         Newly stored ``queued`` row, or the original row on exact idempotent replay.
@@ -273,6 +312,7 @@ async def enqueue_open_request(
     """
     slot = request.binding.account_slot(request.mode)
     await _lock_account_and_wallet(session, slot, request.binding.wallet_public_id)
+    await _lock_key(session, request.idempotency_key)
     current = await _clock(session, now)
     await _expire_stale_queued_opens(session, slot, current)
 
@@ -397,7 +437,7 @@ async def enqueue_close_request(
         session: Caller-owned transaction session.
         request: Validated close request carrying the opaque originating open UUID.
         now: Optional explicit aware UTC timestamp for deterministic testing.
-        verify_new: Validate an unused confirmation under the account and wallet locks.
+        verify_new: Validate an unused confirmation under the account, wallet and key locks.
 
     Returns:
         Newly stored ``queued`` close child row, or the original row on exact replay.
@@ -409,6 +449,7 @@ async def enqueue_close_request(
     """
     slot = request.binding.account_slot(request.mode)
     await _lock_account_and_wallet(session, slot, request.binding.wallet_public_id)
+    await _lock_key(session, request.idempotency_key)
     current = await _clock(session, now)
     await _expire_stale_queued_opens(session, slot, current)
 

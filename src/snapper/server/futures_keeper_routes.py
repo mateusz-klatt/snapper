@@ -23,6 +23,7 @@ from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Annotated
 from typing import Final
+from typing import NamedTuple
 from typing import cast
 from uuid import UUID
 
@@ -51,6 +52,8 @@ from snapper.api.schemas.futures_keeper import KeeperContractName
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.database import LiveManualRequest
 from snapper.application.futures_keeper.database import current_user_can_operate_keeper
+from snapper.application.futures_keeper.requests import configured_keeper_limits
+from snapper.application.futures_keeper.requests import keeper_realized_loss_obstacle
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
 from snapper.application.futures_keeper.settings import OWNER_REFERENCE_MAX_AGE
 from snapper.application.futures_keeper.settings import KeeperInstructions
@@ -67,10 +70,12 @@ from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import get_token_manager
 from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_with_service
+from snapper.core.futures_keeper_loss import KeeperLossObstacle
 from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
+from snapper.core.futures_keeper_requests import REQUEST_NEVER_ACCEPTED
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
@@ -96,6 +101,7 @@ from snapper.data.repository import Repository
 from snapper.interface.websocket.helpers import build_allowed_origins
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.futures_keeper_confirmation import confirmation_expiry
+from snapper.server.futures_keeper_confirmation import confirmation_has_ended
 from snapper.server.futures_keeper_confirmation import issue_confirmation
 
 router = APIRouter(prefix="/futures-keeper/live", tags=["futures-keeper"])
@@ -103,6 +109,20 @@ router = APIRouter(prefix="/futures-keeper/live", tags=["futures-keeper"])
 _Repository = Annotated[Repository, Depends(get_repository_dependency)]
 _MAX_FUTURE_SKEW: Final[timedelta] = timedelta(seconds=30)
 _PREVIEW_WALLET: Final[str] = str(UUID(int=0))
+_NO_STORE: Final[str] = "private, no-store"
+_LOSS_OBSTACLE_MESSAGES: Final[dict[KeeperLossObstacle, str]] = {
+    "loss_foreign_position": "A futures position was opened outside the keeper",
+    "loss_account_mismatch": "The futures account does not match the loss guard",
+    "loss_limit_reached": "Futures keeper live loss limit has been reached",
+    "loss_result_unknown": "The futures loss result is unknown",
+}
+
+
+class _Refusal(NamedTuple):
+    """Why no opening is accepted now, with the code that the opening route answers."""
+
+    code: str
+    message: str
 
 
 def _clock() -> datetime:
@@ -325,11 +345,56 @@ def _wallet_live_result(
     )
 
 
+def _platform_refusal(instructions: KeeperInstructions) -> _Refusal | None:
+    """Name the first platform condition that blocks the live openings of every wallet."""
+    if instructions.obstacle == "the stop is set":
+        return _Refusal(LIVE_HALT_LATCHED, "Live trading halt is currently latched")
+    if not instructions.allows("live"):
+        return _Refusal("switch_off", "Futures keeper live switch is not enabled")
+    if instructions.obstacle is not None:
+        return _Refusal("live_trading_disabled", instructions.obstacle)
+    if instructions.input_unreadable:
+        return _Refusal("instructions_unreadable", "The keeper instructions could not be read")
+    return None
+
+
+async def _wallet_loss_refusal(
+    tables: KeeperTables,
+    instructions: KeeperInstructions,
+    wallet: str,
+    wallet_result: Decimal,
+    now: datetime,
+) -> _Refusal | None:
+    """Use the durable wallet guard and applicable realized loss limit without venue I/O."""
+    try:
+        limits = configured_keeper_limits(instructions, "live")
+    except ValueError as exc:
+        return _Refusal("bad_settings", f"Invalid target settings: {exc}")
+    loss = await tables.read_loss_state(wallet, "live")
+    rate = await tables.read_loss_usd_rate(now)
+    code = keeper_realized_loss_obstacle(loss, wallet_result, limits, rate)
+    return None if code is None else _Refusal(code, _LOSS_OBSTACLE_MESSAGES[code])
+
+
+async def _preview_loss_refusal(
+    tables: KeeperTables,
+    instructions: KeeperInstructions,
+    wallet: str,
+    wallet_result: Decimal,
+    now: datetime,
+) -> _Refusal | None:
+    """Block openings on an unreadable guard, but keep the open requests visible and closable."""
+    try:
+        return await _wallet_loss_refusal(tables, instructions, wallet, wallet_result, now)
+    except (TimeoutError, SQLAlchemyError):
+        return _Refusal("loss_result_unknown", "The futures loss guard could not be read")
+
+
 def _contract_preview(
     instrument: KeeperContractName,
     instructions: KeeperInstructions,
     rounds: Sequence[KeeperRound],
-    wallet_result: Decimal | None,
+    loss_limit_reached: bool,
     now: datetime,
 ) -> FuturesKeeperContractPreview:
     """Build the sizing, timing, loss-limit, and strategy-priority preview for one contract."""
@@ -344,11 +409,6 @@ def _contract_preview(
         target_error = str(exc)
     strategy_active = target is not None and is_strategy_window_active(target, now)
     next_reservation = None if target is None else next_strategy_reservation_start(target, now)
-    loss_limit_reached = (
-        target is not None
-        and wallet_result is not None
-        and wallet_result <= -target.plan.loss_limit_usd
-    )
     return FuturesKeeperContractPreview(
         instrument=instrument,
         configured=target is not None,
@@ -364,7 +424,7 @@ def _contract_preview(
         plan_value_usd=None if target is None else str(target.plan.value_usd),
         equity_floor_usd=None if target is None else str(target.plan.equity_floor_usd),
         loss_limit_usd=None if target is None else str(target.plan.loss_limit_usd),
-        loss_limit_reached=loss_limit_reached,
+        loss_limit_reached=target is not None and loss_limit_reached,
         target_error=target_error,
     )
 
@@ -428,12 +488,9 @@ async def _check_open_readiness(
         raise _unavailable(exc) from exc
     if instructions.input_unreadable:
         raise _unavailable(TimeoutError("Keeper instructions are unavailable"))
-    if instructions.obstacle == "the stop is set":
-        raise _conflict(LIVE_HALT_LATCHED, "Live trading halt is currently latched")
-    if not instructions.allows("live"):
-        raise _conflict("switch_off", "Futures keeper live switch is not enabled")
-    if instructions.obstacle is not None:
-        raise _conflict("live_trading_disabled", instructions.obstacle)
+    refusal = _platform_refusal(instructions)
+    if refusal is not None:
+        raise _conflict(*refusal)
     scope = KeeperScope(binding.wallet_public_id, "live", instrument)
     try:
         target = read_target(instructions.targets, scope)
@@ -447,9 +504,15 @@ async def _check_open_readiness(
             STRATEGY_CONFLICT_REASON,
             "Strategy priority window or an active round blocks manual opens right now",
         )
-    wallet_result = _wallet_live_result(records_by_scope, binding.wallet_public_id)
-    if wallet_result <= -target.plan.loss_limit_usd:
-        raise _conflict("loss_limit_reached", "Futures keeper live loss limit has been reached")
+    wallet = binding.wallet_public_id
+    try:
+        refusal = await _wallet_loss_refusal(
+            tables, instructions, wallet, _wallet_live_result(records_by_scope, wallet), now
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        raise _unavailable(exc) from exc
+    if refusal is not None:
+        raise _conflict(*refusal)
 
 
 def _match_open_replay(
@@ -502,7 +565,12 @@ def _match_close_replay(
     )
 
 
-@router.get("/state")
+def _no_store(response: Response) -> None:
+    """Keep private readiness, confirmation proofs and owner receipts out of HTTP caches."""
+    response.headers["Cache-Control"] = _NO_STORE
+
+
+@router.get("/state", dependencies=[Depends(_no_store)])
 async def get_futures_keeper_owner_state(
     request: Request,
     repo: _Repository,
@@ -553,16 +621,21 @@ async def get_futures_keeper_owner_state(
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
 
-    wallet_result = (
-        None if binding is None else _wallet_live_result(records_by_scope, binding.wallet_public_id)
-    )
     preview_wallet = _PREVIEW_WALLET if binding is None else binding.wallet_public_id
+    wallet_result = None
+    loss_refusal = None
+    if binding is not None:
+        wallet_result = _wallet_live_result(records_by_scope, preview_wallet)
+        loss_refusal = await _preview_loss_refusal(
+            tables, instructions, preview_wallet, wallet_result, now
+        )
+    refusal = _platform_refusal(instructions) or loss_refusal
     previews = [
         _contract_preview(
             cast(KeeperContractName, name),
             instructions,
             read_rounds(records_by_scope.get(KeeperScope(preview_wallet, "live", name), [])),
-            wallet_result,
+            loss_refusal is not None and loss_refusal.code == "loss_limit_reached",
             now,
         )
         for name in KEEPER_CONTRACTS
@@ -570,7 +643,8 @@ async def get_futures_keeper_owner_state(
     return FuturesKeeperOwnerStateResponse(
         web_enabled=web_enabled,
         switch=instructions.switch,
-        live_obstacle=instructions.obstacle_for("live"),
+        live_obstacle=None if refusal is None else refusal.message,
+        live_obstacle_code=None if refusal is None else refusal.code,
         binding=None if binding is None else _binding_view(binding),
         binding_error=binding_error,
         wallet_result_usd=None if wallet_result is None else str(wallet_result),
@@ -581,17 +655,24 @@ async def get_futures_keeper_owner_state(
     )
 
 
-def _no_store(response: Response) -> None:
-    """Keep confirmation proofs and owner receipts out of HTTP caches."""
-    response.headers["Cache-Control"] = "private, no-store"
-
-
 def _request_not_found() -> HTTPException:
     """Treat missing and out-of-scope durable requests identically."""
     return HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         detail="Live futures keeper request not found",
-        headers={"Cache-Control": "private, no-store"},
+        headers={"Cache-Control": _NO_STORE},
+    )
+
+
+def _request_never_accepted() -> HTTPException:
+    """Settle a lost submission for good, unlike a 404, which can come before its commit."""
+    return HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "error_code": REQUEST_NEVER_ACCEPTED,
+            "message": "The request was never accepted, and its confirmation has expired",
+        },
+        headers={"Cache-Control": _NO_STORE},
     )
 
 
@@ -829,7 +910,9 @@ async def submit_futures_keeper_live_open(
             raise await _active_conflict(tables, opening, exc) from exc
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
-    return FuturesKeeperRequestReceiptResponse(request=_request_view(stored))
+    return FuturesKeeperRequestReceiptResponse(
+        request=_request_view(_match_open_replay(stored, body, opening.size))
+    )
 
 
 @router.post("/close", status_code=status.HTTP_202_ACCEPTED, dependencies=_WRITES)
@@ -873,7 +956,9 @@ async def submit_futures_keeper_live_close(
             raise await _active_conflict(tables, closing, exc) from exc
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
-    return FuturesKeeperRequestReceiptResponse(request=_request_view(stored))
+    return FuturesKeeperRequestReceiptResponse(
+        request=_request_view(_match_close_replay(stored, body))
+    )
 
 
 @router.get("/requests/by-idempotency-key", dependencies=[Depends(_no_store)])
@@ -887,6 +972,11 @@ async def recover_futures_keeper_live_receipt(
     ],
 ) -> FuturesKeeperRequestReceiptResponse:
     """Read the exact existing live receipt without running admission or changing state.
+
+    A missing receipt answers 404 as long as the confirmation can still be used, because the
+    submission may be about to commit. After that the key is read again under the lock that
+    every insert holds from its last expiry check to its commit. If no request has the key
+    then, 410 with ``request_never_accepted`` says that none was accepted and none can be.
 
     Args:
         request: Browser request carrying the app's settings service.
@@ -904,6 +994,12 @@ async def recover_futures_keeper_live_receipt(
         row = await tables.find_live_request_by_idempotency_key(
             owner.user_public_id, idempotency_key
         )
+        if row is None and confirmation_has_ended(idempotency_key, _clock()):
+            if await tables.idempotency_key_is_unused(idempotency_key):
+                raise _request_never_accepted()
+            row = await tables.find_live_request_by_idempotency_key(
+                owner.user_public_id, idempotency_key
+            )
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
     if row is None or (row.wallet_public_id, row.idempotency_key) != (

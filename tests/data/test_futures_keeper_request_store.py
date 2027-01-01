@@ -25,6 +25,7 @@ from uuid import uuid4
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -57,6 +58,7 @@ from snapper.data.futures_keeper_request_store import enqueue_close_request
 from snapper.data.futures_keeper_request_store import enqueue_open_request
 from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
 from snapper.data.futures_keeper_request_store import get_request_by_id
+from snapper.data.futures_keeper_request_store import idempotency_key_is_unused
 from snapper.data.futures_keeper_request_store import list_active_requests
 from snapper.data.futures_keeper_request_store import mark_request_closed
 from snapper.data.futures_keeper_request_store import mark_request_closing
@@ -699,8 +701,8 @@ async def test_postgresql_lock_order_clock_and_integrity_fallbacks(
     Given: A mocked PostgreSQL session reporting dialect ``postgresql`` and simulated savepoint
         unique-index collisions on open and close inserts.
     When: Open and close enqueues run, plus SQLite clock fallback and missing-parent check.
-    Then: The native-account advisory lock precedes the wallet lock and clock read,
-        and IntegrityError fallbacks replay or raise slot conflicts cleanly.
+    Then: The native-account advisory lock precedes the wallet lock, the key lock and the
+        clock read, and IntegrityError fallbacks replay or raise slot conflicts cleanly.
     """
     statements: list[str] = []
     binding = _binding()
@@ -733,7 +735,8 @@ async def test_postgresql_lock_order_clock_and_integrity_fallbacks(
     stored = await enqueue_open_request(session, req)
     assert "futures_keeper_account" in statements[0]
     assert "futures_keeper_wallet" in statements[1]
-    assert "clock_timestamp" in statements[2]
+    assert "futures_keeper_request_key" in statements[2]
+    assert "clock_timestamp" in statements[3]
     assert stored.created_at == now
 
     @asynccontextmanager
@@ -885,6 +888,77 @@ async def _attempt_close(
         except KeeperRequestConflictError as exc:
             await session.rollback()
             return f"conflict:{exc.code}"
+
+
+async def test_unused_key_is_judged_for_every_owner_and_writes_nothing(
+    sqlite_cluster: _Cluster,
+) -> None:
+    """Look for a key in the requests of all owners without changing any.
+
+    Given: One stored opening and a key that nobody has used.
+    When: Both keys are looked up under the write reservation.
+    Then: Only the key without a request counts as unused, and the stored request stays.
+    """
+    actor = str(uuid7())
+    async with sqlite_cluster.first.session() as session:
+        stored = await enqueue_open_request(session, _open_req(_binding(), actor, "used"), now=_NOW)
+        await session.commit()
+    for key, unused in (("used", False), ("unused", True)):
+        async with sqlite_cluster.second.session() as session:
+            assert await idempotency_key_is_unused(session, key) is unused
+    async with sqlite_cluster.first.session() as session:
+        rows = (await session.scalars(select(FuturesKeeperRequest))).all()
+    assert [(row.public_id, row.status) for row in rows] == [(stored.public_id, "queued")]
+
+
+@pytest.mark.skipif(not _PG_URL, reason=_SKIP_PG)
+@pytest.mark.parametrize("action", ["open", "close"])
+@pytest.mark.parametrize("committed", [True, False])
+async def test_postgres_key_lookup_waits_for_its_insert(
+    pg_cluster: _Cluster, action: str, committed: bool
+) -> None:
+    """Prove via pg_blocking_pids that a lookup waits for the insert that holds its key.
+
+    Given: An opening or a close is inserted but not committed on one PostgreSQL connection.
+    When: Another connection asks for its key, and the insert then commits or rolls back.
+    Then: The lookup is blocked by the insert and sees its outcome, while the lookup of
+        another key answers at once.
+    """
+    actor = str(uuid7())
+    binding = _binding()
+    parent_id = ""
+    if action == "close":
+        parent_id, _ = await _open_round_in_db(pg_cluster.first, binding, actor, "parent")
+    started = asyncio.Event()
+
+    async def look_up() -> bool:
+        """Report the backend of the lookup before it waits for the lock."""
+        async with pg_cluster.second.session() as session:
+            pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(pid, int)
+            waiter.append(pid)
+            await session.rollback()
+            started.set()
+            return await idempotency_key_is_unused(session, "slow")
+
+    waiter: list[int] = []
+    blocking = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:waiter_pid))")
+    async with asyncio.timeout(10), pg_cluster.first.session() as holder:
+        if action == "open":
+            await enqueue_open_request(holder, _open_req(binding, actor, "slow"), now=_NOW)
+        else:
+            close = _close_req(binding, actor, parent_id, "slow")
+            await enqueue_close_request(holder, close, now=_NOW)
+        async with pg_cluster.second.session() as session:
+            assert await idempotency_key_is_unused(session, "another")
+        async with asyncio.TaskGroup() as tasks:
+            lookup = tasks.create_task(look_up())
+            await started.wait()
+            while not await holder.scalar(blocking, {"waiter_pid": waiter[0]}):
+                assert not lookup.done()
+                await asyncio.sleep(0.01)
+            await (holder.commit() if committed else holder.rollback())
+    assert lookup.result() is not committed
 
 
 @pytest.mark.skipif(not _PG_URL, reason=_SKIP_PG)

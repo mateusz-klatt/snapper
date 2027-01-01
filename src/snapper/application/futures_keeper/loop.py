@@ -51,6 +51,8 @@ from snapper.core.futures_keeper_loss import keeper_foreign_position
 from snapper.core.futures_keeper_loss import keeper_loss_limit
 from snapper.core.futures_keeper_loss import keeper_open_losses
 from snapper.core.futures_keeper_loss import marked_keeper_result
+from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
+from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import BLIND_LOOKS
 from snapper.core.futures_target_keeper import EXPIRED
@@ -370,7 +372,9 @@ async def _ask[T](
         return None
 
 
-def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
+def _read_brief(
+    instructions: KeeperInstructions, scope: KeeperScope, close: ManualKeeperRequest | None
+) -> _Brief:
     """Read the settings of one contract. A wrong one counts as missing.
 
     No error may leave this function, whatever is written in the settings. Otherwise an open
@@ -387,6 +391,8 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
         )
         is_wrong = True
     manual = instructions.active_manual_request(scope)
+    if manual is not None and manual.action == "close":
+        manual = close
     manual_req = None if manual is None else manual.to_keeper_request()
     setting_req: KeeperRequest | None = None
     try:
@@ -436,20 +442,50 @@ def _wish_for(
 
 
 def _durable_close(instructions: KeeperInstructions, book: _Book) -> ManualKeeperRequest | None:
-    """Find an unfinished round with durable close authority for this exact opening."""
+    """Choose the durable row that owns the next close of the first unfinished round.
+
+    The active close child goes before the browser opening it belongs to, because the owner
+    polls the child, and its row has to show a refused account. Without a child the browser
+    opening owns the automatic close.
+    """
     if book.scope.mode != "live":
         return None
-    unfinished = {item.first.client_order_id for item in book.rounds if not item.is_over}
-    return next(
-        (
-            request
-            for request in instructions.manual_requests
-            if (request.wallet_public_id, request.instrument)
-            == (book.scope.wallet_public_id, book.scope.instrument)
-            and request.first_sent_client_order_id in unfinished
-            and (request.action == "close" or request.browser_open)
-        ),
-        None,
+    for opening in (item.first for item in book.rounds if not item.is_over):
+        rows = [
+            row
+            for row in instructions.manual_requests
+            if (row.wallet_public_id, row.instrument, row.first_sent_client_order_id)
+            == (book.scope.wallet_public_id, book.scope.instrument, opening.client_order_id)
+        ]
+        parent = next(
+            (row for row in rows if row.action == "open" and row.status in ACTIVE_OPEN_STATUSES),
+            None,
+        )
+        close = next((row for row in rows if _closes_round(row, parent, opening)), None)
+        if close is not None:
+            return close
+        if parent is not None and parent.browser_open:
+            return parent
+    return None
+
+
+def _closes_round(
+    row: ManualKeeperRequest, parent: ManualKeeperRequest | None, opening: KeeperOrder
+) -> bool:
+    """Accept only an active close of this exact round and of its opening's own account.
+
+    The row of the opening is missing when it is damaged. Its close still counts then, because
+    it carries the round and the account that it got from the opening when it was accepted.
+    """
+    exact = (opening.trading_day, opening.round_number)
+    if row.action != "close" or row.status not in ACTIVE_CLOSE_STATUSES:
+        return False
+    if (row.trading_day, row.round_number) != exact:
+        return False
+    return parent is None or (
+        (parent.trading_day, parent.round_number) == exact
+        and (row.parent_open_public_id, row.native_account_id, row.environment)
+        == (parent.public_id, parent.native_account_id, parent.environment)
     )
 
 
@@ -897,8 +933,8 @@ class FuturesTargetKeeper:
     ) -> _ObservedBook | KeeperStatus:
         """Read the contract and carry out any ordinary closing or completion step."""
         try:
-            brief = _read_brief(instructions, book.scope)
             close = _durable_close(instructions, book)
+            brief = _read_brief(instructions, book.scope, close)
             if not await self._close_observation_allowed(book, close):
                 return self._close_account_unavailable(desk, book)
             rounds, look = await self._look(desk, book, instructions, brief, positions)

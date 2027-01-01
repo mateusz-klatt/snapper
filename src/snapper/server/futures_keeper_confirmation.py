@@ -6,6 +6,7 @@ from datetime import timedelta
 from hashlib import sha256
 from typing import Final
 from typing import Literal
+from uuid import UUID
 from uuid import uuid7
 
 import jwt
@@ -21,6 +22,8 @@ from snapper.infrastructure.security.kdf import derive_key
 
 _AUDIENCE: Final[Literal["snapper-owner-futures-keeper"]] = "snapper-owner-futures-keeper"
 _VALID_FOR: Final[timedelta] = timedelta(minutes=2)
+_CLOCK_MARGIN: Final[timedelta] = timedelta(seconds=30)
+"""Extra time before a confirmation counts as over, for a clock step or a slower process."""
 _ALGORITHM: Final[str] = "HS256"
 
 
@@ -116,3 +119,28 @@ def confirmation_expiry(
     ):
         return None
     return datetime.fromtimestamp(claims.exp, UTC)
+
+
+def confirmation_has_ended(idempotency_key: str, now: datetime) -> bool:
+    """Tell from the key alone whether its confirmation can't be used by any process any more.
+
+    The browser doesn't keep the signed proof, so a later lookup can't show its expiry. But
+    the key is a UUIDv7 that is made after the issue time was read. So the time in the key
+    plus the validity is never earlier than the signed expiry.
+
+    Args:
+        idempotency_key: Receipt key that the server issued with the confirmation.
+        now: Current UTC time.
+
+    Returns:
+        True once every new write with the key is refused as expired. False before that, and
+        for text that isn't a key of this server.
+    """
+    try:
+        key = UUID(idempotency_key)
+    except ValueError:
+        return False
+    if key.version != 7 or str(key) != idempotency_key:
+        return False
+    issued_at = datetime.fromtimestamp(key.time / 1000, UTC)
+    return now >= issued_at + _VALID_FOR + _CLOCK_MARGIN
