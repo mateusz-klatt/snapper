@@ -29,6 +29,7 @@ from tests.helpers.local_futures_executor import LocalFuturesExecutor
 from tests.helpers.local_futures_executor import no_public_markets
 from tests.helpers.native_account_authority import NativeAuthorityScenario
 from tests.helpers.native_account_authority import VenueAnswer
+from tests.helpers.native_account_authority import database_lost_after_the_key_check
 from tests.helpers.native_account_authority import native_authority_scenario
 
 _KEY_CHECK = "/api/auth/v1/api-keys/v3/check"
@@ -302,6 +303,37 @@ async def test_a_lost_database_ends_the_actual_start_under_its_own_name(
         with pytest.raises(DatabaseUnavailableError):
             await executor._prepare_connected_execution_source("kraken_futures")
         assert scenario.adapter.calls == []
+
+
+@pytest.mark.parametrize("for_good", [False, True], ids=["one-connection", "for-good"])
+async def test_a_database_lost_after_the_key_check_ends_the_actual_start_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, for_good: bool
+) -> None:
+    """Keep the name of the outage, even if the database is back a moment later.
+
+    Given: A venue that has just confirmed the key.
+    When: The database refuses the next connection, or every one from then on.
+    Then: The start ends with the named outage, which costs no restart. The account isn't
+        read, and a database that is back keeps the failed attempt.
+    """
+    async with native_authority_scenario(tmp_path, monkeypatch) as scenario:
+        monkeypatch.setattr(scenario.client._ccxt_client, "load_markets", no_public_markets)
+        executor = _SourceStartupExecutor(scenario)
+        try:
+            with (
+                database_lost_after_the_key_check(scenario, monkeypatch, for_good=for_good),
+                pytest.raises(DatabaseUnavailableError),
+            ):
+                await executor.start()
+        finally:
+            await executor.stop()
+        assert not executor.recovery_reached
+        assert [urlsplit(request.url or "").path for request in scenario.adapter.calls] == [
+            _KEY_CHECK
+        ]
+        async with scenario.repository.session() as session:
+            kinds = (await session.scalars(select(NativeAccountReadOutcome.result_kind))).all()
+        assert kinds == ([] if for_good else ["failed"])
 
 
 @pytest.mark.parametrize("ending", ["stop", "cancel"])

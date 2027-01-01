@@ -41,6 +41,7 @@ from snapper.data.contract_accounting_store import _capture_under_fence
 from snapper.data.contract_accounting_store import _insert_receipt
 from snapper.data.contract_accounting_store import _ObservationInsert
 from snapper.data.contract_accounting_store import _same_receipt
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.models import AccountingRawReceipt
 from snapper.data.native_account_identity_store import BoundNativeAccountIdentityProof
 from snapper.data.native_account_identity_store import find_native_account_identity
@@ -324,6 +325,10 @@ async def _read_native_accounts_with_preparation[OwnerT: NativeAccountReadOwner]
         except asyncio.CancelledError:
             with suppress(Exception):
                 await _record_failure(repository, operation, "cancelled")
+            raise
+        except DatabaseUnavailableError:
+            with suppress(Exception):
+                await _record_failure(repository, operation, "transport_error")
             raise
         except NativeAccountsBodyPrivacyError as refused:
             stored = await _record_failure(repository, operation, refused.privacy_reason)

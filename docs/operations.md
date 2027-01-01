@@ -1721,15 +1721,19 @@ the position there by hand. The loop then reports `position_missing`.
 Once Kraken answers, the executor goes on by itself:
 
 1. The Futures loop makes its first pass and closes what is overdue. Commands wait
-    for this pass, but not longer than 10 seconds.
+    for this pass, but not longer than 10 seconds, because one of them can be an exit.
+    So this order is best effort. If the pass takes longer, every command goes on, and
+    a new order can go before an overdue close. The log says so then. The heartbeat
+    warns `first pass not over, commands don't wait for it` until the pass is over.
 2. Commands that came in the meantime are worked through. A cancel is carried out.
     A submit older than `TRADE_COMMAND_DISPATCH_TTL_S` is refused, not sent.
 3. The trader lets new orders through again after two good reconciliations, when
     the executor has also stayed healthy for ten seconds.
 
-There is nothing to restart. A stop ends the waiting at once. If Kraken works for
-others and the alert stays, look at the reason in it and check the network and the
-VPN route of the executor.
+There is nothing to restart. A stop ends the waiting at once, and a command that
+waits for the first pass isn't carried out after it. If Kraken works for others and
+the alert stays, look at the reason in it and check the network and the VPN route of
+the executor.
 
 The Spot executor makes no such check in its start. If its start takes longer than
 a minute for another reason, it reports the same code.

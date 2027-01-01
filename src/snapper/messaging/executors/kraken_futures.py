@@ -43,6 +43,8 @@ from typing import Final
 from typing import Literal
 from typing import cast
 
+from loguru import logger
+
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
@@ -66,6 +68,9 @@ _FIRST_PASS_PATIENCE_S: Final = 10.0
 """Longest time that commands wait for the first pass of the futures loop.
 
 A command may leave only within seconds of its signal, so this can't be much longer."""
+
+_STOP_POLL_S: Final = 0.1
+"""Pause in which a handler that must not begin looks whether the executor is down."""
 
 _KEEPER_PASS_LIMIT: Final[timedelta] = timedelta(minutes=5)
 """Age of the futures loop's last pass from which the heartbeat warns.
@@ -145,6 +150,7 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         return 0.0 if order.reduce_only else self.LATE_ACCEPTANCE_S
 
     _futures_keeper: FuturesTargetKeeper | None = None
+    _commands_overtook_loop = False
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
         """Also supervise the futures loop, with a connection of its own to the same account.
@@ -200,14 +206,27 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
             raise
 
     async def _order_handler(self) -> None:
-        """Let the futures loop make its first pass before any command.
+        """Let the futures loop make its first pass before any command, if it is quick.
 
         While the executor was away, the loop couldn't close a position at its time. That
-        close goes before new orders. A loop that gets no answer doesn't hold up the
-        commands for long, because one of them can be an exit.
+        close goes before new orders. This is best effort: a loop that gets no answer
+        doesn't hold up the commands for long, because one of them can be an exit. Then new
+        orders go before the close too.
+
+        A stop ends the wait, and no command is carried out after it. The handler only
+        waits for the end of the executor then, so that nobody starts it again.
         """
-        if self._futures_keeper is not None:
-            await self._futures_keeper.wait_for_first_pass(_FIRST_PASS_PATIENCE_S)
+        keeper = self._futures_keeper
+        if keeper is not None and not await keeper.wait_for_first_pass(_FIRST_PASS_PATIENCE_S):
+            while self.running:
+                await asyncio.sleep(_STOP_POLL_S)
+            return
+        self._commands_overtook_loop = keeper is not None and not keeper.has_made_a_pass
+        if self._commands_overtook_loop:
+            logger.warning(
+                "[kraken_futures] The futures loop hasn't ended its first pass after "
+                f"{_FIRST_PASS_PATIENCE_S:g}s. Commands go on now, also before an overdue close"
+            )
         await super()._order_handler()
 
     async def stop(self) -> None:
@@ -250,6 +269,8 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         age = _our_clock() - keeper.passed_at
         if age >= _KEEPER_PASS_LIMIT:
             reasons.append(f"futures keeper: last pass {age.total_seconds():.0f}s ago")
+        if self._commands_overtook_loop and not keeper.has_made_a_pass:
+            reasons.append("futures keeper: first pass not over, commands don't wait for it")
         reasons.extend(f"futures keeper: {problem}" for problem in keeper.problems)
         return reasons
 

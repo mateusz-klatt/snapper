@@ -140,7 +140,8 @@ async def test_first_pass_or_stop_releases_who_waits_for_it(
 
     Given: A loop whose first pass takes its time, and somebody who waits for it.
     When: The pass ends, or the loop is stopped.
-    Then: Nobody was released before, and now nobody has to wait any more.
+    Then: Nobody was released before, and now nobody has to wait any more. Only after the
+        pass may the commands begin.
     """
     may_end = asyncio.Event()
 
@@ -160,7 +161,7 @@ async def test_first_pass_or_stop_releases_who_waits_for_it(
     else:
         world.keeper.stop()
     async with asyncio.timeout(20):
-        await waiting
+        assert await waiting is (ending == "pass")
         assert await _seconds_until_released(world, 30) < 1
         may_end.set()
         world.keeper.stop()

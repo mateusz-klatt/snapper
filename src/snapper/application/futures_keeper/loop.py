@@ -563,18 +563,32 @@ class FuturesTargetKeeper:
         self._end.set()
         self._first_pass.set()
 
-    async def wait_for_first_pass(self, patience: float) -> None:
-        """Wait until the first pass is over, or the loop has to end.
+    @property
+    def has_made_a_pass(self) -> bool:
+        """Report whether the first pass is over, and with it the closes that were overdue.
 
-        A pass begins with the closes that are due. So whoever waits here doesn't go before
-        a close that became overdue while the executor was away.
+        Returns:
+            True from the end of the first pass, and after a stop.
+        """
+        return self._first_pass.is_set()
+
+    async def wait_for_first_pass(self, patience: float) -> bool:
+        """Wait until the first pass is over, the patience is, or the loop has to end.
+
+        A pass begins with the closes that are due. So whoever waits here normally doesn't
+        go before a close that became overdue while the executor was away. That is best
+        effort: nobody waits longer than the patience for a slow pass.
 
         Args:
             patience: Most seconds to wait.
+
+        Returns:
+            False if the loop has to end. Whoever waited must not begin anything then.
         """
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(patience):
                 await self._first_pass.wait()
+        return not self._end.is_set()
 
     async def _rest(self, seconds: float) -> None:
         """Wait for the next pass, but not longer than until the loop has to end."""

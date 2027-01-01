@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
@@ -455,7 +456,7 @@ async def test_an_overdue_close_goes_before_any_waiting_command(
     Given: A rehearsed position that ends at 15:00, and an executor that is away from 09:03
         to 15:05.
     When: The next executor starts its loops and its command handler at the same moment.
-    Then: The close is stored before the handler looks at the first command.
+    Then: The loop has ended its pass and stored the close before the handler begins.
     """
     desk.settings.values[FUTURES_KEEPER_SWITCH] = "dry_run"
     wish = KeeperWish(TradeSideEnum.BUY, at("09:02"), "the strategy wants a position")
@@ -470,6 +471,7 @@ async def test_an_overdue_close_goes_before_any_waiting_command(
 
     async def handle_commands(_: ExchangeExecutorService[KrakenFuturesExchangeClient]) -> None:
         """Note what the loop has done by the time of the first command."""
+        assert desk.keeper.has_made_a_pass
         [records] = (await load_records(desk.repository, "dry_run")).values()
         found.extend(f"{record.order.purpose} {record.event}" for record in records)
         done.set()
@@ -511,6 +513,46 @@ async def test_commands_do_not_wait_for_ever_for_the_loop(
     async with asyncio.timeout(20):
         await desk.executor._order_handler()
     handle.assert_awaited_once()
+
+
+async def test_commands_that_overtake_the_loop_are_reported(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tell the operator that an overdue close may not go first any more.
+
+    Given: A loop that hasn't ended its first pass when the patience of the commands is over.
+    When: The command handler begins. Later the pass ends, and the handler begins once more.
+    Then: The log says it once. The heartbeat warns from the handler's begin to the end of
+        the pass.
+    """
+    monkeypatch.setattr(module, "_FIRST_PASS_PATIENCE_S", 0.02)
+    monkeypatch.setattr(ExchangeExecutorService, "_order_handler", AsyncMock())
+    executor = desk.executor
+    executor._futures_keeper = FuturesTargetKeeper(FakeTables(), desk.kraken, WALLET, desk.clock)
+
+    def has_warning() -> bool:
+        """Look for the warning in the reasons of the next heartbeat."""
+        reasons = executor._heartbeat_warning_reasons(0.0, 0.0, {})
+        return "futures keeper: first pass not over, commands don't wait for it" in reasons
+
+    lines: list[str] = []
+    sink = logger.add(lines.append, format="{message}", level="WARNING")
+    found = [has_warning()]
+    try:
+        async with asyncio.timeout(20):
+            await executor._order_handler()
+            found.append(has_warning())
+            loop = asyncio.create_task(desk.keeper.run())
+            while not desk.keeper.has_made_a_pass:
+                await asyncio.sleep(0)
+            found.append(has_warning())
+            await executor._order_handler()
+            desk.keeper.stop()
+            await loop
+    finally:
+        logger.remove(sink)
+    assert found == [False, True, False]
+    assert sum("hasn't ended its first pass after 0.02s" in line for line in lines) == 1
 
 
 async def test_native_startup_failure_without_context_retains_the_original_error(
