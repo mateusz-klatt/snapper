@@ -14,6 +14,7 @@ from snapper.api.schemas.portfolio import PortfolioReconciliationEffectiveStatus
 from snapper.api.schemas.portfolio import PortfolioReconciliationEvaluationStatus
 from snapper.api.schemas.portfolio import PortfolioReconciliationView
 from snapper.application.portfolio.margin_cash_lineage import validate_margin_cash_lineage
+from snapper.application.portfolio.margin_cash_refusal_reasons import DEFERRED_MARGIN_CASH_REASONS
 from snapper.application.portfolio.reconciliation_invariants import (
     validate_portfolio_reconciliation_evaluation_config,
 )
@@ -329,6 +330,18 @@ def _margin_view_without_current_authority(
             effective_status = "clock_error"
         elif now > deadline or effective_status == "stale":
             effective_status = "stale"
+            refusal = context.get("margin_capture_refusal")
+            if (
+                refusal is not None
+                and refusal.wallet_public_id == state["wallet_public_id"]
+                and refusal.verdict_observation_id == state["current_observation_id"]
+                and refusal.method_config_revision_id == authority.active_config_revision_id
+                and authority.credential_is_current
+                and authority.opening_is_current
+                and state["timestamp"] <= refusal.evaluated_at <= now
+                and refusal.reason in DEFERRED_MARGIN_CASH_REASONS
+            ):
+                error = refusal.reason
         elif not all(
             active is True
             for active in (

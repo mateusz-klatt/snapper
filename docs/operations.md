@@ -711,7 +711,9 @@ method, or a known ledger permission denial prevents the early start.
 `Kraken cash fallback not published` records a reason code when a weak
 observation did not replace the current result. The previous verdict expires
 300 seconds after its own balance reading. A newer balance alone cannot extend
-it, so `stale` can still appear while the next ledger check settles.
+it, so `stale` can still appear while the next ledger check settles. The
+reconciliation view then shows the same reason code in `error`, for example
+`trade_balance_unavailable`.
 
 For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
 opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
