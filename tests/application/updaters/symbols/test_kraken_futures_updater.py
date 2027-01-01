@@ -1,10 +1,14 @@
 """Tests for Kraken Futures symbol updater."""
 
+import asyncio
+from collections.abc import AsyncIterator
+from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -14,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import sessionmaker
 
+from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.kraken_futures import KrakenFuturesSymbolUpdaterService
 from snapper.application.updaters.symbols.kraken_futures import _build_ccxt_symbol
 from snapper.application.updaters.symbols.kraken_futures import _build_native_symbol
@@ -26,8 +31,12 @@ from snapper.config.app import AppSettings
 from snapper.core.types import AliasChannelEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
+from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentSpecObservationSpan
+from snapper.data.models import Setting
+from snapper.data.models import Symbol
+from snapper.data.models import SymbolAlias
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import SymbolMarketDataChannelCapability
 from snapper.data.repository import DatabaseRepository
@@ -1224,5 +1233,345 @@ class TestFetchObservedAtOptionB:
             assert spec.spec_observed_at == fetch_time
             assert span.first_observed_at == fetch_time
             assert span.last_observed_at == fetch_time
+        finally:
+            repo.engine.dispose()
+
+
+_SEED_AT = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
+_REFRESH_AT = _SEED_AT + timedelta(hours=7)
+
+
+def _raw_spec(symbol: str, base: str) -> dict[str, object]:
+    """Return complete raw evidence for a linear perpetual contract."""
+    return _make_schema(symbol=symbol, base=base, contractValueTradePrecision=4).model_dump(
+        by_alias=True
+    )
+
+
+@pytest.fixture
+def spec_refresh_catalog(tmp_path: Path) -> Iterator[tuple[DatabaseRepository, dict[str, str]]]:
+    """Seed two known contracts and a later independent full catalog timestamp."""
+    repo = DatabaseRepository(f"sqlite:///{tmp_path / 'kf-scheduled-refresh.db'}")
+    repo.create_all()
+    updater = KrakenFuturesSymbolUpdaterService()
+    updater.repository = repo
+    try:
+        with patch(
+            "snapper.application.updaters.symbols.kraken_futures.datetime", wraps=datetime
+        ) as clock:
+            clock.now.return_value = _SEED_AT
+            updater._persist_catalog([_raw_spec("PF_XBTUSD", "XBT"), _raw_spec("PF_ETHUSD", "ETH")])
+        with repo.get_session() as session:
+            mapped = session.execute(
+                select(Symbol.native_symbol, Instrument.public_id).join(
+                    Instrument, Instrument.symbol_public_id == Symbol.public_id
+                )
+            )
+            ids: dict[str, str] = {row.native_symbol: row.public_id for row in mapped}
+            symbol_public_id = session.scalar(
+                select(Symbol.public_id).where(Symbol.native_symbol == "BTC-USD-PERP")
+            )
+            assert symbol_public_id is not None
+            session.add(
+                Setting(
+                    key=updater._get_setting_key(),
+                    value=_REFRESH_AT.isoformat(),
+                    category="system",
+                    timestamp=_SEED_AT,
+                    known_to=KNOWN_TO_MAX,
+                    session_id="12345678-1234-7234-8234-123456789012",
+                    sequence_id=1,
+                )
+            )
+            session.add(
+                SymbolMarketDataChannelCapability(
+                    symbol_public_id=symbol_public_id,
+                    exchange="kraken_futures",
+                    channel="trade",
+                    can_market_data=False,
+                    source="kraken_futures_publisher_runtime",
+                    reason="learned",
+                    created_at=_SEED_AT,
+                    timestamp=_SEED_AT,
+                    known_to=KNOWN_TO_MAX,
+                    session_id="12345678-1234-7234-8234-123456789012",
+                    sequence_id=2,
+                )
+            )
+            session.commit()
+        yield repo, ids
+    finally:
+        repo.engine.dispose()
+
+
+class TestRefreshKnownSpecs:
+    """Verify scheduled metadata updates keep catalog administration separate."""
+
+    @pytest.mark.asyncio
+    async def test_updates_only_witnessed_requested_specs(
+        self, spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]]
+    ) -> None:
+        """Refresh paired metadata even when the full catalog marker is recent.
+
+        Given: Two known perpetuals, a recent full marker and a response covering one.
+        When: Refreshing both selected instrument IDs through the scheduled entry point.
+        Then: Its observation advances while the unseen contract and catalog stay unchanged.
+        """
+        repo, ids = spec_refresh_catalog
+        updater = KrakenFuturesSymbolUpdaterService()
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        client.exchange_name = "kraken_futures"
+
+        async def subscribe() -> AsyncIterator[dict[str, object]]:
+            """Return the witnessed BTC contract and an untracked LTC contract."""
+            yield _raw_spec("PF_XBTUSD", "XBT")
+            yield _raw_spec("PF_LTCUSD", "LTC")
+
+        client.subscribe_instruments = subscribe
+        with (
+            patch(
+                "snapper.application.updaters.symbols.base.DatabaseRepository", return_value=repo
+            ),
+            patch(
+                "snapper.application.updaters.symbols.base.get_settings_service",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "snapper.application.updaters.symbols.base.get_settings_with_service",
+                return_value=updater.settings,
+            ),
+            patch(
+                "snapper.application.updaters.symbols.base.ensure_maintenance_egress_pool",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "snapper.application.updaters.symbols.kraken_futures.datetime", wraps=datetime
+            ) as clock,
+            patch.object(updater, "_create_exchange_client", return_value=client),
+            patch.object(updater, "_setup_zmq"),
+            patch.object(
+                updater, "broadcast_cache_invalidation", new_callable=AsyncMock
+            ) as broadcast,
+            patch.object(updater, "_persist_catalog") as full_catalog,
+        ):
+            clock.now.return_value = _REFRESH_AT
+            await updater.refresh_known_specs(frozenset(ids.values()))
+        full_catalog.assert_not_called()
+        broadcast.assert_not_awaited()
+        client.connect.assert_awaited_once()
+        client.disconnect.assert_awaited_once()
+        with repo.get_session() as session:
+            observations = session.scalars(select(InstrumentSpecObservationSpan)).all()
+            latest = {
+                instrument_id: max(
+                    span.last_observed_at
+                    for span in observations
+                    if span.instrument_public_id == instrument_id
+                )
+                for instrument_id in ids.values()
+            }
+            assert latest == {ids["BTC-USD-PERP"]: _REFRESH_AT, ids["ETH-USD-PERP"]: _SEED_AT}
+            assert set(session.scalars(select(Instrument.public_id))) == set(ids.values())
+            aliases = session.scalars(select(SymbolAlias)).all()
+            assert len(aliases) == 4
+            assert {row.channel for row in aliases} == {"ws", "ccxt"}
+            assert all(row.timestamp == _SEED_AT for row in aliases)
+            assert all(
+                row.timestamp == _SEED_AT
+                for row in session.scalars(select(SymbolExchangeCapability))
+            )
+            denial = session.scalars(select(SymbolMarketDataChannelCapability)).one()
+            assert denial.known_to == KNOWN_TO_MAX
+            marker = session.scalars(select(Setting)).one()
+            assert (marker.timestamp, marker.value) == (_SEED_AT, _REFRESH_AT.isoformat())
+        assert updater.repository is None
+        assert updater._last_fetch_observed_at is None
+
+    @pytest.mark.asyncio
+    async def test_refresh_scope_does_not_leak_after_start_failure(self) -> None:
+        """Restore ordinary updater behavior after a failed scheduled fetch.
+
+        Given: A temporary scope and a failure before any metadata is written.
+        When: The scoped entry point unwinds.
+        Then: The later full update still observes its usual threshold.
+        """
+        updater = KrakenFuturesSymbolUpdaterService()
+        with (
+            patch.object(SymbolUpdaterService, "should_update", return_value=False) as threshold,
+            patch.object(updater, "start", side_effect=ValueError("fetch failed")) as start,
+            pytest.raises(ValueError, match="fetch failed"),
+        ):
+            await updater.refresh_known_specs(frozenset({"known"}))
+        start.assert_awaited_once()
+        with patch.object(SymbolUpdaterService, "should_update", return_value=False):
+            assert updater.should_update() is False
+        threshold.assert_not_called()
+        assert updater._last_fetch_observed_at is None
+
+    @pytest.mark.asyncio
+    async def test_concurrent_refresh_is_refused_and_empty_scope_is_a_noop(self) -> None:
+        """Allow only one temporary scope on an updater instance.
+
+        Given: A refresh holding an instance while its fetch is pending.
+        When: An empty request and another nonempty request arrive.
+        Then: The empty request returns and the competing refresh fails.
+        """
+        updater = KrakenFuturesSymbolUpdaterService()
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def hold_start() -> None:
+            """Hold the first invocation open until the test releases it."""
+            assert updater.should_update() is True
+            started.set()
+            await finish.wait()
+
+        with patch.object(updater, "start", side_effect=hold_start) as start:
+            first = asyncio.create_task(updater.refresh_known_specs(frozenset({"first"})))
+            await started.wait()
+            try:
+                await updater.refresh_known_specs(frozenset())
+                with pytest.raises(RuntimeError, match="already running"):
+                    await updater.refresh_known_specs(frozenset({"second"}))
+            finally:
+                finish.set()
+                await first
+        start.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_full_update_still_uses_normal_publisher(self) -> None:
+        """Forward non-scheduled writes to the original full update entry point.
+
+        Given: A normal catalog updater without a specification scope.
+        When: It writes a fetched catalog.
+        Then: The base writer still controls full persistence and publication.
+        """
+        updater = KrakenFuturesSymbolUpdaterService()
+        symbols = [_raw_spec("PF_XBTUSD", "XBT")]
+        with patch.object(
+            SymbolUpdaterService, "_write_and_publish", new_callable=AsyncMock
+        ) as write:
+            await updater._write_and_publish(symbols)
+        write.assert_awaited_once_with(symbols)
+
+    @pytest.mark.parametrize(
+        "symbols",
+        [[], [{"symbol": 123}], [{"symbol": "PF_XBTUSD"}], [_raw_spec("PF_XBTUSD", "ETH")]],
+    )
+    def test_unusable_catalog_does_not_advance_observations(
+        self,
+        spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]],
+        symbols: list[dict[str, object]],
+    ) -> None:
+        """Fail a metadata pass when the reply does not certify the requested instrument.
+
+        Given: An empty, invalid or mismatched response for a known contract.
+        When: The scheduled pass attempts to persist it.
+        Then: The attempt fails for the scheduler and the old evidence remains.
+        """
+        repo, ids = spec_refresh_catalog
+        updater = KrakenFuturesSymbolUpdaterService()
+        updater.repository = repo
+        updater._last_fetch_observed_at = _REFRESH_AT
+        with pytest.raises(ValueError, match="no usable requested specifications"):
+            updater._persist_known_specs(symbols, frozenset({ids["BTC-USD-PERP"]}))
+        with repo.get_session() as session:
+            assert set(session.scalars(select(InstrumentSpecObservationSpan.last_observed_at))) == {
+                _SEED_AT
+            }
+
+    def test_duplicate_requested_product_fails_closed(self) -> None:
+        """Reject duplicate requested product definitions in one receipt.
+
+        Given: Two entries with the same bound venue product identity.
+        When: The scheduled pass selects definitions for its requested contract.
+        Then: It refuses to interpret them as a single fresh observation.
+        """
+        updater = KrakenFuturesSymbolUpdaterService()
+        symbols = [_raw_spec("PF_XBTUSD", "XBT") for _ in range(2)]
+        with pytest.raises(ValueError, match="duplicate requested specifications"):
+            updater._witnessed_known_specs(
+                symbols, {"PF_XBTUSD": ("id", "BTC-USD-PERP")}, _REFRESH_AT
+            )
+
+    def test_incomplete_quantity_fields_do_not_certify_an_active_product(self) -> None:
+        """Ignore a tradeable definition missing evidence for its lot size.
+
+        Given: The right product with no contract quantity precision.
+        When: The scoped pass checks its proposed observations.
+        Then: That product contributes no new evidence.
+        """
+        updater = KrakenFuturesSymbolUpdaterService()
+        raw = _raw_spec("PF_XBTUSD", "XBT")
+        raw.pop("contractValueTradePrecision")
+        assert not updater._witnessed_known_specs(
+            [raw], {"PF_XBTUSD": ("id", "BTC-USD-PERP")}, _REFRESH_AT
+        )
+
+    def test_late_metadata_reply_preserves_a_newer_observation(
+        self, spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]]
+    ) -> None:
+        """Keep the observation written by a catalog updater that finished first.
+
+        Given: A delayed metadata reply that predates the current evidence and differs from it.
+        When: Updating the known instrument after that newer observation committed.
+        Then: The stored version and observation are preserved.
+        """
+        repo, ids = spec_refresh_catalog
+        updater = KrakenFuturesSymbolUpdaterService()
+        updater.repository = repo
+        updater._last_fetch_observed_at = _SEED_AT - timedelta(hours=1)
+        instrument_id = ids["BTC-USD-PERP"]
+        delayed = _raw_spec("PF_XBTUSD", "XBT")
+        delayed["tickSize"] = 1.0
+
+        updater._persist_known_specs([delayed], frozenset({instrument_id}))
+
+        with repo.get_session() as session:
+            spec = session.scalars(
+                select(InstrumentSpec).where(InstrumentSpec.instrument_public_id == instrument_id)
+            ).one()
+            assert (spec.tick_size, spec.spec_observed_at) == (0.5, _SEED_AT)
+
+    def test_spec_requires_a_fetch_observation_before_persisting(
+        self, spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]]
+    ) -> None:
+        """Refuse to use the database clock as a substitute for fetch time.
+
+        Given: A scheduled write with no recorded source observation.
+        When: Persistence is attempted with and without a repository.
+        Then: The attempt fails before writing metadata.
+        """
+        repo, ids = spec_refresh_catalog
+        updater = KrakenFuturesSymbolUpdaterService()
+        with pytest.raises(RuntimeError, match="no repository or fetch observation"):
+            updater._persist_known_specs([], frozenset(ids.values()))
+        updater.repository = repo
+        with pytest.raises(RuntimeError, match="no repository or fetch observation"):
+            updater._persist_known_specs([], frozenset(ids.values()))
+
+    def test_refresh_creates_a_spec_for_an_existing_catalog_identity(self, tmp_path: Path) -> None:
+        """Add the first witnessed spec without recreating a known identity.
+
+        Given: A cataloged contract and exchange alias with no stored specification.
+        When: A fresh definition arrives for that exact identity.
+        Then: A spec appears under the existing ID and no new instrument is created.
+        """
+        repo = DatabaseRepository(f"sqlite:///{tmp_path / 'kf-fresh-spec.db'}")
+        repo.create_all()
+        updater = KrakenFuturesSymbolUpdaterService()
+        updater.repository = repo
+        symbols = [_raw_spec("PF_XBTUSD", "XBT")]
+        try:
+            with patch.object(updater, "_revise_schema_instrument_spec"):
+                updater._persist_catalog(symbols)
+            with repo.get_session() as session:
+                instrument_id = session.scalars(select(Instrument.public_id)).one()
+            updater._last_fetch_observed_at = datetime.now(UTC)
+            updater._persist_known_specs(symbols, frozenset({instrument_id}))
+            with repo.get_session() as session:
+                spec = session.scalars(select(InstrumentSpec)).one()
+                assert spec.instrument_public_id == instrument_id
+                assert session.scalars(select(Instrument.public_id)).one() == instrument_id
         finally:
             repo.engine.dispose()

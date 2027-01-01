@@ -1209,6 +1209,15 @@ clocks under the wallet fence. Unavailable observations never become an empty
 book. Durable orders remain parked until their original selected submission
 context exists; this read path cannot authorize adoption or financial healing.
 
+The main API coordinator checks Kraken Futures contract observations on
+startup and hourly when a Futures wallet, feed, or open live position uses
+them. A failed check is retried after 15 minutes. The background refresh uses
+the public catalog to renew evidence for known contracts after six hours.
+It preserves aliases, capabilities and order state. Missing contracts keep
+their existing evidence, and reconciliation still refuses observations that
+have reached the twelve-hour limit. For a new installation, first populate
+the Futures catalog with `snapper update-kraken-futures-symbols`.
+
 Five order-safety layers sit on the dispatch path:
 
 - **Dispatch max-age TTL** (`TRADE_COMMAND_DISPATCH_TTL_S`, default
