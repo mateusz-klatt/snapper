@@ -18,6 +18,10 @@ linked instruments, historical navigation, and configuration.
 
 ## Quick Steps
 
+For a local paper account with your own login, follow the
+[Docker first start](#start-a-local-paper-account). The developer setup below
+uses shared demonstration passwords and belongs on an isolated development machine.
+
 From a fresh checkout, initialize the public submodules first. The private
 `proprietary` strategies/seed profiles and `data/polygon` historical cache are
 optional and require separate repository access.
@@ -439,6 +443,7 @@ snapper egress              # WireGuard + SOCKS5 egress sidecar entrypoint
 
 ```bash
 snapper db-init             # Initialize schema
+snapper init-paper          # Set up one administrator and a paper wallet after db-init
 snapper db-upgrade          # Alembic migrations
 snapper db-downgrade        # Rollback migrations
 snapper db-seed             # Seed profile data
@@ -711,6 +716,52 @@ make ui-format   # Prettier
 ```
 
 ## Docker
+
+### Start a local paper account
+
+Build from the public checkout with the public submodules initialized as
+described in [Quick Steps](#quick-steps). If you already have the image,
+skip the build and set `IMAGE` to its local name.
+
+```bash
+IMAGE=snapper:local
+docker build -t "$IMAGE" .
+```
+
+In an empty directory outside the checkout, generate an encryption key once.
+Keep the resulting file private and back it up separately from the database.
+Use a new volume for this installation.
+
+```bash
+umask 077
+(set -C && key=$(openssl rand -hex 32) && printf 'MASTER_PASSWORD=%s\n' "$key" > snapper.env)
+docker volume create snapper-paper
+docker run --rm --env-file snapper.env -v snapper-paper:/app/data "$IMAGE" db-init
+docker run --rm -it --env-file snapper.env -v snapper-paper:/app/data "$IMAGE" init-paper
+```
+
+Choose and confirm the password for `admin` at the hidden prompts.
+[`init-paper`](docs/cli.md#init-paper) creates the account, its default operator
+and one simulated wallet together. Skip `init-admin` and `db-seed` for this setup.
+Live trading starts halted. You do not need exchange credentials.
+
+```bash
+docker run -d --name snapper-paper --env-file snapper.env -v snapper-paper:/app/data \
+  -e PROCESS_AUTOSTART_PROFILE=local -p 127.0.0.1:8000:8000 "$IMAGE" server
+```
+
+Open <http://localhost:8000/> and sign in as `admin`. Check that the only wallet
+is `paper`. The `local` profile skips automatic startup of market data publishers,
+symbol updaters and delegate runners. It controls which processes start and
+leaves trading permissions unchanged. The database starts without market
+history. Simulated results do not predict live performance. Live orders can
+lose real money.
+
+Use `docker restart snapper-paper` to restart. Keep the same volume and
+`snapper.env` when replacing the container. Never regenerate the encryption key
+or repeat the account setup during an upgrade.
+
+### Developer builds and Compose
 
 ```bash
 make docker-build-dev    # Build dev image (backend + caddy binary baked in)

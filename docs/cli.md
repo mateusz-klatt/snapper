@@ -1218,9 +1218,40 @@ that is missing, unreadable or invalid then stops them before the database chang
 
 ## Users
 
+### `init-paper`
+
+Create a local paper installation on a fresh database. Use the same database
+URL and master password for both commands and every subsequent server start.
+
+```bash
+snapper db-init
+snapper init-paper
+```
+
+Enter and confirm a personal password for `admin` at the hidden prompts.
+Use at least eight characters and at most 72 UTF-8 bytes. The command rejects
+blank passwords and the bundled demo password. It takes no password argument.
+
+The command creates a single administrator, primary membership in the
+`default` operator and a `paper` wallet with an initial simulated balance of
+10,000 per supported currency. It reads
+settings from the installed package, ignores local seed profiles and requires
+live trading to start halted. No other demo users or exchange keys are created.
+
+Run this once, before starting the server. Existing users, operators, wallets,
+memberships, credentials, reconciliation configuration or a previous live
+trading mode block setup. A failure rolls back the transaction. To restart,
+reuse the same database and key. To upgrade, use `db-init` alone.
+
+To start the dashboard and trading engine without automatic market feeds,
+symbol updates or delegate runners, use `PROCESS_AUTOSTART_PROFILE=local snapper server`.
+This profile retains local process controls. The live trading mode and wallet
+credentials govern order permissions independently.
+
 ### `init-admin`
 
-Creates the initial administrator user.
+Creates only the initial administrator user. For a complete paper setup,
+choose [`init-paper`](#init-paper) on a fresh database.
 
 ```bash
 snapper init-admin [OPTIONS]
@@ -2601,7 +2632,7 @@ non-interactive automation but the same shell-history caveats apply.
 
 ## Example Workflows
 
-### New Installation Initialization
+### Administrator and market data without a paper wallet
 
 ```bash
 # 1. Initialize database
