@@ -660,6 +660,48 @@ async def test_ambiguous_inventory_client_id_does_not_hide_orders(
     client.cancel_order.assert_awaited_once_with("venue-manual", HALT_MARKET)
 
 
+async def test_futures_stop_requires_explicit_open_order_inventory(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the STOP scan unconfirmed until Futures returns an explicit inventory.
+
+    Given: A live STOP and a Futures adapter whose SDK reply has no order list.
+    When: The guard scans first with the missing list and then with an explicit empty list.
+    Then: Only the second scan writes a successful receipt, and neither cancels an order.
+    """
+    state = (await stop(halt_repo)).state
+    assert state.episode_id is not None
+    client = KrakenFuturesExchangeClient()
+    user = MagicMock()
+    user.get_open_orders.return_value = {"result": "success"}
+    monkeypatch.setattr(client, "_user_client", user)
+    monkeypatch.setattr(client, "_require_authenticated", MagicMock())
+
+    async def dispatch(*, sync_call: Any, **_kwargs: Any) -> Any:
+        return sync_call()
+
+    monkeypatch.setattr(client, "_dispatch_routed_rest", dispatch)
+    cancel = AsyncMock()
+    monkeypatch.setattr(client, "cancel_order", cancel)
+    guard = LiveHaltVenueGuard(halt_repo, client, "kraken_futures", HALT_WALLET, SequenceTracker())
+    receipts = select(Control).where(
+        Control.client_public_id == state.episode_id,
+        Control.message_type == "live-halt-inventory",
+    )
+
+    with pytest.raises(ValueError, match="malformed openOrders envelope"):
+        await guard.enforce()
+    async with halt_repo.session() as session:
+        assert await session.scalar(receipts) is None
+
+    user.get_open_orders.return_value = {"result": "success", "openOrders": []}
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        receipt = await session.scalar(receipts)
+        assert receipt is not None and receipt.outcome == "ok"
+    cancel.assert_not_awaited()
+
+
 async def test_stale_inventory_cannot_bypass_unavailable_episode(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
