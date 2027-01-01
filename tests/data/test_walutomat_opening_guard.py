@@ -1,6 +1,7 @@
 """Transactional checks for a reviewed Walutomat opening on synthetic account data."""
 
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -430,11 +431,16 @@ async def test_busy_wallet_refuses_only_new_inserts(opening: _Opening) -> None:
     Then: Only the retry inserts and the replay recognizes the same row.
     """
     repo, anchor = opening.repo, opening.anchor
-    with patch.object(repo, "_begin_walutomat_opening", return_value=False):
-        await _refused(opening, opening.guard, "wallet is busy")
-    row_id = await repo.record_spot_reconciliation_anchor(anchor, opening_guard=opening.guard)
-    with patch.object(repo, "_begin_walutomat_opening", return_value=False):
-        replay_id = await repo.record_spot_reconciliation_anchor(
-            anchor, opening_guard=opening.guard
-        )
+    with patch.object(
+        repository_module, "asyncio", wraps=repository_module.asyncio
+    ) as repo_asyncio:
+        # Fence availability is injected. Slow CI database I/O must not decide it.
+        repo_asyncio.timeout.side_effect = lambda _budget: nullcontext()
+        with patch.object(repo, "_begin_walutomat_opening", return_value=False):
+            await _refused(opening, opening.guard, "wallet is busy")
+        row_id = await repo.record_spot_reconciliation_anchor(anchor, opening_guard=opening.guard)
+        with patch.object(repo, "_begin_walutomat_opening", return_value=False):
+            replay_id = await repo.record_spot_reconciliation_anchor(
+                anchor, opening_guard=opening.guard
+            )
     assert replay_id == row_id
