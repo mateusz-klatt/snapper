@@ -57,7 +57,6 @@ from snapper.infrastructure.exchanges.kraken_futures_funding_log import FundingL
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import OwnExecution
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import RoundTrades
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import full_hour_from
-from snapper.infrastructure.exchanges.kraken_futures_funding_log import is_contract
 from snapper.infrastructure.exchanges.kraken_futures_funding_log import judge_round_funding
 from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantinedError
 from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
@@ -417,12 +416,12 @@ def _amount(raw: object) -> Decimal:
     return _ZERO if raw is None else _decimal(raw)
 
 
-def _balance(raw: object, asset: str) -> Decimal:
+def _balance(raw: object) -> Decimal | None:
     """Read a balance, or the size of a position, without the noise of a binary fraction.
 
-    Only a position has to name it in every entry. Money without it stays unexplained.
+    A balance that Kraken doesn't name is not zero, so it stays unknown.
     """
-    return round(_decimal(raw) if is_contract(asset) else _amount(raw), _BALANCE_DECIMALS)
+    return None if raw is None else round(_decimal(raw), _BALANCE_DECIMALS)
 
 
 def _log_entry(raw: object) -> FundingLogEntry:
@@ -432,17 +431,16 @@ def _log_entry(raw: object) -> FundingLogEntry:
     booked_at = datetime.fromisoformat(_text(row.get("date")))
     if type(entry_id) is not int or booked_at.tzinfo is None:
         raise _IncompleteHistoryError("an entry has no ID or no time zone")
-    asset = _name(row.get("asset"))
     return FundingLogEntry(
         entry_id=entry_id,
         booked_at=booked_at.astimezone(UTC),
         kind=_text(row.get("info")).lower(),
         contract=_name(row.get("contract")),
-        asset=asset,
+        asset=_name(row.get("asset")),
         collateral=_name(row.get("collateral")),
         execution=_text(execution) if execution else "",
-        old_balance=_balance(row.get("old_balance"), asset),
-        new_balance=_balance(row.get("new_balance"), asset),
+        old_balance=_balance(row.get("old_balance")),
+        new_balance=_balance(row.get("new_balance")),
         profit=_amount(row.get("realized_pnl")),
         fee=_amount(row.get("fee")),
         funding=None if funding is None else _decimal(funding),

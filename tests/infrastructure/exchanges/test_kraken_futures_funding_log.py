@@ -285,6 +285,11 @@ def test_zero_that_is_no_booking_of_the_hour_fills_no_gap(values: dict[str, obje
         {"asset": _BTC, "old_balance": _ZERO, "new_balance": _ZERO},
         {"funding": None},
         {"new_balance": Decimal(60)},
+        {"new_balance": Decimal("49.9847")},
+        {"new_balance": None},
+        {"old_balance": None, "new_balance": None, "funding": None},
+        {"new_balance": Decimal("48.9855"), "profit": Decimal(-1), "funding": _ZERO},
+        {"new_balance": Decimal("49.9746"), "fee": Decimal("0.01")},
     ],
 )
 def test_unclear_amount_is_not_counted_but_keeps_the_reading_partial(
@@ -294,7 +299,7 @@ def test_unclear_amount_is_not_counted_but_keeps_the_reading_partial(
 
     Given: A finished round and one more entry for its contract that is no proper booking of a
         full hour: another time, kind or asset, an amount that isn't named as funding, or a
-        balance that changes by something else.
+        balance that is missing or changes by something else, be it by a single step.
     When: The log is judged.
     Then: The sum has only the proper bookings, and the reading stays partial.
     """
@@ -312,23 +317,25 @@ def test_unclear_amount_is_not_counted_but_keeps_the_reading_partial(
 
 @pytest.mark.parametrize("side", [1, -1])
 @pytest.mark.parametrize(
-    ("first", "last", "expected"),
+    ("distance", "first", "last", "expected"),
     [
-        ("0.03", "0", ("complete", "")),
-        ("0.0301", "-0.0001", ("complete", "")),
-        ("0.0302", "0", ("partial", "entry_unclear")),
-        ("0.03", "-0.0012", ("partial", "entry_unclear")),
+        ("300", "0.03", "0", ("complete", "")),
+        ("300.5", "0.03", "0", ("complete", "")),
+        ("300.5", "0.0301", "0", ("complete", "")),
+        ("300", "0.0301", "0", ("partial", "entry_unclear")),
+        ("300.5", "0.0302", "0", ("partial", "entry_unclear")),
+        ("300", "0.03", "-0.0001", ("partial", "entry_unclear")),
     ],
 )
 def test_profit_has_to_be_the_one_of_the_prices(
-    side: int, first: str, last: str, expected: tuple[str, str]
+    side: int, distance: str, first: str, last: str, expected: tuple[str, str]
 ) -> None:
     """An amount inside the profit would be explained and still be missing in the sum.
 
     Given: A long or a short round with two openings at 94000 and 94300, which make an average
-        of 94200, one closing 300 dollars away from it and one exactly there.
+        of 94200, one closing about 300 dollars away from it and one exactly there.
     When: The log is judged.
-    Then: It is complete if both profits are right to the last step that Kraken books.
+    Then: It is complete only if both profits are off by less than Kraken can book.
     """
 
     def signed(amount: str) -> str:
@@ -339,7 +346,11 @@ def test_profit_has_to_be_the_one_of_the_prices(
     executed = {"a": log.trade(_at(9, 1), "a", signed("0.0001"), price="94000")}
     executed["b"] = log.trade(_at(9, 1), "b", signed("0.0002"), price="94300")
     executed["c"] = log.trade(
-        _at(9, 5), "c", signed("-0.0001"), price=str(94200 + side * 300), profit=first
+        _at(9, 5),
+        "c",
+        signed("-0.0001"),
+        price=str(94200 + Decimal(signed(distance))),
+        profit=first,
     )
     executed["d"] = log.trade(_at(9, 9), "d", signed("-0.0002"), price="94200", profit=last)
 
@@ -541,6 +552,10 @@ def test_other_currency_is_never_converted(index: int, values: dict[str, object]
         (-2, {"new_balance": Decimal(50)}),
         (-2, {"fee": _ZERO}),
         (-2, {"funding": Decimal("-0.0005")}),
+        (-2, {"profit": Decimal("0.0001")}),
+        (-2, {"profit": Decimal("0.0001"), "new_balance": Decimal("49.9715")}),
+        (-2, {"old_balance": None}),
+        (-2, {"old_balance": None, "new_balance": None}),
     ],
 )
 def test_trade_with_contradicting_entries_proves_nothing(
@@ -549,7 +564,8 @@ def test_trade_with_contradicting_entries_proves_nothing(
     """Both entries have to tell the same execution, and the balance has to agree with them.
 
     Given: A closing trade whose entry names another contract, kind, size, amount or asset, or
-        whose balance changes by something else than its profit, fee and funding.
+        whose balance is missing or changes by something else than its profit, fee and funding,
+        be it by a single step.
     When: The log is judged.
     Then: The funding is unassigned.
     """
@@ -572,20 +588,25 @@ def test_trade_with_a_third_entry_proves_nothing() -> None:
     assert _judge(log, executed) == FundingVerdict("unassigned", "trade_unclear")
 
 
-def test_booking_without_a_contract_makes_it_unassigned() -> None:
+@pytest.mark.parametrize(
+    "values",
+    [{}, {"funding": None}, {"funding": None, "old_balance": None, "new_balance": None}],
+)
+def test_booking_without_a_contract_makes_it_unassigned(values: dict[str, object]) -> None:
     """A booking that names no contract could belong to any round.
 
-    Given: An amount without a contract and without an execution during the round.
+    Given: A booking of a full hour without a contract during the round. It names its amount,
+        or only the balance tells that there is one, or may be one.
     When: The log is judged.
     Then: The funding is unassigned. Before the round it doesn't matter.
     """
     log, executed = _round()
-    log.entries[3] = replace(log.entries[3], contract="")
+    nameless = replace(log.entries[3], entry_id=504, contract="", **values)
+    log.entries[3] = nameless
     assert _judge(log, executed) == FundingVerdict("unassigned", "contract_missing")
 
     log, executed = _round()
-    nameless = replace(log.entries[3], entry_id=77, contract="", booked_at=_at(16))
-    log.entries.append(nameless)
+    log.entries.append(replace(nameless, entry_id=77, booked_at=_at(16)))
     assert _judge(log, executed).status == "complete"
 
 
@@ -622,7 +643,7 @@ def test_other_contracts_and_other_entries_are_left_out() -> None:
     log.entries += [
         replace(first, entry_id=601, contract=_ETH),
         replace(first, entry_id=602, contract="", asset=_ETH),
-        replace(first, entry_id=603, contract="", funding=None),
+        replace(first, entry_id=603, contract="", funding=None, kind="transfer"),
         replace(first, entry_id=604, asset=_BTC, funding=None, new_balance=first.old_balance),
     ]
     log.entries.sort(key=lambda entry: entry.booked_at)
@@ -753,6 +774,22 @@ def test_entry_with_two_contents_ends_the_reading() -> None:
 
     with pytest.raises(FundingLogError, match="different values"):
         _judge(log, executed)
+
+
+@pytest.mark.parametrize("field", ["old_balance", "new_balance"])
+def test_position_without_its_size_is_refused(field: str) -> None:
+    """Nobody can tell whose position it was without the size.
+
+    Given: An entry for the position of a trade.
+    When: One of its sizes is missing.
+    Then: There is no such entry. In money the same is allowed, but it is no zero.
+    """
+    log, _ = _round()
+    missing: dict[str, object] = {field: None}
+
+    with pytest.raises(FundingLogError, match="an entry for a position has no size"):
+        replace(log.entries[-1], **missing)
+    assert replace(log.entries[-2], **missing).change is None
 
 
 @pytest.mark.parametrize("is_alone", [True, False])

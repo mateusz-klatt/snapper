@@ -663,6 +663,37 @@ def _logs(entries: list[object], **extra: object) -> dict[str, object]:
     return {"accountUid": _ACCOUNT, "logs": entries} | extra
 
 
+@pytest.mark.parametrize("missing", [("old_balance", "new_balance"), ("new_balance",)])
+async def test_funding_keeps_a_missing_balance_apart_from_an_unchanged_one(
+    monkeypatch: pytest.MonkeyPatch,
+    round_: KeeperRound,
+    fills: list[dict[str, object]],
+    missing: tuple[str, ...],
+) -> None:
+    """Two balances that Kraken doesn't name are no proof that nothing was booked.
+
+    Given: The log of a finished round, where the booking of the full hour names no funding
+        and at most one of its balances.
+    When: The funding is read.
+    Then: That hour stays unclear, and only the funding of the closing is in the sum.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+        missing: Balances that the booking leaves out.
+    """
+    log = _whole_log()
+    log[5] = _booking(75, 0.01, info="funding rate change", **dict.fromkeys(missing))
+    _install_transport(monkeypatch, _Session([_events(fills), _Page(json.dumps(_logs(log)))]))
+
+    reading = await _funding(round_)
+
+    assert reading is not None
+    assert (reading.verdict.status, reading.verdict.reason) == ("partial", "entry_unclear")
+    assert reading.verdict.funding_usd == Decimal("-0.0003")
+
+
 async def test_funding_of_an_open_short_round_is_read_until_now(
     monkeypatch: pytest.MonkeyPatch, round_: KeeperRound
 ) -> None:
@@ -761,6 +792,10 @@ async def test_funding_needs_every_execution(
         (_Page(json.dumps(_logs([_booking(1, 0, date="today")]))), "ValueError"),
         (
             _Page(json.dumps(_logs([_booking(1, 0, asset="pf_ethusd", old_balance=None)]))),
+            "an entry for a position has no size",
+        ),
+        (
+            _Page(json.dumps(_logs([_booking(1, 0, old_balance=True)]))),
             "a number is missing",
         ),
         (

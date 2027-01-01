@@ -2062,7 +2062,7 @@ an amount:
 | `partial` | `hour_missing` | A full hour of the open position has no booking. |
 | `partial` | `execution_missing` | Kraken's history lacks an execution of our orders. |
 | `partial` | `entry_missing` | The log lacks an entry of a trade. |
-| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, or a profit that the prices don't give. |
+| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking without its balance, or a profit that the prices don't give. |
 | `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution. |
 | `unassigned` | `other_currency` | An amount isn't in USD. |
 | `unassigned` | `contract_missing` | Funding names no contract. |

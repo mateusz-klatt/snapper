@@ -32,9 +32,10 @@ A complete reading is final, so nothing in it may be a guess:
 - The round is over, and the log was read past the next full hour.
 - Every execution of the round has exactly its two entries. They name the contract, the
   executed size and US dollars, and they don't contradict each other.
-- Profit, fee and funding explain every change of the balance, and the profit is the one that
-  the prices give. So no entry hides an amount that it doesn't name.
-- Every full hour of the open position has a booking in US dollars that was made at that hour.
+- Profit, fee and funding explain every change of the balance, also with the profit that the
+  prices give. So no entry hides an amount that Kraken could book without naming it.
+- Every full hour of the open position has a booking in US dollars that was made at that hour,
+  and the funding alone explains it. A balance that Kraken doesn't name explains nothing.
 - The log has no other amount for the contract that fits neither.
 
 Everything else ends as ``partial`` or ``unassigned``, with the reason.
@@ -68,11 +69,11 @@ _HOURLY: Final[str] = "funding rate change"
 _CURRENCY: Final[str] = "USD"
 _NOTHING: Final[Decimal] = Decimal(0)
 _STEP: Final[Decimal] = Decimal("0.0001")
-"""The smallest amount that Kraken books in US dollars. Rounding can be off by one step."""
+"""The smallest amount that Kraken books in US dollars. Rounding is off by less than that."""
 
 
 class FundingLogError(ValueError):
-    """One entry came with two different contents, so the log proves nothing."""
+    """The log contradicts itself or leaves out the size of a position, so it proves nothing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,7 @@ class FundingLogEntry:
         collateral: Currency that Kraken may name in addition, or empty.
         execution: ID of the execution, or empty.
         old_balance: Signed size of the position, or balance of the currency, before the entry.
+            None if Kraken doesn't name it. Only an entry in money may leave it out.
         new_balance: The same after the entry.
         profit: Profit that the entry books, zero without any.
         fee: Fee that the entry books, zero without any.
@@ -101,19 +103,31 @@ class FundingLogEntry:
     asset: str
     collateral: str
     execution: str
-    old_balance: Decimal
-    new_balance: Decimal
+    old_balance: Decimal | None
+    new_balance: Decimal | None
     profit: Decimal
     fee: Decimal
     funding: Decimal | None
 
+    def __post_init__(self) -> None:
+        """Refuse a position without its size.
+
+        Raises:
+            FundingLogError: The entry is about a position, and a balance is missing.
+        """
+        if is_contract(self.asset) and self.change is None:
+            raise FundingLogError("an entry for a position has no size")
+
     @property
-    def change(self) -> Decimal:
+    def change(self) -> Decimal | None:
         """Compare the two balances.
 
         Returns:
-            What the entry did to the position or to the money, below zero if it got less.
+            What the entry did to the position or to the money, below zero if it got less, or
+            None if a balance is missing. That is not the same as no change.
         """
+        if self.old_balance is None or self.new_balance is None:
+            return None
         return self.new_balance - self.old_balance
 
 
@@ -217,10 +231,13 @@ def _is_in_dollars(entry: FundingLogEntry) -> bool:
     return {entry.asset, entry.collateral} - {""} == {_CURRENCY}
 
 
-def _is_explained(entry: FundingLogEntry) -> bool:
-    """Report whether profit, fee and funding are all that changed the balance."""
-    named = entry.profit - entry.fee + (entry.funding or _NOTHING)
-    return abs(entry.change - named) <= _STEP
+def _is_explained(entry: FundingLogEntry, profit: Decimal) -> bool:
+    """Report whether this profit and the entry's fee and funding are all that it booked.
+
+    One allowance is for everything: what is left has to be less than Kraken can book.
+    """
+    named = profit - entry.fee + (entry.funding or _NOTHING)
+    return entry.change is not None and abs(entry.change - named) < _STEP
 
 
 def _contradicts(trade: _Trade, symbol: str) -> bool:
@@ -235,7 +252,7 @@ def _contradicts(trade: _Trade, symbol: str) -> bool:
         or not {money.contract, position.contract} <= {"", symbol}
         or position.change != trade.execution.change
         or bool(position.funding and position.funding != money.funding)
-        or not _is_explained(money)
+        or not _is_explained(money, money.profit)
     )
 
 
@@ -299,26 +316,32 @@ def _has_nameless_funding(log: Sequence[FundingLogEntry]) -> bool:
     """Report whether nothing tells which contract some funding belongs to."""
     named = {entry.execution for entry in log if _names_contract(entry)} - {""}
     return any(
-        entry.funding and not _names_contract(entry) and entry.execution not in named
+        (entry.funding or (entry.kind == _HOURLY and entry.change != 0))
+        and not _names_contract(entry)
+        and entry.execution not in named
         for entry in log
     )
 
 
 def _has_amount(entry: FundingLogEntry) -> bool:
-    """Report whether an entry without a trade books funding, or money that it doesn't name."""
+    """Report whether an entry without a trade may have booked funding.
+
+    Money that it doesn't explain counts too, and so does a balance that Kraken doesn't name.
+    """
     return bool(entry.funding) or (not is_contract(entry.asset) and entry.change != 0)
 
 
 def _is_hourly(entry: FundingLogEntry) -> bool:
     """Report whether an entry without a trade is the booking of a full hour.
 
-    The funding of an hour can be less than Kraken can book. Then the balance stays the same,
-    and the entry may leave the amount out.
+    Only the funding may explain it. The funding of an hour can be less than Kraken can book.
+    Then the balance stays the same, and the entry may leave the amount out.
     """
     return (
         entry.kind == _HOURLY
         and not is_contract(entry.asset)
-        and (_is_explained(entry) if entry.funding is not None else not entry.change)
+        and not (entry.profit or entry.fee)
+        and (entry.change == 0 if entry.funding is None else _is_explained(entry, _NOTHING))
         and _booked_hour(entry.booked_at) is not None
     )
 
@@ -358,10 +381,10 @@ def _without_trade(
 
 
 def _hides_an_amount(own: Iterable[_Trade]) -> bool:
-    """Report whether a trade books another profit than the prices give.
+    """Report whether a trade books something else than the profit that the prices give.
 
     Kraken names the funding of a trade apart from its profit. If the profit ever contained
-    it, the balance would still be explained, and only the prices could tell.
+    it, the entry would still explain its balance, and only the prices could tell.
     """
     size, cost = _NOTHING, _NOTHING
     for trade in own:
@@ -370,7 +393,7 @@ def _hides_an_amount(own: Iterable[_Trade]) -> bool:
         if size * change < 0:
             released = change * cost / size
             profit, value = released - value, released
-        if abs(trade.money.profit - profit) > _STEP:
+        if not _is_explained(trade.money, profit):
             return True
         size, cost = size + change, cost + value
     return False
