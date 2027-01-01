@@ -657,6 +657,10 @@ The Kraken Spot executor estimates this counter and waits before Kraken would
 refuse:
 
 - **Orders and cancels** never wait for the counter.
+- **The lookup after a cancel** follows it without a pause. It waits only while the
+    counter has no room. After eight seconds without a turn it is dropped, because an
+    exit can wait behind it, see
+    [Kraken Spot cancel outcomes](order-execution.md#kraken-spot-cancel-outcomes).
 - **The account reading before an order** is three reads. They follow each other
     without a pause. All other reads leave room for one such reading.
 - **All other reads** keep a pause of three seconds, and six before a page of the
@@ -3001,7 +3005,8 @@ configured database.
     latch stays.
 3. The trader repeats the sweep every five seconds while the latch is set. It
     retries a refused cancel after 30 seconds. Repeating the stop retries at
-    once.
+    once. An exit doesn't wait for all these cancels, see
+    [Order of waiting commands](order-execution.md#order-of-waiting-commands).
 4. Each live executor compares the venue's open orders with the latch in every
     reconciliation cycle (60 seconds). It cancels an open order that no working
     Snapper command explains. **This includes orders placed by hand at the

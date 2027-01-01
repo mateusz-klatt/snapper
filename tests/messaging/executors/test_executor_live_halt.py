@@ -25,6 +25,8 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.reconciler import ReconciliationLoop
+from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
@@ -54,14 +56,22 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
+from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_TIMEOUT_S
 from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
+from tests.helpers.command_socket import CommandSocket
+from tests.helpers.command_socket import command_frame
+from tests.helpers.command_socket import handle_commands
+from tests.helpers.frozen_time import freeze_time_around_running_loop
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_WALLET
@@ -257,31 +267,43 @@ def _expired_refusal(command: TradeCommand) -> VenueEventInsertRow:
     }
 
 
+async def _stopped_cancels(
+    repository: SQLAlchemyRepository, *client_ids: str
+) -> list[OrderCancelData]:
+    """Stop live trading and build the frames of the sweep's cancels for some orders."""
+    results = {row.client_order_id: row for row in (await stop(repository)).results}
+    frames = []
+    for sequence, client_id in enumerate(client_ids, 1):
+        command_id = results[client_id].cancel_command_public_id
+        assert command_id is not None
+        async with repository.session() as session:
+            await session.execute(
+                update(TradeCommand)
+                .where(TradeCommand.public_id == command_id)
+                .values(status="dispatched")
+            )
+            await session.commit()
+        frames.append(
+            OrderCancelData(
+                exchange="kraken",
+                instrument=results[client_id].instrument,
+                exchange_order_id=f"venue-{client_id}",
+                client_order_id=client_id,
+                command_public_id=command_id,
+                wallet_public_id=HALT_WALLET,
+                session_id=str(uuid7()),
+                sequence_id=sequence,
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+            )
+        )
+    return frames
+
+
 async def _stopped_cancel(repository: SQLAlchemyRepository, client_id: str) -> OrderCancelData:
     """Stop live trading and build the frame of the sweep's cancel for one order."""
-    report = await stop(repository)
-    result = next(row for row in report.results if row.client_order_id == client_id)
-    command_id = result.cancel_command_public_id
-    assert command_id is not None
-    async with repository.session() as session:
-        await session.execute(
-            update(TradeCommand)
-            .where(TradeCommand.public_id == command_id)
-            .values(status="dispatched")
-        )
-        await session.commit()
-    return OrderCancelData(
-        exchange="kraken",
-        instrument=HALT_MARKET,
-        exchange_order_id=f"venue-{client_id}",
-        client_order_id=client_id,
-        command_public_id=command_id,
-        wallet_public_id=HALT_WALLET,
-        session_id=str(uuid7()),
-        sequence_id=1,
-        public_id=str(uuid7()),
-        timestamp=datetime.now(UTC),
-    )
+    (frame,) = await _stopped_cancels(repository, client_id)
+    return frame
 
 
 async def test_refused_cancel_is_recorded_and_retried(
@@ -305,12 +327,17 @@ async def test_refused_cancel_is_recorded_and_retried(
 
 
 @pytest.mark.parametrize("reason", ["EAPI:Rate limit exceeded", "EOrder:Rate limit exceeded"])
+@pytest.mark.parametrize("order_was_read", [True, False])
 async def test_spot_rate_limit_refusal_allows_the_stop_sweep_to_retry(
-    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, reason: str
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    order_was_read: bool,
 ) -> None:
     """Retry a rate-limited Spot cancel on the normal failed-attempt schedule.
 
     Given: STOP is latched and Kraken explicitly refuses the cancel of a working order.
+        The read of that order is answered, or it isn't answered in time.
     When: The Spot executor processes the refusal decoded by CCXT.
     Then: The background sweep creates a fresh cancel at the normal retry delay.
     """
@@ -321,7 +348,7 @@ async def test_spot_rate_limit_refusal_allows_the_stop_sweep_to_retry(
     executor.repository = halt_repo
     executor.exchange_client = client
     publish = AsyncMock(return_value=True)
-    read_back = AsyncMock(return_value=_snapshot("resting"))
+    read_back = AsyncMock(side_effect=[_snapshot("resting") if order_was_read else TimeoutError()])
     monkeypatch.setattr(executor, "_publish_cancel_event", publish)
     monkeypatch.setattr(client, "get_order", read_back)
     sdk = client.get_ccxt_client()
@@ -335,7 +362,9 @@ async def test_spot_rate_limit_refusal_allows_the_stop_sweep_to_retry(
     monkeypatch.setattr(sdk, "cancel_order", mutation)
     try:
         await executor._process_cancel(cancel)
-        read_back.assert_awaited_once_with(cancel.exchange_order_id, cancel.instrument)
+        read_back.assert_awaited_once_with(
+            cancel.exchange_order_id, cancel.instrument, after_cancel=True
+        )
         publish.assert_awaited_once_with(cancel, OrderEventEnum.REJECTED)
         attempt = await _command(halt_repo, cancel.command_public_id)
         assert attempt.status == "failed"
@@ -424,6 +453,50 @@ async def test_unknown_cancel_outcome_is_not_called_a_failure(
     assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
     async with halt_repo.session() as session:
         assert not (await live_halt_status(session)).failed
+
+
+async def _never_answer(*_: object, **__: object) -> None:
+    """Keep a request open until its caller gives up."""
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (RuntimeError("EOrder:Unknown order"), (OrderEventEnum.REJECTED, {})),
+        (
+            AmbiguousOrderCancelError("no answer"),
+            (OrderEventEnum.UNKNOWN, {"reason": "no answer; read-back failed: TimeoutError"}),
+        ),
+    ],
+)
+async def test_order_that_is_not_read_in_time_keeps_its_cancel_in_flight(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    error: Exception,
+    expected: tuple[OrderEventEnum, dict[str, str]],
+) -> None:
+    """Don't wait long for an order whose cancel failed, because an exit can wait behind it.
+
+    Given: A venue that refuses a cancel or leaves its outcome open, and then never answers
+        the read of the order.
+    When: The executor processes the frame.
+    Then: It gives up the read at its limit and reports the cancel. The attempt stays
+        dispatched, so nothing is retried blindly.
+    """
+    event, details = expected
+    await add_rows(halt_repo, halt_order("resting"))
+    cancel = await _stopped_cancel(halt_repo, "resting")
+    venue.cancel_order = AsyncMock(side_effect=error)
+    venue.get_order = AsyncMock(side_effect=_never_answer)
+    with (
+        patch.object(executor, "_publish_cancel_event", AsyncMock(return_value=True)) as publish,
+        patch.object(base_module, "_CANCEL_READ_BACK_TIMEOUT_S", 0.01),
+    ):
+        await asyncio.wait_for(executor._process_cancel(cancel), timeout=5)
+    publish.assert_awaited_once_with(cancel, event, **details)
+    assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
 
 
 async def test_refused_cancel_of_a_cancelled_order_records_its_final_fill(
@@ -1950,3 +2023,228 @@ async def test_unanswered_spot_cancel_leaves_attempt_dispatched_and_lets_exit_su
     assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
     create.assert_awaited_once()
     assert executor.pending_orders["manual-exit"].exchange_order_id == "venue-order"
+
+
+@pytest.fixture
+async def rehearsal_executor(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[KrakenOrderExecutor]:
+    """Use a real Spot client and executor with scripted I/O for the rehearsal."""
+    service = KrakenOrderExecutor(wallet_public_id=HALT_WALLET)
+    service.repository = halt_repo
+    service._settings_service = MagicMock(get_setting_fresh=AsyncMock(return_value="enabled"))
+    monkeypatch.setattr(service, "_resolve_dispatch_ttl", lambda: 30.0)
+    monkeypatch.setattr(service, "_require_final_live_notional", AsyncMock())
+    monkeypatch.setattr(
+        service, "_place_wallet_checked_order", AsyncMock(side_effect=_place_with_test_client)
+    )
+    monkeypatch.setattr(service, "_publish_cancel_event", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_close_unsent", AsyncMock(return_value=True))
+    client = KrakenExchangeClient(api_key="key", api_secret="secret", enable_rate_limit=False)
+    service.exchange_client = client
+    try:
+        yield service
+    finally:
+        await client.disconnect()
+
+
+async def _rehearsal_exit(repository: SQLAlchemyRepository, client_id: str) -> OrderRequestData:
+    """Accept a new reducing exit while STOP is latched."""
+    command = halt_order(client_id, side="sell", status="dispatched", age=timedelta(0), leverage=2)
+    command.reduce_only = True
+    return await _queued(repository, command)
+
+
+async def _fill_rehearsal_exit(service: KrakenOrderExecutor, exchange_order_id: str) -> None:
+    """Deliver a terminal execution from the simulated venue stream."""
+    await service._process_execution(
+        ExecutionUpdate(
+            order_id=exchange_order_id,
+            exec_type="trade",
+            symbol=HALT_MARKET,
+            side=OrderSideEnum.SELL,
+            order_type=ExchangeOrderTypeEnum.MARKET,
+            order_status=ExchangeOrderStatusEnum.FILLED,
+            timestamp=datetime.now(UTC),
+            exec_id="exit-fill",
+            last_qty=1.0,
+            last_price=100.0,
+            cum_qty=1.0,
+        )
+    )
+
+
+async def test_stop_rehearsal_sends_the_exit_before_the_other_cancels(
+    halt_repo: SQLAlchemyRepository,
+    rehearsal_executor: KrakenOrderExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replay the stop rehearsal with more orders, and lose the reply to every cancel.
+
+    Given: STOP latches at 17:36:16 with eight resting orders. From :20 on, Kraken carries
+        out each cancel, but the reply is lost, so each one takes its limit of five seconds.
+    When: An exit is accepted at :21, while the first cancel is under way.
+    Then: It leaves at :25, exactly once, and fills. The other cancels follow it. Behind them
+        the client would have refused it, because after five lost replies it sends nothing
+        for a minute. This now only meets the last two cancels. They count as failed, so the
+        stop repeats them.
+    """
+    start = datetime(2026, 12, 28, 17, 36, 16, tzinfo=UTC)
+    resting = [f"resting-{number}" for number in range(8)]
+    sent: list[tuple[float, str]] = []
+    fill = AsyncMock(return_value=True)
+    monkeypatch.setattr(rehearsal_executor, "_publish_order_status", AsyncMock(return_value=True))
+    monkeypatch.setattr(rehearsal_executor, "_publish_execution", fill)
+    client = rehearsal_executor._require_exchange_client()
+    client._ccxt_client.set_markets(
+        [
+            {
+                "id": "XXBTZUSD",
+                "symbol": "BTC/USD",
+                "base": "BTC",
+                "quote": "USD",
+                "spot": True,
+                "precision": {"amount": 1e-8, "price": 0.1},
+            }
+        ]
+    )
+    with freeze_time_around_running_loop(start) as clock:
+
+        def note(order_id: str) -> None:
+            """Remember what left for Kraken and how long after the stop."""
+            sent.append(((datetime.now(UTC) - start).total_seconds(), order_id))
+
+        async def lost_cancel(order_id: str, _symbol: str | None) -> None:
+            """Accept a cancel and let the client wait for its reply in vain."""
+            note(order_id)
+            clock.tick(1)
+            if len(sent) == 1:
+                socket.frames.append(command_frame(await _rehearsal_exit(halt_repo, "manual-exit")))
+            clock.tick(KRAKEN_CANCEL_TIMEOUT_S - 1)
+            raise ccxt.RequestTimeout("lost CancelOrder reply")
+
+        def accept(*_: object) -> dict[str, object]:
+            """Accept the exit at once."""
+            note("manual-exit")
+            return {"id": "venue-manual-exit", "status": "open", "amount": 1.0, "price": 100.0}
+
+        monkeypatch.setattr(client._ccxt_client, "cancel_order", lost_cancel)
+        monkeypatch.setattr(client._ccxt_client, "create_order", accept)
+        await seed_position(halt_repo, 1.0, leverage=2)
+        for client_id in resting:
+            order = halt_order(client_id, side="buy")
+            order.instrument = "ETH-USD"
+            order.shard_key = order.shard_key.replace(HALT_MARKET, "ETH-USD")
+            await add_rows(halt_repo, order)
+        cancels = await _stopped_cancels(halt_repo, *resting)
+        socket = CommandSocket(*(command_frame(cancel) for cancel in cancels))
+        clock.tick(4)
+        await handle_commands(rehearsal_executor, socket)
+        await _fill_rehearsal_exit(rehearsal_executor, "venue-manual-exit")
+
+    assert sent == [
+        (4, "venue-resting-0"),
+        (9, "manual-exit"),
+        (9, "venue-resting-1"),
+        (14, "venue-resting-2"),
+        (19, "venue-resting-3"),
+        (24, "venue-resting-4"),
+        (29, "venue-resting-5"),
+    ]
+    fill.assert_awaited_once()
+    attempts = [await _command(halt_repo, cancel.command_public_id) for cancel in cancels]
+    assert [attempt.status for attempt in attempts] == ["dispatched"] * 6 + ["failed"] * 2
+    assert {attempt.last_error for attempt in attempts[6:]} == {"Circuit breaker open"}
+
+
+async def test_refused_cancel_with_an_unread_order_lets_the_exit_leave_once(
+    halt_repo: SQLAlchemyRepository,
+    rehearsal_executor: KrakenOrderExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the check of a refused cancel from using up the time of an exit.
+
+    Given: Kraken refuses the cancel of an order in the market of the position, and then
+        never answers the read of that order. An exit waits behind the cancel.
+    When: The executor works through both.
+    Then: It gives the read up at its limit and marks the cancel failed, so the stop
+        repeats it. The exit is sent exactly once.
+    """
+    await seed_position(halt_repo, 1.0, leverage=2)
+    await add_rows(halt_repo, halt_order("resting-buy", side="buy"))
+    cancel = await _stopped_cancel(halt_repo, "resting-buy")
+    exit_order = await _rehearsal_exit(halt_repo, "manual-exit")
+    client = rehearsal_executor._require_exchange_client()
+    refuse = AsyncMock(
+        side_effect=ccxt.DDoSProtection('kraken {"error":["EAPI:Rate limit exceeded"]}')
+    )
+    read = AsyncMock(side_effect=_never_answer)
+    send = AsyncMock(return_value=_snapshot("manual-exit"))
+    monkeypatch.setattr(kraken_module, "KRAKEN_CANCEL_READ_BACK_S", 0.01)
+    monkeypatch.setattr(client._ccxt_client, "cancel_order", refuse)
+    monkeypatch.setattr(client._ccxt_client, "fetch_order", read)
+    monkeypatch.setattr(client, "create_order", send)
+    monkeypatch.setattr(rehearsal_executor, "_publish_order_status", AsyncMock(return_value=True))
+    socket = CommandSocket(command_frame(cancel), command_frame(exit_order))
+    await asyncio.wait_for(handle_commands(rehearsal_executor, socket), timeout=10)
+    refuse.assert_awaited_once()
+    read.assert_awaited_once()
+    send.assert_awaited_once()
+    attempt = await _command(halt_repo, cancel.command_public_id)
+    assert attempt.status == "failed"
+    assert attempt.last_error is not None and "EAPI:Rate limit exceeded" in attempt.last_error
+
+
+async def test_exit_that_waited_too_long_is_refused_and_a_fresh_one_leaves(
+    halt_repo: SQLAlchemyRepository,
+    rehearsal_executor: KrakenOrderExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never send an old exit late, and tell the owner to check the position.
+
+    Given: STOP latches at 17:36:16. An exit is accepted at :21, but something else holds
+        the executor until :53.
+    When: It gets to the exit, and the owner sends a new one at 17:37:21.
+    Then: The first exit is rejected unsent. Only the new one reaches the venue, and it
+        fills at :23.
+    """
+    client = rehearsal_executor._require_exchange_client()
+    accepted = _snapshot("manual-exit-again")
+    send = AsyncMock(return_value=accepted)
+    status, fill = AsyncMock(return_value=True), AsyncMock(return_value=True)
+    monkeypatch.setattr(client, "create_order", send)
+    monkeypatch.setattr(rehearsal_executor, "_publish_order_status", status)
+    monkeypatch.setattr(rehearsal_executor, "_publish_execution", fill)
+
+    start = datetime(2026, 12, 28, 17, 36, 16, tzinfo=UTC)
+    with freeze_time_around_running_loop(start) as clock:
+        await seed_position(halt_repo, 1.0, leverage=2)
+        await stop(halt_repo)
+        clock.move_to(start + timedelta(seconds=5))
+        first = await _rehearsal_exit(halt_repo, "manual-exit")
+        clock.move_to(start + timedelta(seconds=37))
+        await rehearsal_executor._process_order(first)
+        send.assert_not_awaited()
+        status.assert_awaited_once_with(
+            first,
+            OrderEventEnum.REJECTED,
+            reason="command was never sent to Kraken. "
+            "Check whether the position is still open before submitting another close",
+        )
+        fold = ReconciliationLoop("kraken", halt_repo, MagicMock(spec=TradeService))
+        await fold._reconcile_cycle()
+        persisted = await halt_repo.get_active_create_command_by_client_order_id(
+            first.client_order_id, "kraken"
+        )
+        assert persisted is not None and persisted["status"] == "rejected"
+        clock.move_to(start + timedelta(seconds=65))
+        await rehearsal_executor._process_order(
+            await _rehearsal_exit(halt_repo, "manual-exit-again")
+        )
+        clock.move_to(start + timedelta(seconds=67))
+        await _fill_rehearsal_exit(rehearsal_executor, accepted.id)
+
+    send.assert_awaited_once()
+    assert (submission := send.await_args) is not None
+    assert submission.args[0].client_order_id == "manual-exit-again"
+    fill.assert_awaited_once()

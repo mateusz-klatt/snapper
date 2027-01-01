@@ -164,6 +164,7 @@ from snapper.application.services.settings import SettingsService
 from snapper.application.services.settings import get_settings_service
 from snapper.application.system_metrics.snapshotter import SystemMetricsSnapshotter
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.updaters.symbols.futures_refresh import futures_spec_refresh_lifespan
 from snapper.auth.client_compatibility import adapt_account_state_for_client_contract
 from snapper.auth.dependencies import CSRFManager
 from snapper.auth.dependencies import get_csrf_manager
@@ -1504,6 +1505,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 mcp_sub_app.router.lifespan_context(mcp_sub_app),
                 event_loop_watchdog(),
                 _backtest_recovery(app, shared_api=settings.server_api_only),
+                futures_spec_refresh_lifespan(
+                    get_repository(settings.db_url), settings, settings_service
+                ),
             ):
                 logger.info("MCP sub-app session manager started")
                 yield
