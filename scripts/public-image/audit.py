@@ -1,6 +1,7 @@
 """Check the exact OCI archive used for the native public-image smoke test."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -141,13 +142,18 @@ def attestations(
         write_json(results / f"sbom-{index}.spdx.json", sbom)
 
 
-def audit(image: Path, results: Path, arch: str, revision: str, config_digest: str) -> None:
+def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: str) -> None:
     """Match the loaded image to the audited OCI manifest, then inspect every layer."""
     with tarfile.open(image) as archive, tempfile.TemporaryDirectory() as work:
         scan_input = Path(work)
-        descriptors = read_json(archive, "index.json")["manifests"]
+        with member(archive, "index.json") as index:
+            index_content = index.read()
+        descriptors = json.loads(index_content)["manifests"]
+        index_digests = {f"sha256:{hashlib.sha256(index_content).hexdigest()}"}
         if len(descriptors) == 1 and descriptors[0]["mediaType"] == _INDEX:
-            descriptors = read_json(archive, blob_path(descriptors[0]["digest"]))["manifests"]
+            nested_digest = descriptors[0]["digest"]
+            index_digests.add(nested_digest)
+            descriptors = read_json(archive, blob_path(nested_digest))["manifests"]
         (selected,) = [
             item
             for item in descriptors
@@ -155,9 +161,10 @@ def audit(image: Path, results: Path, arch: str, revision: str, config_digest: s
             and item.get("platform", {}).get("architecture") == arch
         ]
         digest = selected["digest"]
+        if loaded_digest != digest and loaded_digest not in index_digests:
+            raise ValueError("Loaded containerd image does not match the archive index or manifest")
         manifest = read_json(archive, blob_path(digest))
-        if manifest["config"]["digest"] != config_digest:
-            raise ValueError("Loaded image config differs from the archive")
+        config_digest = manifest["config"]["digest"]
         config = read_json(archive, blob_path(config_digest))
         labels = config["config"]["Labels"]
         if labels.get("org.opencontainers.image.revision") != revision or not all(
@@ -176,7 +183,12 @@ def audit(image: Path, results: Path, arch: str, revision: str, config_digest: s
         ]
         write_json(
             results / "image-layers.json",
-            {"manifest": digest, "config": config_digest, "layers": layers},
+            {
+                "loaded_image": loaded_digest,
+                "manifest": digest,
+                "config": config_digest,
+                "layers": layers,
+            },
         )
         scan = subprocess.run(
             [
@@ -216,9 +228,9 @@ def main() -> None:
     parser.add_argument("results", type=Path)
     parser.add_argument("arch", choices=("amd64", "arm64"))
     parser.add_argument("revision")
-    parser.add_argument("config_digest")
+    parser.add_argument("loaded_digest")
     args = parser.parse_args()
-    audit(args.archive, args.results, args.arch, args.revision, args.config_digest)
+    audit(args.archive, args.results, args.arch, args.revision, args.loaded_digest)
 
 
 if __name__ == "__main__":

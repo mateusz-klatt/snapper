@@ -102,15 +102,26 @@ jobs:
         env:
           REVISION: ${{ steps.source.outputs.revision }}
         run: |
-          config_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-          python3 scripts/public-image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$config_digest"
+          loaded_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          python3 scripts/public-image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
       - name: Check the runtime dependency exclusion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
-          docker run --pull=never --rm --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
-            -I -c 'from importlib.util import find_spec; raise SystemExit("orjson ships in the image" if find_spec("orjson") else 0)' \
-            2>&1 | tee "$ARTIFACTS/runtime-dependencies.txt"
+          docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
+            -I - <<'PY' 2>&1 | tee "$ARTIFACTS/runtime-dependencies.txt"
+          from importlib.metadata import PackageNotFoundError, distribution
+          from importlib.util import find_spec
+
+          if find_spec("orjson") is not None:
+              raise SystemExit("orjson ships in the image")
+          try:
+              distribution("orjson")
+          except PackageNotFoundError:
+              print("orjson module and distribution are absent")
+          else:
+              raise SystemExit("orjson distribution metadata ships in the image")
+          PY
       - name: Exercise first start and a paper round trip
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
