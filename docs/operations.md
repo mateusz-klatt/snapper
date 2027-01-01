@@ -720,6 +720,15 @@ an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
 
+Kraken's staking rewards are part of the comparison. A reward is a ledger entry of
+type `staking` with an empty subtype and the asset class `currency`, whose fee is
+smaller than its amount. It has to fit the running balance of its asset. Then its
+amount minus the fee is added to the expected balance. It never counts as a fill,
+so a missing or wrong fill still shows. Every other `staking` entry, a deposit, a
+withdrawal and a transfer give `unsupported_posting`. The live loss guard has its
+own rules for rewards, see
+[automatic live loss halt](#automatic-live-loss-halt).
+
 A trade with leverage is part of the comparison if its position starts flat and
 ends flat between the two readings (whether opened or closed in one fill or in
 several fills). Other leverage conditions give `incomplete`. An open position

@@ -968,6 +968,13 @@ def test_one_name_cannot_stand_for_two_raw_codes() -> None:
     _assert_refused(request, "ambiguous_asset_name")
 
 
+_REWARD = replace(
+    _posting("XETH", "0.0000000102", "0.0000000000", "0.0209130102"),
+    ledger_type="staking",
+    subtype="",
+)
+
+
 @pytest.mark.parametrize(
     ("posting", "reason"),
     [
@@ -977,6 +984,8 @@ def test_one_name_cannot_stand_for_two_raw_codes() -> None:
         (replace(_POSTINGS[1], fee_text="0"), "posting_scale_mismatch"),
         (replace(_POSTINGS[1], balance_text="95.099"), "posting_scale_mismatch"),
         (replace(_POSTINGS[1], amount_text="+4.8815"), "invalid_posting"),
+        (replace(_REWARD, amount_text="0.00000001"), "posting_scale_mismatch"),
+        (replace(_REWARD, fee_text="0"), "posting_scale_mismatch"),
     ],
 )
 def test_unclear_postings_are_refused(posting: VenueLedgerEntryRecord, reason: str) -> None:

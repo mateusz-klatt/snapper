@@ -233,11 +233,12 @@ def test_native_history_must_cover_both_exact_boundaries(
 def test_borrow_posting_at_or_after_first_witness_refuses_loan_proof(
     offset_microseconds: int, accepted: bool
 ) -> None:
-    """Block borrow-class postings starting at the exact first witness timestamp.
+    """Block borrow-class postings from the exact first witness on, but no staking reward.
 
-    Given: Certified native history carrying a credit-interest posting before or at the witness.
+    Given: Certified native history carrying a credit-interest posting before or at the witness,
+        and a staking reward after it.
     When: The liability check evaluates postings against the first witness instant.
-    Then: A prior posting stays permitted while one at the witness instant is refused.
+    Then: The reward and a prior posting stay permitted while one at the witness instant is refused.
 
     Args:
         offset_microseconds: Microsecond delta from the first witness timestamp.
@@ -266,7 +267,16 @@ def test_borrow_posting_at_or_after_first_witness_refuses_loan_proof(
         observed_at=_END,
         observation_id=_TERMINAL,
     )
-    native = replace(_HISTORY, postings=(posting,))
+    reward = replace(
+        posting,
+        venue_ledger_id="L-REWARD-1",
+        refid="REF-REWARD-1",
+        ledger_time_text=str(_END_SECOND),
+        ledger_type="staking",
+        amount_text="0.0100",
+        balance_text="41.9475",
+    )
+    native = replace(_HISTORY, postings=(posting, reward))
 
     check = verify_margin_cash_loan_observations(
         _CAPTURE, _SETTLED, native, _BASELINE, credit_line_liability=Decimal("0")

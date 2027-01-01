@@ -442,12 +442,13 @@ def _blocks_reopening(row: VenueLedgerEntryRecord) -> bool:
         row: One certified native posting.
 
     Returns:
-        Whether it is neither a plain Spot trade nor a futures result.
+        Whether it is no plain Spot trade, no staking reward and no futures result.
     """
-    return (row.ledger_type, row.subtype) != (
-        "trade",
-        "tradespot",
-    ) and not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    return not (
+        (row.ledger_type, row.subtype) == ("trade", "tradespot")
+        or row.is_staking_reward
+        or is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    )
 
 
 async def _reopen_executions(
