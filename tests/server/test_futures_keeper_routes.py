@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
 from threading import Event
+from typing import Final
 from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -35,6 +36,8 @@ import snapper.server.futures_keeper_routes as routes
 from snapper.api.schemas.futures_keeper import FuturesKeeperConfirmation
 from snapper.api.schemas.futures_keeper import FuturesKeeperLiveCloseTerms
 from snapper.api.schemas.futures_keeper import FuturesKeeperLiveOpenTerms
+from snapper.application.futures_keeper import database
+from snapper.application.futures_keeper import loop as keeper_loop
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.database import LiveManualRequest
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
@@ -45,6 +48,7 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import is_owner_web_enabled
+from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.auth.dependencies import get_csrf_manager
 from snapper.auth.domain.permissions import Permission
@@ -108,6 +112,10 @@ from tests.application.futures_keeper.fakes import FakeTables
 from tests.helpers.live_halt import SYSTEM_ACTOR
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
+_UNHURRIED: Final[float] = 300.0
+"""Time limit in seconds that no test reaches, because pytest ends a hanging one much earlier."""
+_THREAD_PATIENCE: Final[float] = 30.0
+"""Longest wait in seconds for another thread of the same test."""
 
 
 class _RouteFakeSettings(FakeSettings):
@@ -298,7 +306,11 @@ async def _seed_owner_and_binding(
 
 @pytest.fixture
 async def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Harness]:
-    """Provide an isolated FastAPI app mounting ``futures_keeper_routes`` with real SQLite."""
+    """Provide an isolated FastAPI app mounting ``futures_keeper_routes`` with real SQLite.
+
+    The time limits for the database are out of reach here, so a busy machine can't turn an
+    answer into a 503. A test that needs such a limit sets its own.
+    """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'routes.db').as_posix()}")
     await repo.create_all()
     owner_id, binding, fixed_now = await _seed_owner_and_binding(repo)
@@ -334,8 +346,11 @@ async def harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     state.client.cookies.set("access_token", "valid-owner-cookie")
     state.client.cookies.set("csrf_token", state.csrf_token)
     try:
-        with pytest.MonkeyPatch.context() as signer:
-            signer.setattr(routes, "_confirmation_secret", lambda: "fixture-keeper-signing-key")
+        with pytest.MonkeyPatch.context() as steady:
+            steady.setattr(routes, "_confirmation_secret", lambda: "fixture-keeper-signing-key")
+            steady.setattr(database, "DATABASE_PATIENCE", _UNHURRIED)
+            steady.setattr(keeper_loop, "LOSS_GUARD_PATIENCE", _UNHURRIED)
+            steady.setattr(keeper_loop, "OPENING_RECHECK_PATIENCE", _UNHURRIED)
             yield state
     finally:
         state.client.close()
@@ -1500,7 +1515,7 @@ def test_key_of_an_accepted_request_is_never_denied(harness: _Harness, asker: st
     accepted = harness.client.post(
         "/api/futures-keeper/live/open", json=body, headers=harness.cookie_headers()
     )
-    assert accepted.status_code == 202
+    assert accepted.status_code == 202, accepted.text
     harness.now = _confirmation_end(body["idempotency_key"])
     if asker == "owner":
         harness.verify_mock.return_value = _claims(_add_owner(harness))
@@ -1532,7 +1547,7 @@ def test_recovery_waits_for_a_submission_that_is_still_committing(
         """Keep the transaction open after the last check until the test lets it go on."""
         await original(tables, session, request, expires_at, clock)
         checked.set()
-        assert await asyncio.to_thread(release.wait, 4)
+        assert await asyncio.to_thread(release.wait, _THREAD_PATIENCE)
 
     monkeypatch.setattr(KeeperTables, "_verify_new_owner_request", verify_slowly)
     with ThreadPoolExecutor(max_workers=2) as browser:
@@ -1542,16 +1557,62 @@ def test_recovery_waits_for_a_submission_that_is_still_committing(
             json=body,
             headers=harness.cookie_headers(),
         )
-        assert checked.wait(10)
+        assert checked.wait(_THREAD_PATIENCE)
         harness.now = _confirmation_end(body["idempotency_key"])
         lookup = browser.submit(harness.recover, body["idempotency_key"])
         with pytest.raises(TimeoutError):
             lookup.result(timeout=0.5)
         release.set()
-        accepted, recovered = submission.result(timeout=10), lookup.result(timeout=10)
+        accepted = submission.result(timeout=_THREAD_PATIENCE)
+        recovered = lookup.result(timeout=_THREAD_PATIENCE)
     assert accepted.status_code == 202
     assert recovered.status_code == 200
     assert recovered.json() == accepted.json()
+
+
+def test_submission_that_took_too_long_can_be_repeated_with_its_key(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave nothing behind when the database is too slow for an opening.
+
+    Given: A submission that holds the write lock of a database that stops answering.
+    When: Its time limit ends it, then the browser looks for the key and submits it again.
+    Then: The outcome is unknown, the lookup denies nothing, and the repetition is accepted.
+    """
+    path = "/api/futures-keeper/live/open"
+    body = harness.open_body()
+    enqueue = KeeperTables.enqueue_live_open
+
+    async def never_answer(session: AsyncSession) -> LiveHaltState:
+        """Keep the write transaction open until the time limit cancels it."""
+        assert session.in_transaction()
+        answer: asyncio.Future[LiveHaltState] = asyncio.get_running_loop().create_future()
+        return await answer
+
+    async def enqueue_too_slowly(
+        tables: KeeperTables,
+        request: NewKeeperOpenRequest,
+        *,
+        expires_at: datetime,
+        clock: Callable[[], datetime],
+    ) -> LiveManualRequest:
+        """Give a short limit to this call alone, which has to run into it on any machine."""
+        with pytest.MonkeyPatch.context() as stalled:
+            stalled.setattr(database, "DATABASE_PATIENCE", 0.05)
+            stalled.setattr(database, "read_fenced_live_halt", never_answer)
+            return await enqueue(tables, request, expires_at=expires_at, clock=clock)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(KeeperTables, "enqueue_live_open", enqueue_too_slowly)
+        late = harness.client.post(path, json=body, headers=harness.cookie_headers())
+    assert late.status_code == 503
+    assert late.json()["detail"]["error_code"] == "request_outcome_unknown"
+    assert "TimeoutError" in late.json()["detail"]["message"]
+    assert harness.recover(body["idempotency_key"]).status_code == 404
+
+    repeated = harness.client.post(path, json=body, headers=harness.cookie_headers())
+    assert repeated.status_code == 202, repeated.text
+    assert harness.recover(body["idempotency_key"]).json() == repeated.json()
 
 
 def test_unreadable_key_lookup_keeps_the_outcome_unknown(
@@ -1963,7 +2024,7 @@ def test_independent_browser_tabs_share_the_native_account_slot(harness: _Harnes
         for _ in range(2)
     ]
     assert submissions[0]["idempotency_key"] != submissions[1]["idempotency_key"]
-    ready = Barrier(2, timeout=5)
+    ready = Barrier(2, timeout=_THREAD_PATIENCE)
 
     def commit(body: JsonObject) -> Response:
         """Synchronize independent browser submissions at the request boundary."""
