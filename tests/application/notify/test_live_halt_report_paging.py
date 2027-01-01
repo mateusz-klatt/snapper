@@ -483,7 +483,12 @@ async def test_a_late_protective_cancel_after_a_persisted_final_page(
 
 
 def test_stored_protection_ignores_rows_without_native_identity() -> None:
-    """Only usable identities in a legacy payload can suppress a repeat cancel page."""
+    """Only usable identities in a legacy payload can suppress a repeat cancel page.
+
+    Given: The stored page contains a complete native identity and legacy entries.
+    When: The scanner reads the order identities already reported to the recipient.
+    Then: Only the entry with the full wallet, exchange and native order ID counts.
+    """
     native: JsonObject = {"wallet_public_id": HALT_WALLET, "exchange": "kraken"}
     payload: JsonObject = {
         "cancelled_protective_orders": [
@@ -499,7 +504,12 @@ def test_stored_protection_ignores_rows_without_native_identity() -> None:
 async def test_previous_protection_read_failure_supplies_no_repeat_evidence(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
-    """Return no previous report evidence when its history cannot be read."""
+    """Return no previous report evidence when its history cannot be read.
+
+    Given: A persisted STOP episode whose alert history query times out.
+    When: The scanner reads the recipient's previous protection reports.
+    Then: It returns no previous confirmations for that scan.
+    """
     since = datetime.now(UTC)
     await _latch(halt_repo)
     async with halt_repo.session() as session:
