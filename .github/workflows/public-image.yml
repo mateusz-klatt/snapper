@@ -122,6 +122,12 @@ jobs:
           else:
               raise SystemExit("orjson distribution metadata ships in the image")
           PY
+      - name: Exercise Kraken REST and WebSocket codecs offline
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
+            -I - < .github/public-image/exchange_codecs.py 2>&1 | tee "$ARTIFACTS/exchange-codecs.txt"
       - name: Exercise first start and a paper round trip
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
