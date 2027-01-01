@@ -758,6 +758,26 @@ def pending_incoming_eur(claims: Iterable[FundingClaim]) -> Decimal | None:
     return total
 
 
+def staking_allowance(claims: Iterable[tuple[str, FundingClaim]]) -> frozenset[str]:
+    """Allocate the single staking allowance in detection order.
+
+    Args:
+        claims: Proven ledger IDs and their gross valuations, oldest first.
+
+    Returns:
+        IDs whose highest known gross values fit together under the budget cap.
+    """
+    total = Decimal(0)
+    accepted = set()
+    with localcontext(_UP):
+        for ledger_id, claim in claims:
+            value = pending_incoming_eur((claim,))
+            if value is not None and value > 0 and total + value <= DUST_EUR:
+                total += value
+                accepted.add(ledger_id)
+    return frozenset(accepted)
+
+
 def confirmation_floor_eur(claim: FundingClaim) -> Decimal:
     """Return the conservative signed EUR adjustment for a ledger entry.
 

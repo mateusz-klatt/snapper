@@ -16,6 +16,7 @@ from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
@@ -38,8 +39,12 @@ from snapper.core.live_loss_risk import FundingClaim
 from snapper.core.live_loss_risk import effective_loss_limit
 from snapper.core.live_loss_risk import funding_value_eur
 from snapper.core.live_loss_risk import loss_eur
+from snapper.core.live_loss_risk import outage_stage
 from snapper.core.live_loss_risk import pending_incoming_eur
+from snapper.core.live_loss_risk import staking_allowance
+from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.core.live_wallet_risk import WalletMarginSize
+from snapper.data.live_loss_rewards import evidenced_rewards
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import LiveLossAnchor
@@ -116,11 +121,12 @@ class LossPosition:
     Attributes:
         anchor: Open anchor of the wallet and account.
         sample: Newest valid sample of the account, if any.
-        pending: Funding that waits for an admin, oldest first.
+        pending: All unconfirmed funding deducted from equity, oldest first.
         limit: Loss limit in force.
         last_breach: Newest breaching sample of this budget.
         unresolved_since: First breach, possible breach or unvalued inflow since valid clearance.
         disputed: Whether invalid evidence after the last valid sample obscures its loss.
+        rewards: Ledger IDs of credits backed by matching Kraken staking receipts.
     """
 
     anchor: LiveLossAnchor
@@ -130,6 +136,64 @@ class LossPosition:
     last_breach: LiveLossSample | None
     unresolved_since: datetime | None
     disputed: bool
+    rewards: frozenset[str] = frozenset()
+
+    @property
+    def recorded_rewards(self) -> frozenset[str]:
+        """Read earlier acceptances that still have matching native evidence.
+
+        Returns:
+            Previously accepted IDs that still belong to this account's pending credits.
+        """
+        evidence = (self.sample.evidence if self.sample else None) or {}
+        prior = evidence.get("small_staking_rewards")
+        return self.rewards.intersection(prior) if isinstance(prior, list) else frozenset()
+
+    def small_rewards(
+        self, now: datetime, *, reading: LiveLossSample | None = None
+    ) -> frozenset[str]:
+        """Check the budget-wide staking allowance, preserving independent deadlines.
+
+        Args:
+            now: Time of the decision.
+            reading: New valid sample before it replaces the stored one.
+
+        Returns:
+            Credits that fit the allowance, oldest first. Previously accepted
+            credits retain their stored high water during price gaps. Outage
+            and disputed loss checks apply independently.
+        """
+        sample = reading or self.sample
+        if not self.rewards or sample is None:
+            return frozenset()
+        prior = self.recorded_rewards
+        fresh = (reading is not None or not self.disputed) and outage_stage(
+            sample.requested_at, now
+        ) == "none"
+        prices = sample_prices(sample)
+        prices[SETTLEMENT_CURRENCY] = Decimal(1)
+        claims = []
+        for row in self.pending:
+            if row.ledger_id not in self.rewards or sample.timestamp < row.detected_at:
+                continue
+            price = prices.get(row.asset)
+            if price is not None and (not price.is_finite() or price <= 0):
+                continue
+            if row.ledger_id in prior or (fresh and price is not None):
+                claims.append((row.ledger_id, marked_funding(row, prices)))
+        return staking_allowance(claims)
+
+    def funding_for_review(self, now: datetime) -> list[LiveLossFunding]:
+        """List entries that block exposure and keep their original review deadlines.
+
+        Args:
+            now: Time of the decision.
+
+        Returns:
+            Pending entries requiring review, oldest first. Loss still uses every entry.
+        """
+        accepted = self.small_rewards(now)
+        return [row for row in self.pending if row.ledger_id not in accepted]
 
     @property
     def loss(self) -> Decimal | None:
@@ -485,14 +549,16 @@ class LiveLossStore:
                 )
             )
         ).one()
+        pending = await self.pending(anchor.account_id)
         return LossPosition(
             anchor,
             valid,
-            await self.pending(anchor.account_id),
+            pending,
             await read_loss_limit(self.session),
             breach,
             unresolved_since,
             disputed=latest is not None and latest > (valid.id if valid else 0),
+            rewards=await evidenced_rewards(self.session, anchor, pending),
         )
 
     async def last_valid(self, account_id: str) -> LiveLossSample | None:
@@ -957,9 +1023,9 @@ async def alertable_funding(session: AsyncSession) -> Sequence[LiveLossFunding]:
     Returns:
         Pending entries, oldest first.
     """
-    pending = [
-        entry
-        for anchor in await current_anchors(session)
-        for entry in await LiveLossStore(session, anchor.wallet_id).pending(anchor.account_id)
-    ]
+    now = datetime.now(UTC)
+    pending = []
+    for anchor in await current_anchors(session):
+        position = await LiveLossStore(session, anchor.wallet_id).position(anchor)
+        pending.extend(position.funding_for_review(now))
     return sorted(pending, key=lambda row: row.id)
