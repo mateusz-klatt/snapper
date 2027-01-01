@@ -134,6 +134,7 @@ class CashTradeGroup:
     aggregate_refid: str
     member_refids: tuple[str, ...]
     ledger_ids: tuple[str, ...]
+    trade_time: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -654,6 +655,11 @@ def _leverage_movements(
             trades=trades,
             postings=[posting.entry for posting in postings],
             decimals=_decimals(rules),
+            native_trade_times={
+                group.aggregate_refid: group.trade_time
+                for group in replay.trade_groups
+                if group.trade_time is not None
+            },
         )
     )
     if result.reason is not None:

@@ -14,6 +14,7 @@ from snapper.application.portfolio.margin_cash_trade_group_binding import spot_t
 from snapper.application.portfolio.margin_cash_trade_group_binding import spot_trade_postings
 from snapper.core.json_types import JsonObject
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_execution
 from snapper.infrastructure.exchanges.kraken_spot_consolidation import KrakenSpotTradeGroup
 from snapper.infrastructure.exchanges.kraken_spot_consolidation import KrakenSpotTradeMember
 
@@ -121,7 +122,9 @@ def test_native_trade_time_accepts_rest_and_canonical_websocket_precision() -> N
     )
     first, second = _FILLS
     second = replace(second, executed_at=_EXECUTED_AT.replace(microsecond=125456))
-    assert bind_spot_trade_groups((proof,), (first, second), _PAIR).source_digest is not None
+    bound = bind_spot_trade_groups((proof,), (first, second), _PAIR)
+    assert bound.source_digest is not None
+    assert bound.groups[0].trade_time == precise
     shifted = replace(first, executed_at=_EXECUTED_AT.replace(microsecond=125001))
     with pytest.raises(ValueError, match="invalid_consolidated_trade_evidence"):
         bind_spot_trade_groups((proof,), (shifted, second), _PAIR)
@@ -129,6 +132,41 @@ def test_native_trade_time_accepts_rest_and_canonical_websocket_precision() -> N
     out_of_range = replace(proof, members=(beyond_datetime, proof.members[1]))
     with pytest.raises(ValueError, match="invalid_consolidated_trade_evidence"):
         bind_spot_trade_groups((out_of_range,), (first, second), _PAIR)
+
+
+def test_rounded_native_websocket_time_matches_only_its_display_boundary() -> None:
+    """Use a real Kraken fill parser to preserve an upward-rounded ISO timestamp.
+
+    Given: REST fractional seconds round up at six digits in the WebSocket ISO display.
+    When: The parsed fill is bound at that exact display millisecond.
+    Then: The valid display binds while a later millisecond and an overflowing display do not.
+    """
+    parsed = parse_kraken_execution(
+        {
+            "exec_type": "trade",
+            "order_id": "order",
+            "side": "sell",
+            "order_type": "limit",
+            "order_status": "partially_filled",
+            "timestamp": "1970-01-01T00:00:02.126000Z",
+        }
+    )
+    native_time = Decimal("2.1259999")
+    proof = replace(
+        _GROUP,
+        time=native_time,
+        members=tuple(replace(part, time=native_time) for part in _GROUP.members),
+    )
+    first, second = _FILLS
+    displayed = replace(first, executed_at=parsed.timestamp)
+    assert bind_spot_trade_groups((proof,), (displayed, second), _PAIR).source_digest is not None
+    shifted = replace(displayed, executed_at=parsed.timestamp.replace(microsecond=127000))
+    with pytest.raises(ValueError, match="invalid_consolidated_trade_evidence"):
+        bind_spot_trade_groups((proof,), (shifted, second), _PAIR)
+    overflowing = replace(proof.members[0], time=Decimal("253402300799.9999999"))
+    out_of_range = replace(proof, members=(overflowing, proof.members[1]))
+    with pytest.raises(ValueError, match="invalid_consolidated_trade_evidence"):
+        bind_spot_trade_groups((out_of_range,), (displayed, second), _PAIR)
 
 
 @pytest.mark.parametrize(

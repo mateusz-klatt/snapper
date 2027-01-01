@@ -14,6 +14,10 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
+from snapper.data.kraken_spot_trade_group_triggers import install_kraken_spot_trade_group_triggers
+from snapper.data.models import KrakenSpotTradeGroupEvidence
+from snapper.data.repository import DatabaseRepository
+
 _MIGRATION = import_module("snapper.data.migrations.versions.0103_kraken_spot_trade_group_evidence")
 _TABLE = "kraken_spot_trade_group_evidence"
 _ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
@@ -71,19 +75,27 @@ def test_trade_group_migration_leaves_existing_ledger_rows_intact() -> None:
         engine.dispose()
 
 
-def test_sqlite_proof_rejects_update_delete_and_replace() -> None:
-    """Protect committed evidence from SQLite mutation syntax.
+@pytest.mark.parametrize("from_model", [False, True])
+def test_sqlite_proof_rejects_update_delete_and_replace(from_model: bool) -> None:
+    """Protect committed evidence from SQLite mutation syntax on either schema path.
+
+    Args:
+        from_model: Create the schema using repository metadata instead of Alembic.
 
     Given: A recorded proof and SQLite's default nonrecursive trigger mode.
     When: An update, delete, or replacement of that identity is attempted.
     Then: Each operation fails, while inserting that reference for a different account succeeds.
     """
-    engine = sa.create_engine("sqlite://")
+    repository = DatabaseRepository("sqlite://")
+    engine = repository.engine
     try:
+        if from_model:
+            repository.create_all()
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA recursive_triggers = OFF")
-            with Operations.context(MigrationContext.configure(connection)):
-                _MIGRATION.upgrade()
+            if not from_model:
+                with Operations.context(MigrationContext.configure(connection)):
+                    _MIGRATION.upgrade()
             _insert_proof(connection)
             with pytest.raises(sa.exc.IntegrityError, match="append-only"):
                 connection.exec_driver_sql(f"UPDATE {_TABLE} SET proof_json = 'changed'")
@@ -201,6 +213,52 @@ def test_offline_upgrade_renders_dialect_guards(dialect: str) -> None:
         assert f"BEFORE UPDATE ON {_TABLE}" in sql
         assert f"BEFORE DELETE ON {_TABLE}" in sql
         assert f"BEFORE INSERT ON {_TABLE}" in sql
+
+
+def test_postgresql_model_installs_shared_function_before_always_enabled_guards() -> None:
+    """Verify PostgreSQL model DDL can create the evidence table independently.
+
+    Given: A model-created table with no prior margin cash evidence tables.
+    When: The PostgreSQL dialect emits its DDL.
+    Then: The shared function precedes guards for updates, deletes, and truncation.
+    """
+    statements: list[str] = []
+
+    def record(statement: object, *args: object, **kwargs: object) -> None:
+        """Record generated statements in execution order."""
+        statements.append(str(statement))
+
+    connection = sa.create_mock_engine("postgresql://", record)
+    KrakenSpotTradeGroupEvidence.__table__.create(connection)
+    assert statements[1].startswith(
+        "CREATE OR REPLACE FUNCTION margin_cash_reject_evidence_mutation()"
+    )
+    assert statements[2:] == [
+        (
+            f"CREATE TRIGGER {_TABLE}_reject_mutation BEFORE UPDATE OR DELETE ON {_TABLE} "
+            "FOR EACH ROW EXECUTE FUNCTION margin_cash_reject_evidence_mutation()"
+        ),
+        f"ALTER TABLE {_TABLE} ENABLE ALWAYS TRIGGER {_TABLE}_reject_mutation",
+        (
+            f"CREATE TRIGGER {_TABLE}_reject_truncate BEFORE TRUNCATE ON {_TABLE} "
+            "FOR EACH STATEMENT EXECUTE FUNCTION margin_cash_reject_evidence_mutation()"
+        ),
+        f"ALTER TABLE {_TABLE} ENABLE ALWAYS TRIGGER {_TABLE}_reject_truncate",
+    ]
+
+
+def test_model_rejects_dialect_without_physical_guards() -> None:
+    """Reject model guard installation for an unsupported database dialect.
+
+    Given: A model DDL connection for an unrecognized dialect.
+    When: The append-only guards are requested.
+    Then: Installation fails without attempting DDL.
+    """
+    connection = MagicMock()
+    connection.dialect.name = "other"
+    with pytest.raises(NotImplementedError, match="requires SQLite or PostgreSQL"):
+        install_kraken_spot_trade_group_triggers(connection)
+    connection.execute.assert_not_called()
 
 
 def test_offline_downgrade_fails_without_reading_evidence(monkeypatch: pytest.MonkeyPatch) -> None:

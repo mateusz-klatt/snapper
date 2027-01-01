@@ -815,22 +815,26 @@ def test_consolidated_margin_replays_one_native_event_for_each_settlement(
 
 
 @pytest.mark.parametrize(
-    ("cited_ledger_id", "charged_at", "reason"),
+    ("cited_ledger_id", "charged_at", "trade_time", "reason"),
     [
-        ("m1", "14510.125", None),
-        ("m1", "14510", "margin_rollover_unproven"),
-        ("m1", "110.125", "unproven_trade_group"),
-        ("rollover", "14510.125", "unproven_trade_group"),
+        ("m1", "14510.125", None, None),
+        ("m1", "14510.125", Decimal("110.124"), None),
+        ("m1", "14510.125000001", Decimal("110.125000001"), None),
+        ("m1", "14510.125", Decimal("110.125000001"), "margin_rollover_unproven"),
+        ("m1", "14510.125", Decimal("14515"), "margin_rollover_unproven"),
+        ("m1", "14510", Decimal("110"), "margin_rollover_unproven"),
+        ("m1", "110.125", None, "unproven_trade_group"),
+        ("rollover", "14510.125", None, "unproven_trade_group"),
     ],
 )
 def test_consolidated_opening_keeps_later_rollover_conversion_independent(
-    cited_ledger_id: str, charged_at: str, reason: str | None
+    cited_ledger_id: str, charged_at: str, trade_time: Decimal | None, reason: str | None
 ) -> None:
     """Keep the original margin settlement while replaying independently observed charges.
 
     Given a consolidated buy with its initial margin row and an ordinary closing fill,
     When the ledger includes a rollover fee paid through an EURC conversion,
-    Then only the cited settlement and a valid later charge support a match.
+    Then only the cited settlement and a charge due after both opening clocks support a match.
     """
     eurc = CashAsset("spot", "currency", "EURC")
     buy, sell = _MARGIN_TRIP.fills
@@ -853,7 +857,7 @@ def test_consolidated_opening_keeps_later_rollover_conversion_independent(
             for row, kind in charge_rows
         ),
         replace(
-            closing, entry=replace(closing.entry, ledger_time_text="14511", balance_text="100.9300")
+            closing, entry=replace(closing.entry, ledger_time_text="14520", balance_text="100.9300")
         ),
     )
     replay = replace(
@@ -887,7 +891,7 @@ def test_consolidated_opening_keeps_later_rollover_conversion_independent(
             ),
             replace(sell, scope_sequence=10),
         ),
-        trade_groups=(CashTradeGroup("buy", ("buy-a", "buy-b"), (cited_ledger_id,)),),
+        trade_groups=(CashTradeGroup("buy", ("buy-a", "buy-b"), (cited_ledger_id,), trade_time),),
     )
     result = evaluate_cash_replay(replay)
     assert (result.status, result.reason) == ("matched" if reason is None else "incomplete", reason)

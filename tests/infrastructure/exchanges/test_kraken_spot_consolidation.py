@@ -90,6 +90,7 @@ async def test_native_groups_preserve_exact_member_values_and_ledger_ids(leverag
     Then: The group retains every member, the native scale and its ledger IDs.
     """
     venue = _Venue()
+    venue.rows["part-a"]["trade_id"] = "1"
     if leverage == 0:
         venue.executed = "0.00006000"
         venue.rows["part-a"].update(
@@ -169,15 +170,23 @@ async def test_unique_full_partition_uses_more_than_microseconds() -> None:
         ("part-a", "postxid", "other-position"),
         ("part-a", "pair", "SOLUSD"),
         ("part-a", "type", "sell"),
+        ("part-a", "type", "hold"),
         ("part-a", "maker", True),
+        ("part-a", "maker", "false"),
         ("part-a", "ordertxid", "other-order"),
         ("part-a", "trade_id", 0),
         ("part-a", "trade_id", 2),
+        ("part-a", "trade_id", "-1"),
         ("part-a", "ledgers", []),
         ("part-a", "ledgers", ["unexpected-ledger"]),
         ("part-a", "leverage", 0),
+        ("part-a", "vol", "0"),
+        ("part-a", "vol", "NaN"),
+        ("part-a", "vol", "1e-200"),
+        ("part-a", "price", "0"),
         ("group", "trade_id", 3),
         ("group", "ledgers", ["repeat", "repeat"]),
+        ("group", "ledgers", ["part-a"]),
         ("group", "vol", "0.00200001"),
         ("group", "cost", "3.05986"),
         ("group", "fee", "0.02510"),
@@ -203,7 +212,9 @@ async def test_invalid_or_conflicting_native_evidence_is_incomplete(
     assert await read_kraken_spot_trade_groups(venue.read, _ORDER) is None
 
 
-@pytest.mark.parametrize("conflict", ["aggregate", "ledger", "extra", "missing", "member"])
+@pytest.mark.parametrize(
+    "conflict", ["aggregate", "ledger", "extra", "missing", "volume", "member"]
+)
 async def test_ambiguous_or_unaccounted_native_partition_is_incomplete(conflict: str) -> None:
     """Reject ambiguous partitions and incomplete identity sets.
 
@@ -228,9 +239,34 @@ async def test_ambiguous_or_unaccounted_native_partition_is_incomplete(conflict:
         venue.false.append("part-a")
     elif conflict == "missing":
         del venue.rows["part-b"]
+    elif conflict == "volume":
+        venue.executed = "0.00300000"
     else:
         venue.true.append("part-a")
     assert await read_kraken_spot_trade_groups(venue.read, _ORDER) is None
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"another-order": {}},
+        {_ORDER: []},
+        {_ORDER: {"vol_exec": "0"}},
+    ],
+    ids=("other-order", "non-object", "unfilled"),
+)
+async def test_invalid_order_view_stops_before_querying_trades(reply: dict[str, object]) -> None:
+    """Require the requested order's object and a positive executed quantity.
+
+    Given: The first order response does not prove any execution on the requested order.
+    When: The resolver tries to build the full native membership proof.
+    Then: It refuses before looking up the order's other view or any trades.
+    """
+    read = AsyncMock(return_value=reply)
+    assert await read_kraken_spot_trade_groups(read, _ORDER) is None
+    read.assert_awaited_once_with(
+        "QueryOrders", {"txid": _ORDER, "trades": True, "consolidate_taker": False}
+    )
 
 
 @pytest.mark.parametrize(("field", "value"), [("vol_exec", "0.003"), ("fee", "0.02")])

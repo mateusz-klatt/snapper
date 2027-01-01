@@ -145,12 +145,14 @@ class RoundTripRequest:
 
     The order doesn't matter, because the ledger has the time of every fill. ``postings``
     holds the rows of ``LEVERAGE_TYPES`` only. ``decimals`` says how finely Kraken posts each
-    asset.
+    asset. ``native_trade_times`` gives exact consolidated fill times as a second lower
+    bound on the rollover schedule, leaving ledger event order intact.
     """
 
     trades: Sequence[LeveragedTrade]
     postings: Sequence[VenueLedgerEntryRecord]
     decimals: Mapping[str, int]
+    native_trade_times: Mapping[str, Decimal] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1219,7 +1221,9 @@ def _settle_rollover_step(
         rollover.charge.asset in _CHARGED_IN.get(owner.trade.quote, ()),
         "margin_rollover_unproven",
     )
-    earliest = owner.time + index * _ROLLOVER_INTERVAL
+    native_time = request.native_trade_times.get(owner.trade.refid, owner.time)
+    _require(native_time.is_finite() and native_time >= 0, "margin_rollover_unproven")
+    earliest = max(owner.time, native_time) + index * _ROLLOVER_INTERVAL
     _require(rollover.time >= earliest, "margin_rollover_unproven")
     unit = _unit(rollover.charge.asset, request)
     fee = Decimal(rollover.charge.fee_text)

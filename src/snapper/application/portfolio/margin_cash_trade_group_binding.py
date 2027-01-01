@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import ROUND_CEILING
 from decimal import Decimal
 
 from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
@@ -90,14 +91,22 @@ def _raw_decimal(value: str | None) -> Decimal:
 
 
 def _execution_time_agrees(executed_at: datetime | None, native_time: Decimal) -> bool:
-    """Accept only exact REST time or the canonical millisecond used by Kraken WS fills."""
+    """Compare against the exact REST time or a supported Kraken ISO millisecond.
+
+    Kraken may display the next microsecond when an exact decimal time has
+    more than six fractional digits. The display can cross a millisecond
+    boundary before the WebSocket parser floors it to that millisecond.
+    """
     if executed_at is None:
         return True
     native = _unix_decimal_to_utc(native_time)
-    return native is not None and executed_at in (
-        native,
-        normalize_kraken_timestamp(native.isoformat()),
-    )
+    if native is None:
+        return False
+    if executed_at in (native, normalize_kraken_timestamp(native.isoformat())):
+        return True
+    display_time = native_time.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+    display = _unix_decimal_to_utc(display_time)
+    return display is not None and executed_at == normalize_kraken_timestamp(display.isoformat())
 
 
 def bind_spot_trade_groups(
@@ -147,6 +156,7 @@ def bind_spot_trade_groups(
                 proof.aggregate_trade_id,
                 tuple(part.trade_id for part in proof.members),
                 proof.ledger_ids,
+                trade_time=proof.time,
             )
         )
     canonical = json.dumps([asdict(proof) for proof in proofs], default=str, sort_keys=True)

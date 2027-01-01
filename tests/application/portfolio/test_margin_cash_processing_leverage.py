@@ -73,6 +73,7 @@ _CATALOG = MarginCashAssetCatalog(
 _SESSION = str(uuid7())
 _OPEN, _CLOSE = "TAAAAA-AAAAA-AAAAAA", "TBBBBB-BBBBB-BBBBBB"
 _PARTS = ("TCCCCC-CCCCC-CCCCCC", "TDDDDD-DDDDD-DDDDDD")
+_SPLIT_FEES = ("0.12000", "0.08000")
 _OPEN_ORDER = "OAAAAA-AAAAA-AAAAAA"
 _FILLS = ((108, _OPEN, "buy", "25.00000", "0.20000"), (118, _CLOSE, "sell", "26.00000", "0.20800"))
 _NEWEST_FIRST = (
@@ -116,7 +117,9 @@ async def run(tmp_path: Path) -> AsyncIterator[_Run]:
         await repository.engine.dispose()
 
 
-async def _store_fills(run: _Run, *, split: bool = False) -> None:
+async def _store_fills(
+    run: _Run, *, split: bool = False, split_fees: tuple[str, str] = _SPLIT_FEES
+) -> None:
     """Store a leveraged purchase and sale, optionally splitting the purchase."""
     start = run.origin
     versioned = {"known_to": KNOWN_TO_MAX, "session_id": _SESSION, "sequence_id": 1}
@@ -165,8 +168,8 @@ async def _store_fills(run: _Run, *, split: bool = False) -> None:
             )
             fills = (
                 [
-                    (_PARTS[0], "0.006", "15.00000", "0.12000"),
-                    (_PARTS[1], "0.004", "10.00000", "0.08000"),
+                    (_PARTS[0], "0.006", "15.00000", split_fees[0]),
+                    (_PARTS[1], "0.004", "10.00000", split_fees[1]),
                 ]
                 if split and refid == _OPEN
                 else [(refid, "0.0100000000", cost, fee)]
@@ -380,21 +383,22 @@ async def test_a_trade_with_leverage_reaches_the_accounts_page(
     }
 
 
-@pytest.mark.parametrize("evidence", ["stable", "changed", "out_of_window"])
+@pytest.mark.parametrize("evidence", ["stable", "changed", "out_of_window", "ambiguous_fee"])
 async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
     run: _Run, evidence: str
 ) -> None:
     """Repair a failed comparison when Kraken proves the aggregate membership.
 
     Given: Two raw opening fills and one ledger group, followed by a regular leveraged close.
-    When: The same interval is compared with stable, changing or future evidence.
-    Then: Only stable evidence for the original interval permits a match.
+    When: Native membership is retained and independently checked against the ledger.
+    Then: The match requires valid and stable evidence with one provable fee treatment.
     """
     async with run.repository.session() as session, session.begin():
         opening = await _capture(session, run, 1, 90, _BEFORE)
     first = await _ledger(run, 0, 105, None, ())
     assert (await _process(run, first, opening, 1)).status == "opening_recorded"
-    await _store_fills(run, split=True)
+    split_fees = ("0.1200005", "0.0799995") if evidence == "ambiguous_fee" else _SPLIT_FEES
+    await _store_fills(run, split=True, split_fees=split_fees)
     async with run.repository.session() as session, session.begin():
         state = await session.get(VenueAccountState, 1)
         assert state is not None
@@ -431,7 +435,7 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
                 trade_time,
                 Decimal("0.006"),
                 Decimal("15"),
-                Decimal("0.12"),
+                Decimal(split_fees[0]),
                 Decimal("7.50"),
                 Decimal("2500"),
                 False,
@@ -442,7 +446,7 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
                 trade_time,
                 Decimal("0.004"),
                 Decimal("10"),
-                Decimal("0.08"),
+                Decimal(split_fees[1]),
                 Decimal("5.00"),
                 Decimal("2500"),
                 False,
@@ -487,5 +491,11 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
         assert after.evaluation is not None
         assert certificate is not None and certificate.opening_cut_public_id == opening
     else:
-        assert (after.status, after.reason) == ("incomplete", "invalid_consolidated_trade_evidence")
+        expected = (
+            "rounding_unproven"
+            if evidence == "ambiguous_fee"
+            else "invalid_consolidated_trade_evidence"
+        )
+        assert (after.status, after.reason) == ("incomplete", expected)
+        assert after.trade_group_gap is None
         assert certificate is None

@@ -8,7 +8,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-from snapper.data.margin_cash_evidence_triggers import MARGIN_CASH_REJECT_MUTATION_FUNCTION
+from snapper.data.kraken_spot_trade_group_triggers import KRAKEN_SPOT_TRADE_GROUP_EVIDENCE_TABLE
+from snapper.data.kraken_spot_trade_group_triggers import install_kraken_spot_trade_group_triggers
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
@@ -17,14 +18,7 @@ down_revision: str | None = "0102"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_TABLE = "kraken_spot_trade_group_evidence"
-_REPLACEMENT_KEY = (
-    "wallet_public_id",
-    "account_scope",
-    "credential_public_id",
-    "credential_timestamp",
-    "aggregate_refid",
-)
+_TABLE = KRAKEN_SPOT_TRADE_GROUP_EVIDENCE_TABLE
 
 
 def _supported_bind() -> sa.Connection:
@@ -44,41 +38,6 @@ def _begin_sqlite_transaction(bind: sa.Connection) -> None:
         bind.exec_driver_sql("BEGIN IMMEDIATE")
     if getattr(driver, "in_transaction", None) is not True:
         raise RuntimeError("Kraken Spot evidence migration requires a physical SQLite transaction")
-
-
-def _sqlite_guards() -> tuple[str, ...]:
-    """Block row mutation and SQLite replacement independently of recursive triggers."""
-    identity = " AND ".join(f"{key} = NEW.{key}" for key in _REPLACEMENT_KEY)
-    return (
-        *(
-            f"CREATE TRIGGER {_TABLE}_reject_{operation.lower()} "
-            f"BEFORE {operation} ON {_TABLE} BEGIN "
-            "SELECT RAISE(ABORT, 'Kraken Spot trade group evidence is append-only'); END"
-            for operation in ("UPDATE", "DELETE")
-        ),
-        (
-            f"CREATE TRIGGER {_TABLE}_reject_replacement BEFORE INSERT ON {_TABLE} "
-            f"WHEN EXISTS (SELECT 1 FROM {_TABLE} WHERE {identity}) BEGIN "
-            "SELECT RAISE(ABORT, 'Kraken Spot trade group evidence is append-only'); END"
-        ),
-    )
-
-
-def _postgresql_guards() -> tuple[str, ...]:
-    """Reuse the cash evidence rejection function installed by revision 0092."""
-    function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
-    return (
-        (
-            f"CREATE TRIGGER {_TABLE}_reject_mutation BEFORE UPDATE OR DELETE ON {_TABLE} "
-            f"FOR EACH ROW EXECUTE FUNCTION {function}()"
-        ),
-        f"ALTER TABLE {_TABLE} ENABLE ALWAYS TRIGGER {_TABLE}_reject_mutation",
-        (
-            f"CREATE TRIGGER {_TABLE}_reject_truncate BEFORE TRUNCATE ON {_TABLE} "
-            f"FOR EACH STATEMENT EXECUTE FUNCTION {function}()"
-        ),
-        f"ALTER TABLE {_TABLE} ENABLE ALWAYS TRIGGER {_TABLE}_reject_truncate",
-    )
 
 
 def upgrade() -> None:
@@ -102,8 +61,7 @@ def upgrade() -> None:
             name="ck_kraken_spot_trade_group_proof_size",
         ),
     )
-    for statement in _sqlite_guards() if sqlite else _postgresql_guards():
-        op.execute(sa.text(statement))
+    install_kraken_spot_trade_group_triggers(bind)
 
 
 def _fence_downgrade(bind: sa.Connection) -> None:
