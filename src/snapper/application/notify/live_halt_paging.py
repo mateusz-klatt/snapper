@@ -32,6 +32,7 @@ from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
 from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
+from snapper.application.trade.live_halt_protection import read_confirmed_halt_cancel_keys
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.application.trade.live_halt_protection import read_kept_halt_orders
 from snapper.application.trade.live_halt_protection import read_revoked_kept_halt_orders
@@ -326,7 +327,7 @@ def _late_cancel_page(
     protection: HaltProtection,
 ) -> AlertEventInsertRow:
     """Give an additional confirmed cancel its own stable page and thread."""
-    token = sha256(json.dumps((episode.episode_id, *key)).encode()).hexdigest()
+    token = _late_cancel_token(episode, key)
     user, operator = recipient
     row = build_live_halt_alert_row(
         episode, user, operator, HaltProtection(protection.protective_cancels_state, (order,))
@@ -335,6 +336,11 @@ def _late_cancel_page(
     row["dedup_key"] = f"live_halt.{episode.episode_id}.late_cancel.{token}"
     row["thread_key"] = f"snapper.live_halt.late.{token[:40]}"
     return row
+
+
+def _late_cancel_token(episode: LatchedEpisode, key: _CancelKey) -> str:
+    """Keep the persisted key stable when checking a confirmation before reading details."""
+    return sha256(json.dumps((episode.episode_id, *key)).encode()).hexdigest()
 
 
 def _protection_payload(
@@ -715,21 +721,24 @@ class LiveHaltPagingScanner:
                     )
             sent = await self._sent_protection(episode, recipients) if remaining > 0.0 else {}
             needs_summary = remaining > 0.0 and await self._protection_page_needed(
-                episode, recipients
+                episode, recipients, sent
             )
             if sent or needs_summary:
                 if episode.active:
                     active_read = True
                 started = time.monotonic()
                 try:
-                    details = await self._read_details(episode, remaining)
+                    details = await self._read_follow_up(
+                        episode, sent, needs_summary, now, remaining
+                    )
                 finally:
                     self._detail_read_seq += 1
                     self._last_detail_read_seq[episode.episode_id] = self._detail_read_seq
                 remaining -= time.monotonic() - started
-                if needs_summary:
-                    await self._page_protection(episode, recipients, now, details)
-                await self._page_late_cancels(episode, recipients, now, details, sent)
+                if details is not None:
+                    if needs_summary:
+                        await self._page_protection(episode, recipients, now, details)
+                    await self._page_late_cancels(episode, recipients, now, details, sent)
             await self._page_revoked_kept_orders(episode, now)
 
     async def _page_contradicted(self, now: datetime) -> None:
@@ -756,11 +765,16 @@ class LiveHaltPagingScanner:
         return set(await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
 
     async def _protection_page_needed(
-        self, episode: LatchedEpisode, recipients: dict[str, str | None]
+        self,
+        episode: LatchedEpisode,
+        recipients: dict[str, str | None],
+        sent: dict[str, _SentProtection],
     ) -> bool:
         """Return True when at least one recipient still lacks this episode's protection page."""
         dedup_key = _dedup_key(episode, follow_up=True)
         for user in sorted(recipients):
+            if user in sent and sent[user].final:
+                continue
             try:
                 already_sent = await check_dedup_since(
                     repo=self._repo,
@@ -794,6 +808,74 @@ class LiveHaltPagingScanner:
                 ),
             )
         return protection, kept_orders
+
+    async def _read_follow_up(
+        self,
+        episode: LatchedEpisode,
+        sent: dict[str, _SentProtection],
+        needs_summary: bool,
+        now: datetime,
+        timeout_seconds: float,
+    ) -> tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None] | None:
+        """Reserve full reads of settled released stops for eligible new confirmations."""
+        if episode.active or needs_summary:
+            return await self._read_details(episode, timeout_seconds)
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(timeout_seconds / 2):
+                needed = await self._released_cancel_page_needed(episode, sent, now)
+        except Exception as exc:
+            logger.warning(
+                "live_halt_paging: could not check for new confirmations: {}", type(exc).__name__
+            )
+            needed = True
+        if not needed:
+            return None
+        return await self._read_details(
+            episode, max(0.0, timeout_seconds - (time.monotonic() - started))
+        )
+
+    async def _released_cancel_page_needed(
+        self, episode: LatchedEpisode, sent: dict[str, _SentProtection], now: datetime
+    ) -> bool:
+        """Find confirmations still visible and unreported to at least one recipient."""
+        async with self._repo.session() as session:
+            confirmations = await read_confirmed_halt_cancel_keys(session, episode.episode_id)
+            keys = {
+                key
+                for identity in confirmations
+                if (key := _cancel_key(*identity)) is not None
+                and any(key not in earlier.cancels for earlier in sent.values())
+            }
+            if not keys:
+                return False
+            late_keys = {
+                key: f"live_halt.{episode.episode_id}.late_cancel.{_late_cancel_token(episode, key)}"
+                for key in keys
+            }
+            existing = set(
+                (
+                    await session.execute(
+                        select(AlertEvent.user_public_id, AlertEvent.dedup_key).where(
+                            AlertEvent.user_public_id.in_(tuple(sent)),
+                            AlertEvent.dedup_key.in_(tuple(late_keys.values())),
+                            AlertEvent.timestamp >= episode.latched_at,
+                            where_current_revision(AlertEvent.known_to),
+                        )
+                    )
+                ).tuples()
+            )
+        waiting = {
+            (user, key)
+            for user, earlier in sent.items()
+            for key, dedup_key in late_keys.items()
+            if key not in earlier.cancels and (user, dedup_key) not in existing
+        }
+        if not waiting:
+            return False
+        owners = await _wallet_recipients(self._repo, {key[0] for _, key in waiting}, now)
+        resetters = await self._resetters()
+        return any(user in resetters or user in owners[key[0]] for user, key in waiting)
 
     async def _sent_protection(
         self, episode: LatchedEpisode, recipients: dict[str, str | None]

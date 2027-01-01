@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -667,13 +668,7 @@ async def _command_cancels(
 ) -> _CancelEvidence:
     """Check target outcomes even when an earlier cancel attempt failed."""
     cancels = await latch_cancel_commands(session, episode_id)
-    targets = await session.scalars(
-        select(TradeCommand).where(
-            TradeCommand.public_id.in_([cancel.supersedes_command_id for cancel in cancels]),
-            where_current_revision(TradeCommand.known_to),
-        )
-    )
-    by_id = {target.public_id: target for target in targets}
+    by_id = await _cancel_command_targets(session, cancels)
     working = list(await working_live_orders(session, episode_id))
     decisions = await latest_order_decisions(session, episode_id) if working else {}
     wallets: set[str]
@@ -688,28 +683,52 @@ async def _command_cancels(
     wallets.update(
         order.wallet_public_id for order in (*working, *by_id.values()) if order.wallet_public_id
     )
-    confirmed: dict[_OrderKey, HaltProtectiveCancel] = {}
-    unknown = False
     pending = any(_protective(order) for order in working if not _is_kept(order, decisions))
+    pending |= any(
+        _protective(target) and target.status not in TERMINAL_COMMAND_STATUSES
+        for target in by_id.values()
+    )
+    unknown = any((cancel.supersedes_command_id or "") not in by_id for cancel in cancels)
+    return _CancelEvidence(_confirmed_command_cancels(cancels, by_id), wallets, pending, unknown)
+
+
+async def _cancel_command_targets(
+    session: AsyncSession, cancels: Sequence[TradeCommand]
+) -> dict[str, TradeCommand]:
+    """Read current revisions of the orders targeted by a stop's sweep."""
+    if not cancels:
+        return {}
+    targets = await session.scalars(
+        select(TradeCommand).where(
+            TradeCommand.public_id.in_([cancel.supersedes_command_id for cancel in cancels]),
+            where_current_revision(TradeCommand.known_to),
+        )
+    )
+    return {target.public_id: target for target in targets}
+
+
+def _confirmed_command_cancels(
+    cancels: Sequence[TradeCommand], targets: dict[str, TradeCommand]
+) -> dict[_OrderKey, HaltProtectiveCancel]:
+    """Confirm a protective cancellation only from a terminal target with a native ID."""
+    confirmed: dict[_OrderKey, HaltProtectiveCancel] = {}
     for cancel in cancels:
-        target = by_id.get(cancel.supersedes_command_id or "")
-        if target is None:
-            unknown = True
-        elif _protective(target):
-            pending |= target.status not in TERMINAL_COMMAND_STATUSES
-            venue_id = target.exchange_order_id or cancel.exchange_order_id
-            if target.status == "cancelled" and venue_id:
-                row = HaltProtectiveCancel(
-                    target.wallet_public_id,
-                    target.exchange,
-                    target.instrument,
-                    target.client_order_id,
-                    venue_id,
-                    target.order_type,
-                    target.reduce_only,
-                )
-                confirmed[_cancel_identity(row)] = row
-    return _CancelEvidence(confirmed, wallets, pending, unknown)
+        target = targets.get(cancel.supersedes_command_id or "")
+        if target is None or target.status != "cancelled" or not _protective(target):
+            continue
+        venue_id = target.exchange_order_id or cancel.exchange_order_id
+        if venue_id:
+            row = HaltProtectiveCancel(
+                target.wallet_public_id,
+                target.exchange,
+                target.instrument,
+                target.client_order_id,
+                venue_id,
+                target.order_type,
+                target.reduce_only,
+            )
+            confirmed[_cancel_identity(row)] = row
+    return confirmed
 
 
 def _cancel_identity(order: HaltProtectiveCancel) -> _OrderKey:
@@ -754,6 +773,28 @@ async def _latest_venue_orders(
     """Read the latest answer per venue order using the indexed episode identity."""
     records, unknown = await _latest_venue_order_records(session, episode_id)
     return {key: facts for key, (facts, _) in records.items()}, unknown
+
+
+def _confirmed_venue_cancels(
+    latest: dict[_OrderKey, _VenueCancelAudit],
+) -> dict[_OrderKey, HaltProtectiveCancel]:
+    """Keep the latest terminal venue confirmation per protective order."""
+    return {
+        key: facts.order()
+        for key, facts in latest.items()
+        if facts.protective and facts.venue_status == "canceled"
+    }
+
+
+async def read_confirmed_halt_cancel_keys(session: AsyncSession, episode_id: str) -> set[_OrderKey]:
+    """Read just confirmations for paging a released stop with a delivered summary."""
+    latest, _ = await _latest_venue_orders(session, episode_id)
+    cancels = await latch_cancel_commands(session, episode_id)
+    targets = await _cancel_command_targets(session, cancels)
+    return (
+        _confirmed_venue_cancels(latest).keys()
+        | _confirmed_command_cancels(cancels, targets).keys()
+    )
 
 
 def _unresolved(facts: _VenueCancelAudit) -> bool:
@@ -880,11 +921,7 @@ async def _venue_cancels(
     ]
     wallets = {receipt.wallet_public_id for receipt in receipts}
     latest, unknown = await _latest_venue_orders(session, episode_id)
-    confirmed = {
-        key: facts.order()
-        for key, facts in latest.items()
-        if facts.protective and facts.venue_status == "canceled"
-    }
+    confirmed = _confirmed_venue_cancels(latest)
     pending = any(_unresolved(facts) and facts.protective for facts in latest.values())
     inventory = None
     if (
