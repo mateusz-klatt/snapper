@@ -645,6 +645,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "futures_keeper_round_funding",
         "futures_product_read_attempts",
         "futures_product_read_outcomes",
+        "kraken_spot_trade_group_evidence",
         "native_account_read_attempts",
         "native_account_read_outcomes",
         "native_account_identity_proofs",
@@ -719,6 +720,9 @@ fabricates live margin-cash reconciliation evidence.
 ``portfolio_margin_cash_capture_refusals`` (migration 0101) records diagnostics
 from live Kraken polls and is likewise outside the demo seed's scope.
 
+``kraken_spot_trade_group_evidence`` (migration 0103) retains proof from live Kraken
+trade and ledger reads. The demo seed leaves it empty.
+
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
 must not invent a buy or an exit.
@@ -734,7 +738,7 @@ never fabricate an owner manual open or close request for the futures target kee
 ``futures_keeper_loss_unknown`` (migration 0098)
 record safety incidents observed by the keeper. The demo seed leaves both tables empty.
 
-``futures_keeper_round_funding`` (migration 0103) holds what Kraken booked for a live round.
+``futures_keeper_round_funding`` (migration 0104) holds what Kraken booked for a live round.
 Seeded demo data must not invent such a booking.
 
 ``order_proposals`` (migration 0089) stays out as well. A seeded one would ask the owner to
@@ -2181,6 +2185,7 @@ class TestMain:
             "wallet-scoped seed coverage drifted — every declared seeded table "
             f"must actually be populated; populated: {sorted(populated)}"
         )
+        assert "kraken_spot_trade_group_evidence" not in populated
         for table, spellings in sorted(populated.items()):
             assert spellings == [CANONICAL_WALLET], f"{table} stored {spellings}"
         assert root_wallet_spellings == [
