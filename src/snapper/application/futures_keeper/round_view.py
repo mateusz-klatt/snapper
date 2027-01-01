@@ -11,12 +11,17 @@ tells who started a round, so ``initiator`` follows from the round number alone.
 What the journal doesn't know stays unknown. A round that is still open has no result. A
 finished round whose executions don't add up has no result either. Until Kraken names the
 fee of a fill, the keeper assumes its usual taker fee, and ``fee_source`` says so.
+
+Funding isn't in the journal. It comes from Kraken's account log through
+:mod:`snapper.data.futures_keeper_funding_store`, and ``funding_status`` says how much of it is
+known. ``result_usd`` never contains it, ``result_with_funding_usd`` does.
 """
 
 from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
@@ -24,6 +29,8 @@ from decimal import Decimal
 from typing import Final
 from typing import Literal
 
+from snapper.core.futures_keeper_funding import FundingStatus
+from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import KeeperMode
@@ -34,6 +41,7 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_funding_store import load_round_fundings
 from snapper.data.futures_target_keeper_store import KeeperRepository
 from snapper.data.futures_target_keeper_store import load_wallet_records
 
@@ -89,6 +97,14 @@ class KeeperRoundView:
             execution still carries the assumed taker fee, ``none`` without executions.
         result_usd: Profit after fees, without funding. None while the round is open or when
             its executions don't add up.
+        funding_usd: Funding that Kraken has booked so far, above zero when we received it.
+            None before the first reading and when it can't be given to this round alone.
+        funding_status: ``complete``, ``partial`` while the round is open or a booking can
+            still be missing, ``unassigned`` when somebody else traded the contract,
+            ``unknown`` before the first reading, ``none`` for a rehearsal and for a round
+            that never opened.
+        result_with_funding_usd: ``result_usd`` plus ``funding_usd``. None until the round is
+            closed and its funding is complete.
         outcome: ``in_progress`` until the keeper records its end, ``closed`` with a known
             result, ``unknown`` when it ended without one, ``not_opened`` when no opening
             order executed anything.
@@ -119,6 +135,9 @@ class KeeperRoundView:
     fee_usd: str
     fee_source: FeeSource
     result_usd: str | None
+    funding_usd: str | None
+    funding_status: FundingStatus
+    result_with_funding_usd: str | None
     outcome: RoundOutcome
     opened_at: datetime
     ends_at: datetime
@@ -179,6 +198,11 @@ def _outcome(item: KeeperRound) -> tuple[RoundOutcome, Decimal | None]:
     return "closed", item.result_usd
 
 
+def _has_funding(scope: KeeperScope, outcome: RoundOutcome) -> bool:
+    """Tell whether Kraken can have booked funding. A rehearsal never reaches Kraken."""
+    return scope.mode == "live" and outcome != "not_opened"
+
+
 def describe_round(
     scope: KeeperScope,
     item: KeeperRound,
@@ -219,6 +243,9 @@ def describe_round(
         fee_usd=_text(item.fees_usd),
         fee_source=_fee_source(_order_fee_source(events[state.order]) for state in orders),
         result_usd=None if result is None else _text(result),
+        funding_usd=None,
+        funding_status="unknown" if _has_funding(scope, outcome) else "none",
+        result_with_funding_usd=None,
         outcome=outcome,
         opened_at=item.openings[0].sent_at,
         ends_at=item.ends_at,
@@ -230,6 +257,30 @@ def describe_round(
         opening_orders=len(item.openings),
         closing_orders=len(item.closings),
         is_overdue=item.is_overdue(now),
+    )
+
+
+def add_funding(row: KeeperRoundView, reading: RoundFunding | None) -> KeeperRoundView:
+    """Add what Kraken's account log proved about the funding of a round.
+
+    Args:
+        row: The round as its journal tells it.
+        reading: The stored reading of this round, or None without one.
+
+    Returns:
+        The round with its funding. Nothing changes without a reading.
+    """
+    if reading is None or row.funding_status == "none":
+        return row
+    status, funding, result = reading.verdict.status, reading.verdict.funding_usd, row.result_usd
+    with_funding = None
+    if status == "complete" and funding is not None and result is not None:
+        with_funding = _text(Decimal(result) + funding)
+    return replace(
+        row,
+        funding_usd=None if funding is None else _text(funding),
+        funding_status=status,
+        result_with_funding_usd=with_funding,
     )
 
 
@@ -269,4 +320,6 @@ async def list_keeper_rounds(
     """
     since = (query.now - timedelta(days=query.days)).date()
     records = await load_wallet_records(repository, query.wallet_public_ids, since, query.mode)
-    return describe_rounds(records, query.now)[: query.limit]
+    rows = describe_rounds(records, query.now)[: query.limit]
+    readings = await load_round_fundings(repository, [row.round_public_id for row in rows])
+    return [add_funding(row, readings.get(row.round_public_id)) for row in rows]

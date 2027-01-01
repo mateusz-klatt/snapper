@@ -20,6 +20,7 @@ from snapper.application.portfolio.margin_cash_certificate import CashCutInput
 from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
 from snapper.application.portfolio.margin_cash_certificate import certify_cash_cut
 from snapper.application.portfolio.margin_cash_replay import CashBalance
+from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_round_trips import LEVERAGE_TYPES
@@ -61,6 +62,7 @@ class MarginCashComparisonRequest:
     executions: tuple[LocalCashExecutionRow, ...]
     native_assets: Mapping[str, JsonValue]
     native_pairs: Mapping[str, JsonValue]
+    trade_groups: tuple[CashTradeGroup, ...] = ()
 
 
 class _IncompleteCashComparisonError(ValueError):
@@ -261,6 +263,7 @@ def _certificate_request(request: MarginCashComparisonRequest) -> CashCertificat
             closing_balances=closing_balances.balances,
             executions=request.executions,
             postings=postings,
+            trade_groups=request.trade_groups,
         )
     )
     evidence = assets.evidence
@@ -286,6 +289,7 @@ def _certificate_request(request: MarginCashComparisonRequest) -> CashCertificat
         account_scope_proven=True,
         posting_rules=evidence.posting_rules,
         execution_leverage_proven=True,
+        trade_groups=request.trade_groups,
     )
 
 

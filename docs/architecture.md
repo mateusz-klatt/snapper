@@ -1464,6 +1464,13 @@ private `Ledgers` and `TradeBalance` evidence on the account observer's own
 cycle. The observer targets 200 seconds between starts for these accounts,
 including settlement time, with at least five seconds between attempts.
 Other methods retain the usual 240-second delay after each poll.
+
+If Kraken books several private taker fills under one ledger reference, the
+observer can compare both `QueryOrders` consolidation views and validate their
+members with `QueryTrades`. It stores the verified membership in
+`kraken_spot_trade_group_evidence` under the exact account and credential revision.
+The original balance cut and private execution records remain the source of the
+comparison. Later rollover charges still require their own ledger evidence.
 Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and

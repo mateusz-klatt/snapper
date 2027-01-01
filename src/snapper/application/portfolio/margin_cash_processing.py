@@ -43,6 +43,7 @@ from snapper.application.portfolio.margin_cash_anchor_consistency import (
 )
 from snapper.application.portfolio.margin_cash_assets import read_cash_balances
 from snapper.application.portfolio.margin_cash_certificate import CashCutCertificate
+from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
 from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonCut
 from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonRequest
 from snapper.application.portfolio.margin_cash_comparison import compare_margin_cash
@@ -58,12 +59,18 @@ from snapper.application.portfolio.margin_cash_processing_replay import MarginCa
 from snapper.application.portfolio.margin_cash_processing_replay import (
     load_margin_cash_committed_replay,
 )
+from snapper.application.portfolio.margin_cash_trade_group_binding import BoundSpotTradeGroups
+from snapper.application.portfolio.margin_cash_trade_group_binding import bind_spot_trade_groups
+from snapper.application.portfolio.margin_cash_trade_group_binding import spot_trade_group_gap
+from snapper.application.portfolio.margin_cash_trade_group_binding import spot_trade_postings
+from snapper.application.portfolio.margin_cash_trade_group_capture import SpotTradeGroupGap
 from snapper.application.portfolio.margin_cash_writer import restore_pending_margin_cash_capture
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
 from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data import repository as repository_module
+from snapper.data.kraken_spot_trade_group_store import load_spot_trade_group_evidence
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_execution_source import load_margin_cash_execution_source
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
@@ -101,6 +108,10 @@ _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _SETTLEMENT_DELAY = Decimal(60)
 _MAX_VERDICT_WRITES = 3
 _POSTING_REFUSALS = frozenset({"unsupported_posting", "flexline_posting_unsupported"})
+_INVALID_GROUP = "invalid_consolidated_trade_evidence"
+_GROUP_REFUSALS = frozenset(
+    {"ambiguous_trade_group", "inconsistent_trade_group", "unproven_trade_group"}
+)
 _REOPEN_WITH_WINDOW = MARGIN_CASH_REOPEN_WITH_WINDOW
 _REOPEN_WITHOUT_WINDOW = MARGIN_CASH_REOPEN_WITHOUT_WINDOW
 _PROCESSING_ERRORS = (
@@ -131,6 +142,7 @@ class MarginCashProcessingResult:
     reconciliation_state_id: int | None = None
     evaluation: PortfolioReconciliationEvaluationRow | None = None
     replayed: bool = False
+    trade_group_gap: SpotTradeGroupGap | None = None
 
 
 class _EvaluationOptions(TypedDict):
@@ -204,6 +216,15 @@ class _ReopenFillCheck:
 
 class _IncompleteProcessingError(RuntimeError):
     """A stable refusal for evidence that cannot authorize one cash cut."""
+
+
+class _SpotTradeGroupLookupError(Exception):
+    """Keep the original cut when native membership must be looked up."""
+
+    def __init__(self, gap: SpotTradeGroupGap) -> None:
+        """Return the private lookup request to the Spot evidence cycle."""
+        super().__init__("unattributed_trade_legs")
+        self.gap = gap
 
 
 async def _candidate(session: AsyncSession, request: _Processing) -> MarginCashPendingCapture:
@@ -369,7 +390,7 @@ async def _comparison_window(
     return history
 
 
-def _manifest(history: NativeWindowProof) -> str:
+def _manifest(history: NativeWindowProof, trade_group_digest: str | None = None) -> str:
     """Bind exact receipt identities, logical boundaries and immutable posting text in input order."""
     if not history.certified:
         raise _IncompleteProcessingError(history.reason or "cash_native_history_unproven")
@@ -389,18 +410,62 @@ def _manifest(history: NativeWindowProof) -> str:
         ]
         for row in history.postings
     ]
-    payload = json.dumps(
-        [
-            "snapper:kraken-margin-cash-manifest:v1",
-            history.wallet_public_id,
-            history.logical_start_second,
-            history.wire_end_second,
-            history.chain_terminal_ids,
-            postings,
-        ],
-        separators=(",", ":"),
-    ).encode()
+    fields = [
+        "snapper:kraken-margin-cash-manifest:v1",
+        history.wallet_public_id,
+        history.logical_start_second,
+        history.wire_end_second,
+        history.chain_terminal_ids,
+        postings,
+    ]
+    if trade_group_digest is not None:
+        fields[0] = "snapper:kraken-margin-cash-manifest:v2"
+        fields.append(trade_group_digest)
+    payload = json.dumps(fields, separators=(",", ":")).encode()
     return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _TradeGroupWindow:
+    """The precise execution interval and its independently booked postings."""
+
+    postings: tuple[VenueLedgerEntryRecord, ...]
+    opening_time: Decimal
+    closing_time: Decimal
+
+
+def _trade_group_window(
+    postings: tuple[VenueLedgerEntryRecord, ...], start: str, end: str
+) -> _TradeGroupWindow:
+    """Keep the half-open native window together with its scoped postings."""
+    return _TradeGroupWindow(
+        spot_trade_postings(postings, start, end), Decimal(start), Decimal(end)
+    )
+
+
+async def _trade_groups(
+    session: AsyncSession,
+    request: _Processing,
+    scope: MarginCashPendingScope,
+    executions: tuple[LocalCashExecutionRow, ...],
+    window: _TradeGroupWindow,
+) -> BoundSpotTradeGroups:
+    """Read immutable membership for unresolved native trade references in this prefix."""
+    local_refs = {fill.refid for fill in executions}
+    refs = frozenset(
+        row.refid
+        for row in window.postings
+        if row.ledger_type in {"trade", "margin"} and row.refid not in local_refs
+    )
+    try:
+        proofs = await load_spot_trade_group_evidence(
+            session, scope, refs, request.options["evaluated_at"]
+        )
+        if any(not window.opening_time < proof.time <= window.closing_time for proof in proofs):
+            raise ValueError(_INVALID_GROUP)
+        return bind_spot_trade_groups(proofs, executions, request.catalog.native_pairs)
+    except (ValueError, DecimalException) as exc:
+        raise _IncompleteProcessingError(_INVALID_GROUP) from exc
 
 
 def _require_account_balance_agreement(
@@ -742,13 +807,16 @@ async def _verify_reopening(
 
 
 def _verifier(
-    request: _Processing, opening: _HistoricalOpening | None = None
+    request: _Processing,
+    opening: _HistoricalOpening | None = None,
+    trade_group_digest: str | None = None,
 ) -> MarginCashVerdictVerifier:
     """Build the immutable proofs again under the writer's cursor pin.
 
     Args:
         request: Exact receipt and original evaluation scope.
         opening: Historical opening for a closing comparison.
+        trade_group_digest: Exact native group evidence used by a closing comparison.
 
     Returns:
         Verification callback using the fenced writer's current clock.
@@ -779,10 +847,27 @@ def _verifier(
             if opening is None or continuation is not None
             else await _comparison_window(session, request, opening.cutoff_at)
         )
+        current_digest = None
+        if opening is not None and trade_group_digest is not None:
+            anchor = opening.comparison_cut.settled
+            executions = await load_margin_cash_execution_source(
+                session,
+                wallet_public_id=request.wallet,
+                opening_scope_sequence=anchor.source_watermark,
+                closing_scope_sequence=verified.settled.source_watermark,
+                as_of=request.options["evaluated_at"],
+            )
+            window = _trade_group_window(
+                history.postings, anchor.cutoff_text, verified.settled.cutoff_text
+            )
+            bound = await _trade_groups(session, request, pending.scope, executions, window)
+            current_digest = bound.source_digest
+            if current_digest != trade_group_digest:
+                raise _IncompleteProcessingError(_INVALID_GROUP)
         evidence = MarginCashVerdictVerification(
             settled=verified.settled,
             loan_evidence=verified.loan_evidence,
-            native_manifest_ref=_manifest(history),
+            native_manifest_ref=_manifest(history, current_digest),
         )
         _require_uninterrupted(request)
         return evidence
@@ -955,6 +1040,10 @@ async def _prepare_verdict(
         closing_scope_sequence=verified.settled.source_watermark,
         as_of=request.options["evaluated_at"],
     )
+    window = _trade_group_window(
+        history.postings, anchor.settled.cutoff_text, verified.settled.cutoff_text
+    )
+    bound = await _trade_groups(session, request, pending.scope, executions, window)
     comparison = compare_margin_cash(
         MarginCashComparisonRequest(
             opening=anchor,
@@ -969,10 +1058,16 @@ async def _prepare_verdict(
             executions=executions,
             native_assets=request.catalog.native_assets,
             native_pairs=request.catalog.native_pairs,
+            trade_groups=bound.groups,
         )
     )
     if comparison.status == "incomplete":
-        raise _IncompleteProcessingError(comparison.reason or "cash_comparison_unproven")
+        if comparison.reason in {"unattributed_trade_legs", "zero_posted_amount"}:
+            gap = spot_trade_group_gap(executions, window.postings, bound)
+            if gap is not None:
+                raise _SpotTradeGroupLookupError(SpotTradeGroupGap(pending.scope, *gap))
+        reason = _INVALID_GROUP if comparison.reason in _GROUP_REFUSALS else comparison.reason
+        raise _IncompleteProcessingError(reason or "cash_comparison_unproven")
     tip = await request.repository.get_spot_execution_chain_tip(
         request.wallet,
         "kraken",
@@ -989,7 +1084,7 @@ async def _prepare_verdict(
         "opening_cut_public_id": opening_id,
         "closing_cut_public_id": pending.public_id,
         "method_config_public_id": pending.scope.method_config_public_id,
-        "native_manifest_ref": _manifest(history),
+        "native_manifest_ref": _manifest(history, bound.source_digest),
         "evaluation_status": comparison.status,
         "authoritative_until": verified.settled.authoritative_until,
     }
@@ -1000,7 +1095,7 @@ async def _prepare_verdict(
             certificate,
             verified.settled,
             verified.loan_evidence,
-            _verifier(request, opening),
+            _verifier(request, opening, bound.source_digest),
         ),
         comparison.reason,
     )
@@ -1209,6 +1304,23 @@ async def _write_cash_verdict(
     )
 
 
+def _receipt_processing_failure(exc: Exception, step: str) -> MarginCashProcessingResult:
+    """Keep the internal lookup request separate from publicly reported failures."""
+    if isinstance(exc, _SpotTradeGroupLookupError):
+        return MarginCashProcessingResult(
+            "incomplete", "unattributed_trade_legs", trade_group_gap=exc.gap
+        )
+    if isinstance(exc, TimeoutError):
+        logger.warning(
+            "Kraken cash receipt processing timed out at {} ({})", step, type(exc).__name__
+        )
+        return MarginCashProcessingResult("incomplete", "cash_write_timed_out")
+    return MarginCashProcessingResult(
+        "incomplete",
+        _reason(str(exc), step=step, error_type=type(exc).__name__),
+    )
+
+
 async def process_margin_cash_receipt(
     repository: SQLAlchemyRepository,
     wallet_public_id: str,
@@ -1264,15 +1376,5 @@ async def process_margin_cash_receipt(
             2 * _MAX_VERDICT_WRITES * repository_module.MARGIN_CASH_WRITE_TIMEOUT_S
         ):
             return await _write_cash_verdict(request, prepared)
-    except TimeoutError as exc:
-        logger.warning(
-            "Kraken cash receipt processing timed out at {} ({})",
-            step,
-            type(exc).__name__,
-        )
-        return MarginCashProcessingResult("incomplete", "cash_write_timed_out")
-    except _PROCESSING_ERRORS as exc:
-        return MarginCashProcessingResult(
-            "incomplete",
-            _reason(str(exc), step=step, error_type=type(exc).__name__),
-        )
+    except (_SpotTradeGroupLookupError, TimeoutError, *_PROCESSING_ERRORS) as exc:
+        return _receipt_processing_failure(exc, step)

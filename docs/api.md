@@ -1180,6 +1180,24 @@ order executed. `result_usd` is the profit after fees without funding, and
 an execution still carries the assumed taker fee, and then the result is
 estimated too.
 
+`funding_usd` is the funding that Kraken itself booked for the round, above
+zero when it was received. It is never estimated from a rate. It is `null`
+while nothing is booked or proven. Only a `complete` round without any booking
+says `0`.
+`funding_status` says how much of it is known:
+
+| `funding_status` | Meaning |
+|---|---|
+| `complete` | the round is closed and no booking can follow |
+| `partial` | the round is open, the next full hour isn't over, a booking or an execution is missing, or the log has an amount that nothing explains |
+| `unassigned` | somebody else traded or held the same contract, Kraken booked another currency or funding without a contract, or the log contradicts an execution |
+| `unknown` | there is no reading yet |
+| `none` | a rehearsal, or a round that never opened |
+
+`result_with_funding_usd` is `result_usd` plus `funding_usd`, and `null`
+until the round is closed and `funding_status` is `complete`. With an
+estimated fee both results are estimated.
+
 ```http
 GET /api/orders/futures-keeper-rounds?mode=live&days=7
 ```

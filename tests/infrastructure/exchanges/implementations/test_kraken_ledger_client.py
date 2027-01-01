@@ -149,12 +149,12 @@ def _info(**overrides: object) -> dict[str, object]:
 def test_ledger_client_mirrors_constructor_nonce_and_proxy_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The lazy client differs only by timeout and pauses and has identical egress metadata.
+    """Keep ledger-specific parsing, timing and the shared egress metadata.
 
     Given a CCXT constructor double that keeps pauses and a connected main-client nonce,
     When the ledger client is built twice,
-    Then one cached client receives all main options, a 10-second timeout, no pauses
-        of its own, the shared nonce, and the same proxy-target configuration
+    Then one cached client receives the scoped decoder, a 10-second timeout,
+        no pauses of its own, the shared nonce, and the same proxy-target configuration
         without load_markets.
     """
     constructed: list[_Ccxt] = []
@@ -182,6 +182,7 @@ def test_ledger_client_mirrors_constructor_nonce_and_proxy_configuration(
             **main.constructor_kwargs,
             "timeout": kr._LEDGER_READ_TIMEOUT_MS,
             "enableRateLimit": False,
+            "on_json_response": KrakenExchangeClient._decode_ledger_json,
         }
         assert main.constructor_kwargs["enableRateLimit"] is True
         assert ledger.constructor_kwargs["timeout"] == 10000

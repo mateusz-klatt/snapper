@@ -30,6 +30,10 @@ The executor also runs the loop of
 strategy decided. The loop reads its switch from the database in every
 pass. As long as the switch is off and nothing is open, it asks Kraken
 nothing and sends nothing.
+
+Another task, :mod:`snapper.application.futures_keeper.funding`, reads what
+Kraken has booked as funding for the live rounds. It sends no order, and the
+loop never waits for it.
 """
 
 import asyncio
@@ -46,6 +50,8 @@ from typing import cast
 from loguru import logger
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.funding import KeeperFundingReader
+from snapper.application.futures_keeper.funding import KrakenFundingSource
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
 from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
@@ -60,6 +66,8 @@ from snapper.infrastructure.exchanges.errors import VenueUnavailableError
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryCredential
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
 from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
@@ -151,22 +159,21 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
 
     _futures_keeper: FuturesTargetKeeper | None = None
     _commands_overtook_loop = False
+    _futures_funding: KeeperFundingReader | None = None
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
-        """Also supervise the futures loop, with a connection of its own to the same account.
+        """Also supervise the futures loop, and read its funding in a task of its own.
 
-        The task inherits the executor's private egress identity, because ``start()`` calls
-        this inside of it.
+        Both have their own connections to the same account. The tasks inherit the executor's
+        private egress identity, because ``start()`` calls this inside of it.
         """
         tasks = super()._create_supervised_tasks(supports_ws)
         credentials, repository = self._credentials, self.repository
         settings, wallet = self._settings_service, self.wallet_public_id
         if wallet and credentials and repository is not None and settings is not None:
-            venue = KrakenFuturesKeeperVenue(
-                credentials["api_key"],
-                credentials["api_secret"],
-                sandbox=_credential_environment(credentials) == "demo",
-            )
+            environment = _credential_environment(credentials)
+            key, secret = credentials["api_key"], credentials["api_secret"]
+            venue = KrakenFuturesKeeperVenue(key, secret, sandbox=environment == "demo")
             client = self.exchange_client
             selection = (
                 client.execution_client_selection()
@@ -176,6 +183,12 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
             tables = KeeperTables(repository, settings, selection=selection)
             self._futures_keeper = FuturesTargetKeeper(tables, venue, wallet, _our_clock)
             tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
+            source = KrakenFundingSource(
+                KrakenHistoryCredential(KrakenHistoryEnvironment(environment), key, secret),
+                tables.read_account_digest,
+            )
+            self._futures_funding = KeeperFundingReader(repository, wallet, source, _our_clock)
+            tasks.append(asyncio.create_task(self._futures_funding.run()))
         return tasks
 
     async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
@@ -237,6 +250,8 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         """
         if self._futures_keeper is not None:
             self._futures_keeper.stop()
+        if self._futures_funding is not None:
+            self._futures_funding.stop()
         await super().stop()
 
     async def _keep_futures(

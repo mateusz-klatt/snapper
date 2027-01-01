@@ -13,6 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 from loguru import logger
 
+from snapper.application.futures_keeper.funding import KeeperFundingReader
+from snapper.application.futures_keeper.funding import KrakenFundingSource
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
@@ -36,6 +38,8 @@ from snapper.infrastructure.exchanges.errors import VenueUnavailableError
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryCredential
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
 from snapper.infrastructure.network.egress_context import EgressIdentity
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
@@ -84,6 +88,16 @@ class _Kraken(FakeKraken):
         self.closings += 1
 
 
+class _Funding(KeeperFundingReader):
+    """The reader of the funding, which never asks Kraken here."""
+
+    passes: int = 0
+
+    async def make_pass(self) -> None:
+        """Count the passes."""
+        self.passes += 1
+
+
 class _Desk:
     """A futures executor with a real database, whose other loops don't run."""
 
@@ -105,6 +119,17 @@ class _Desk:
         """Return the loop that the executor has made."""
         assert self.executor._futures_keeper is not None
         return self.executor._futures_keeper
+
+    @property
+    def funding(self) -> _Funding:
+        """Return the reader of the funding that the executor has made."""
+        assert isinstance(self.executor._futures_funding, _Funding)
+        return self.executor._futures_funding
+
+    def has_passed(self) -> bool:
+        """Move the clock, and report whether the loop has ended a pass since."""
+        self.clock.move_to("09:04")
+        return self.keeper.passed_at == at("09:04")
 
     async def run_until(self, is_done: Callable[[], bool]) -> None:
         """Run the executor's loops inside its identity until something is true."""
@@ -129,6 +154,7 @@ async def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator
     await repository.create_all()
     created = _Desk(repository)
     monkeypatch.setattr(module, "KrakenFuturesKeeperVenue", created.kraken.connect)
+    monkeypatch.setattr(module, "KeeperFundingReader", _Funding)
     monkeypatch.setattr(module, "_our_clock", created.clock)
     monkeypatch.setattr(
         ExchangeExecutorService, "_create_supervised_tasks", MagicMock(side_effect=lambda _: [])
@@ -177,13 +203,7 @@ async def test_nothing_reaches_kraken_while_the_switch_is_off(desk: _Desk) -> No
     Then: Kraken got no request, and the heartbeat has nothing to say.
     """
     desk.executor._credentials = {"api_key": KEY, "api_secret": SECRET, "environment": "demo"}
-
-    def has_passed() -> bool:
-        """Move the clock, and report whether a pass has ended since."""
-        desk.clock.move_to("09:04")
-        return desk.keeper.passed_at == at("09:04")
-
-    await desk.run_until(has_passed)
+    await desk.run_until(desk.has_passed)
     assert desk.kraken.identities == set()
     assert desk.kraken.made_with == [(KEY, SECRET, True)]
     assert desk.executor._heartbeat_warning_reasons(0.0, 0.0, {}) == []
@@ -208,6 +228,7 @@ def test_executor_without_an_account_has_no_loop(desk: _Desk, missing: str) -> N
         executor._settings_service = None
     assert executor._create_supervised_tasks(True) == []
     assert executor._futures_keeper is None
+    assert executor._futures_funding is None
     assert desk.kraken.made_with == []
 
 
@@ -240,16 +261,47 @@ async def test_the_same_loop_goes_on_after_an_error(
 async def test_stopped_executor_ends_its_loop_without_a_cancelled_task(desk: _Desk) -> None:
     """End the loop also when the launcher can't cancel the executor's task any more.
 
-    Given: An executor whose loop runs.
+    Given: An executor whose loop and whose reader of the funding run.
     When: Only ``stop()`` is called.
-    Then: The task of the loop ends by itself, and the connection is closed.
+    Then: Both tasks end by themselves, and the connection is closed.
     """
-    [task] = desk.executor._create_supervised_tasks(True)
+    tasks = desk.executor._create_supervised_tasks(True)
     await asyncio.sleep(0)
     await desk.executor.stop()
     async with asyncio.timeout(20):
-        await task
+        await asyncio.gather(*tasks)
+    assert len(tasks) == 2
     assert desk.kraken.closings == 1
+
+
+@pytest.mark.parametrize(
+    ("named", "environment"),
+    [({}, KrakenHistoryEnvironment.PRODUCTION), ({"environment": "demo"}, "demo")],
+)
+async def test_funding_is_read_with_the_same_account(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, named: dict[str, str], environment: str
+) -> None:
+    """Read the funding of the account that the executor trades with.
+
+    Given: A key for the real or the demo environment.
+    When: The executor runs its tasks until each has made a pass.
+    Then: The reader has this key, this environment, the wallet, and the account that the
+        executor has proved.
+    """
+    monkeypatch.setattr(
+        module.KeeperTables, "read_account_digest", AsyncMock(return_value=ACCOUNT_DIGEST)
+    )
+    desk.executor._credentials = {"api_key": KEY, "api_secret": SECRET, **named}
+
+    await desk.run_until(lambda: desk.has_passed() and bool(desk.funding.passes))
+
+    source = desk.funding._source
+    assert isinstance(source, KrakenFundingSource)
+    assert source.credential == KrakenHistoryCredential(
+        KrakenHistoryEnvironment(environment), KEY, SECRET
+    )
+    assert await source.read_account() == ACCOUNT_DIGEST
+    assert desk.funding._wallet == WALLET
 
 
 async def test_executor_without_a_loop_stops_as_well(desk: _Desk) -> None:
