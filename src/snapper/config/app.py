@@ -146,9 +146,11 @@ class AppSettings:
 
         Selects which registered processes this node autostarts so the
         market-data ingest tier can run in its own container off the
-        FastAPI event loop. ``ALL`` starts everything, ``API`` skips
-        market-data publishers and delegate workloads, ``FEED`` starts
-        only publishers, and ``DELEGATE`` starts only delegate workloads.
+        FastAPI event loop. ``ALL`` starts everything. ``LOCAL`` keeps
+        ownership of publishers, symbol updaters and delegate runners
+        but leaves them for manual start. ``API`` skips publishers and
+        delegates. ``FEED``, ``STRATEGY`` and ``DELEGATE`` each start
+        only their respective workloads.
 
         Returns:
             The configured :class:`ProcessAutostartProfileEnum` member.
@@ -163,11 +165,11 @@ class AppSettings:
         wherever the raw ``coord-<id>`` slug appears in the UI (process cards'
         "managed by" notice, the overview coordinator groups): ``API`` -> "API",
         ``FEED`` -> "Feed", ``STRATEGY`` -> "Strategies", ``DELEGATE`` ->
-        "Delegate". ``ALL`` (single-container / dev) has no distinct role,
-        so it returns ``None`` and the UI falls back to the slug.
+        "Delegate". The single-container profiles ``ALL`` and ``LOCAL``
+        have no distinct role, so the UI falls back to the slug.
 
         Returns:
-            The container label, or ``None`` for the ``ALL`` profile.
+            The container label, or ``None`` for a single-container profile.
         """
         match self.process_autostart_profile:
             case ProcessAutostartProfileEnum.API:

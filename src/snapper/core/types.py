@@ -139,6 +139,9 @@ class ProcessAutostartProfileEnum(StrEnum):
     runs in its own container without sharing one asyncio event loop:
 
     - ``ALL``: start every enabled process (single-container / dev default).
+    - ``LOCAL``: keep single-container ownership and leave market-data
+      publishers, symbol updaters and delegate runners for manual start.
+      Trading permissions and live risk controls remain unchanged.
     - ``API``: start everything EXCEPT market-data publishers and delegate
       workloads — the backend container keeps the broker, executors,
       strategies, and API while dedicated coordinators own the excluded
@@ -161,6 +164,7 @@ class ProcessAutostartProfileEnum(StrEnum):
     """
 
     ALL = "all"
+    LOCAL = "local"
     API = "api"
     FEED = "feed"
     STRATEGY = "strategy"

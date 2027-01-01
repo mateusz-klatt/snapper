@@ -24,6 +24,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import OrderExchange
 from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
+from snapper.data.margin_cash_refusal import MarginCashCaptureRefusal
 
 TradeIntegrityMonitor = Literal["m1", "m2"]
 FxConversionScopeKind = Literal["shared_pair", "instrument_owned"]
@@ -2298,6 +2299,7 @@ class PortfolioReconciliationReadContextRow(TypedDict):
     open_drift_episode: PortfolioDriftEpisodeRow | None
     spot_anchor: SpotReconciliationAnchorRow | None
     margin_authority: NotRequired[MarginCashReadAuthority | None]
+    margin_capture_refusal: NotRequired[MarginCashCaptureRefusal]
 
 
 class SettingRow(TypedDict):

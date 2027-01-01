@@ -23,7 +23,6 @@ from snapper.application.portfolio.margin_cash_cycle import MarginCashMethod
 from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_method
 from snapper.application.portfolio.margin_cash_cycle import margin_cash_key_current
-from snapper.application.portfolio.margin_cash_fallback import _PUBLIC_REASONS
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
 from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
@@ -33,6 +32,7 @@ from snapper.application.portfolio.margin_cash_observation import MarginCashObse
 from snapper.application.portfolio.margin_cash_observation import run_margin_cash_observation
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.margin_cash_processing import process_margin_cash_receipt
+from snapper.application.portfolio.margin_cash_refusal_reasons import PUBLIC_MARGIN_CASH_REASONS
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.data.margin_capture_binding import MarginCaptureIdentity
 from snapper.data.models import VenueAccountState
@@ -59,7 +59,7 @@ _TRANSIENT_REASONS = frozenset(
         "watermark_unavailable",
     }
 )
-_DIAGNOSTIC_REASONS = _PUBLIC_REASONS.union(
+_DIAGNOSTIC_REASONS = PUBLIC_MARGIN_CASH_REASONS.union(
     _TRANSIENT_REASONS, {"account_reads_paused", "credential_scope_mismatch"}
 )
 

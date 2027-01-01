@@ -10,6 +10,7 @@ from datetime import datetime
 from snapper.application.backtest.calendar import candle_close_time
 from snapper.application.backtest.fill_model import BacktestFill
 from snapper.application.backtest.fill_model import DelayedFill
+from snapper.application.backtest.market import FUNDING_METRIC
 from snapper.application.backtest.market import BacktestMarket
 from snapper.application.backtest.market import MarketKey
 from snapper.application.backtest.metrics import MetricWarning
@@ -52,7 +53,7 @@ class ResultCollector:
 
     @property
     def market_warnings(self) -> list[MetricWarning]:
-        """Get the selected market calendar's warnings.
+        """Get warnings about the run's market inputs.
 
         Returns:
             Warnings generated while resolving the run's market inputs.
@@ -60,17 +61,38 @@ class ResultCollector:
         return self.market.warnings if self.market is not None else []
 
     def result_extra_metrics(self) -> JsonObject:
-        """Collect execution and calendar diagnostics for the persisted result.
+        """Collect execution costs and diagnostics for the persisted result.
 
         Returns:
-            Positive diagnostic counters keyed by their metric name.
+            Measured costs and nonzero diagnostics keyed by metric name.
         """
         counters = {
-            "annualization_calendar_warnings": len(self.market_warnings),
+            "annualization_calendar_warnings": sum(
+                warning.metric == "periods_per_year" for warning in self.market_warnings
+            ),
+            "futures_funding_warnings": sum(
+                warning.metric == FUNDING_METRIC for warning in self.market_warnings
+            ),
             "cross_asset_blocked_fills": self.cross_asset_blocked_fills,
             "unfilled_orders_at_end": self.unfilled_orders_at_end,
         }
-        return {key: count for key, count in counters.items() if count > 0}
+        metrics: JsonObject = {key: count for key, count in counters.items() if count > 0}
+        if self.trades:
+            metrics["trading_fees"] = sum(trade["fee"] for trade in self.trades)
+        if self.market is not None and (
+            self.market.funding.rates or counters["futures_funding_warnings"]
+        ):
+            funding = self.market.funding
+            metrics["futures_funding_model"] = "historical_events"
+            if funding.carried_marks:
+                metrics["futures_funding_carried_marks"] = funding.carried_marks
+            if funding.unpriced_events:
+                metrics["futures_funding_unpriced_events"] = funding.unpriced_events
+            if not (counters["futures_funding_warnings"] or funding.unpriced_events):
+                metrics["futures_funding_cost"] = funding.net_cost
+            elif funding.priced_events:
+                metrics["futures_funding_partial_cost"] = funding.net_cost
+        return metrics
 
     def finish(self, run_public_id: str, end_date: datetime, portfolio: PortfolioTracker) -> None:
         """Validate the run, settle funding and count unfilled orders.

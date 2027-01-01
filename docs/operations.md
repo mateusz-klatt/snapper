@@ -711,7 +711,9 @@ method, or a known ledger permission denial prevents the early start.
 `Kraken cash fallback not published` records a reason code when a weak
 observation did not replace the current result. The previous verdict expires
 300 seconds after its own balance reading. A newer balance alone cannot extend
-it, so `stale` can still appear while the next ledger check settles.
+it, so `stale` can still appear while the next ledger check settles. The
+reconciliation view then shows the same reason code in `error`, for example
+`trade_balance_unavailable`.
 
 For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
 opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
@@ -2516,6 +2518,12 @@ The importer leaves existing trades untouched. Full venue coverage assessment
 and candle regeneration remain separate operations.
 
 ## Portfolio P&L minimum-activation report
+
+When a known Futures keeper fill is missing from live wallet P&L,
+`get_wallet_overview` reports `futures_keeper_accounting_missing` and withholds
+the wallet-wide net total. The recorded components and observed Spot equity
+remain available. The chart continues to show the ordinary execution ledger
+until it includes the keeper journal (#1448).
 
 `snapper pnl-minimum-gate report` (and `check` / `inspect`) reads current
 `PNL_SAMPLE_CALC_VERSION` sample rows without `require_reconciled`. After a
