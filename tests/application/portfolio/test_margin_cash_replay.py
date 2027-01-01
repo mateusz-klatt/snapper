@@ -821,6 +821,7 @@ def test_consolidated_margin_replays_one_native_event_for_each_settlement(
         ("m1", "14510.125", Decimal("110.124"), None),
         ("m1", "14510.125000001", Decimal("110.125000001"), None),
         ("m1", "14510.125", Decimal("110.125000001"), "margin_rollover_unproven"),
+        ("m1", "14510.125", Decimal("110.125" + "0" * 170 + "1"), "margin_rollover_unproven"),
         ("m1", "14510.125", Decimal("14515"), "margin_rollover_unproven"),
         ("m1", "14510", Decimal("110"), "margin_rollover_unproven"),
         ("m1", "110.125", None, "unproven_trade_group"),

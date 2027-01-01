@@ -1223,8 +1223,8 @@ def _settle_rollover_step(
     )
     native_time = request.native_trade_times.get(owner.trade.refid, owner.time)
     _require(native_time.is_finite() and native_time >= 0, "margin_rollover_unproven")
-    earliest = max(owner.time, native_time) + index * _ROLLOVER_INTERVAL
-    _require(rollover.time >= earliest, "margin_rollover_unproven")
+    latest_opening = rollover.time - index * _ROLLOVER_INTERVAL
+    _require(max(owner.time, native_time) <= latest_opening, "margin_rollover_unproven")
     unit = _unit(rollover.charge.asset, request)
     fee = Decimal(rollover.charge.fee_text)
     max_fee = owner.trade.cost * _ROLLOVER_RATE_LIMIT + unit
