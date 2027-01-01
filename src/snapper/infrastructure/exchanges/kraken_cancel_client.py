@@ -26,6 +26,13 @@ KRAKEN_CANCEL_TIMEOUT_S: Final[int] = 5
 KRAKEN_CANCEL_TIMEOUT_MS: Final[int] = KRAKEN_CANCEL_TIMEOUT_S * 1000
 """CCXT millisecond timeout matching :data:`KRAKEN_CANCEL_TIMEOUT_S`."""
 
+KRAKEN_CANCEL_READ_BACK_S: Final[float] = 8.0
+"""Longest time in seconds for reading an order back after its cancel.
+
+It covers the socket limit and the wait until Kraken's call counter has room for one
+more read, which takes up to three seconds at the lowest account level.
+"""
+
 _REFUSALS: Final = frozenset(
     {
         "EAPI:Bad request",
@@ -204,6 +211,25 @@ def bounded_ccxt_cancel_method(
     )
 
 
+@contextmanager
+def scoped_spot_sdk_cancel_timeout(client: SpotClient) -> Iterator[None]:
+    """Temporarily apply :data:`KRAKEN_CANCEL_TIMEOUT_S` to a native SDK client.
+
+    Args:
+        client: Native Spot client, used under the same lock as in
+            :func:`scoped_ccxt_cancel_timeout`.
+
+    Yields:
+        None.
+    """
+    previous = client.TIMEOUT
+    client.TIMEOUT = KRAKEN_CANCEL_TIMEOUT_S
+    try:
+        yield
+    finally:
+        client.TIMEOUT = previous
+
+
 def run_bounded_spot_sdk_cancel[ResultT](client: object, call: Callable[[], ResultT]) -> ResultT:
     """Execute a native Spot SDK cancel call with :data:`KRAKEN_CANCEL_TIMEOUT_S` scoped.
 
@@ -216,12 +242,31 @@ def run_bounded_spot_sdk_cancel[ResultT](client: object, call: Callable[[], Resu
     """
     if not isinstance(client, SpotClient):
         return call()
-    previous = client.TIMEOUT
-    client.TIMEOUT = KRAKEN_CANCEL_TIMEOUT_S
-    try:
+    with scoped_spot_sdk_cancel_timeout(client):
         return _run_native_cancel(call)
-    finally:
-        client.TIMEOUT = previous
+
+
+def bounded_spot_sdk_read_back[ResultT](
+    client: object, method: Callable[[str], ResultT]
+) -> Callable[[str], ResultT]:
+    """Wrap a native Spot SDK order read with the socket limit of a cancel.
+
+    Args:
+        client: Native ``kraken.spot.User`` client or test double.
+        method: Its method that reads one order.
+
+    Returns:
+        Callable accepting the order id.
+    """
+    if not isinstance(client, SpotClient):
+        return method
+
+    def read(order_id: str) -> ResultT:
+        """Read one order with the short limit."""
+        with scoped_spot_sdk_cancel_timeout(client):
+            return method(order_id)
+
+    return read
 
 
 def _run_native_cancel[ResultT](call: Callable[[], ResultT]) -> ResultT:

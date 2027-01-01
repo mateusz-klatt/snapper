@@ -430,6 +430,21 @@ async def test_cancel_waits_for_neither_the_counter_nor_a_pause(venue: _Venue) -
     await venue.finish(asyncio.gather(*reads))
 
 
+async def test_exit_behind_a_cancel_waits_only_for_requests(rested: _Venue) -> None:
+    """The check of a cancel doesn't cost the next order a pause.
+
+    Given: A counter that has fallen to zero, and an exit that waits behind a cancel.
+    When: The order is canceled, and then the exit reads the account.
+    Then: The five requests go out one after another, without any pause.
+    """
+    await rested.finish(rested.client.cancel_order("O1"))
+    await rested.finish(rested.read_for_order())
+    assert rested.endpoints() == ["CancelOrder", "QueryOrders", *_ORDER_READS]
+    assert [at for at, _ in rested.sent] == pytest.approx(
+        [600 + _ROUND_TRIP_S * n for n in range(5)]
+    )
+
+
 async def test_background_reads_keep_their_pause_without_blocking_an_order(
     rested: _Venue,
 ) -> None:
