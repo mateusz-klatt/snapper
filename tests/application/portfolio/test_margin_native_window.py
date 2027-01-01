@@ -143,6 +143,29 @@ def test_witness_requires_an_exact_in_window_instant(witness: datetime, reason: 
     assert not proof.certified and proof.reason == reason
 
 
+@pytest.mark.parametrize(("witness", "unsupported"), [(149, ("prior",)), (150, ())])
+def test_witness_certifies_a_later_staking_reward(
+    witness: int, unsupported: tuple[str, ...]
+) -> None:
+    """Certify a reward after the witness and classify other rows only from the witness on.
+
+    Given: An unsupported deposit at 149.5 seconds and a staking reward at 150.25 seconds.
+    When: The witness is before both rows or between them.
+    Then: Only a deposit after the witness is refused, and the proof keeps both rows.
+    """
+    prior = _entry("prior", ledger_time_text="149.5", ledger_type="deposit", subtype="")
+    reward = _entry("reward", ledger_type="staking", subtype="")
+    proof = certify_native_window(
+        (_chain(_receipt(pages=[_page(prior, reward)])),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal(1),
+        witness_since=_EPOCH + timedelta(seconds=witness),
+    )
+    assert proof.certified is (unsupported == ())
+    assert proof.unsupported_ids == unsupported
+    assert [row.venue_ledger_id for row in proof.postings] == ["prior", "reward"]
+
+
 def _resume(root: NativeWindowReceipt, terminal: NativeWindowReceipt) -> NativeWindowChain:
     """Supply receipts out of order with an explicit predecessor link."""
     return NativeWindowChain(
@@ -1500,16 +1523,22 @@ def test_prioritizes_flexline_over_other_unsupported_postings(kind: str) -> None
         ("trade", "", "currency", "unsupported_posting"),
         ("margin", "tradespot", "currency", "unsupported_posting"),
         ("deposit", "", "currency", "unsupported_posting"),
+        ("earn", "", "currency", "unsupported_posting"),
+        ("staking", "", "currency", None),
+        ("staking", "stakingfromspot", "currency", "unsupported_posting"),
+        ("staking", "bonding", "currency", "unsupported_posting"),
+        ("staking", "", "tokenized_asset", "unsupported_posting"),
     ],
 )
 def test_applies_the_posting_type_subtype_allowlist(
     ledger_type: str, subtype: str, aclass: str, reason: str | None
 ) -> None:
-    """Apply the supported posting pairs and exact futures result shape without normalization.
+    """Apply the supported pairs and exact futures result and reward shapes without normalization.
 
     Given: Postings covering supported and unsupported (ledger_type, subtype, aclass) shapes.
-    When: certify_native_window checks the allowlist and futures-result classifier.
-    Then: Only exact allowlisted pairs and currency futures results with empty subtype certify.
+    When: certify_native_window checks the allowlist and the futures-result and reward classifiers.
+    Then: Only exact allowlisted pairs and currency futures results or rewards without a subtype
+        certify, and every other posting is listed as unsupported.
 
     Args:
         ledger_type: Native Kraken ledger type string.
@@ -1523,6 +1552,36 @@ def test_applies_the_posting_type_subtype_allowlist(
 
     assert proof.reason == reason
     assert proof.certified is (reason is None)
+    assert proof.unsupported_ids == (() if reason is None else ("posting",))
+
+
+@pytest.mark.parametrize(
+    ("amount", "fee", "certified"),
+    [
+        ("1.00", "0.00", True),
+        ("1.00", "0.99", True),
+        ("1.00", "1.0", False),
+        ("1.00", "-0.01", False),
+        ("0.00", "0.00", False),
+        ("-1.00", "0.00", False),
+        ("NaN", "0.00", False),
+        ("1e3", "0.00", False),
+        ("1.00", "", False),
+    ],
+)
+def test_staking_entry_needs_a_credit_after_its_fee(amount: str, fee: str, certified: bool) -> None:
+    """Certify a reward with or without a fee and refuse an entry that only looks like one.
+
+    Given: A currency staking entry without a subtype, with one amount and one fee.
+    When: certify_native_window classifies it.
+    Then: It certifies only if both are plain numbers and the fee leaves a part of the amount.
+    """
+    entry = _entry(ledger_type="staking", subtype="", amount_text=amount, fee_text=fee)
+    proof = _prove(_receipt(pages=[_page(entry)]))
+
+    assert proof.certified is certified
+    assert proof.reason == (None if certified else "unsupported_posting")
+    assert proof.unsupported_ids == (() if certified else ("posting",))
 
 
 def test_retains_futures_results_in_completeness_proofs() -> None:

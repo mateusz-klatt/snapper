@@ -1,0 +1,190 @@
+"""Tests for the read-only view of the futures keeper rounds (#1420)."""
+
+from dataclasses import asdict
+from datetime import timedelta
+
+from snapper.application.futures_keeper.round_view import describe_rounds
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
+from tests.helpers.keeper_rounds import KEEPER_START
+from tests.helpers.keeper_rounds import KEEPER_WALLET
+from tests.helpers.keeper_rounds import closed_strategy_round
+from tests.helpers.keeper_rounds import keeper_order
+from tests.helpers.keeper_rounds import keeper_record
+from tests.helpers.keeper_rounds import open_operator_round
+from tests.helpers.keeper_rounds import refused_round
+from tests.helpers.keeper_rounds import unknown_round
+
+_NOW = KEEPER_START + timedelta(minutes=30)
+
+
+def _by_scope(*records: KeeperRecord) -> dict[KeeperScope, list[KeeperRecord]]:
+    """Group records by their scope, the way the store returns them."""
+    found: dict[KeeperScope, list[KeeperRecord]] = {}
+    for record in records:
+        found.setdefault(record.order.scope, []).append(record)
+    return found
+
+
+def test_empty_journal_has_no_rounds() -> None:
+    """No record means no round.
+
+    Given: An empty journal.
+    When: The rounds are described.
+    Then: There are none.
+    """
+    assert describe_rounds({}, _NOW) == []
+
+
+def test_closed_strategy_round_shows_prices_fees_and_result() -> None:
+    """A finished round of the strategy shows what it traded and earned.
+
+    Given: Round 0 that opened at 94000, closed at 94100 and has Kraken's fees.
+    When: It is described.
+    Then: The strategy started it, its fees are recorded and its result is known.
+    """
+    records = closed_strategy_round()
+
+    [row] = describe_rounds(_by_scope(*records), _NOW)
+
+    assert row.initiator == "strategy"
+    assert row.round_public_id == keeper_order(0).client_order_id
+    assert (row.wallet_public_id, row.mode, row.instrument) == (
+        KEEPER_WALLET,
+        "live",
+        "BTC-USD-PERP",
+    )
+    assert (row.side, row.size, row.opened_size, row.closed_size, row.held_size) == (
+        "buy",
+        "0.0003",
+        "0.0003",
+        "0.0003",
+        "0",
+    )
+    assert (row.entry_price, row.exit_price) == ("94000", "94100")
+    assert (row.fee_usd, row.fee_source) == ("0.0283", "recorded")
+    assert (row.outcome, row.result_usd) == ("closed", "0.0017")
+    assert row.opened_at == KEEPER_START
+    assert row.ends_at == KEEPER_START + timedelta(hours=1)
+    assert row.last_order_at == KEEPER_START + timedelta(minutes=2)
+    assert row.finished_at == row.updated_at == KEEPER_START + timedelta(minutes=3)
+    assert (row.opening_orders, row.closing_orders, row.is_overdue) == (1, 1, False)
+
+
+def test_open_operator_round_has_no_result_and_an_estimated_fee() -> None:
+    """A test by hand that still holds its position has no result yet.
+
+    Given: Round 1, executed by Kraken's answer without a fill that names the fee.
+    When: It is described.
+    Then: An operator started it, it is in progress, its result is null and its fee estimated.
+    """
+    [row] = describe_rounds(_by_scope(*open_operator_round()), _NOW)
+
+    assert (row.initiator, row.round_number, row.instrument) == ("operator", 1, "ETH-USD-PERP")
+    assert (row.outcome, row.result_usd, row.exit_price) == ("in_progress", None, None)
+    assert (row.held_size, row.entry_price) == ("0.001", "3500")
+    assert (row.fee_usd, row.fee_source) == ("0.0017500", "estimated")
+    assert row.finished_at is None
+
+
+def test_overdue_round_is_marked() -> None:
+    """A round that is still open 15 minutes after its end is overdue.
+
+    Given: An open round whose end passed 20 minutes ago.
+    When: It is described.
+    Then: It is overdue and still in progress.
+    """
+    [row] = describe_rounds(_by_scope(*open_operator_round()), _NOW + timedelta(hours=1))
+
+    assert (row.is_overdue, row.outcome) == (True, "in_progress")
+
+
+def test_finished_round_whose_executions_do_not_add_up_has_unknown_result() -> None:
+    """The journal never invents a result.
+
+    Given: A finished round that opened 0.0002 and closed only 0.0001.
+    When: It is described.
+    Then: Its outcome is unknown and its result null, while its prices stay visible.
+    """
+    [row] = describe_rounds(_by_scope(*unknown_round()), _NOW)
+
+    assert (row.outcome, row.result_usd) == ("unknown", None)
+    assert (row.opened_size, row.closed_size) == ("0.0002", "0.0001")
+    assert (row.entry_price, row.exit_price) == ("94000", "94050")
+
+
+def test_refused_opening_is_a_round_that_never_opened() -> None:
+    """Kraken refused the opening, so nothing was traded.
+
+    Given: A strategy round whose only opening order was refused.
+    When: It is described.
+    Then: It never opened, has no prices and no fee, and its result is zero.
+    """
+    [row] = describe_rounds(_by_scope(*refused_round()), _NOW)
+
+    assert (row.outcome, row.result_usd) == ("not_opened", "0")
+    assert (row.entry_price, row.exit_price) == (None, None)
+    assert (row.fee_usd, row.fee_source, row.opened_size) == ("0", "none", "0")
+
+
+def test_sent_order_without_answer_is_in_progress_without_fee() -> None:
+    """An opening order without an answer may still execute.
+
+    Given: A sent opening order and nothing else.
+    When: It is described.
+    Then: The round is in progress with no execution, price, fee or result.
+    """
+    [row] = describe_rounds(
+        _by_scope(keeper_record(keeper_order(3), SENT, 25, "0.0002", "1")), _NOW
+    )
+
+    assert (row.outcome, row.result_usd, row.fee_source) == ("in_progress", None, "none")
+    assert (row.size, row.opened_size, row.entry_price) == ("0.0002", "0", None)
+
+
+def test_answer_without_fee_counts_when_it_covers_more_than_the_fills() -> None:
+    """The fee is estimated when Kraken's answer reports more than the fills.
+
+    Given: A fill with a fee for part of the size, and an answer for all of it.
+    When: The round is described.
+    Then: The answer counts, so the fee is estimated.
+    """
+    opening = keeper_order(4)
+    records = [
+        keeper_record(opening, SENT, 26, "0.0002", "94000"),
+        keeper_record(opening, "fill:x", 26, "0.0001", "94000", "0.004"),
+        keeper_record(opening, ACCEPTED, 26, "0.0002", "94000"),
+    ]
+
+    [row] = describe_rounds(_by_scope(*records), _NOW)
+
+    assert (row.fee_source, row.opened_size) == ("estimated", "0.0002")
+
+
+def test_rounds_are_newest_first_across_contracts_and_modes() -> None:
+    """All contracts and modes come in one list, the newest opening first.
+
+    Given: Rounds of two contracts, two days and a rehearsal.
+    When: They are described.
+    Then: They are ordered by their opening, newest first.
+    """
+    rows = describe_rounds(
+        _by_scope(
+            *closed_strategy_round(),
+            *open_operator_round("dry_run"),
+            *unknown_round(),
+            *refused_round(),
+        ),
+        _NOW,
+    )
+
+    assert [(row.round_number, row.mode) for row in rows] == [
+        (2, "live"),
+        (1, "dry_run"),
+        (0, "live"),
+        (0, "live"),
+    ]
+    assert rows[-1].trading_day < rows[-2].trading_day
+    assert all(set(asdict(row)) >= {"initiator", "fee_source", "outcome"} for row in rows)

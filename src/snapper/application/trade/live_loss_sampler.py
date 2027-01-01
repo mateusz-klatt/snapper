@@ -565,6 +565,7 @@ async def _measure_loss(
         row.valid = False
         row.invalid_reason = row.invalid_reason or "earn_funding_unproven"
         return "uncertain"
+    _note_rewards(position, row, clock.now)
     last = position.last_breach
     verdict = breach_verdict(loss, position.limit, row.requested_at, _prior_time(row, last))
     row.breach = verdict != "clear"
@@ -577,6 +578,23 @@ async def _measure_loss(
         reason = halt_reason(loss, position.limit, sealed, holdings)
         await latch_live_halt(store.session, reason, LOSS_HALT_ACTOR)
     return "latched"
+
+
+def _note_rewards(position: LossPosition, row: LiveLossSample, now: datetime) -> None:
+    """Keep the reason on valid samples and log newly accepted credits once."""
+    if not row.valid or not position.rewards:
+        return
+    accepted = position.small_rewards(now, reading=row)
+    if not accepted:
+        return
+    added = accepted - position.recorded_rewards
+    assert row.evidence is not None
+    row.evidence["small_staking_rewards"] = [*sorted(accepted)]
+    if added:
+        logger.info(
+            "{} new Kraken staking credits within the review allowance, still deducted from equity",
+            len(added),
+        )
 
 
 def _funding_adjusted_loss(

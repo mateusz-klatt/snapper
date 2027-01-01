@@ -1,5 +1,6 @@
 """Prepare and publish at most one cash cut from a retained Kraken Spot receipt."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -26,6 +27,8 @@ from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,6 +63,7 @@ from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
 from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
+from snapper.data import repository as repository_module
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_execution_source import load_margin_cash_execution_source
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
@@ -95,6 +99,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
 
 _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _SETTLEMENT_DELAY = Decimal(60)
+_MAX_VERDICT_WRITES = 3
 _POSTING_REFUSALS = frozenset({"unsupported_posting", "flexline_posting_unsupported"})
 _REOPEN_WITH_WINDOW = MARGIN_CASH_REOPEN_WITH_WINDOW
 _REOPEN_WITHOUT_WINDOW = MARGIN_CASH_REOPEN_WITHOUT_WINDOW
@@ -437,12 +442,13 @@ def _blocks_reopening(row: VenueLedgerEntryRecord) -> bool:
         row: One certified native posting.
 
     Returns:
-        Whether it is neither a plain Spot trade nor a futures result.
+        Whether it is no plain Spot trade, no staking reward and no futures result.
     """
-    return (row.ledger_type, row.subtype) != (
-        "trade",
-        "tradespot",
-    ) and not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    return not (
+        (row.ledger_type, row.subtype) == ("trade", "tradespot")
+        or row.is_staking_reward
+        or is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    )
 
 
 async def _reopen_executions(
@@ -1156,6 +1162,53 @@ def _reason(reason: str, *, step: str, error_type: str) -> str:
     return "cash_receipt_processing_failed"
 
 
+async def _write_cash_verdict(
+    request: _Processing, prepared: _PreparedVerdict
+) -> MarginCashProcessingResult:
+    """Resolve each failed transaction before retrying the same closing evidence.
+
+    Look up the exact committed receipt outside the wallet fence. Only two
+    successive timeouts qualify for a third write. Any database conflict
+    limits the sequence to two attempts. Each writer rechecks the original
+    evidence under the fence without extending its authority.
+    """
+    repository = request.repository
+    attempt = 1
+    limit = _MAX_VERDICT_WRITES
+    while True:
+        try:
+            state_id = await repository.record_certified_margin_cash_verdict(
+                prepared.evaluation, prepared.evidence, retry_conflicts=False
+            )
+            break
+        except (TimeoutError, IntegrityError, OperationalError) as exc:
+            budget = repository_module.MARGIN_CASH_WRITE_TIMEOUT_S
+            async with asyncio.timeout(budget):
+                replay = await _committed_replay(
+                    repository, request.wallet, request.receipt, request.options
+                )
+            if replay is not None:
+                return replay
+            _require_uninterrupted(request)
+            if not isinstance(exc, TimeoutError):
+                limit = 2
+            remaining = prepared.evidence.certificate["authoritative_until"] - datetime.now(UTC)
+            if attempt >= limit or remaining.total_seconds() <= budget:
+                raise
+            attempt += 1
+            logger.warning(
+                "Kraken cash verdict unconfirmed ({}), starting attempt {}",
+                type(exc).__name__,
+                attempt,
+            )
+    return MarginCashProcessingResult(
+        prepared.evidence.certificate["evaluation_status"],
+        prepared.reason,
+        state_id,
+        prepared.evaluation,
+    )
+
+
 async def process_margin_cash_receipt(
     repository: SQLAlchemyRepository,
     wallet_public_id: str,
@@ -1207,15 +1260,10 @@ async def process_margin_cash_receipt(
                 raise
             return MarginCashProcessingResult("opening_recorded")
         step = "write_verdict"
-        state_id = await repository.record_certified_margin_cash_verdict(
-            prepared.evaluation, prepared.evidence
-        )
-        return MarginCashProcessingResult(
-            prepared.evidence.certificate["evaluation_status"],
-            prepared.reason,
-            state_id,
-            prepared.evaluation,
-        )
+        async with asyncio.timeout(
+            2 * _MAX_VERDICT_WRITES * repository_module.MARGIN_CASH_WRITE_TIMEOUT_S
+        ):
+            return await _write_cash_verdict(request, prepared)
     except TimeoutError as exc:
         logger.warning(
             "Kraken cash receipt processing timed out at {} ({})",

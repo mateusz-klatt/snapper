@@ -140,7 +140,15 @@ class KeeperLossResetError(ValueError):
 async def read_keeper_account_digest(
     session: AsyncSession, selection: ExecutionClientSelection
 ) -> str | None:
-    """Reuse the actual executor startup proof for this exact public credential revision."""
+    """Reuse the actual executor startup proof for this exact public credential revision.
+
+    Args:
+        session: Session used to read the persisted startup proof.
+        selection: Executor's exact public credential revision and route.
+
+    Returns:
+        The account and environment digest if the proof matches the selection.
+    """
     row_id = await session.scalar(
         select(NativeAccountIdentityProof.public_id)
         .where(
@@ -155,11 +163,19 @@ async def read_keeper_account_digest(
     observation = proof.payload.observation
     if observation.client_selection != selection:
         return None
-    return _keeper_account_digest(observation.account_uid, selection.environment)
+    return keeper_account_digest(observation.account_uid, selection.environment)
 
 
-def _keeper_account_digest(account_uid: str, environment: str) -> str:
-    """Bind the account independently of credentials and distinguish Kraken environments."""
+def keeper_account_digest(account_uid: str, environment: str) -> str:
+    """Bind the account independently of credentials and distinguish Kraken environments.
+
+    Args:
+        account_uid: Native Kraken Futures account UUID.
+        environment: Kraken Futures environment in which the account was observed.
+
+    Returns:
+        The stored account and environment digest.
+    """
     material = f"snapper:futures-keeper-account:v1:{environment}:".encode()
     return sha256(material + UUID(account_uid).bytes).hexdigest()
 

@@ -4577,6 +4577,17 @@ class AlertDeliveryRow(TypedDict):
     created_at: datetime
 
 
+class AiAgentUsageReportRow(TypedDict):
+    """Validated append-only model, subscription and runtime report for one agent."""
+
+    agent_public_id: str
+    report_public_id: str
+    role: Literal["review", "research"]
+    observed_at: datetime
+    answer_public_id: str | None
+    report: JsonObject
+
+
 class AiDelegateRow(TypedDict):
     """Row dict for :class:`snapper.data.models.AiDelegate`.
 

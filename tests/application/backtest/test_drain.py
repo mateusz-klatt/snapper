@@ -1,12 +1,75 @@
 """Tests for DrainCoordinator + readiness/drain timeout exceptions."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
+from snapper.application.backtest.cancel import CancelProbe
 from snapper.application.backtest.drain import BacktestDrainTimeoutError
 from snapper.application.backtest.drain import BacktestReadinessTimeoutError
 from snapper.application.backtest.drain import DrainCoordinator
+
+
+@pytest.mark.asyncio
+async def test_progress_renews_drain_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep waiting while candles are acknowledged over several idle intervals.
+
+    Given: Three outstanding candles and a ten-second idle limit.
+    When: The clock advances six seconds per acknowledgment.
+    Then: The entire eighteen seconds of drain succeed.
+
+    Args:
+        monkeypatch: Fixture for controlling the event loop clock.
+    """
+    drain = DrainCoordinator(published_count=3)
+    drain.mark_done_publishing()
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now)
+    waiter = asyncio.create_task(drain.wait_for_backlog(0, 10.0))
+    for _ in range(3):
+        await asyncio.sleep(0)
+        now += 6.0
+        drain.on_processed()
+    await waiter
+    assert drain.drained.is_set()
+
+
+@pytest.mark.asyncio
+async def test_progress_during_cancel_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accept an acknowledgment while the cancel read is suspended.
+
+    Given: An outstanding candle and a probe slower than the idle budget.
+    When: The subscriber acknowledges before the probe returns.
+    Then: The publisher observes the acknowledgment and finishes.
+
+    Args:
+        monkeypatch: Fixture for suspending the cancellation probe.
+    """
+    probe = CancelProbe(AsyncMock(), "run-1")
+    drain = DrainCoordinator(published_count=1, cancel_probe=probe)
+
+    async def acknowledge() -> None:
+        drain.on_processed()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(probe, "check", acknowledge)
+    await drain.wait_for_backlog(0, 0)
+    assert drain.processed_count == 1
+
+
+@pytest.mark.asyncio
+async def test_progress_deadline_preserves_inner_timeout() -> None:
+    """Propagate a timeout raised by strategy code.
+
+    Given: A strategy operation with a replay deadline.
+    When: The operation raises its own TimeoutError.
+    Then: The original timeout reaches the caller.
+    """
+    with pytest.raises(TimeoutError, match="strategy timeout"):
+        async with DrainCoordinator().progress_timeout(10.0):
+            raise TimeoutError("strategy timeout")
 
 
 class TestDrainCoordinator:

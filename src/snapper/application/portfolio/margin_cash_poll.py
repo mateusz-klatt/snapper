@@ -6,9 +6,15 @@ wallet transactions. A skipped cycle never promotes an abandoned candidate.
 """
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from functools import partial
+
+from loguru import logger
+from sqlalchemy import select
 
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import earliest_margin_ledger_pass
@@ -17,7 +23,9 @@ from snapper.application.portfolio.margin_cash_cycle import MarginCashMethod
 from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_method
 from snapper.application.portfolio.margin_cash_cycle import margin_cash_key_current
+from snapper.application.portfolio.margin_cash_fallback import _PUBLIC_REASONS
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.margin_cash_market import margin_cash_asset_catalog
 from snapper.application.portfolio.margin_cash_observation import MarginCashObservation
@@ -27,11 +35,33 @@ from snapper.application.portfolio.margin_cash_processing import MarginCashProce
 from snapper.application.portfolio.margin_cash_processing import process_margin_cash_receipt
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.data.margin_capture_binding import MarginCaptureIdentity
+from snapper.data.models import VenueAccountState
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 from snapper.data.repository_types import VenueAccountAttemptRow
 
 _SETTLE_SLEEP_MARGIN_S = 0.05
+_TRANSIENT_REASONS = frozenset(
+    {
+        "account_identity_unavailable",
+        "balances_unavailable",
+        "cash_write_timed_out",
+        "cut_window_before_balance",
+        "ledger_backlog",
+        "missing_ledger_receipt",
+        "observation_failed",
+        "open_orders_unavailable",
+        "positions_unavailable",
+        "settlement_interrupted",
+        "time_limit_reached",
+        "trade_balance_unavailable",
+        "watermark_unavailable",
+    }
+)
+_DIAGNOSTIC_REASONS = _PUBLIC_REASONS.union(
+    _TRANSIENT_REASONS, {"account_reads_paused", "credential_scope_mismatch"}
+)
 
 
 def _now() -> datetime:
@@ -40,11 +70,68 @@ def _now() -> datetime:
 
 
 @dataclass(frozen=True, slots=True)
+class MarginCashRefresh:
+    """Revalidate the original executor scope before starting a new observation."""
+
+    repository: SQLAlchemyRepository
+    watch: MarginCashWatch
+    method: MarginCashMethod
+    state_id: int
+
+    async def _state_current(self, wallet: str) -> bool:
+        """Require the originating poll to remain the sole active Kraken Spot state."""
+        query = (
+            select(VenueAccountState.id)
+            .where(
+                VenueAccountState.wallet_public_id == wallet,
+                VenueAccountState.exchange == "kraken",
+                VenueAccountState.mode == "live",
+                where_current_revision(VenueAccountState.known_to),
+            )
+            .limit(2)
+        )
+        async with self.repository.session() as session:
+            return tuple(await session.scalars(query)) == (self.state_id,)
+
+    async def allowed(self) -> bool:
+        """Check the method, active key, ledger permission and poll after the pause.
+
+        Returns:
+            Whether the original scope is still quiet and eligible.
+        """
+        key = self.watch.credential
+        if key is None or self.watch.order_changed():
+            return False
+        wallet = key.wallet_public_id
+        async with asyncio.timeout(2):
+            cursor = await self.repository.get_venue_ledger_cursor(wallet, "kraken", "live")
+            return (
+                (cursor is None or cursor.evidence_status != "ledger_permission_missing")
+                and await current_margin_cash_method(self.repository, wallet) == self.method
+                and await margin_cash_key_current(self.repository, key)
+                and await self._state_current(wallet)
+                and not self.watch.order_changed()
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class MarginCashPublication:
     """Tell the executor which post-commit events are due for this margin poll."""
 
     changed: bool
     evaluation: PortfolioReconciliationEvaluationRow | None = None
+    refresh: MarginCashRefresh | None = None
+
+
+@dataclass(slots=True)
+class _ReservationBlockCapture:
+    """Hold the reservation refusal until the fallback accepts the poll."""
+
+    blockers: frozenset[str] = frozenset()
+
+    def remember(self, blockers: frozenset[str]) -> None:
+        """Record the blockers without notifying the executor yet."""
+        self.blockers = blockers
 
 
 def _boundary(
@@ -99,6 +186,7 @@ async def _observe(
         clock=cycle.clock,
         sleep=asyncio.sleep,
         prepare_ledger=lambda: _prepare_ledger(cycle, mark),
+        on_reservation_blocked=watch.on_reservation_blocked,
     )
     return await run_margin_cash_observation(request)
 
@@ -148,23 +236,36 @@ async def _run_cycle(
 
 async def _fallback(
     repository: SQLAlchemyRepository,
-    attempt: VenueAccountAttemptRow,
-    state_id: int,
-    method: MarginCashMethod,
-    reason: str,
+    request: MarginCashFallback,
+    *,
+    on_accepted: Callable[[], None] | None = None,
+    refresh: MarginCashRefresh | None = None,
 ) -> MarginCashPublication:
     """Keep the original poll identity for an evidence-free incomplete result."""
-    request = MarginCashFallback(
-        wallet_public_id=attempt["wallet_public_id"],
-        state_id=state_id,
-        session_id=attempt["session_id"],
-        sequence_id=attempt["sequence_id"],
-        method_config_public_id=method.public_id,
-        method_config_revision_id=method.revision_id,
-        reason=reason,
+    safe = request.reason if request.reason in _DIAGNOSTIC_REASONS else "unknown"
+    try:
+        result = await record_margin_cash_fallback(repository, request, _now())
+    except TimeoutError:
+        if refresh is None:
+            raise
+        logger.warning("Kraken cash fallback timed out ({})", safe)
+        return MarginCashPublication(False, refresh=refresh)
+    if result is None:
+        return MarginCashPublication(False)
+    if on_accepted is not None:
+        on_accepted()
+    if isinstance(result, PreservedMarginCashVerdict):
+        logger.info("Kraken cash fallback not published ({})", safe)
+        return MarginCashPublication(False, refresh=refresh)
+    return MarginCashPublication(True, result, refresh)
+
+
+def _transient_miss(reason: str, attempt: VenueAccountAttemptRow) -> bool:
+    """Distinguish a failed component read from a busy or unverified account."""
+    return reason in _TRANSIENT_REASONS or (
+        reason == "capture_unavailable"
+        and "error" in (attempt["balance_status"], attempt["position_status"])
     )
-    evaluation = await record_margin_cash_fallback(repository, request, _now())
-    return MarginCashPublication(evaluation is not None, evaluation)
 
 
 async def run_margin_cash_poll(
@@ -192,16 +293,41 @@ async def run_margin_cash_poll(
     method = await current_margin_cash_method(repository, wallet)
     if method is None:
         return None
+    fallback = MarginCashFallback(
+        wallet_public_id=wallet,
+        state_id=state_id,
+        session_id=attempt["session_id"],
+        sequence_id=attempt["sequence_id"],
+        method_config_public_id=method.public_id,
+        method_config_revision_id=method.revision_id,
+        reason="capture_unavailable",
+    )
     if watch.credential is None or watch.credential.wallet_public_id != wallet:
-        return await _fallback(repository, attempt, state_id, method, "capture_unavailable")
+        return await _fallback(repository, fallback)
     identity = MarginCaptureIdentity(
         wallet, state_id, attempt["session_id"], attempt["sequence_id"], watch.credential
     )
     cycle = MarginCashCycle(repository, identity, method, attempt["bus_time"], _now)
-    outcome = await _run_cycle(cycle, watch, boundary)
+    reservation_block = _ReservationBlockCapture()
+    observed_watch = replace(watch, on_reservation_blocked=reservation_block.remember)
+    outcome = await _run_cycle(cycle, observed_watch, boundary)
     if outcome.replayed:
         return MarginCashPublication(False)
     if outcome.reconciliation_state_id is not None:
         return MarginCashPublication(True, outcome.evaluation)
     reason = outcome.reason or "awaiting_closing_capture"
-    return await _fallback(repository, attempt, state_id, method, reason)
+    blockers = reservation_block.blockers
+    notify_accepted = (
+        None
+        if not blockers or watch.on_reservation_blocked is None
+        else partial(watch.on_reservation_blocked, blockers)
+    )
+    refresh = None
+    if not blockers and _transient_miss(reason, attempt):
+        refresh = MarginCashRefresh(repository, watch, method, state_id)
+    return await _fallback(
+        repository,
+        replace(fallback, reason=reason),
+        on_accepted=notify_accepted,
+        refresh=refresh,
+    )

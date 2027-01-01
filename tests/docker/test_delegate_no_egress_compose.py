@@ -510,11 +510,11 @@ def test_snapper_web_exposes_bridge_only_inside_control_networks() -> None:
 
 
 def test_caddy_control_bridge_has_exact_source_route_and_method_allowlist() -> None:
-    """The bridge denies every source and route outside four control contracts.
+    """The bridge denies every source and route outside its control contracts.
 
     Given: The public and internal Caddy site blocks,
     When: Their source, route, and method matchers are inspected,
-    Then: Only the four explicit delegate control contracts are admitted.
+    Then: Only the explicit delegate control contracts are admitted.
     """
     public_block = _site_block(":8000")
     control_block = _site_block(":8300")
@@ -573,11 +573,13 @@ def test_caddy_control_bridge_has_exact_source_route_and_method_allowlist() -> N
     assert {
         _matcher_contract(control_block, "@delegate_ws_token"),
         _matcher_contract(control_block, "@delegate_pending_reviews"),
+        _matcher_contract(control_block, "@delegate_agent_usage"),
         _matcher_contract(control_block, "@delegate_websocket"),
         _matcher_contract(control_block, "@delegate_mcp"),
     } == {
         ("POST", "/api/auth/ws_token"),
         ("GET", "/api/ai-reviews/pending"),
+        ("POST", "/api/ai-reviews/agent-usage"),
         ("GET", "/api/ws"),
         ("POST", "/api/mcp"),
     }
@@ -589,6 +591,7 @@ def test_caddy_control_bridge_has_exact_source_route_and_method_allowlist() -> N
     assert proxy_lines == {
         "reverse_proxy @delegate_ws_token snapper:8000",
         "reverse_proxy @delegate_pending_reviews snapper:8000",
+        "reverse_proxy @delegate_agent_usage snapper:8000",
         "reverse_proxy @delegate_websocket snapper:8000",
         "reverse_proxy @delegate_mcp snapper:8000",
     }

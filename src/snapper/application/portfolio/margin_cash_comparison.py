@@ -73,13 +73,31 @@ def _require(proven: bool, reason: str) -> None:
         raise _IncompleteCashComparisonError(reason)
 
 
-def _time(text: str) -> Decimal:
+def _try_time(text: str) -> Decimal | None:
+    """Return parsed exact nonnegative ledger second or None when malformed."""
+    if isinstance(text, str) and len(text) <= 64 and _LEDGER_TIME.fullmatch(text) is not None:
+        return Decimal(text)
+    return None
+
+
+def _time(text: str, *, reason: str = "invalid_decimal") -> Decimal:
     """Read an exact nonnegative ledger second without float conversion."""
     _require(
         isinstance(text, str) and len(text) <= 64 and _LEDGER_TIME.fullmatch(text) is not None,
-        "invalid_decimal",
+        reason,
     )
     return Decimal(text)
+
+
+def _posting_time(row: VenueLedgerEntryRecord, rollover_refs: frozenset[str]) -> Decimal:
+    """Read a posting timestamp, classifying malformed rollover-related timestamps safely."""
+    is_rollover_related = row.ledger_type == "rollover" or (
+        row.ledger_type == "collateralconversion" and row.refid in rollover_refs
+    )
+    return _time(
+        row.ledger_time_text,
+        reason="margin_rollover_unproven" if is_rollover_related else "invalid_decimal",
+    )
 
 
 def _cut_balances(cut: MarginCashComparisonCut) -> JsonObject:
@@ -146,10 +164,22 @@ def _require_window(request: MarginCashComparisonRequest, start: Decimal, end: D
 def _interval_postings(
     request: MarginCashComparisonRequest, leading: int, start: Decimal, end: Decimal
 ) -> tuple[VenueLedgerEntryRecord, ...]:
-    """Retain the proven input order and reject anything except movements of Spot trades."""
+    """Keep the proven input order and refuse all but Spot trades and staking rewards."""
     postings: list[VenueLedgerEntryRecord] = []
     seen: set[str] = set()
     wallet = request.opening.capture.wallet_public_id
+    leveraged_refs = frozenset(
+        row.refid
+        for row in request.executions
+        if row.leverage is not None and row.refid is not None
+    )
+    rollover_refs = frozenset(
+        row.refid
+        for row in request.native_window.postings
+        if row.ledger_type == "rollover"
+        and (parsed := _try_time(row.ledger_time_text)) is not None
+        and start < parsed <= end
+    )
     for row in request.native_window.postings:
         _require(
             (row.wallet_public_id, row.exchange, row.mode) == (wallet, *_LIVE_SPOT),
@@ -157,14 +187,16 @@ def _interval_postings(
         )
         _require(row.venue_ledger_id not in seen, "duplicate_posting")
         seen.add(row.venue_ledger_id)
-        stamp = _time(row.ledger_time_text)
+        stamp = _posting_time(row, rollover_refs)
         _require(leading <= stamp <= end, "posting_outside_native_coverage")
         if stamp > start:
             if is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass):
                 continue
             _require(
                 (row.ledger_type, row.subtype) == ("trade", "tradespot")
-                or row.ledger_type in LEVERAGE_TYPES,
+                or row.ledger_type in LEVERAGE_TYPES
+                or row.is_staking_reward
+                or (bool(rollover_refs) and row.refid in leveraged_refs),
                 "unsupported_posting",
             )
             postings.append(row)

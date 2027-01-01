@@ -217,6 +217,13 @@ DOCKER_NETWORK ?= snapper_snapper-internal
 DOCKER_NETWORK_ARG = $(if $(DOCKER_NETWORK),$(if $(shell docker network inspect "$(DOCKER_NETWORK)" >$(DEVNULL) 2>&1 && echo yes),--network "$(DOCKER_NETWORK)",$(warning docker network $(DOCKER_NETWORK) not found; one-shot containers use the default bridge and public market-data calls will fail closed)))
 DOCKER_BASE = docker run --env-file "$(CURDIR)/.env" -v "$(CURDIR)/data":/app/data $(DOCKER_NETWORK_ARG)
 DOCKER_RUN = $(DOCKER_BASE) --rm $(IMAGE_NAME):$(IMAGE_TAG)
+
+# Mount an existing private seed directory even if its contents cannot be listed.
+# db-seed --check checks access from the container before db-init changes the database.
+SEED_DIR := proprietary/data/seed
+DOCKER_SEED_MOUNT = --mount "type=bind,source=$(CURDIR)/$(SEED_DIR),target=/app/$(SEED_DIR),readonly"
+DOCKER_SEED_ARG = $(if $(wildcard $(SEED_DIR)),$(DOCKER_SEED_MOUNT))
+DOCKER_SEED = $(DOCKER_BASE) $(DOCKER_SEED_ARG) --rm $(IMAGE_NAME):$(IMAGE_TAG) db-seed
 GENSCRIPT := @$(VENV_PY) scripts/generate_types.py
 PNPM := @cd $(UI_DIR) && pnpm
 export SKIP_INSTALL_SIMPLE_GIT_HOOKS := 1
@@ -774,12 +781,14 @@ docker-build-prod:
 	docker image prune -f
 
 docker-migrate-dev:
+	$(DOCKER_SEED) --profile dev --check
 	$(DOCKER_RUN) db-init
-	$(DOCKER_RUN) db-seed --profile dev
+	$(DOCKER_SEED) --profile dev
 
 docker-migrate-prod:
+	$(DOCKER_SEED) --profile prod --check
 	$(DOCKER_RUN) db-init
-	$(DOCKER_RUN) db-seed --profile prod
+	$(DOCKER_SEED) --profile prod
 
 docker-push:
 	$(if $(IMAGE_TAGS_AGREE),,$(error $(IMAGE_NAME):$(IMAGE_COMMIT_TAG) and $(IMAGE_NAME):$(IMAGE_TAG) are not the same local image. Build this commit first))

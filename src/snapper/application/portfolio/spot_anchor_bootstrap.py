@@ -250,6 +250,8 @@ class SpotAnchorNotCertifiableError(Exception):
 
 def _decimal_string(value: Decimal) -> str:
     """Render a finite non-negative decimal canonically without exponent notation."""
+    if value.is_zero():
+        return "0"
     rendered = format(value, "f")
     if "." in rendered:
         rendered = rendered.rstrip("0").rstrip(".")
@@ -624,7 +626,11 @@ def build_spot_anchor(observation: SpotAnchorObservation) -> SpotReconciliationA
     _, external_observed = _page_classification(
         tip.page, ownership["owned_order_ids"], observation.external_only_operations_initiated
     )
-    provenance = f"spot_anchor_bootstrap:v1:{scheme}:{window}"
+    version = observation.ownership_guarantee_version
+    if version is not None and version.startswith("walutomat-window-v1:"):
+        provenance = f"{version}:{window}"
+    else:
+        provenance = f"spot_anchor_bootstrap:v1:{scheme}:{window}"
     if external_observed:
         provenance += _EXTERNAL_OBSERVED_SUFFIX
     return {

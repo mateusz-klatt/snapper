@@ -89,6 +89,7 @@ from snapper.messaging.schemas.data import ExecutionPlanData
 from snapper.server._capability_guard import require_tradable
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.dependencies import get_repository_dependency
+from snapper.server.futures_keeper_round_routes import router as futures_keeper_round_router
 from snapper.server.json_body import json_body
 from snapper.server.json_body import openapi_schema
 from snapper.server.scoping import resolve_tradable_wallets
@@ -102,6 +103,7 @@ _ORDER_VALIDATION_RESPONSE: dict[int | str, dict[str, Any]] = {
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 router.include_router(unplaced_order_router)
+router.include_router(futures_keeper_round_router)
 
 
 @dataclass(frozen=True)

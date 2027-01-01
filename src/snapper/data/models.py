@@ -7,6 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Any
+from typing import Literal
 from uuid import UUID
 from uuid import uuid7
 
@@ -6498,6 +6499,34 @@ class AlertDelivery(TemporalMixin, Base):
     apns_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+
+
+class AiAgentUsageReport(Base):
+    """An append-only subscription and runtime reading from an authenticated agent.
+
+    The agent ID is a logical user identifier rather than the review-only
+    operational delegate ID. A client-generated report ID makes ingestion
+    idempotent for that agent. An answer ID is set only after the application
+    has verified the link to a review or a research round.
+    """
+
+    __tablename__ = "ai_agent_usage_reports"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_public_id", "report_public_id", name="uq_ai_agent_usage_reports_agent_report"
+        ),
+        CheckConstraint("role IN ('review', 'research')", name="ck_ai_agent_usage_reports_role"),
+        Index("ix_ai_agent_usage_reports_observed", "observed_at", "id"),
+        Index("ix_ai_agent_usage_reports_answer", "role", "answer_public_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    agent_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    report_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    role: Mapped[Literal["review", "research"]] = mapped_column(String(8), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    answer_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    report: Mapped[JsonObject] = mapped_column(JSON(), nullable=False)
 
 
 class AiDelegate(Base):

@@ -54,10 +54,12 @@ from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.schemas.data import OrderCancelData
 from snapper.messaging.schemas.data import OrderRequestData
 
 _END_UNSENT_TIMEOUT_S = 15.0
@@ -166,6 +168,23 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 )
             )
         return tasks
+
+    async def _resolve_ambiguous_cancel(
+        self,
+        cancel: OrderCancelData,
+        exchange_name: OrderExchange,
+        error: AmbiguousOrderCancelError,
+    ) -> None:
+        """Report an unresolved cancel and leave its durable command for reconciliation."""
+        reason = str(error)
+        logger.warning(
+            "[{}] Cancel {} outcome unknown for {}: {}",
+            exchange_name,
+            cancel.command_public_id,
+            cancel.exchange_order_id,
+            reason,
+        )
+        await self._publish_cancel_event(cancel, OrderEventEnum.UNKNOWN, reason=reason)
 
     async def _reject_if_stale(
         self, order: OrderRequestData, *, pending: PendingOrderState | None = None

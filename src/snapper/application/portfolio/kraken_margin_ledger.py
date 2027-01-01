@@ -15,12 +15,14 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Protocol
 from uuid import uuid7
 
 import ccxt
 from loguru import logger
 
+from snapper.application.portfolio.margin_native_window import covers_quiet_band_start
 from snapper.config.credentials import CredentialVersion
 from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
 from snapper.data.venue_ledger_store import VenueLedgerCursorRecord
@@ -50,6 +52,11 @@ from snapper.infrastructure.exchanges.kraken_ledger import trade_balance_text
 
 _KRAKEN_ACCOUNT_ID_CALL_COST = 1
 _LEDGER_SETTLEMENT_DELAY_SECONDS = 60
+
+
+def _now() -> datetime:
+    """Sample the ledger observer's UTC clock."""
+    return datetime.now(UTC)
 
 
 class MarginLedgerRepository(Protocol):
@@ -172,6 +179,7 @@ class MarginLedgerObservationRequest:
     credential_revision: CredentialVersion | None = None
     retry_timeout: Callable[[], Awaitable[bool]] | None = None
     retry_scope: Callable[[], AbstractContextManager[None]] = nullcontext
+    clock: Callable[[], datetime] | None = None
 
 
 @dataclass(frozen=True)
@@ -188,6 +196,18 @@ class MarginLedgerPass:
     evidence_status: str | None
     pass_started_at: datetime
     observed_at: datetime
+
+
+@dataclass(frozen=True)
+class MarginLedgerContinuation:
+    """The bound capture's quiet clocks, dispatch guard, and proof-gated write."""
+
+    capture_completed_at: datetime
+    quiet_since: datetime
+    can_start: Callable[[], bool]
+    commit: Callable[
+        [Sequence[VenueLedgerInsertRow], VenueLedgerCursorWrite, MarginLedgerPass], Awaitable[bool]
+    ]
 
 
 @dataclass(frozen=True)
@@ -261,6 +281,70 @@ async def run_kraken_margin_ledger_observation(
         receipt = await _persist(request, ready, trade, outcome, spent)
     _log_outcome(request.exchange, outcome)
     return receipt
+
+
+async def continue_kraken_margin_ledger_observation(
+    request: MarginLedgerObservationRequest,
+    first: MarginLedgerPass,
+    capture: MarginLedgerContinuation,
+) -> MarginLedgerPass | None:
+    """Spend only the original pass's remaining points on a new settled window.
+
+    Args:
+        request: Original reader, deadline guard and pass clock.
+        first: Terminal receipt just committed by the original observer.
+        capture: Quiet-band bounds and guarded continuation writer.
+
+    Returns:
+        The independently proved closing receipt, or None if the first remains final.
+    """
+    ready = await _continuation_window(request, first, capture)
+    if ready is None or not capture.can_start():
+        return None
+    started_at = (request.clock or _now)()
+    if started_at <= first.pass_started_at or started_at < first.observed_at:
+        return None
+    assert ready.cursor is not None
+    pass_request = replace(request, pass_started_at=started_at, retry_timeout=None)
+    spent = ready.cursor.api_points_used
+    with request.retry_scope():
+        outcome = await _collect(pass_request, ready.window, spent)
+    _log_outcome(request.exchange, outcome)
+    if outcome.status != "ok" or not capture.can_start():
+        return None
+    trade = _TradeRead(0, ready.cursor.trade_balance_json, ready.cursor.trade_balance_observed_at)
+    entries, write, receipt = _prepare_write(pass_request, ready, trade, outcome, spent)
+    return receipt if await capture.commit(entries, write, receipt) else None
+
+
+async def _continuation_window(
+    request: MarginLedgerObservationRequest,
+    first: MarginLedgerPass,
+    capture: MarginLedgerContinuation,
+) -> _ReadyPass | None:
+    """Reload the exact committed predecessor and keep its last wire second."""
+    cursor = await request.repository.get_venue_ledger_cursor(
+        request.wallet_public_id, request.exchange, request.mode
+    )
+    if cursor is None or (
+        cursor.observation_id,
+        cursor.cursor_second,
+        cursor.native_scope,
+        cursor.evidence_status,
+    ) != (first.observation_id, first.window_end_second, first.scope, None):
+        return None
+    if cursor.api_points_used + KRAKEN_LEDGER_CALL_COST > KRAKEN_LEDGER_PASS_BUDGET_POINTS:
+        return None
+    settled_end = ledger_unix_second(request.pass_started_at) - _LEDGER_SETTLEMENT_DELAY_SECONDS
+    boundary = _resolved_boundary(cursor, request.boundary)
+    assert boundary is not None
+    window = _window_state(cursor, first.scope, ledger_unix_second(boundary.as_of), settled_end)
+    window_end_at = datetime.fromtimestamp(window.end, UTC)
+    if window_end_at < capture.capture_completed_at or not covers_quiet_band_start(
+        window.start, capture.quiet_since, Decimal(_LEDGER_SETTLEMENT_DELAY_SECONDS)
+    ):
+        return None
+    return _ReadyPass(cursor, boundary, first.scope, window)
 
 
 async def _ready_pass(request: MarginLedgerObservationRequest) -> _ReadyPass | None:
@@ -446,7 +530,7 @@ async def _read_trade_balance(request: MarginLedgerObservationRequest) -> _Trade
     return _TradeRead(
         KRAKEN_TRADE_BALANCE_CALL_COST,
         trade_balance_text(balance),
-        datetime.now(UTC),
+        (request.clock or _now)(),
     )
 
 
@@ -485,6 +569,7 @@ async def _collect(
             seen_cursors=window.seen_tokens,
             retry_timeout=request.retry_timeout,
             retry_scope=request.retry_scope,
+            clock=request.clock,
         ),
         fetch_page,
     )
@@ -498,8 +583,21 @@ async def _persist(
     spent: int,
 ) -> MarginLedgerPass:
     """Store the validated postings and receipt atomically with the checkpoint."""
+    entries, write, receipt = _prepare_write(request, ready, trade, outcome, spent)
+    await request.repository.commit_venue_ledger_pass(entries, write)
+    return receipt
+
+
+def _prepare_write(
+    request: MarginLedgerObservationRequest,
+    ready: _ReadyPass,
+    trade: _TradeRead,
+    outcome: NativeLedgerWindowOutcome,
+    spent: int,
+) -> tuple[list[VenueLedgerInsertRow], VenueLedgerCursorWrite, MarginLedgerPass]:
+    """Project collector evidence and the expected predecessor into one atomic write."""
     observation_id = str(uuid7())
-    observed_at = datetime.now(UTC)
+    observed_at = (request.clock or _now)()
     window = ready.window
     entries = tuple(
         entry for entry in outcome.entries if entry.ledger_second >= window.logical_start
@@ -507,7 +605,7 @@ async def _persist(
     cursor_second, cursor_ids = _progress_cursor(ready, outcome, entries)
     status = None if outcome.status == "ok" else outcome.status
     previous_id = ready.cursor.observation_id if ready.cursor is not None else None
-    await request.repository.commit_venue_ledger_pass(
+    return (
         _entry_rows(request, entries, observed_at, observation_id),
         VenueLedgerCursorWrite(
             wallet_public_id=request.wallet_public_id,
@@ -559,14 +657,14 @@ async def _persist(
                 ),
             ),
         ),
-    )
-    return MarginLedgerPass(
-        observation_id=observation_id,
-        scope=ready.scope,
-        window_end_second=window.end,
-        evidence_status=status,
-        pass_started_at=request.pass_started_at,
-        observed_at=observed_at,
+        MarginLedgerPass(
+            observation_id=observation_id,
+            scope=ready.scope,
+            window_end_second=window.end,
+            evidence_status=status,
+            pass_started_at=request.pass_started_at,
+            observed_at=observed_at,
+        ),
     )
 
 

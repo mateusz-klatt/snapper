@@ -1,8 +1,10 @@
 """Tests for dust and precision fields on position API responses."""
 
 from collections.abc import AsyncGenerator
+from collections.abc import AsyncIterator
 from collections.abc import Mapping
 from collections.abc import Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -24,6 +26,7 @@ from snapper.data.repository_types import PositionCycleScopeRow
 from snapper.data.repository_types import PositionRow
 from snapper.messaging.schemas.data import PositionData
 from snapper.server import position_display as position_display_module
+from snapper.server import position_financing as position_financing_module
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 from snapper.server.position_cycle_routes import PositionCycleData
@@ -52,6 +55,13 @@ class _SpecRepo:
         self.position_rows: list[PositionRow] = []
         self.cycles: list[PositionCycleRow] = []
         self.scope_reads: list[datetime] = []
+        self.pools: dict[str, tuple[str, Decimal]] = {}
+        self.pool_reads: list[tuple[str, str, str]] = []
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[_SpecRepo]:
+        """Yield this double as the session the pool financing read receives."""
+        yield self
 
     async def get_position_display_facts(
         self,
@@ -132,6 +142,27 @@ def _row(**overrides: object) -> PositionRow:
     }
     base.update(overrides)
     return base
+
+
+async def _pool_from_double(
+    session: _SpecRepo,
+    wallet_id: str,
+    instrument_id: str,
+    native_symbol: str,
+) -> tuple[str, Decimal]:
+    """Serve the shard pool configured on the repository double, keyed by wallet."""
+    session.pool_reads.append((wallet_id, instrument_id, native_symbol))
+    return session.pools.get(wallet_id, ("unknown", Decimal(0)))
+
+
+@pytest.fixture(autouse=True)
+def _pool_double(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route the positions read's pool financing replay to the repository double.
+
+    The real replay runs against SQLite in ``test_position_financing.py``;
+    these route tests only need the route to ask for it and report its answer.
+    """
+    monkeypatch.setattr(position_financing_module, "shard_pool_financing_state", _pool_from_double)
 
 
 def _client(repo: _SpecRepo, principal: AuthPrincipal | None = None) -> TestClient:
@@ -840,3 +871,64 @@ def test_point_in_time_positions_leave_protect_eligibility_unset() -> None:
     assert response.status_code == 200
     assert set(_protect_flags(response.json()).values()) == {None}
     assert repo.scope_reads == []
+
+
+def _financing_repo() -> _SpecRepo:
+    """Live Kraken Spot positions whose shard pools are cash, margin, and unproven."""
+    repo = _SpecRepo({})
+    repo.position_rows = [
+        _row(public_id=f"pos-{name}", wallet_public_id=f"wallet-{name}", quantity=quantity)
+        for name, quantity in (("cash", 0.5), ("margin", 0.5), ("unknown", 0.5), ("short", -0.5))
+    ]
+    repo.pools = {
+        "wallet-cash": ("spot", Decimal("0.5")),
+        "wallet-margin": ("margin", Decimal("0.5")),
+        "wallet-short": ("margin", Decimal("-0.5")),
+    }
+    return repo
+
+
+def _financing_by_position(response_json: dict[str, object]) -> dict[str, object]:
+    """Map position public ID to its ``financing`` value."""
+    payload = cast(list[dict[str, object]], response_json["payload"])
+    return {str(item["public_id"]): item["financing"] for item in payload}
+
+
+def test_positions_report_proven_financing() -> None:
+    """The current read reports how each live Kraken Spot position is financed (#1424).
+
+    Given: Live Kraken Spot positions whose shard pools are cash, margin long,
+        unproven, and margin short,
+    When: GET /api/positions is called,
+    Then: They read ``cash``, ``leverage``, ``unknown``, and ``leverage``, and
+        each shard pool is read once with the position's wallet, instrument,
+        and native symbol.
+    """
+    repo = _financing_repo()
+    response = _client(repo).get("/api/positions")
+
+    assert response.status_code == 200
+    assert _financing_by_position(response.json()) == {
+        "pos-cash": "cash",
+        "pos-margin": "leverage",
+        "pos-unknown": "unknown",
+        "pos-short": "leverage",
+    }
+    assert sorted(repo.pool_reads) == [
+        (f"wallet-{name}", "inst-xrp", "XRP-EUR") for name in ("cash", "margin", "short", "unknown")
+    ]
+
+
+def test_point_in_time_positions_report_unknown_financing() -> None:
+    """A historical read does not claim the present financing.
+
+    Given: The same positions,
+    When: Positions are listed with ``as_of``,
+    Then: Every ``financing`` is ``unknown`` and no shard pool is read.
+    """
+    repo = _financing_repo()
+    response = _client(repo).get("/api/positions", params={"as_of": "2026-12-06T12:00:00Z"})
+
+    assert response.status_code == 200
+    assert set(_financing_by_position(response.json()).values()) == {"unknown"}
+    assert repo.pool_reads == []

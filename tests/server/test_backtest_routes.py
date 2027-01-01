@@ -1,6 +1,9 @@
 """Tests for backtest REST API endpoints."""
 
+import asyncio
+import json
 from collections.abc import AsyncGenerator
+from contextlib import closing
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -15,17 +18,22 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from snapper.api.schemas.backtest import BacktestCreateCommand
+from snapper.application.process_manager.launcher import BacktestWorkerBusyError
+from snapper.application.process_manager.launcher import BacktestWorkerSpawnError
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.types import ProcessModeEnum
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 from snapper.server.backtest_routes import _bt_repo
 from snapper.server.backtest_routes import _normalise_pair
 from snapper.server.backtest_routes import _resolve_as_of
+from snapper.server.backtest_routes import create_backtest
 from snapper.strategies.factory import StrategyFactory
 from snapper.strategies.rsi import RSIReversion
 
@@ -689,13 +697,13 @@ class TestCancelBacktest:
     def test_cancel_running(self) -> None:
         """Running run transitions to cancel_requested."""
         bt = AsyncMock()
-        bt.get_run = AsyncMock(
+        bt.get_current_run = AsyncMock(
             side_effect=[
                 _make_run_row(status="running"),
                 _make_run_row(status="cancel_requested"),
             ]
         )
-        bt.update_run_status = AsyncMock(return_value=1)
+        bt.request_cancel = AsyncMock(return_value=True)
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client()
             response = client.post("/api/backtests/run-1/cancel", json=_cancel_body())
@@ -706,7 +714,7 @@ class TestCancelBacktest:
     def test_cancel_completed_409(self) -> None:
         """Completed run returns 409."""
         bt = AsyncMock()
-        bt.get_run = AsyncMock(return_value=_make_run_row(status="completed"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(status="completed"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client()
             response = client.post("/api/backtests/run-1/cancel", json=_cancel_body())
@@ -716,12 +724,31 @@ class TestCancelBacktest:
     def test_cancel_not_found(self) -> None:
         """Missing run returns 404."""
         bt = AsyncMock()
-        bt.get_run = AsyncMock(return_value=None)
+        bt.get_current_run = AsyncMock(return_value=None)
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client()
             response = client.post("/api/backtests/run-1/cancel", json=_cancel_body())
             assert response.status_code == 404
             client.close()
+
+    def test_cancel_conflict_when_completion_wins(self) -> None:
+        """Report a conflict if completion commits before the cancellation claim.
+
+        Given: The API reads a running backtest.
+        When: Completion claims the current row before the cancellation write.
+        Then: The API returns a conflict rather than reporting an accepted cancellation.
+        """
+        bt = AsyncMock()
+        bt.get_current_run.return_value = _make_run_row(status="running")
+        bt.request_cancel.return_value = False
+        with (
+            patch("snapper.server.backtest_routes._bt_repo", return_value=bt),
+            closing(_create_client()) as client,
+        ):
+            response = client.post("/api/backtests/run-1/cancel", json=_cancel_body())
+
+        assert response.status_code == 409
+        bt.get_current_run.assert_awaited_once()
 
 
 class TestGetTrades:
@@ -797,13 +824,40 @@ class TestCreateBacktest:
         """Valid create body launches runner and returns run."""
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-new"))
-        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")
             response = client.post("/api/backtests", json=_create_body())
             assert response.status_code == 200
             assert response.json()["payload"]["public_id"] == "run-new"
+            config = client.app.state.process_factory.start_process.await_args.args[0]
+            assert config.mode is ProcessModeEnum.PROCESS
+            assert config.template == "backtest_runner"
+            assert config.parameters == {"run_public_id": "run-new"}
             client.close()
+
+    def test_create_reports_busy_worker(self) -> None:
+        """Report a concurrent run as a conflict.
+
+        Given: The process factory already has an active backtest worker.
+        When: A client requests another run.
+        Then: The API returns a conflict and settles the rejected launch.
+        """
+        bt = AsyncMock()
+        bt.create_run.return_value = (1, "run-rejected")
+        bt.record_launch_failure.return_value = None
+        with (
+            patch("snapper.server.backtest_routes._bt_repo", return_value=bt),
+            closing(
+                _create_client(
+                    wallet="wallet-1", launch_error=BacktestWorkerBusyError("Worker is busy")
+                )
+            ) as client,
+        ):
+            response = client.post("/api/backtests", json=_create_body())
+
+        assert response.status_code == 409
+        assert bt.record_launch_failure.await_args.kwargs["public_id"] == "run-rejected"
 
     def test_create_resolves_symbol_to_instrument_public_id(self) -> None:
         """The submitted native symbol is resolved to a UUID before the INSERT.
@@ -813,7 +867,7 @@ class TestCreateBacktest:
         """
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-new"))
-        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")
             response = client.post("/api/backtests", json=_create_body())
@@ -844,7 +898,7 @@ class TestCreateBacktest:
         """
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-new"))
-        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
         body = _create_body()
         body["payload"]["instrument_public_id"] = "019EDA8D-9D34-73DE-B365-920301E26549"
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
@@ -940,11 +994,77 @@ class TestCreateBacktest:
             assert bt.record_launch_failure.call_args.kwargs["error"] == "Launch failed: no thread"
             client.close()
 
+    @pytest.mark.asyncio
+    async def test_interrupted_create_settles_pending_run_and_propagates_cancel(self) -> None:
+        """Close the pending run when the API request ends during launch.
+
+        Given: The database has created a run for a new worker.
+        When: Launch is interrupted by request cancellation.
+        Then: The launch failure is persisted and the request remains cancelled.
+        """
+        repository = AsyncMock()
+        repository.create_run.return_value = (1, "interrupted-run")
+        repository.record_launch_failure.return_value = None
+        request = MagicMock()
+        request.app.state.rest_tracker = SequenceTracker()
+        request.app.state.process_factory.start_process = AsyncMock(
+            side_effect=asyncio.CancelledError()
+        )
+        market = MagicMock()
+        market.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-uuid-1")
+        principal = AuthPrincipal(username="operator", role=UserRole.OPERATOR)
+        with (
+            patch("snapper.server.backtest_routes._bt_repo", return_value=repository),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await create_backtest(
+                request,
+                BacktestCreateCommand.model_validate_json(json.dumps(_create_body())),
+                principal,
+                market,
+                wallet_id="wallet-1",
+            )
+        repository.record_launch_failure.assert_awaited_once()
+        assert repository.record_launch_failure.await_args.kwargs["public_id"] == "interrupted-run"
+
+    @pytest.mark.parametrize(("settled", "code"), [("failed", 500), ("cancelled", 200)])
+    def test_create_reports_owned_spawn_failure_or_accepted_cancel(
+        self, settled: str, code: int
+    ) -> None:
+        """Keep the launch error contract while honoring cancellation.
+
+        Given: The supervisor could not spawn the reserved child.
+        When: Its conditional exit handler settled failure or an accepted cancellation.
+        Then: The client sees a launch error or the successfully cancelled run.
+
+        Args:
+            settled: Durable run status after the failed launch.
+            code: Expected HTTP status code.
+        """
+        bt = AsyncMock()
+        bt.create_run.return_value = (1, "run-no-child")
+        bt.record_launch_failure.return_value = _make_run_row(
+            public_id="run-no-child", status=settled
+        )
+        with (
+            patch("snapper.server.backtest_routes._bt_repo", return_value=bt),
+            closing(
+                _create_client(
+                    wallet="wallet-1", launch_error=BacktestWorkerSpawnError("spawn failed")
+                )
+            ) as client,
+        ):
+            response = client.post("/api/backtests", json=_create_body())
+
+        assert response.status_code == code
+        if code == 200:
+            assert response.json()["payload"]["status"] == "cancelled"
+
     def test_create_with_cross_asset_target_exchange(self) -> None:
         """Cross-asset run sets target_execution_exchange on the persisted row."""
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-cross"))
-        bt.get_run = AsyncMock(
+        bt.get_current_run = AsyncMock(
             return_value=_make_run_row(public_id="run-cross", target_execution_exchange="kraken")
         )
         body = _create_body()
@@ -984,7 +1104,7 @@ class TestCreateBacktest:
         monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-new"))
-        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
         silent = _create_body()
         silent["payload"].update(exchange=exchange, target_execution_exchange=target)
         named = _create_body()
@@ -1005,7 +1125,7 @@ class TestCreateBacktest:
         monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-new"))
-        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-new"))
         body = _create_body()
         body["payload"]["commission_bps"] = 0
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
@@ -1045,7 +1165,7 @@ class TestCreateBacktest:
         """Single-exchange create body persists target_execution_exchange as None."""
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-single"))
-        bt.get_run = AsyncMock(return_value=_make_run_row(public_id="run-single"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-single"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")
             response = client.post("/api/backtests", json=_create_body())
@@ -1114,7 +1234,7 @@ class TestWalletScopingOnSubResources:
     def test_cancel_wallet_mismatch(self) -> None:
         """Cancel for run owned by different wallet returns 404."""
         bt = AsyncMock()
-        bt.get_run = AsyncMock(return_value=_make_run_row(wallet="other"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(wallet="other"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")
             response = client.post("/api/backtests/run-1/cancel", json=_cancel_body())
@@ -1166,7 +1286,7 @@ class TestCreateEdgeCases:
         """Run created but not found after insert returns 500."""
         bt = AsyncMock()
         bt.create_run = AsyncMock(return_value=(1, "run-ghost"))
-        bt.get_run = AsyncMock(return_value=None)
+        bt.get_current_run = AsyncMock(return_value=None)
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")
             response = client.post("/api/backtests", json=_create_body())
@@ -1177,8 +1297,8 @@ class TestCreateEdgeCases:
     def test_cancel_updated_run_vanishes(self) -> None:
         """Cancel succeeds but re-read returns None → 500."""
         bt = AsyncMock()
-        bt.get_run = AsyncMock(side_effect=[_make_run_row(status="running"), None])
-        bt.update_run_status = AsyncMock(return_value=1)
+        bt.get_current_run = AsyncMock(side_effect=[_make_run_row(status="running"), None])
+        bt.request_cancel = AsyncMock(return_value=True)
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client()
             response = client.post("/api/backtests/run-1/cancel", json=_cancel_body())
@@ -1214,12 +1334,8 @@ class TestRerunBacktest:
     def test_rerun_success(self) -> None:
         """Rerun creates new run with same config."""
         bt = AsyncMock()
-        bt.get_run = AsyncMock(
-            side_effect=[
-                _make_run_row(status="completed"),
-                _make_run_row(public_id="run-rerun"),
-            ]
-        )
+        bt.get_run = AsyncMock(return_value=_make_run_row(status="completed"))
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-rerun"))
         bt.create_run = AsyncMock(return_value=(2, "run-rerun"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")
@@ -1232,10 +1348,10 @@ class TestRerunBacktest:
         """Rerun of a cross-asset run carries target_execution_exchange forward."""
         bt = AsyncMock()
         bt.get_run = AsyncMock(
-            side_effect=[
-                _make_run_row(status="completed", target_execution_exchange="kraken"),
-                _make_run_row(public_id="run-rerun", target_execution_exchange="kraken"),
-            ]
+            return_value=_make_run_row(status="completed", target_execution_exchange="kraken")
+        )
+        bt.get_current_run = AsyncMock(
+            return_value=_make_run_row(public_id="run-rerun", target_execution_exchange="kraken")
         )
         bt.create_run = AsyncMock(return_value=(2, "run-rerun"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
@@ -1262,7 +1378,8 @@ class TestRerunBacktest:
         original = _make_run_row(status="completed")
         original["commission_bps"] = stored
         bt = AsyncMock()
-        bt.get_run = AsyncMock(side_effect=[original, _make_run_row(public_id="run-rerun")])
+        bt.get_run = AsyncMock(return_value=original)
+        bt.get_current_run = AsyncMock(return_value=_make_run_row(public_id="run-rerun"))
         bt.create_run = AsyncMock(return_value=(2, "run-rerun"))
         with patch("snapper.server.backtest_routes._bt_repo", return_value=bt):
             client = _create_client(wallet="wallet-1")

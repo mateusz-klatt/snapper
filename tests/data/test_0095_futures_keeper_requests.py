@@ -36,7 +36,7 @@ from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUEST_CH
 from snapper.data.models import FuturesKeeperRequest
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0095_futures_keeper_requests")
-_BROWSER = import_module("snapper.data.migrations.versions.0103_futures_keeper_browser_open")
+_BROWSER = import_module("snapper.data.migrations.versions.0101_futures_keeper_browser_open")
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _POSTGRESQL = pytest.param(
     "postgresql", marks=pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")
@@ -211,7 +211,7 @@ def test_upgrade_matches_the_model(dialect: str) -> None:
     """Create exactly the modelled table, constraints, and indexes.
 
     Given: An empty scratch database or PostgreSQL schema.
-    When: Revision 0095 runs twice idempotently and 0103 adds the browser fields.
+    When: Revision 0095 runs twice idempotently and the browser revision adds its fields.
     Then: Columns, nullability, PK, CHECKs, indexes, and uniqueness match the ORM model.
     """
     with _connection(dialect) as connection:
@@ -245,7 +245,7 @@ def test_browser_columns_default_and_rollback_preserve_existing_receipts() -> No
     """Verify that the additive browser fields can be removed after resolving browser requests.
 
     Given: A durable request written using revision 0095.
-    When: Revision 0103 is applied and rolled back.
+    When: The browser revision is applied and rolled back.
     Then: The receipt remains and the new flags initially default to false.
     """
     with _connection("sqlite") as connection:

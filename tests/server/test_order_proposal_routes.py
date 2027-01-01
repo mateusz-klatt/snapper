@@ -212,6 +212,35 @@ def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Desk]:
     anyio.run(store.engine.dispose)
 
 
+def test_order_proposals_head_does_not_settle_expired_proposals(desk: _Desk) -> None:
+    """Keep a HEAD request from advancing the state of a waiting proposal.
+
+    Given: The owner whose assistant has a waiting proposal past its expiry.
+    When: The owner sends HEAD to the proposal list and then reads the list with GET.
+    Then: HEAD receives an empty 405 and leaves settlement to GET.
+    """
+    public_id = desk.propose()
+    expired_at = datetime.now(UTC) - timedelta(minutes=1)
+    created_at = expired_at - desk.new.valid_for
+    desk.change(
+        OrderProposal, created_at=created_at, expires_at=expired_at, reference_price_at=created_at
+    )
+
+    async def stored_status() -> str:
+        """Read the proposal directly without triggering settlement."""
+        async with desk.store.session() as session:
+            query = select(OrderProposal.status).where(OrderProposal.public_id == public_id)
+            return (await session.execute(query)).scalar_one()
+
+    response = desk.client.head("/api/order-proposals")
+
+    assert response.status_code == 405
+    assert response.headers["allow"] == "GET"
+    assert response.content == b""
+    assert anyio.run(stored_status) == "waiting"
+    assert desk.listed()[0]["status"] == "expired"
+
+
 def test_the_owner_confirms_and_one_order_is_made(desk: _Desk) -> None:
     """Make exactly the proposed order, once.
 

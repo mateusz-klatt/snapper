@@ -15,8 +15,11 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from typing import Final
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from uuid import uuid7
 
 import pytest
 from sqlalchemy import func
@@ -25,13 +28,19 @@ from sqlalchemy import select
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors.kraken import KrakenOrderExecutor
+from snapper.messaging.schemas.data import OrderCancelData
+from snapper.messaging.schemas.data import OrderEventData
 
-_EXCHANGE = "kraken"
+_EXCHANGE: Final = "kraken"
 _SHARD = "kraken.BTC-USD.live"
 _CID = "cid-target"
 _WALLET = "00000000-0000-7000-8000-000000000001"
@@ -404,6 +413,66 @@ async def test_cancel_without_a_venue_evidenced_end_stays_and_is_reported(
     if create_id is not None:
         assert (await _command(repository, create_id))["status"] == create_status
     assert cancel_id in _reported_ids(report_stale)
+
+
+async def test_late_terminal_after_restart_retires_an_unknown_spot_cancel(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Settle a lost cancel reply from terminal evidence stored after restart.
+
+    Given: A dispatched Spot cancel whose reply never reaches the executor.
+    When: A fresh reconciler runs before and after the terminal evidence arrives.
+    Then: The cancel stays dispatched until the evidence arrives, and the original send is
+        the only CancelOrder call.
+    """
+    times = _timeline()
+    await _insert_command(repository, "create", "accepted", times.create_created)
+    cancel_id = await _insert_command(repository, "cancel", "dispatched", times.cancel_created)
+    request = OrderCancelData(
+        public_id=str(uuid7()),
+        session_id=_SESSION,
+        timestamp=times.cancel_created,
+        sequence_id=1,
+        exchange=_EXCHANGE,
+        instrument="BTC-USD",
+        exchange_order_id="ex-target",
+        client_order_id=_CID,
+        command_public_id=cancel_id,
+        wallet_public_id=_WALLET,
+    )
+    send = AsyncMock()
+    mutation = AsyncMock(side_effect=AmbiguousOrderCancelError("lost reply"))
+    executor = KrakenOrderExecutor(wallet_public_id=_WALLET)
+    executor.repository = repository
+    executor.exchange_client = MagicMock(spec=KrakenExchangeClient, cancel_order=mutation)
+    executor.msg_publisher = MagicMock(send=send)
+    executor.running = True
+
+    await executor._process_cancel(request)
+
+    send.assert_awaited_once()
+    assert send.await_args is not None
+    topic, message = send.await_args.args
+    assert topic == "orders.events.kraken.BTC-USD.unknown"
+    assert isinstance(message, OrderEventData)
+    assert (message.event, message.client_order_id, message.reason) == (
+        OrderEventEnum.UNKNOWN,
+        _CID,
+        "lost reply",
+    )
+
+    restarted = SQLAlchemyRepository(str(repository.engine.url))
+    try:
+        loop = _loop(restarted)
+        await loop._reconcile_cycle()
+        assert (await _command(restarted, cancel_id))["status"] == "dispatched"
+        await _store(restarted, times, [_ACCEPTED, _Observation("order_terminal", 30, "canceled")])
+        await loop._reconcile_cycle()
+        cancel = await _command(restarted, cancel_id)
+        assert (cancel["status"], cancel["terminal_at"]) == ("cancelled", times.after_cancel(30))
+    finally:
+        await restarted.engine.dispose()
+    mutation.assert_awaited_once_with("ex-target", "BTC-USD")
 
 
 @pytest.mark.asyncio

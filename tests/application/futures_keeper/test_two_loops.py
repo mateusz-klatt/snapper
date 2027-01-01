@@ -23,11 +23,15 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.trade.live_halt_sweep import live_halt_status
+from snapper.application.trade.live_halt_sweep import stop_live_trading
+from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
+from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
@@ -44,6 +48,7 @@ from tests.application.futures_keeper.fakes import FakeKraken
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import FakeTables
 from tests.application.futures_keeper.fakes import at
+from tests.helpers.live_halt import OWNER_ACTOR
 
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _POSTGRESQL = pytest.param(
@@ -158,6 +163,75 @@ async def test_two_loops_hold_one_position(world: _World) -> None:
     assert world.kraken.sizes[ETH] == NOTHING
     [item] = await world.rounds()
     assert item.finished_at is not None
+
+
+@pytest.mark.parametrize("world", ["sqlite"], indirect=True)
+async def test_stop_does_not_lose_dispatched_keeper_opening(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover a delayed fill from the original opening after committing a real stop.
+
+    Given: The simulated venue has taken an opening with a committed SENT record.
+    When: STOP commits before that order fills and the venue drops the reply.
+    Then: The second keeper reads the unresolved opening's fill, sends one matching
+        reduction and reaches flat with the same STOP latch.
+    """
+    dispatched: asyncio.Future[KeeperRecord] = asyncio.get_running_loop().create_future()
+    finish_at_venue = asyncio.Event()
+    send = world.kraken.send
+
+    async def delayed_send(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
+        """Hold execution at the simulated venue after dispatch of an opening."""
+        if record.order.purpose == "open" and not dispatched.done():
+            dispatched.set_result(record)
+            await finish_at_venue.wait()
+        return await send(record, evidence=evidence)
+
+    monkeypatch.setattr(world.kraken, "send", delayed_send)
+    world.kraken.problem = NO_REPLY
+    world.kraken.clock.move_to("9:03")
+    repository = world.kraken.repository
+    async with asyncio.timeout(15), asyncio.TaskGroup() as tasks:
+        tasks.create_task(world.first.make_pass())
+        arrived = await dispatched
+        [sent] = (await load_records(repository, "live"))[world.kraken.scope]
+        assert sent == arrived and sent.event == SENT
+        report = await stop_live_trading(repository, "Keeper opening in flight", OWNER_ACTOR)
+        assert report.state.latched
+        async with repository.session() as session:
+            assert (await live_halt_status(session)).state == report.state
+        [pending] = await world.rounds()
+        assert pending.first == sent.order
+        assert pending.openings[0].outcome is None
+        assert pending.possible == sent.size
+        assert world.kraken.sizes[ETH] == NOTHING
+        finish_at_venue.set()
+
+    assert world.kraken.sizes[ETH] == sent.size
+    assert not world.kraken.forbidden
+    world.kraken.problem = None
+    world.kraken.clock.move_to("9:04")
+    await world.second.make_pass()
+    [owned] = await world.rounds()
+    assert owned.first == sent.order
+    assert owned.held == sent.size
+    assert any(sent.order in orders for orders in world.kraken.asked)
+    for moment in ("15:00", "15:01", "15:02", "15:03", "15:04"):
+        world.kraken.clock.move_to(moment)
+        await world.second.make_pass()
+    [finished] = await world.rounds()
+    assert finished.is_over and finished.possible == NOTHING
+    [reduction] = finished.closings
+    assert reduction.executed == sent.size and reduction.side == TradeSideEnum.SELL
+    opening_send, closing_send = world.kraken.sent
+    assert opening_send == sent
+    assert closing_send.order == reduction.order and closing_send.event == SENT
+    assert closing_send.size == owned.held and closing_send.side == reduction.side
+    assert world.kraken.sizes[ETH] == NOTHING
+    async with repository.session() as session:
+        assert (await live_halt_status(session)).state == report.state
 
 
 @pytest.mark.parametrize("attempt", range(5))

@@ -57,7 +57,10 @@ from snapper.cli.app import zmq_logger
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.types import ProcessAutostartProfileEnum
 from snapper.data.archiver import ExportResult
+from snapper.data.backtest_repository import BacktestRunArtifacts
+from snapper.data.backtest_repository import BacktestRunTransition
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.repository_types import BacktestRunInsertRow
 from snapper.infrastructure.exchanges.implementations.polygon import PolygonSplitEvent
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
 
@@ -1584,6 +1587,45 @@ class TestDatabaseCommands:
             result = cli_runner.invoke(app, ["db-seed", "--profile", "nonexistent"])
             assert result.exit_code == 1
             assert "nonexistent" in result.stdout
+
+    def test_db_seed_check_reads_the_profile_only(self, cli_runner: CliRunner) -> None:
+        """Test db-seed --check with the bundled development profile.
+
+        Given: The profile that comes with the package,
+        When: db-seed --check is invoked,
+        Then: The profile is loaded and nothing is written.
+        """
+        with patch("snapper.cli.app.run_seed") as mock_run:
+            result = cli_runner.invoke(app, ["db-seed", "--check"])
+        assert result.exit_code == 0
+        assert "Seed profile 'dev' is readable and valid" in result.stdout
+        mock_run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            FileNotFoundError("not found"),
+            PermissionError(13, "Permission denied", "data/seed/prod.toml"),
+            ValueError("wrong format"),
+        ],
+    )
+    def test_db_seed_check_fails_with_the_reason(
+        self, cli_runner: CliRunner, error: Exception
+    ) -> None:
+        """Test db-seed --check with a profile that can't be used.
+
+        Given: A profile that is missing, unreadable or invalid,
+        When: db-seed --check is invoked,
+        Then: The command fails, names the reason and writes nothing.
+        """
+        with (
+            patch("snapper.cli.app.load_seed_profile", side_effect=error),
+            patch("snapper.cli.app.run_seed") as mock_run,
+        ):
+            result = cli_runner.invoke(app, ["db-seed", "--profile", "prod", "--check"])
+        assert result.exit_code == 1
+        assert f"seed profile 'prod' can't be used: {error}" in result.stdout
+        mock_run.assert_not_called()
 
 
 class TestServiceCommands:
@@ -4042,8 +4084,10 @@ class TestBacktestCancel:
     def test_cancel_running(self, cli_runner: CliRunner) -> None:
         """Running run gets cancel_requested."""
         mock_bt_repo = AsyncMock()
-        mock_bt_repo.get_run = AsyncMock(return_value={"status": "running", "public_id": "run-1"})
-        mock_bt_repo.update_run_status = AsyncMock(return_value=1)
+        mock_bt_repo.get_current_run = AsyncMock(
+            return_value={"status": "running", "public_id": "run-1"}
+        )
+        mock_bt_repo.request_cancel = AsyncMock(return_value=True)
 
         with (
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
@@ -4058,11 +4102,12 @@ class TestBacktestCancel:
             result = cli_runner.invoke(app, ["backtest-cancel", "run-1"])
             assert result.exit_code == 0
             assert "Cancel requested" in result.output
+            mock_bt_repo.request_cancel.assert_awaited_once()
 
     def test_cancel_not_found(self, cli_runner: CliRunner) -> None:
         """Missing run exits with error."""
         mock_bt_repo = AsyncMock()
-        mock_bt_repo.get_run = AsyncMock(return_value=None)
+        mock_bt_repo.get_current_run = AsyncMock(return_value=None)
 
         with (
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
@@ -4081,7 +4126,9 @@ class TestBacktestCancel:
     def test_cancel_completed_exits_error(self, cli_runner: CliRunner) -> None:
         """Completed run cannot be cancelled."""
         mock_bt_repo = AsyncMock()
-        mock_bt_repo.get_run = AsyncMock(return_value={"status": "completed", "public_id": "run-1"})
+        mock_bt_repo.get_current_run = AsyncMock(
+            return_value={"status": "completed", "public_id": "run-1"}
+        )
 
         with (
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
@@ -4096,6 +4143,35 @@ class TestBacktestCancel:
             result = cli_runner.invoke(app, ["backtest-cancel", "run-1"])
             assert result.exit_code == 1
             assert "Cannot cancel" in result.output
+
+
+def _wire_cli_backtest_repository(repository: AsyncMock, run_id: str) -> None:
+    """Give the CLI and worker stubs a shared current run and committed artifacts."""
+    current: dict[str, object] = {}
+
+    async def create(
+        row: BacktestRunInsertRow, *, bus_time: datetime, session_id: str, sequence_id: int
+    ) -> tuple[int, str]:
+        current.update(row)
+        current.update(
+            public_id=run_id, status="pending", operator_public_id=None, instrument="BTC-USD"
+        )
+        repository.get_current_run.return_value = current
+        return 1, run_id
+
+    async def complete(
+        transition: BacktestRunTransition, artifacts: BacktestRunArtifacts, *, worker_name: str
+    ) -> bool:
+        assert transition.public_id == run_id
+        assert worker_name == current["process_name"]
+        current["status"] = "completed"
+        repository.get_result.return_value = artifacts.result
+        return True
+
+    repository.create_run.side_effect = create
+    repository.start_run.return_value = True
+    repository.complete_run.side_effect = complete
+    repository.record_worker_failure.return_value = "failed"
 
 
 class TestBacktestRerun:
@@ -4141,12 +4217,7 @@ class TestBacktestRerun:
         }
         mock_bt_repo = AsyncMock()
         mock_bt_repo.get_run = AsyncMock(return_value=original)
-        mock_bt_repo.create_run = AsyncMock(return_value=(1, "run-rerun"))
-        mock_bt_repo.insert_signals_batch = AsyncMock()
-        mock_bt_repo.insert_trades_batch = AsyncMock()
-        mock_bt_repo.insert_equity_points_batch = AsyncMock()
-        mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
-        mock_bt_repo.update_run_status = AsyncMock(return_value=1)
+        _wire_cli_backtest_repository(mock_bt_repo, "run-rerun")
 
         mock_engine = AsyncMock()
         mock_engine.run = AsyncMock(return_value=(MagicMock(), {}))
@@ -4155,7 +4226,11 @@ class TestBacktestRerun:
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
             patch("snapper.cli.app.get_repository") as mock_get_repo,
             patch("snapper.cli.app.BacktestRepository", return_value=mock_bt_repo),
-            patch("snapper.cli.app.DirectDbEngine", return_value=mock_engine),
+            patch(
+                "snapper.application.backtest.runner.BacktestRepository", return_value=mock_bt_repo
+            ),
+            patch("snapper.application.backtest.runner.get_repository"),
+            patch("snapper.application.backtest.runner.DirectDbEngine", return_value=mock_engine),
         ):
             mock_boot.return_value.db_url = ASYNC_MEMORY_DB_URL
             mock_repo = MagicMock()
@@ -4208,20 +4283,21 @@ class TestBacktestRerunPreservesPhase2Fields:
         }
         mock_bt_repo = AsyncMock()
         mock_bt_repo.get_run = AsyncMock(return_value=original)
-        mock_bt_repo.create_run = AsyncMock(return_value=(1, "run-rerun"))
-        mock_bt_repo.insert_signals_batch = AsyncMock()
-        mock_bt_repo.insert_trades_batch = AsyncMock()
-        mock_bt_repo.insert_equity_points_batch = AsyncMock()
-        mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
-        mock_bt_repo.update_run_status = AsyncMock(return_value=1)
+        _wire_cli_backtest_repository(mock_bt_repo, "run-rerun")
         mock_engine = AsyncMock()
         mock_engine.run = AsyncMock(return_value=(MagicMock(), {}))
         with (
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
             patch("snapper.cli.app.get_repository") as mock_get_repo,
             patch("snapper.cli.app.BacktestRepository", return_value=mock_bt_repo),
-            patch("snapper.cli.app.DirectDbEngine") as direct_engine,
-            patch("snapper.cli.app.ZmqReplayEngine", return_value=mock_engine) as replay_engine,
+            patch(
+                "snapper.application.backtest.runner.BacktestRepository", return_value=mock_bt_repo
+            ),
+            patch("snapper.application.backtest.runner.get_repository"),
+            patch("snapper.application.backtest.runner.DirectDbEngine") as direct_engine,
+            patch(
+                "snapper.application.backtest.runner.ZmqReplayEngine", return_value=mock_engine
+            ) as replay_engine,
         ):
             mock_boot.return_value.db_url = ASYNC_MEMORY_DB_URL
             mock_repo = MagicMock()
@@ -4261,20 +4337,15 @@ class TestBacktestRun:
         Then: The corresponding engine runs once and the CLI prints the resulting metrics.
         """
         mock_bt_repo = AsyncMock()
-        mock_bt_repo.create_run = AsyncMock(return_value=(1, "run-new"))
-        mock_bt_repo.insert_signals_batch = AsyncMock()
-        mock_bt_repo.insert_trades_batch = AsyncMock()
-        mock_bt_repo.insert_equity_points_batch = AsyncMock()
-        mock_bt_repo.insert_result = AsyncMock(return_value="res-1")
-        mock_bt_repo.update_run_status = AsyncMock(return_value=1)
+        _wire_cli_backtest_repository(mock_bt_repo, "run-new")
 
         mock_engine = AsyncMock()
         mock_engine.run = AsyncMock(return_value=(MagicMock(), {}))
 
         mock_collector = MagicMock()
-        mock_collector.signals = [{"s": 1}]
-        mock_collector.trades = [{"t": 1}]
-        mock_collector.equity_points = [{"e": 1}]
+        mock_collector.signals = [{"run_public_id": "run-new"}]
+        mock_collector.trades = [{"run_public_id": "run-new"}]
+        mock_collector.equity_points = [{"run_public_id": "run-new"}]
 
         mock_metrics = MagicMock()
         mock_metrics.total_trades = 5
@@ -4292,9 +4363,15 @@ class TestBacktestRun:
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
             patch("snapper.cli.app.get_repository") as mock_get_repo,
             patch("snapper.cli.app.BacktestRepository", return_value=mock_bt_repo),
-            patch(f"snapper.cli.app.{engine_name}", return_value=mock_engine),
-            patch("snapper.cli.app.ResultCollector", return_value=mock_collector),
-            patch("snapper.cli.app.compute_metrics", return_value=mock_metrics),
+            patch(
+                "snapper.application.backtest.runner.BacktestRepository", return_value=mock_bt_repo
+            ),
+            patch("snapper.application.backtest.runner.get_repository"),
+            patch(f"snapper.application.backtest.runner.{engine_name}", return_value=mock_engine),
+            patch(
+                "snapper.application.backtest.runner.ResultCollector", return_value=mock_collector
+            ),
+            patch("snapper.application.backtest.runner.compute_metrics", return_value=mock_metrics),
         ):
             mock_boot.return_value.db_url = ASYNC_MEMORY_DB_URL
             mock_repo = MagicMock()
@@ -4325,9 +4402,11 @@ class TestBacktestRun:
             assert result.exit_code == 0
             assert "completed" in result.output.lower()
             mock_engine.run.assert_awaited_once()
-            mock_bt_repo.insert_signals_batch.assert_called_once()
-            mock_bt_repo.insert_trades_batch.assert_called_once()
-            mock_bt_repo.insert_equity_points_batch.assert_called_once()
+            mock_bt_repo.complete_run.assert_awaited_once()
+            artifacts = mock_bt_repo.complete_run.await_args.args[1]
+            assert artifacts.signals == mock_collector.signals
+            assert artifacts.trades == mock_collector.trades
+            assert artifacts.equity_points == mock_collector.equity_points
 
     @pytest.mark.parametrize(
         ("options", "charged"),
@@ -4356,7 +4435,7 @@ class TestBacktestRun:
         monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
         monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
         bt_repo = AsyncMock()
-        bt_repo.create_run = AsyncMock(return_value=(1, "run-new"))
+        _wire_cli_backtest_repository(bt_repo, "run-new")
         engine = AsyncMock()
         repo = MagicMock()
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-uuid-1")
@@ -4365,7 +4444,9 @@ class TestBacktestRun:
             patch("snapper.cli.app.BootstrapSettingsLoader"),
             patch("snapper.cli.app.get_repository", return_value=repo),
             patch("snapper.cli.app.BacktestRepository", return_value=bt_repo),
-            patch("snapper.cli.app.DirectDbEngine", return_value=engine),
+            patch("snapper.application.backtest.runner.BacktestRepository", return_value=bt_repo),
+            patch("snapper.application.backtest.runner.get_repository"),
+            patch("snapper.application.backtest.runner.DirectDbEngine", return_value=engine),
         ):
             result = cli_runner.invoke(
                 app, [*command, "--start", "2026-01-01", "--end", "2026-06-01"]
@@ -4383,8 +4464,7 @@ class TestBacktestRun:
     def test_run_engine_failure(self, cli_runner: CliRunner) -> None:
         """Engine failure marks run as failed and exits 1."""
         mock_bt_repo = AsyncMock()
-        mock_bt_repo.create_run = AsyncMock(return_value=(1, "run-fail"))
-        mock_bt_repo.update_run_status = AsyncMock(return_value=1)
+        _wire_cli_backtest_repository(mock_bt_repo, "run-fail")
 
         mock_engine = AsyncMock()
         mock_engine.run = AsyncMock(side_effect=RuntimeError("no data"))
@@ -4393,7 +4473,11 @@ class TestBacktestRun:
             patch("snapper.cli.app.BootstrapSettingsLoader") as mock_boot,
             patch("snapper.cli.app.get_repository") as mock_get_repo,
             patch("snapper.cli.app.BacktestRepository", return_value=mock_bt_repo),
-            patch("snapper.cli.app.DirectDbEngine", return_value=mock_engine),
+            patch(
+                "snapper.application.backtest.runner.BacktestRepository", return_value=mock_bt_repo
+            ),
+            patch("snapper.application.backtest.runner.get_repository"),
+            patch("snapper.application.backtest.runner.DirectDbEngine", return_value=mock_engine),
         ):
             mock_boot.return_value.db_url = ASYNC_MEMORY_DB_URL
             mock_repo = MagicMock()
@@ -4421,6 +4505,7 @@ class TestBacktestRun:
             )
             assert result.exit_code == 1
             assert "failed" in result.output.lower()
+            mock_bt_repo.record_worker_failure.assert_awaited_once()
 
     @patch.dict(
         "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"sma_cross": MagicMock()}
@@ -4736,6 +4821,7 @@ class TestEgressCommand:
         """
         real_import = builtins.__import__
         original_module = sys.modules.get("snapper.cli.app")
+        monkeypatch.setattr(sys.modules["snapper.cli"], "app", app_module)
         sys.modules.pop("snapper.cli.app", None)
         sys.modules.pop("snapper.egress.__main__", None)
 

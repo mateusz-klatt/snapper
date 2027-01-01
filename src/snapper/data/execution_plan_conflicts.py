@@ -12,10 +12,13 @@ exactly ``UNIQUE constraint failed: execution_plans.idempotency_key``; a
 composite index that merely includes the column never matches.
 """
 
+from dataclasses import dataclass
+
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from snapper.data.models import ExecutionPlan
+from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.unique_violations import is_unique_violation_of
@@ -25,6 +28,36 @@ IDEMPOTENCY_KEY_REUSED_ERROR_CODE = "idempotency_key_reused"
 IDEMPOTENCY_KEY_REUSED_MESSAGE = "Idempotency key already used"
 
 _SQLITE_IDEMPOTENCY_MESSAGE = "UNIQUE constraint failed: execution_plans.idempotency_key"
+
+REQUEST_DIGEST_PARAM = "request_digest"
+"""Plan params key under which a manual order stores the digest of its request."""
+
+_ORDER_COMMAND_TYPES: tuple[str, ...] = ("create", "submit", "replace")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredKeyPlan:
+    """What the current plan of an idempotency key and its first order command record.
+
+    Attributes:
+        plan_public_id: Public ID of the plan that holds the key.
+        created_by_user_id: User who created the plan, if recorded.
+        status: Current plan status.
+        last_error: Current plan error text, if any. Server-side only.
+        request_digest: Digest of the request that created the plan, when the
+            creating surface stored one.
+        command_public_id: Public ID of the plan's first order command, or
+            ``None`` when no order command exists for the plan.
+        command_status: Current status of that command.
+    """
+
+    plan_public_id: str
+    created_by_user_id: str | None
+    status: str
+    last_error: str | None
+    request_digest: str | None
+    command_public_id: str | None
+    command_status: str | None
 
 
 def is_execution_plan_idempotency_conflict(exc: IntegrityError) -> bool:
@@ -86,3 +119,63 @@ async def execution_plan_idempotency_key_exists(
             .limit(1)
         )
     return existing_id is not None
+
+
+async def load_stored_key_plan(repo: Repository, idempotency_key: str) -> StoredKeyPlan | None:
+    """Read the current plan that holds ``idempotency_key`` and its first order command.
+
+    Uses the scope of ``uq_ep_idempotency_key``: the current revision of a plan
+    with this key, whatever its status, because keys are never released. The
+    command is the earliest current order command (``create``, ``submit`` or
+    ``replace``) that names the plan. Database errors propagate, so a caller
+    never mistakes a failed read for "nothing was stored".
+
+    Args:
+        repo: Active repository providing a database session.
+        idempotency_key: Caller-supplied idempotency key.
+
+    Returns:
+        The stored plan and command facts, or ``None`` when no current plan
+        carries the key.
+    """
+    async with repo.session() as session:
+        plan = (
+            await session.execute(
+                select(
+                    ExecutionPlan.public_id,
+                    ExecutionPlan.created_by_user_id,
+                    ExecutionPlan.status,
+                    ExecutionPlan.last_error,
+                    ExecutionPlan.params,
+                )
+                .where(
+                    ExecutionPlan.idempotency_key == idempotency_key,
+                    where_current_revision(ExecutionPlan.known_to),
+                )
+                .limit(1)
+            )
+        ).first()
+        if plan is None:
+            return None
+        command = (
+            await session.execute(
+                select(TradeCommand.public_id, TradeCommand.status)
+                .where(
+                    TradeCommand.plan_public_id == plan.public_id,
+                    TradeCommand.command_type.in_(_ORDER_COMMAND_TYPES),
+                    where_current_revision(TradeCommand.known_to),
+                )
+                .order_by(TradeCommand.created_at, TradeCommand.id)
+                .limit(1)
+            )
+        ).first()
+    digest = plan.params.get(REQUEST_DIGEST_PARAM)
+    return StoredKeyPlan(
+        plan_public_id=plan.public_id,
+        created_by_user_id=plan.created_by_user_id,
+        status=plan.status,
+        last_error=plan.last_error,
+        request_digest=digest if isinstance(digest, str) else None,
+        command_public_id=None if command is None else command.public_id,
+        command_status=None if command is None else command.status,
+    )

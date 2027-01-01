@@ -22,6 +22,14 @@ from tests.mcp.raw_dispatch import call_raw_tool
 
 _RAISING_TRADING_CALLS: tuple[tuple[str, dict[str, object], Permission], ...] = (
     (
+        "submit_ai_review_decision",
+        {"review_id": "review-1", "decision": "approve"},
+        Permission.SUBMIT_AI_REVIEW_DECISION,
+    ),
+)
+
+_ENVELOPE_DENIED_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
+    (
         "submit_manual_order",
         {
             "exchange": "kraken",
@@ -32,16 +40,7 @@ _RAISING_TRADING_CALLS: tuple[tuple[str, dict[str, object], Permission], ...] = 
             "quantity": 1.0,
             "idempotency_key": "researcher-order",
         },
-        Permission.CREATE_ORDERS,
     ),
-    (
-        "submit_ai_review_decision",
-        {"review_id": "review-1", "decision": "approve"},
-        Permission.SUBMIT_AI_REVIEW_DECISION,
-    ),
-)
-
-_ENVELOPE_DENIED_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("cancel_order", {"plan_public_id": "plan-1", "idempotency_key": "researcher-cancel"}),
     ("list_orders", {}),
     ("get_order_status", {"command_public_id": "command-1"}),

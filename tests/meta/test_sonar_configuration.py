@@ -60,6 +60,7 @@ _PINNED_PROPERTY_VALUES: dict[Path, dict[str, str | frozenset[str]]] = {
         "sonar.projectKey": "mateusz-klatt_snapper",
         "sonar.organization": "mateusz-klatt",
         "sonar.scanner.responseTimeout": "300",
+        "sonar.scanner.socketTimeout": "300",
         "sonar.sources": ".",
         "sonar.tests": ".",
         "sonar.python.coverage.reportPaths": "coverage.xml",

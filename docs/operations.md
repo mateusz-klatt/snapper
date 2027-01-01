@@ -673,11 +673,45 @@ refuse:
 - **The account observer's ledger pass** uses the same deadline for each
     identity, trade balance and ledger request. It can wait for an idle key
     within the 30-second pass budget. An intervening order ends the attempt,
-    even if it already finished while the observer waited. The observer never
-    repeats a request sent to Kraken. The loss sampler retains its own policy.
+    even if it already finished while the observer waited. One timed-out
+    page can be retried under the same capture deadline and request budget.
+    The loss sampler retains its own policy.
     Compare `Kraken Ledgers HTTP duration_ms` in the executor log with the
     full page duration in the receipt. The latter includes pacing before
     lock acquisition. A missing page cannot prove an empty interval.
+
+`KRAKEN_SPOT_LEDGER_CONTINUATION_ENABLED` defaults to `false`. When enabled,
+the Spot cash observer can follow a terminal frozen window with one current
+window in the same capture. It spends the unused points of the six-point pass
+budget and keeps the original pass and capture deadlines. Identity and
+TradeBalance each reserve one point. Every dispatched Ledgers attempt costs
+two points, including a timeout. A queued or intervening order takes priority.
+The current window must cover the entire quiet band on its own and agree
+with the old window over their shared wire second. An unproven continuation
+leaves the completed frozen receipt and cursor available for the next poll.
+
+If a Kraken Spot closing verdict write times out or encounters an operational
+or integrity error, the executor first looks for the exact committed result.
+A committed result produces no second event. If the lookup confirms no
+commit, the executor can retry the same evidence once. Only two consecutive
+write timeouts allow a third attempt. Each retry requires a quiet account
+and enough remaining validity for a full write. A failed lookup stops the
+sequence. Each write and each lookup has a one-second limit. Together they
+share a six-second deadline. The executor keeps the original evaluation
+identity, releases the wallet lock between attempts and rechecks the sources
+under the lock. Opening writes keep their original limit.
+
+The live Kraken Spot cash observer normally starts every 200 seconds,
+including the ledger settlement wait. After a temporary read or write failure,
+the same observer can start one fresh observation 10 seconds after the failed
+poll ends, if sooner than the next normal start. Consecutive transient failures
+then follow the normal cadence. An intervening order, changed credential or
+method, or a known ledger permission denial prevents the early start.
+
+`Kraken cash fallback not published` records a reason code when a weak
+observation did not replace the current result. The previous verdict expires
+300 seconds after its own balance reading. A newer balance alone cannot extend
+it, so `stale` can still appear while the next ledger check settles.
 
 For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
 opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
@@ -685,6 +719,15 @@ An omitted field stays unknown. A reported zero alone cannot establish
 an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
+
+Kraken's staking rewards are part of the comparison. A reward is a ledger entry of
+type `staking` with an empty subtype and the asset class `currency`, whose fee is
+smaller than its amount. It has to fit the running balance of its asset. Then its
+amount minus the fee is added to the expected balance. It never counts as a fill,
+so a missing or wrong fill still shows. Every other `staking` entry, a deposit, a
+withdrawal and a transfer give `unsupported_posting`. The live loss guard has its
+own rules for rewards, see
+[automatic live loss halt](#automatic-live-loss-halt).
 
 A trade with leverage is part of the comparison if its position starts flat and
 ends flat between the two readings (whether opened or closed in one fill or in
@@ -703,9 +746,15 @@ interrupts comparison. Lasting refusals can require a new opening:
 - `margin_fill_order_unproven`: fills of one market at the same time mixed
     purchases and sales, ended a position while another fill of that market
     shared the same time, or exceeded the open position without proving within
-    the search limit that no subset ended it.
-- `margin_rollover_unproven`: Kraken charged for a position that was open for
-    hours.
+    the search limit that no subset ended it. For rollover proof, this also
+    covers a charged opening that earlier closes could have fully consumed
+    in some order of its simultaneous openings.
+- `margin_rollover_unproven`: the charge did not identify an opening with
+    quantity left after earlier FIFO closes, arrived before its four-hour
+    billing boundary, exceeded 0.04% of the original fill's cost plus one
+    posting unit, or used an unsupported asset, shape, or amount. Cash replay
+    checks a charge before a close at the same timestamp. A charge posted after
+    its opening was fully consumed leaves the interval incomplete.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
     the pair to pay for the fee or a loss.
 
@@ -1926,6 +1975,39 @@ from memory. All other reasons name the contract, the mode and one of these code
 `snapper futures-keeper status` shows the settings, open positions and results, see
 [the commands](cli.md#futures-target-keeper).
 
+Run the fee comparison for one finished live round.
+
+```bash
+snapper futures-keeper round-fee --wallet WALLET_UUID --instrument BTC-USD-PERP --day YYYY-MM-DD
+```
+
+Use the plan's trading date and add `--round-number N` for a manual round.
+The command resolves the wallet's active Kraken Futures credential the way the
+executor does. It uses the credential's demo or production environment and
+defaults to production for credentials that omit the environment.
+
+The JSON output shows `estimated_fee_usd` beside `real_fee_usd`. The estimate
+uses 0.05% of the executed value recorded by the keeper. A zero or negative real
+fee represents a verified zero charge or rebate. `null` means the real USD fee
+is unknown. `history_access_denied` means Kraken refused authentication or
+history access with the stored key. The command needs the round's saved account
+binding, complete execution quantities for each order, and corroborating USD
+currency evidence.
+It excludes funding and leaves unknown and non-USD currencies unconverted.
+
+The lookup follows executor egress policy in the CLI process. It uses the private
+route by default, or tries the configured executor VPN path first when opted in.
+The history connection has no nonce and is separate from the keeper's clients.
+The lookup covers up to 48 hours around the round, up to four execution pages,
+and one account-log page. Rate limiting or a full account-log page leaves the
+real fee unknown.
+The lookup can delay other readers that use Kraken's [history request budget][kraken-history-budget].
+Keeper order requests and fill recovery use the separate derivatives budget.
+The fee comparison is read-only and serves operator review. Trading and loss
+accounting continue to use their existing journal evidence.
+
+[kraken-history-budget]: https://docs.kraken.com/exchange/guides/futures/ratelimits
+
 The guard applies one limit across all keeper contracts in each wallet and mode.
 Use one Snapper wallet per Kraken Futures account. Two Snapper wallets with
 keys for the same Kraken account each have their own loss limit.
@@ -2719,7 +2801,7 @@ sample and explicitly re-anchor while halted
 before requesting a separate reset. Record the transfer references and the
 reason for the new budget.
 
-Deposits, withdrawals, rewards, other transfers and unfamiliar types require
+Deposits, withdrawals, most rewards, other transfers and unfamiliar types require
 review. A trade or collateral conversion credit without a reference also
 requires review because its payment cannot be traced. Other trades, fees,
 margin, rollover and settled entries are trading results. New funding
@@ -2727,6 +2809,25 @@ alerts the owner and blocks increased exposure. Pending inflows are subtracted
 and outflows receive no credit. The executor prices newly detected funding
 even if the asset has already been sold. Stale marks cannot value funding
 or authorize a withdrawal adjustment, even below the dust allowance.
+
+Small Kraken Spot staking rewards can stay unconfirmed without blocking
+orders. The native ledger must confirm the wallet, account and posting
+details for every pending `staking` credit with an empty subtype. Each
+currency credit must be positive and its fee must be nonnegative and
+smaller than the credit. First acceptance needs fresh EUR marks.
+The sum of the highest known gross values of accepted rewards must be at
+most 0.50 EUR for the whole budget.
+Snapper still subtracts the credits from equity, so fees remain losses.
+
+The gate, watch, status review list and alerts apply this check to existing
+entries too. The executor records accepted credits on valid samples.
+During a restart or price gap the normal outage rules apply. Previously
+accepted credits retain their allowance while native proof and stored
+valuations still support it. Snapper considers proven credits oldest first.
+A new credit without a receipt or above the remaining allowance needs
+review on its own. Each entry keeps its original detection time. A
+latched stop still requires an owner reset, and starting a new budget
+still requires confirmation of all pending entries.
 
 If a pending credit has never had a fresh price since detection, the
 executor still subtracts every priced inflow. It applies

@@ -47,8 +47,10 @@ Example:
         TRADE_COMMAND_DISPATCH_TTL_S=30.0
 """
 
+import os
 from decimal import Decimal
 from typing import Any
+from typing import Final
 from typing import Self
 from urllib.parse import urlparse
 
@@ -62,7 +64,7 @@ from snapper.config.env_contract import validate_env_file
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ProcessAutostartProfileEnum
 
-__all__ = ["BootstrapSettingsLoader"]
+__all__ = ["BACKTEST_WORKER_ENV_MARKER", "BootstrapSettingsLoader", "is_managed_backtest_worker"]
 
 
 DEFAULT_MASTER_PASSWORD = "snapper_default_master_password_v1"
@@ -70,12 +72,23 @@ DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD = Decimal("0.50")
 DEVELOPMENT_ENVIRONMENTS = frozenset({"development", "dev", "test", "testing", "ci"})
 PRODUCTION_ENVIRONMENTS = frozenset({"production", "prod", "staging"})
 SUPPORTED_ENVIRONMENTS = DEVELOPMENT_ENVIRONMENTS | PRODUCTION_ENVIRONMENTS
+BACKTEST_WORKER_ENV_MARKER: Final[str] = "SNAPPER_MANAGED_BACKTEST_WORKER"
+
+
+def is_managed_backtest_worker() -> bool:
+    """Check whether the process launcher supplied a restricted worker environment.
+
+    Returns:
+        True when the launcher marked this process as a managed backtest worker.
+    """
+    return os.environ.get(BACKTEST_WORKER_ENV_MARKER) == "1"
 
 
 class BootstrapSettingsLoader(BaseSettings):
     """Pydantic settings loader for bootstrap configuration.
 
-    Loads configuration from environment variables and .env file.
+    Loads configuration from environment variables and, outside managed backtest
+    workers, the .env file.
     These are infrastructure-level settings required before the application
     can connect to the database.
 
@@ -144,6 +157,8 @@ class BootstrapSettingsLoader(BaseSettings):
             packages. Empty default imports nothing extra.
         kraken_quote_funding_capture_enabled: Enable minute quote and funding
             snapshots from the existing Kraken Spot and Futures publishers.
+        kraken_spot_ledger_continuation_enabled: Allow a completed frozen ledger window
+            to be followed by one current window within the same Spot cash capture.
         telemetry_recording_enabled: When True, data-plane messages
             (ping/pong, heartbeat, GET reads) are persisted to the
             telemetry table. Default is False (counters still increment).
@@ -209,6 +224,8 @@ class BootstrapSettingsLoader(BaseSettings):
             on the wallet observation cleanup.
         retention_disabled: Raw ``RETENTION_DISABLED``, read here only as a veto
             on the wallet observation cleanup.
+        walutomat_private_scan_receipt_dir: Directory for private Walutomat opening
+            scan evidence. The empty default disables file capture.
 
     The three retention fields stay unparsed strings, so the retention
     resolvers decide and a malformed value cannot fail the whole loader. The
@@ -217,7 +234,7 @@ class BootstrapSettingsLoader(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=None if is_managed_backtest_worker() else ".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -280,6 +297,9 @@ class BootstrapSettingsLoader(BaseSettings):
     kraken_quote_funding_capture_enabled: bool = Field(
         default=False, alias="KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED"
     )
+    kraken_spot_ledger_continuation_enabled: bool = Field(
+        default=False, alias="KRAKEN_SPOT_LEDGER_CONTINUATION_ENABLED"
+    )
     telemetry_recording_enabled: bool = Field(default=False, alias="TELEMETRY_RECORDING_ENABLED")
     coordinator_instance_id: int = Field(default=0, alias="SNAPPER_COORDINATOR_INSTANCE_ID")
     coordinator_instance_count: int = Field(default=1, alias="SNAPPER_COORDINATOR_INSTANCE_COUNT")
@@ -335,6 +355,9 @@ class BootstrapSettingsLoader(BaseSettings):
     )
     retention_dry_run: str | None = Field(default=None, alias="RETENTION_DRY_RUN")
     retention_disabled: str | None = Field(default=None, alias="RETENTION_DISABLED")
+    walutomat_private_scan_receipt_dir: str = Field(
+        default="", alias="WALUTOMAT_PRIVATE_SCAN_RECEIPT_DIR"
+    )
     position_dust_notional_threshold: Decimal = Field(
         default=DEFAULT_POSITION_DUST_NOTIONAL_THRESHOLD,
         alias="POSITION_DUST_NOTIONAL_THRESHOLD",
@@ -359,7 +382,8 @@ class BootstrapSettingsLoader(BaseSettings):
         one layer up — :mod:`env_contract` enforces the shared
         allowlist and surfaces :mod:`difflib` suggestions on typos.
         """
-        validate_env_file()
+        if not is_managed_backtest_worker():
+            validate_env_file()
         return data
 
     @field_validator("position_dust_notional_threshold")

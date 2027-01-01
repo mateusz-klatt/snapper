@@ -125,6 +125,7 @@ from snapper.application.ai_review.maintenance import AiReviewMaintenanceService
 from snapper.application.ai_review.service import AiReviewService
 from snapper.application.ai_review.service import get_ai_review_service
 from snapper.application.ai_review.watchdog import AiDelegateWatchdog
+from snapper.application.backtest.worker_limits import BACKTEST_WORKER_WALL_TIMEOUT_S
 from snapper.application.data_quality.trade_integrity import TradeIntegrityWatchdog
 from snapper.application.db_stats.snapshotter import DbStatsSnapshotter
 from snapper.application.db_stats.snapshotter import (
@@ -245,6 +246,7 @@ from snapper.messaging.schemas.data import VenueFeeScheduleData
 from snapper.messaging.security.command_signing import command_signing_key
 from snapper.server._locale_utils import resolve_caller_default_language
 from snapper.server.access_log import install_access_log_redaction
+from snapper.server.ai_agent_usage_routes import router as ai_agent_usage_router
 from snapper.server.ai_delegate_routes import AiIntegrationDisabledError
 from snapper.server.ai_delegate_routes import ai_integration_disabled_handler
 from snapper.server.ai_delegate_routes import router as ai_delegate_router
@@ -286,6 +288,7 @@ from snapper.server.pnl_read_guard import finish_pnl_reads
 from snapper.server.portfolio_timeline_routes import router as portfolio_timeline_router
 from snapper.server.position_cycle_routes import router as position_cycle_router
 from snapper.server.position_display import build_position_payloads
+from snapper.server.position_financing import with_position_financing
 from snapper.server.process_routes import router as process_router
 from snapper.server.provenance_middleware import ClientProvenanceMiddleware
 from snapper.server.rate_limiting import limiter
@@ -445,11 +448,12 @@ def _clear_runtime_singletons() -> None:
             continue
 
 
-async def _reconcile_stale_backtests(app: FastAPI) -> None:
-    """Mark orphaned backtest runs as failed at boot time.
+async def _reconcile_stale_backtests(app: FastAPI, *, expired_only: bool = False) -> None:
+    """Settle unfinished backtest runs at boot or after their runtime limit.
 
     Args:
         app: FastAPI application instance.
+        expired_only: Keep workers within their runtime budget and shutdown grace.
     """
     try:
         repo: Repository = get_repository_dependency()
@@ -460,11 +464,34 @@ async def _reconcile_stale_backtests(app: FastAPI) -> None:
             bus_time=now,
             session_id=tracker.session_id,
             sequence_id=tracker.next_sequence("backtest_reconcile"),
+            expired_before=now - _BACKTEST_RECOVERY_AGE if expired_only else None,
         )
         if count > 0:
-            logger.info("Reconciled {} stale backtest run(s) as failed", count)
+            logger.info("Reconciled {} stale backtest run(s)", count)
     except Exception as exc:
         logger.warning("Backtest reconciliation failed (non-fatal): {}", exc)
+
+
+_BACKTEST_RECOVERY_AGE = timedelta(seconds=BACKTEST_WORKER_WALL_TIMEOUT_S + 120)
+
+
+async def _reconcile_expired_backtests(app: FastAPI) -> None:
+    """Retry after a database outage and recover abandoned shared API workers."""
+    while True:
+        await asyncio.sleep(60)
+        await _reconcile_stale_backtests(app, expired_only=True)
+
+
+@asynccontextmanager
+async def _backtest_recovery(app: FastAPI, *, shared_api: bool) -> AsyncGenerator[None]:
+    """Sweep stale rows and keep recovery running for the application lifespan."""
+    await _reconcile_stale_backtests(app, expired_only=shared_api)
+    recovery = asyncio.create_task(_reconcile_expired_backtests(app))
+    try:
+        yield
+    finally:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
 
 
 _TRADFI_EXPIRY_ALERT_WINDOW_DAYS = 14
@@ -1412,7 +1439,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         else:
             await process_factory.start_all_processes()
             await process_factory.spawn_per_wallet_executors()
-            await _reconcile_stale_backtests(app)
         plan_executor = process_factory.started_processes.get("plan_executor")
         app.state.plan_executor = plan_executor
         manager_ref: WebSocketConnectionManager = app.state.manager
@@ -1473,9 +1499,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await _warn_on_tradfi_near_expiry(settings)
         mcp_sub_app = app.state.mcp_sub_app
         try:
-            async with android_runtime_lifespan(
-                app, get_repository(settings.db_url)
-            ), mcp_sub_app.router.lifespan_context(mcp_sub_app), event_loop_watchdog():
+            async with (
+                android_runtime_lifespan(app, get_repository(settings.db_url)),
+                mcp_sub_app.router.lifespan_context(mcp_sub_app),
+                event_loop_watchdog(),
+                _backtest_recovery(app, shared_api=settings.server_api_only),
+            ):
                 logger.info("MCP sub-app session manager started")
                 yield
         except RuntimeError as exc:
@@ -1574,8 +1603,9 @@ def _include_device_routers(app: FastAPI) -> None:
 
 
 def _include_ai_review_routers(app: FastAPI) -> None:
-    """Register AI-review and read-only market-view observability routes."""
+    """Register AI-review, agent usage and market-view observability routes."""
     app.include_router(ai_review_router, prefix=API_PREFIX)
+    app.include_router(ai_agent_usage_router, prefix=API_PREFIX)
     app.include_router(market_view_router, prefix=API_PREFIX)
 
 
@@ -3022,6 +3052,9 @@ def _create_orders_executions_router() -> APIRouter:
         cycles (net of booked quote and applicable base execution fees and
         funding accruals; unpriced third-currency fees are excluded), whereas
         ``position_cycle_public_id`` identifies only the currently open cycle.
+        ``financing`` is ``cash`` or ``leverage`` only when the live Kraken
+        Spot shard's fill replay proves it on a current read, and ``unknown``
+        otherwise.
 
         Args:
             request: FastAPI request (provides REST tracker for provenance).
@@ -3045,11 +3078,15 @@ def _create_orders_executions_router() -> APIRouter:
                 wallet_public_ids=target_wallets,
                 current_marks=as_of is None,
             )
-            items = await _with_protect_eligibility(
+            items = await with_position_financing(
                 repo,
-                await build_position_payloads(repo, rows, processing_date),
-                _auth,
-                None if as_of is not None else processing_date,
+                await _with_protect_eligibility(
+                    repo,
+                    await build_position_payloads(repo, rows, processing_date),
+                    _auth,
+                    None if as_of is not None else processing_date,
+                ),
+                as_of is None,
             )
             tracker: SequenceTracker = request.app.state.rest_tracker
             sid = tracker.session_id

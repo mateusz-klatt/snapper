@@ -8,6 +8,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.mcp.tools import _ManualOrderCall
 from snapper.mcp.tools import _ManualOrderInput
 from snapper.mcp.tools import _prepare_manual_order
 from snapper.mcp.tools import register_mcp_tools
@@ -119,6 +120,6 @@ async def test_direct_mcp_numbers_before_repository(field: str, value: JsonValue
             caps_enforcer_getter=lambda: None,
             claims_getter=_make_claims,
             order=order,
-            tracker=tracker,
+            call=_ManualOrderCall(tracker),
         )
     repository_getter.assert_not_called()

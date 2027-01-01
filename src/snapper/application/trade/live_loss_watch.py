@@ -89,11 +89,8 @@ async def _judge(
 ) -> _Finding:
     """Find the missing outage steps and any reason to latch."""
     stage = outage_stage(position.seen_at, now)
-    overdue = (
-        stage != "latch"
-        and bool(position.pending)
-        and now - position.pending[0].detected_at >= LATCH_AFTER
-    )
+    review = position.funding_for_review(now)
+    overdue = stage != "latch" and bool(review) and now - review[0].detected_at >= LATCH_AFTER
     since = position.unresolved_since
     unresolved = since is not None and now - since >= BLOCK_AFTER
     if stage == "none" and not overdue and not unresolved:
@@ -113,7 +110,7 @@ async def _judge(
         )
     elif overdue and exposed and not latched:
         reason = (
-            f"{len(position.pending)} account funding entries unconfirmed for 15 minutes "
+            f"{len(review)} account funding entries unconfirmed for 15 minutes "
             "while the account may hold exposure"
         )
     return _Finding(position, steps, reason)

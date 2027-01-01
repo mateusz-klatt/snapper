@@ -47,6 +47,7 @@ import inspect
 import json
 import os
 import signal
+import sys
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -60,8 +61,13 @@ from loguru import logger
 
 from snapper.application.ai_review.service import _BUS_AI_REVIEW_DECISION_TOPIC
 from snapper.application.ai_review.service import get_ai_review_service
+from snapper.application.backtest.worker_limits import BACKTEST_RUNNER_CLASS
+from snapper.application.backtest.worker_limits import configure_backtest_worker
+from snapper.application.backtest.worker_limits import prevent_worker_process_creation
+from snapper.application.process_manager.registry import discover_backtest_strategies
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.config.bootstrap import is_managed_backtest_worker
 from snapper.config.settings import get_settings
 from snapper.core.event_loop_watchdog import exits_when_loop_stops
 from snapper.core.process_exit import EX_TEMPFAIL
@@ -306,6 +312,22 @@ def _uses_ai_review_listener(process_role: object) -> bool:
     return process_role is None or process_role == ProcessRoleEnum.STRATEGY.value
 
 
+def _run_managed_backtest(name: str, parameters: object) -> int:
+    """Run only the backtest target in a marked worker interpreter."""
+    if not isinstance(parameters, dict):
+        raise ValueError("Invalid managed backtest parameters")
+    run_id = parameters.get("run_public_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("A managed backtest requires a run_public_id")
+    configure_backtest_worker(ProcessRoleEnum.BACKTEST.value)
+    sys.addaudithook(prevent_worker_process_creation)
+    discover_backtest_strategies()
+    runner_class = _resolve_process_class(BACKTEST_RUNNER_CLASS, name, None)
+    runner = runner_class(run_public_id=run_id, worker_name=name)
+    _run_event_loop(_run_async_method(runner.start))
+    return 0
+
+
 def main() -> int:
     """Main entry point for subprocess process runner.
 
@@ -324,10 +346,12 @@ def main() -> int:
         or 1 for any other failure. Only market-data publishers are
         expected to signal an unavailable upstream.
     """
+    managed_backtest = is_managed_backtest_worker()
     setup_logging(
         level="INFO",
         json_logs=False,
-        logfile=resolve_subprocess_logfile(),
+        logfile=None if managed_backtest else resolve_subprocess_logfile(),
+        console_to_stderr=managed_backtest,
         diagnose=False,
     )
     log_kraken_sdk_patches_status()
@@ -353,6 +377,10 @@ def main() -> int:
     set_log_context(f"proc:{name}")
     logger.info(f"Process '{name}' starting (PID: {os.getpid()})")
     try:
+        if managed_backtest:
+            return _run_managed_backtest(name, class_parameters)
+        if config.get("role") == ProcessRoleEnum.BACKTEST.value:
+            raise ValueError("A backtest requires a managed worker environment")
         process_class = _resolve_process_class(class_path, name, template_name)
         instance = process_class(**class_parameters)
         target_method = getattr(instance, method)

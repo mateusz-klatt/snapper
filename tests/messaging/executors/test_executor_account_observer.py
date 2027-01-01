@@ -20,8 +20,11 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from asyncpg.exceptions import InterfaceError
+from sqlalchemy.exc import SQLAlchemyError
 
 import snapper.application.portfolio.walutomat_order_ownership_artifact as ownership_artifact
+from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.pnl_snapshot_planner import evaluate_basket
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.application.portfolio.spot_anchor_bootstrap import SpotAnchorObservation
@@ -29,6 +32,7 @@ from snapper.application.portfolio.spot_anchor_bootstrap import spot_anchor_boot
 from snapper.application.portfolio.spot_anchor_witness import WitnessOutcome
 from snapper.application.portfolio.walutomat_history_certificate import HistoryRangeEvidence
 from snapper.application.portfolio.walutomat_history_certificate import SpotHistoryRangeCapture
+from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PortfolioDriftEpisodeTransitionRow
@@ -2007,6 +2011,136 @@ class TestAccountObserverHandler:
         assert ex._account_observer_failure_count == start + 1
         assert "account_observer" not in ex._task_last_pass
         sleep_mock.assert_awaited_once_with(_ACCOUNT_OBSERVE_INTERVAL_S)
+
+    @pytest.mark.asyncio
+    async def test_reservation_close_wakes_one_new_account_observation(self) -> None:
+        """Keep the next observation in the same serialized loop.
+
+        Given: A cash poll that cannot finish its proof while a reservation is open.
+        When: The final closure commits before the first poll finishes.
+        Then: Exactly one fresh poll starts after the original one returns.
+        """
+        ex = _make_executor()
+        holding = asyncio.Event()
+        finish = asyncio.Event()
+        committed = asyncio.Event()
+        events: list[str] = []
+
+        async def eligible() -> bool:
+            """Return the durable closure status supplied by the test."""
+            return committed.is_set()
+
+        async def observe_once() -> bool:
+            """Record each entry so the test can see if polls overlap."""
+            if events:
+                assert events == ["blocked", "returned"]
+                events.append("fresh")
+                ex.running = False
+                return True
+            ex._spot_account_reread.blocked_on_reservation(eligible)
+            events.append("blocked")
+            holding.set()
+            await finish.wait()
+            events.append("returned")
+            return True
+
+        ex._observe_account_once = AsyncMock(side_effect=observe_once)
+        with patch("snapper.messaging.executors.base.asyncio.sleep", new_callable=AsyncMock):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                group.create_task(ex._account_observer_handler())
+                await holding.wait()
+                committed.set()
+                assert events == ["blocked"]
+                finish.set()
+        assert events == ["blocked", "returned", "fresh"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            "clear",
+            "blocked",
+            "rotated",
+            "mid_read",
+            "missing_key",
+            "revoked",
+            "busy",
+            "new_order",
+            "database",
+            "connection_refused",
+            "driver",
+        ],
+    )
+    async def test_reservation_probe_stays_on_the_original_executor_scope(
+        self, outcome: str
+    ) -> None:
+        """Use a read-only proof only while the original client and credential are current.
+
+        Given: A committed cash refusal with a recorded reservation blocker.
+        When: The proof succeeds, remains blocked, loses its scope, or the database fails.
+        Then: Only live proof from that same scope can shorten the next observer wait.
+        """
+        ex = _make_executor()
+        key = CredentialVersion(
+            "key", ex.wallet_public_id, "kraken", "api_key_secret", datetime.now(UTC)
+        )
+        ex.loaded_credential_revision = MagicMock(return_value=key)
+        ex.exchange_client = MagicMock(spec=KrakenExchangeClient)
+        ex._portfolio_reconciliation_dispatch_open = True
+        not_interrupted = MagicMock(return_value=False)
+        watch = MarginCashWatch(
+            ex.exchange_client,
+            None if outcome == "missing_key" else key,
+            not_interrupted,
+            MagicMock(return_value=not_interrupted),
+            MagicMock(return_value=("session", 1)),
+        )
+        session = ex.repository.session.return_value.__aenter__.return_value
+        blockers = frozenset({"a", "b"})
+
+        async def read_reservations(*_args: object) -> bool:
+            """Model the ready, pending, rotated, and unavailable database responses."""
+            error = {
+                "database": SQLAlchemyError,
+                "connection_refused": ConnectionRefusedError,
+                "driver": InterfaceError,
+            }.get(outcome)
+            if error is not None:
+                raise error("offline")
+            if outcome == "mid_read":
+                ex.loaded_credential_revision.return_value = None
+            if outcome == "new_order":
+                ex._order_generation += 1
+            return outcome != "blocked"
+
+        with (
+            patch.object(type(ex._spot_account_reread), "blocked_on_reservation") as arm,
+            patch.object(
+                base_module, "margin_cash_key_current", return_value=outcome != "revoked"
+            ) as current,
+            patch.object(
+                base_module, "spot_reservation_clear_after_fill", side_effect=read_reservations
+            ) as read,
+        ):
+            ex._arm_spot_account_reread(ex.repository, watch, blockers)
+            proof = arm.call_args.args[0]
+            if outcome in {"rotated", "missing_key"}:
+                ex.loaded_credential_revision.return_value = None
+            if outcome == "busy":
+                ex._order_inflight_started = 1.0
+            expected = {
+                "clear": True,
+                "blocked": False,
+                "busy": False,
+                "new_order": False,
+            }.get(outcome)
+            assert await proof() is expected
+            if outcome in {"clear", "revoked"}:
+                current.assert_awaited_once_with(ex.repository, key)
+            if outcome in {"rotated", "busy", "missing_key"}:
+                read.assert_not_awaited()
+            else:
+                read.assert_awaited_once_with(session, ex.wallet_public_id, blockers)
 
 
 class TestPortfolioReconciliationOrchestration:

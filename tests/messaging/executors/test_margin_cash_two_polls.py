@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from unittest.mock import DEFAULT
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
+from snapper.application.portfolio import margin_cash_observation
 from snapper.application.portfolio import margin_cash_poll
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.config.credentials import CredentialVersion
@@ -29,6 +31,7 @@ from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import NativeBalanceObservation
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
+from snapper.messaging.executors import base
 from tests.application.portfolio import test_margin_cash_processing_integration as cash
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _entry
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _executor
@@ -178,6 +181,83 @@ async def test_two_executor_polls_open_then_match_kraken_spot_cash(
         call(prior.window_end_second - 1, first_end, None),
         call(first_end - 1, first_end + 200, None),
     ]
+
+
+async def test_missed_ledger_pass_gets_one_fresh_observation(seeded_wallet: cash._Run) -> None:
+    """Reconcile a quiet Spot account again after a ledger timeout.
+
+    Given: Two ordinary polls established a match with 300 seconds of balance authority.
+    When: The next settled ledger read times out and the prior verdict suppresses fallback.
+    Then: The original deadline holds and only a new snapshot and settled cut restore authority.
+    """
+    run = seeded_wallet
+    await cash._ledger_receipt(run, cash._Cycle(0, account_read=0, logical_start=0, end=30), None)
+    service, client = _configured_executor(run)
+    start = run.origin + timedelta(seconds=120, microseconds=125_000)
+    pauses: list[float] = []
+    interim: list[tuple[str, bool, datetime | None]] = []
+    with (
+        freeze_time_around_running_loop(start) as clock,
+        patch.object(margin_cash_poll, "asyncio", wraps=asyncio) as poll_loop,
+        patch.object(margin_cash_poll, "margin_cash_asset_catalog", return_value=cash._CATALOG),
+        patch.object(service, "_schedule_account_state_changed") as changed,
+        patch.object(service, "_schedule_portfolio_drift_notification"),
+    ):
+        poll_loop.sleep = AsyncMock(side_effect=clock.tick)
+        assert await service._observe_account_once()
+        clock.move_to(start + timedelta(seconds=200))
+        assert await service._observe_account_once()
+        clock.move_to(start + timedelta(seconds=400))
+        changed.reset_mock()
+
+        async def pause(seconds: float) -> None:
+            pauses.append(seconds)
+            if len(pauses) == 1:
+                clock.tick(seconds)
+            else:
+                service.running = False
+
+        async def settle(seconds: float) -> None:
+            clock.tick(seconds)
+            if pauses:
+                (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
+                    [run.scope.wallet_public_id]
+                )
+                view = build_portfolio_reconciliation_view(context, datetime.now(UTC))
+                interim.append((view.effective_status, view.is_authoritative, view.evaluated_at))
+
+        poll_loop.sleep = AsyncMock(side_effect=settle)
+        with (
+            patch.object(base, "asyncio", wraps=asyncio) as executor_loop,
+            patch.object(base.SpotAccountReread, "wait", side_effect=pause),
+            patch.object(margin_cash_poll, "logger") as log,
+            patch.object(
+                margin_cash_observation,
+                "run_kraken_margin_ledger_observation",
+                wraps=margin_cash_observation.run_kraken_margin_ledger_observation,
+            ) as ledger,
+        ):
+            executor_loop.sleep = AsyncMock(side_effect=pause)
+            ledger.side_effect = [TimeoutError("private response"), DEFAULT]
+            await service._account_observer_handler()
+        log.info.assert_called_once_with(
+            "Kraken cash fallback not published ({})", "observation_failed"
+        )
+        assert pauses == pytest.approx([10, 138.95])
+        assert interim == [("stale", False, start + timedelta(seconds=261.05))]
+        assert client.read_native_balance_observation.await_count == 4
+        assert [event.kwargs["kind"] for event in changed.call_args_list] == [
+            "snapshot",
+            "snapshot",
+            "reconciliation",
+        ]
+        (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
+            [run.scope.wallet_public_id]
+        )
+        view = build_portfolio_reconciliation_view(context, datetime.now(UTC))
+        assert view.effective_status == "matched" and view.is_authoritative
+        assert view.evaluated_at == start + timedelta(seconds=532.1)
+        assert view.authoritative_until == start + timedelta(seconds=771.05)
 
 
 @pytest.mark.parametrize(

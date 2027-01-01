@@ -423,6 +423,22 @@ class _DigestContext:
     inspection: _RowInspection
 
 
+@dataclass(frozen=True, repr=False)
+class _WalutomatOpeningBinding:
+    """Immutable scope of one clean current scan, for local comparison at seal time."""
+
+    scan_digest: str
+    wallet_public_id: str
+    mode: str
+    credential_public_id: str
+    credential_revision_timestamp: datetime
+    credential_type: str
+    end_item_id: int
+    population_digest: str
+    totals: tuple[tuple[str, Decimal], ...]
+    reserved: tuple[tuple[str, Decimal], ...]
+
+
 @dataclass(frozen=True)
 class WalutomatVenueScanReport:
     """Deterministic outcome and content-addressed digest of one Walutomat scan."""
@@ -455,6 +471,7 @@ class WalutomatVenueScanReport:
     history_attribution_identifier_counts: _HistoryAttributionIdentifierCounts = (
         _HistoryAttributionIdentifierCounts()
     )
+    _opening_binding: _WalutomatOpeningBinding | None = field(default=None, repr=False)
 
     def to_public_log_summary(self) -> JsonObject:
         """Render non-secret scan counts, bounds, sources, verdict, and digest.
@@ -1952,11 +1969,52 @@ def _canonical_boundary(evidence: WalutomatBoundaryEvidence | None) -> JsonObjec
     }
 
 
-def _canonical_scan_digest(
+def _population_digest(population: SpotOwnedOrderPopulation) -> str:
+    """Use the scan's complete canonical command, audit, event, and lineage evidence."""
+    encoded = json.dumps(
+        _canonical_population_evidence(population),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _opening_binding(
+    scan_input: WalutomatVenueScanInput, digest: str, end_item_id: int | None
+) -> _WalutomatOpeningBinding | None:
+    """Freeze the independently observable subset of a clean live scan at its current tip."""
+    if (
+        scan_input.mode != "live"
+        or scan_input.since != WALUTOMAT_SCAN_SINCE
+        or scan_input.credential_type != "rsa_pem"
+        or scan_input.credential_public_id is None
+        or scan_input.credential_revision_timestamp is None
+        or end_item_id is None
+        or not scan_input.venue_balances
+    ):
+        return None
+    balances = sorted(scan_input.venue_balances.items())
+    return _WalutomatOpeningBinding(
+        scan_digest=digest,
+        wallet_public_id=scan_input.wallet_public_id,
+        mode=scan_input.mode,
+        credential_public_id=scan_input.credential_public_id,
+        credential_revision_timestamp=scan_input.credential_revision_timestamp,
+        credential_type=scan_input.credential_type,
+        end_item_id=end_item_id,
+        population_digest=_population_digest(scan_input.population),
+        totals=tuple((currency, entry.total) for currency, entry in balances),
+        reserved=tuple((currency, entry.reserved) for currency, entry in balances),
+    )
+
+
+def _canonical_scan_bytes(
     scan_input: WalutomatVenueScanInput,
     context: _DigestContext,
-) -> str:
-    """Compute the deterministic SHA-256 digest binding all proof rows, balances, and population."""
+) -> bytes:
+    """Serialize the exact bytes that bind all proof rows, balances, and population."""
     history = scan_input.history
     proof_rows: list[JsonValue] = (
         []
@@ -2037,7 +2095,7 @@ def _canonical_scan_digest(
     encoded = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     )
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return encoded.encode("utf-8")
 
 
 def _evaluate_history_and_balances(
@@ -2112,6 +2170,21 @@ def evaluate_walutomat_venue_scan(
     Returns:
         Deterministic scan report with named refusals and SHA-256 digest.
     """
+    report, _ = evaluate_walutomat_venue_scan_with_receipt(scan_input)
+    return report
+
+
+def evaluate_walutomat_venue_scan_with_receipt(
+    scan_input: WalutomatVenueScanInput,
+) -> tuple[WalutomatVenueScanReport, bytes]:
+    """Evaluate one opening scan and keep the canonical input separate from its report.
+
+    Args:
+        scan_input: Pure bracketed venue reads and atomic owned-order population.
+
+    Returns:
+        Deterministic report and the sensitive canonical bytes covered by its digest.
+    """
     well_formed = _payload_is_well_formed(scan_input)
     since_utc = (
         scan_input.since.astimezone(UTC)
@@ -2160,7 +2233,7 @@ def evaluate_walutomat_venue_scan(
     )
     history = scan_input.history
     end_item_id = None if history is None else history.end_item_id
-    digest = _canonical_scan_digest(
+    canonical = _canonical_scan_bytes(
         scan_input,
         _DigestContext(
             verdict=verdict,
@@ -2171,7 +2244,8 @@ def evaluate_walutomat_venue_scan(
             inspection=inspection,
         ),
     )
-    return WalutomatVenueScanReport(
+    digest = hashlib.sha256(canonical).hexdigest()
+    report = WalutomatVenueScanReport(
         verified_boundary_row_count=inspection.verified_boundary_row_count,
         verdict=verdict,
         refusals=ordered_refusals,
@@ -2200,7 +2274,13 @@ def evaluate_walutomat_venue_scan(
         statement_sources=dict(WALUTOMAT_STATEMENT_SOURCES),
         history_attribution_counts=inspection.history_attribution_counts,
         history_attribution_identifier_counts=inspection.history_attribution_identifier_counts,
+        _opening_binding=(
+            _opening_binding(scan_input, digest, end_item_id)
+            if verdict == WALUTOMAT_CLEAN_VERDICT and is_current_tip
+            else None
+        ),
     )
+    return report, canonical
 
 
 def verify_two_walutomat_venue_scans(

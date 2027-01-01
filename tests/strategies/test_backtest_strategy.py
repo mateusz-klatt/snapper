@@ -11,6 +11,7 @@ import pytest
 import zmq
 import zmq.asyncio
 
+from snapper.application.backtest.cancel import CancelProbe
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.drain import DrainCoordinator
 from snapper.application.backtest.endpoints import allocate_replay_endpoints
@@ -440,6 +441,35 @@ class TestStrategyFactory:
 
         state.cancel_probe.check.assert_awaited_once()
         assert len(state.pending_batch) == 1
+
+    @pytest.mark.timeout(10)
+    async def test_final_batch_observes_cancel_after_last_frame(self) -> None:
+        """Probe cancellation when evaluating the final buffered candle.
+
+        Given: A replay has acknowledged its last candle and the operator cancels.
+        When: The engine evaluates the buffered candle without receiving another frame.
+        Then: The replay handler stops before evaluation and leaves the original handler unchanged.
+        """
+        repository = AsyncMock()
+        repository.get_run.return_value = {"status": "cancel_requested"}
+        state = _make_state(expected_topics=frozenset())
+        state.cancel_probe = CancelProbe(repository, state.run_public_id)
+        config = _strategy_config(inputs=["market.kraken.BTC-USD.candles.1h"])
+        strategy = make_backtest_replay_strategy(
+            inner_class=_NoopStrategy,
+            inner_config=config,
+            state=state,
+            drain=DrainCoordinator(),
+            local_xsub="inproc://local-xsub",
+            local_xpub="inproc://local-xpub",
+        )
+        payload = _candle_payload(T1, 100.0).decode()
+        with pytest.raises(asyncio.CancelledError):
+            await strategy._handle_candle_data("BTC-USD", payload)
+        repository.get_run.assert_awaited_once()
+        original = _NoopStrategy(config)
+        assert await original._handle_candle_data("BTC-USD", payload) == []
+        assert original.handled_calls == [("BTC-USD", payload)]
 
     @pytest.mark.timeout(10)
     async def test_listen_loop_marks_strategy_stopped_on_exception(self) -> None:

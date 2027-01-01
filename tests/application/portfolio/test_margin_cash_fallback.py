@@ -18,8 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio import margin_round_trips
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
+from snapper.application.portfolio.margin_cash_fallback import _current_certified_verdict_id
 from snapper.application.portfolio.margin_cash_fallback import _incomplete
-from snapper.application.portfolio.margin_cash_fallback import _prior_verdict_is_current
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.data.models import KNOWN_TO_MAX
@@ -290,11 +291,13 @@ async def test_concurrent_certified_result_survives_until_its_deadline(
         repo.record_certified_margin_cash_verdict(cash_verdict.evaluation, cash_verdict.evidence),
         record_margin_cash_fallback(repo, request, now),
     )
-    assert skipped is None
     (before,) = await repo.get_portfolio_reconciliation_read_contexts([request.wallet_public_id])
-    assert build_portfolio_reconciliation_view(before, now).is_authoritative
+    view_before = build_portfolio_reconciliation_view(before, now)
+    assert view_before.is_authoritative and view_before.current_observation_id is not None
+    retained = PreservedMarginCashVerdict(view_before.current_observation_id)
+    assert skipped == retained
     deadline = cash_verdict.pending.authoritative_until
-    assert await record_margin_cash_fallback(repo, request, deadline) is None
+    assert await record_margin_cash_fallback(repo, request, deadline) == retained
     assert await _count(repo) == 1
     late = deadline + timedelta(microseconds=1)
     assert await record_margin_cash_fallback(repo, request, late) is not None
@@ -393,7 +396,7 @@ async def test_missing_certificate_predecessor_cannot_be_overwritten(
             patch.object(session, "get", return_value=None),
             pytest.raises(RuntimeError, match="Missing current margin"),
         ):
-            await _prior_verdict_is_current(session, context, now)
+            await _current_certified_verdict_id(session, context, now)
     assert await _count(repo) == 1
 
 

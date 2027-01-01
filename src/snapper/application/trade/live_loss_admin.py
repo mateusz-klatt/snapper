@@ -447,8 +447,9 @@ async def wallet_loss_status(session: AsyncSession, wallet_id: str) -> LiveLossS
     funding = []
     if position is not None:
         sealed = await store.budget_reference(position.anchor, position.anchor.sample_id)
-        amounts = _funding_amounts(position.pending, valid, newest, sealed)
-        funding = [_funding_status(row, amounts[row.ledger_id]) for row in position.pending]
+        review = position.funding_for_review(now)
+        amounts = _funding_amounts(review, valid, newest, sealed)
+        funding = [_funding_status(row, amounts[row.ledger_id]) for row in review]
     return LiveLossStatus(
         wallet_public_id=wallet_id,
         account_id=account_id,

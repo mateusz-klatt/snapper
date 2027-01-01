@@ -216,8 +216,13 @@ class GuardCase:
 
 
 @pytest.fixture
-async def case(tmp_path: Path) -> AsyncIterator[GuardCase]:
-    """Mount the process routes over an empty ledger."""
+async def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[GuardCase]:
+    """Mount the process routes over an empty ledger.
+
+    The read limit of the guard is far away, because these tests are about what the
+    guard decides and a busy computer can need longer than the limit of production.
+    """
+    monkeypatch.setattr(strategy_guard, "READ_TIMEOUT_SECONDS", 600.0)
     url = f"sqlite+aiosqlite:///{tmp_path / 'guard.db'}"
     repo = get_repository(url)
     assert isinstance(repo, SQLAlchemyRepository)
@@ -528,3 +533,22 @@ async def test_a_launch_without_parameters_is_unknown(
     refused = await case.request("disable")
     assert refused.status_code == 409
     assert refused.json()["detail"]["error_code"] == "live_strategy_exposure_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_a_read_over_the_limit_counts_as_unknown(
+    case: GuardCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A guard that can't read in time refuses instead of guessing.
+
+    Given: A live strategy without a position, and a read limit that is already over.
+    When: An operator disables the strategy.
+    Then: The request is refused as unknown and the strategy stays enabled.
+    """
+    await case.store()
+    await case.ledger.instrument("BTC-EUR")
+    monkeypatch.setattr(strategy_guard, "READ_TIMEOUT_SECONDS", 0.0)
+    refused = await case.request("disable")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error_code"] == "live_strategy_exposure_unavailable"
+    assert await case.enabled()

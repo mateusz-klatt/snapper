@@ -211,6 +211,15 @@ _ALLOWED_FINDINGS: tuple[AllowedFinding, ...] = (
         FindingSignature(
             "backend",
             "src/snapper/data/repository.py",
+            "role-comparison",
+            "AiAgentUsageReport.role == role",
+        ),
+        "answer telemetry lookup by persisted report kind after global read authorization",
+    ),
+    AllowedFinding(
+        FindingSignature(
+            "backend",
+            "src/snapper/data/repository.py",
             "role-query-membership",
             "User.role.in_(_HUMAN_DESK_MEMBER_ROLE_VALUES)",
         ),

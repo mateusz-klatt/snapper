@@ -3,7 +3,8 @@
 This module validates receipt envelopes, cursor chains, page clocks, cross-chain
 overlap membership, and quiet-band timing. It does not parse numeric posting
 amounts, fees, or balances (such as ``"NaN"``); exact numeric validation belongs
-in ``margin_cash_certificate`` and ``margin_cash_replay``.
+in ``margin_cash_certificate`` and ``margin_cash_replay``. Only a ``staking``
+entry needs its amount and fee here, because they decide whether it is a reward.
 """
 
 import json
@@ -683,6 +684,15 @@ def _classification_start(proof: NativeWindowProof) -> Decimal:
     return start
 
 
+def _is_supported(row: VenueLedgerEntryRecord) -> bool:
+    """Tell whether the cash replay can account for a posting of this shape."""
+    return (
+        (row.ledger_type, row.subtype) in _SUPPORTED_POSTINGS
+        or row.is_staking_reward
+        or is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+    )
+
+
 def _diagnose_postings(
     proof: NativeWindowProof,
     rows: list[VenueLedgerEntryRecord],
@@ -723,10 +733,7 @@ def _diagnose_postings(
         if stamp >= classify_from:
             if row.ledger_type in _FLEXLINE_TYPES:
                 flexline.add(ledger_id)
-            if (
-                not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
-                and (row.ledger_type, row.subtype) not in _SUPPORTED_POSTINGS
-            ):
+            if not _is_supported(row):
                 unsupported.add(ledger_id)
     missing_stored = tuple(ledger_id for ledger_id in required_ids if ledger_id not in first)
     reason = _posting_reason(conflicts, overlap_mismatches, missing_stored, flexline, unsupported)
@@ -887,6 +894,25 @@ def _decimal_seconds(elapsed: timedelta, origin_second: int = 0) -> Decimal:
     return Decimal((micros.sign, micros.digits, -6))
 
 
+def covers_quiet_band_start(
+    wire_start_second: int, balance_started_at: datetime, settle_margin_seconds: Decimal
+) -> bool:
+    """Require the quiet band's first instant to be inside the exclusive wire bound.
+
+    Args:
+        wire_start_second: Exclusive Kraken wire start.
+        balance_started_at: Earliest observation bound to the balance comparison.
+        settle_margin_seconds: Exact nonnegative margin before the balance.
+
+    Returns:
+        Whether the window can prove the start of the quiet band.
+    """
+    balance = _decimal_seconds(balance_started_at - _UNIX_EPOCH)
+    return Context(prec=_MAX_TIME_TEXT_LENGTH + 18).subtract(
+        balance, settle_margin_seconds
+    ) > Decimal(wire_start_second)
+
+
 def check_cut_timing(timing: CutTimingInput) -> str | None:
     """Return the first refusal reason or confirm that the closing cut is safe.
 
@@ -919,7 +945,7 @@ def check_cut_timing(timing: CutTimingInput) -> str | None:
 
     balance = _decimal_seconds(timing.balance_started_at - _UNIX_EPOCH)
     context = Context(prec=_MAX_TIME_TEXT_LENGTH + 18)
-    if context.subtract(balance, margin) <= Decimal(timing.wire_start_second):
+    if not covers_quiet_band_start(timing.wire_start_second, timing.balance_started_at, margin):
         return "cut_band_outside_window"
     for text in timing.posting_times_text:
         stamp = _posting_time(text)

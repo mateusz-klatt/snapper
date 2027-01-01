@@ -1151,6 +1151,37 @@ Permission `read:orders`, and the same wallets as `GET /api/orders`.
 GET /api/orders/not-placed?hours=24&limit=20
 ```
 
+### GET /api/orders/futures-keeper-rounds
+
+Rounds of the futures loop (the futures target keeper on Kraken Futures),
+the newest opening first, one row per round from the loop's own journal. The
+loop creates no trade commands, so `GET /api/orders` doesn't have these
+orders. The read changes nothing, and a round can't be canceled: every row
+has `source: "futures_keeper"` and `cancelable: false`.
+
+Permission `read:orders`, and the same wallets as `GET /api/orders`.
+
+| Parameter | Default | |
+|---|---|---|
+| `mode` | both | `live` or `dry_run` |
+| `days` | 30 | how far back a round may have begun, at most 366 |
+| `limit` | 50 | at most 200 |
+| `operator_public_id`, `wallet_public_id` | | optional scope |
+
+Amounts are exact decimal text, prices and money in USD, and `null` means
+unknown. `initiator` is `strategy` for round 0 of a trading day and
+`operator` for a test that an operator started. `outcome` is `in_progress`
+until the loop records the end, `closed` with a known result, `unknown`
+when the recorded executions don't add up, or `not_opened` when no opening
+order executed. `result_usd` is the profit after fees without funding, and
+`null` for `in_progress` and `unknown`. `fee_source` is `estimated` while
+an execution still carries the assumed taker fee, and then the result is
+estimated too.
+
+```http
+GET /api/orders/futures-keeper-rounds?mode=live&days=7
+```
+
 ### Order proposals of an assistant
 
 An assistant proposes a paper order over MCP, and its owner decides here. All
@@ -1293,7 +1324,12 @@ Any other storage failure, including a different unique constraint, returns
 `500`, so a client never treats an unrelated failure as "this order already
 exists". To reconcile after an unknown create outcome, list execution plans:
 each plan carries its `idempotency_key`. The MCP `submit_manual_order` tool
-applies the same rule.
+also tells a taken key apart from other storage failures, but answers a taken
+key differently: an identical retry gets the first try's stored outcome, and a
+request it can't match to the first one gets `idempotency_key_reused` with
+`outcome: unknown` and `send_again: false`, because the first request with that
+key may have sent an order. See
+[AI integration](ai-integration.md) for every answer.
 
 Tokenized-asset and derivative creation retain explicit accounting refusals,
 including when a stale catalog capability allows the instrument. Cancellation
@@ -1551,6 +1587,15 @@ another operator is therefore `false`, and clients should hide those actions
 rather than meet a `403`. Point-in-time reads (`as_of` set) and published
 position events leave it `null`.
 
+Each position also carries `financing`: `cash` for a proven unleveraged Kraken
+Spot holding, `leverage` for a proven Kraken Spot margin position, and
+`unknown` for everything else. It is proven only on a current read, from the
+same shard pool fill replay that Kraken Spot order admission enforces; the side
+or the instrument never decide it. Other venues, paper positions, flat rows,
+point-in-time reads (`as_of` set), and published position events carry
+`unknown`. Clients should show leveraged closing guidance only for
+`leverage` and plain selling guidance only for `cash`.
+
 **Request:**
 
 ```http
@@ -1594,6 +1639,7 @@ GET /api/positions
             "mode": "live",
             "position_cycle_public_id": "019e1a2b-4d5e-7f6a-8b9c-0d1e2f3a4b5c",
             "can_protect": true,
+            "financing": "leverage",
             "is_dust": false,
             "quantity_decimals": 8,
             "price_decimals": 1
@@ -1788,9 +1834,10 @@ revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
 Kraken Spot accounts using `margin_ledger_replay` can report a certified
-comparison of their balances. The interval can contain trades with leverage if
-one fill opened the position and one fill closed all of it. The first accepted reading
-establishes the opening and reports `incomplete` with
+comparison of their balances. The interval can contain staking rewards, and it can
+contain trades with leverage if one fill opened the position and one fill closed
+all of it. The first accepted reading establishes the opening and reports
+`incomplete` with
 `awaiting_closing_capture` until a later reading can be compared.
 After a matched interval of at least six hours, the closing cut can become
 the next opening. The published result keeps its original `anchor_public_id`

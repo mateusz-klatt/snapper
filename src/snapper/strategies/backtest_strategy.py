@@ -1,11 +1,11 @@
-"""BacktestReplayStrategy factory — dynamic subclass with 4 backtest overrides.
+"""BacktestReplayStrategy factory — dynamic subclass with replay overrides.
 
 Used by the ZMQ replay engine to wrap any concrete
 ``BaseStrategy`` subclass in a stateless replay shim. The wrapped strategy
 runs the same indicator + signal logic as in production but receives
 candles from a per-run replay broker instead of the live bus, and never
 publishes orders or heartbeats.
-Four overrides relative to ``BaseStrategy``
+Replay-specific methods
 1. ``start()``: skips ``_subscribe_inputs`` (which sleeps and subscribes to
    system topics) and skips ``_heartbeat_task``. Calls a market-only
    ``_replay_subscribe`` and the standard ``_setup_publisher`` then creates
@@ -26,6 +26,8 @@ Four overrides relative to ``BaseStrategy``
    bumps ``drain.on_processed`` inside the market guard, and on exception
    sets ``self._running = False`` before re-raising so the base class's
    stop-side invariant survives.
+5. ``_handle_candle_data()``: reports progress for each evaluated candle and
+   bounds inactivity even while the engine flushes the final batch.
 The factory attaches ``state``, ``drain``, ``local_xsub``, and
 ``local_xpub`` via private instance attributes after construction, so the
 module-level override functions stay stateless and the public factory
@@ -33,6 +35,8 @@ contract remains unchanged.
 """
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
@@ -54,10 +58,12 @@ from snapper.data.repository_types import CandleRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
+from snapper.messaging.publishers import replay_publisher
 from snapper.messaging.publishers.replay_publisher import WARMUP_PUBLIC_ID
 from snapper.messaging.schemas.data import CandleData
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.models import StrategyConfig
+from snapper.strategies.models import StrategySignal
 
 _REPLAY_STATE_ATTR = "_backtest_replay_state"
 _REPLAY_DRAIN_ATTR = "_backtest_replay_drain"
@@ -253,6 +259,22 @@ async def _listen_replay_loop(self: BaseStrategy) -> None:
         raise
 
 
+def _watch_candle_handler(
+    inner_class: type[BaseStrategy],
+) -> Callable[[BaseStrategy, str, str], Awaitable[list[StrategySignal]]]:
+    """Wrap the original strategy handler with replay-only progress tracking."""
+
+    async def handle(strategy: BaseStrategy, instrument: str, payload: str) -> list[StrategySignal]:
+        drain = _replay_drain(strategy)
+        async with drain.progress_timeout(replay_publisher.DRAIN_TIMEOUT_S):
+            await _probe_replay_cancel(_replay_state(strategy))
+            signals = await inner_class._handle_candle_data(strategy, instrument, payload)
+        drain.on_progress()
+        return signals
+
+    return handle
+
+
 def make_backtest_replay_strategy(
     inner_class: type[BaseStrategy],
     inner_config: StrategyConfig,
@@ -287,7 +309,8 @@ def make_backtest_replay_strategy(
         "_replay_subscribe": _replay_subscribe,
         "_setup_publisher": _setup_replay_publisher,
         "_listen_loop": _listen_replay_loop,
-        "__doc__": "Replay-shimmed strategy with 4 backtest overrides.",
+        "_handle_candle_data": _watch_candle_handler(inner_class),
+        "__doc__": "Strategy with replay-specific behavior.",
     }
     mixin_cls = type("_BacktestReplayMixin", (inner_class,), overrides)
     instance = mixin_cls(inner_config)

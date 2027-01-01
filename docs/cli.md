@@ -1211,6 +1211,10 @@ snapper db-seed [OPTIONS]
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `--profile` | string | `dev` | Seed profile name (e.g. dev, prod) |
+| `--check` | flag | off | Only read and validate the profile, without the database |
+
+`make docker-migrate-dev` and `make docker-migrate-prod` run `--check` before `db-init`. A profile
+that is missing, unreadable or invalid then stops them before the database changes.
 
 ## Users
 
@@ -2256,8 +2260,19 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME --confirm-real-money [--idempotency-key KEY] [--reference-price USD]
 snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --expected-trip TRIPPED_AT --reason "Reviewed all keeper rounds"
 snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME --accept-round ROUND_ID --reason "Reviewed missing P&L"
+snapper futures-keeper round-fee --wallet WALLET_ID --instrument ETH-USD-PERP --day YYYY-MM-DD
 ```
 
+- **`round-fee`** compares the estimated fee of one finished live round with
+    its verified Kraken fee. Use the keeper plan's trading date and add
+    `--round-number N` for a manual round. It uses the wallet's stored Kraken
+    Futures credential and that credential's environment. The JSON reports
+    `history_access_denied` and a `null` real fee if Kraken refuses access.
+    If the keeper finished a round with an unknown result, the command skips
+    credential and history lookups. It returns `unknown` and a `null` real fee.
+    The estimate covers only the executions recorded in the journal.
+    The comparison is read-only and for operator review. See the
+    [operations runbook](operations.md#futures-target-keeper).
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, active durable live requests in
     `manual_requests`, and open positions and results per contract.
@@ -2300,12 +2315,16 @@ snapper futures-keeper reset-loss --wallet WALLET_ID --mode live --operator NAME
     Futures account identity) and sends a real order. Optional
     `--idempotency-key KEY` makes retries idempotent (explicit blank keys are
     refused before touching the database; omitting the flag generates a fresh
-    key). Optional `--reference-price USD` overrides the stored candle price
-    used to check the 25 USD cap. The switch has to
-    be `dry_run` for a played test and `on` for a real one. The command refuses
-    at once if the switch, the stop, the target, the loss limit, an open
-    position or another request speaks against the test. The loop also checks
-    wallet-wide risk, including outside positions, before an opening can leave.
+    key). To check the 25 USD cap, a new live request uses the latest stored
+    candle close with an opening time between 48 hours before the request and
+    the request time, inclusive. If that close is missing or nonpositive, the
+    request requires `--reference-price USD`.
+    A keyed replay can reuse the reference already stored on the request.
+    The switch has to be `dry_run` for a played test and `on` for a real one.
+    The command refuses at once if the switch, the stop, the target, the loss
+    limit, an open position or another request speaks against the test. The
+    loop also checks wallet-wide risk, including outside positions, before an
+    opening can leave.
     If there is no evidence of what an opening order did, the command reports
     an unknown outcome.
 

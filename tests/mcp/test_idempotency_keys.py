@@ -7,6 +7,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from snapper.core.json_types import JsonObject
+from snapper.mcp.tools import _ManualOrderCall
 from snapper.mcp.tools import _ManualOrderInput
 from snapper.mcp.tools import _prepare_manual_order
 from snapper.mcp.tools import register_mcp_tools
@@ -78,6 +79,6 @@ async def test_oversized_direct_mcp_idempotency_key_before_repository() -> None:
             caps_enforcer_getter=lambda: None,
             claims_getter=_make_claims,
             order=order,
-            tracker=SequenceTracker(),
+            call=_ManualOrderCall(SequenceTracker()),
         )
     repository_getter.assert_not_called()

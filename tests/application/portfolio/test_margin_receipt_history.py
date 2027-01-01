@@ -346,20 +346,35 @@ async def test_unlinked_failed_attempt_is_scoped(history: AsyncSession, foreign:
     assert (await _history(history, last)).certified is foreign
 
 
-@pytest.mark.parametrize("kind", ["flexlinetransfer", "flexlineinterest", "withdrawal"])
-async def test_earlier_liability_or_unsupported_posting(history: AsyncSession, kind: str) -> None:
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("flexlinetransfer", "flexline_posting_unsupported"),
+        ("flexlineinterest", "flexline_posting_unsupported"),
+        ("withdrawal", "unsupported_posting"),
+        ("staking", None),
+    ],
+)
+async def test_earlier_posting_blocks_both_histories_unless_it_is_a_reward(
+    history: AsyncSession, kind: str, reason: str | None
+) -> None:
     """A clean final page cannot erase an unsupported historical posting.
 
-    Given: An unsupported posting in the first of two otherwise continuous windows.
-    When: The witness requires both intervals.
-    Then: The earlier evidence blocks certification.
+    Given: A liability, a withdrawal or a staking reward in the first of two continuous windows.
+    When: The cash history or the dated loan history requires both intervals.
+    Then: Only the reward leaves both of them certified, and every posting stays in the proof.
     """
-    posting = _trade("unsupported", 10)
+    posting = _trade("earlier", 10)
     posting["ledger_type"] = kind
     posting["subtype"] = ""
     first = await _append(history, _Window(0, 60, (posting,)))
     last = await _append(history, _Window(60, 120), first)
-    assert not (await _history(history, last)).certified
+    cash = await load_margin_receipt_proof(
+        history, _WALLET, last, settle_margin_seconds=_MARGIN, cash_since=_ORIGIN
+    )
+    for proof in (cash, await _history(history, last)):
+        assert (proof.certified, proof.reason) == (reason is None, reason)
+        assert [row.venue_ledger_id for row in proof.postings] == ["earlier"]
 
 
 async def test_overlap_with_different_membership(history: AsyncSession) -> None:
