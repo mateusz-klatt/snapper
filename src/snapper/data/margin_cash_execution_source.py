@@ -35,7 +35,9 @@ def _raw_amount(value: str | None) -> Decimal:
     return Decimal(value)
 
 
-def _cash_row(execution: Execution, symbol: str, leverage: int | None) -> LocalCashExecutionRow:
+def _cash_row(
+    execution: Execution, symbol: str, leverage: int | None, order_id: str | None
+) -> LocalCashExecutionRow:
     """Keep Kraken's private trade reference and exact amounts from the raw fill."""
     if execution.numeric_provenance != "venue_raw":
         raise MarginCashExecutionSourceError("unproven_numeric_source")
@@ -64,6 +66,7 @@ def _cash_row(execution: Execution, symbol: str, leverage: int | None) -> LocalC
         fee_asset=execution.fee_asset,
         numeric_provenance=execution.numeric_provenance,
         leverage=leverage,
+        venue_order_id=order_id,
     )
 
 
@@ -123,6 +126,7 @@ async def load_margin_cash_execution_source(
             Order.mode,
             Order.side,
             Order.leverage,
+            Order.exchange_order_id,
             Instrument.exchange,
             Symbol.native_symbol,
             Symbol.base,
@@ -174,6 +178,7 @@ async def load_margin_cash_execution_source(
             order_mode,
             side,
             leverage,
+            order_id,
             exchange,
             symbol,
             base,
@@ -196,7 +201,7 @@ async def load_margin_cash_execution_source(
             and symbol == f"{base}-{quote}"
         ):
             raise MarginCashExecutionSourceError("invalid_execution_lineage")
-        record = _cash_row(execution, symbol, leverage)
+        record = _cash_row(execution, symbol, leverage, order_id)
         if record.refid in seen_refids:
             raise MarginCashExecutionSourceError("duplicate_trade_refid")
         seen_refids.add(record.refid)

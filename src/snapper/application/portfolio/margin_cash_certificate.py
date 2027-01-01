@@ -18,6 +18,7 @@ from snapper.application.portfolio.margin_cash_replay import CashPosting
 from snapper.application.portfolio.margin_cash_replay import CashRange
 from snapper.application.portfolio.margin_cash_replay import CashReplay
 from snapper.application.portfolio.margin_cash_replay import CashResult
+from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
 from snapper.application.portfolio.margin_ledger_order import order_postings
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
@@ -48,6 +49,7 @@ class LocalCashExecutionRow:
     fee_asset: str
     numeric_provenance: str | None
     leverage: int | None = None
+    venue_order_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,7 @@ class CashCertificateRequest:
     account_scope_proven: bool
     posting_rules: tuple[CashHalfUpPolicy, ...] = ()
     execution_leverage_proven: bool = False
+    trade_groups: tuple[CashTradeGroup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -312,7 +315,14 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
         posting_rules=request.posting_rules,
         leverage_proven=request.execution_leverage_proven,
     )
-    return CashReplay(opening, closing, interval, postings, _fills(request, opening, closing))
+    return CashReplay(
+        opening,
+        closing,
+        interval,
+        postings,
+        _fills(request, opening, closing),
+        request.trade_groups,
+    )
 
 
 def certify_cash_cut(request: CashCertificateRequest) -> CashCutCertificate:

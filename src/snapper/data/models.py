@@ -8104,6 +8104,32 @@ class VenueLedgerEntry(Base):
     observation_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
 
 
+class KrakenSpotTradeGroupEvidence(Base):
+    """Immutable link between deconsolidated Kraken fills and one ledger trade.
+
+    The private reads belong to one wallet, native account and exact credential revision.
+    The proof keeps the provider IDs and decimal lexemes without modifying executions
+    or ledger entries.
+    """
+
+    __tablename__ = "kraken_spot_trade_group_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            "length(proof_json) BETWEEN 1 AND 65536",
+            name="ck_kraken_spot_trade_group_proof_size",
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    account_scope: Mapped[str] = mapped_column(String(160), primary_key=True)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    aggregate_refid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    proof_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class VenueLedgerWindowObservation(Base):
     """Immutable record of one Kraken ledger pagination pass.
 

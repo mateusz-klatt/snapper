@@ -242,6 +242,9 @@ _NATIVE_BALANCE_AGGREGATE_KEYS: Final = frozenset(
 )
 _PRIVATE_REST_LOCK_WAIT_WARN_S: Final[float] = 5.0
 _IN_PRIVATE_REST: Final[ContextVar[bool]] = ContextVar("kraken_in_private_rest", default=False)
+_EXACT_TRADE_GROUP_READ: Final[ContextVar[bool]] = ContextVar(
+    "kraken_exact_trade_group_read", default=False
+)
 _BUDGETED_LEDGER_READ: Final[ContextVar[bool]] = ContextVar(
     "kraken_budgeted_ledger_read",
     default=False,
@@ -1395,10 +1398,18 @@ class KrakenExchangeClient(ExchangeClientBase):
         kwargs = dict(self._ccxt_kwargs)
         kwargs["timeout"] = _LEDGER_READ_TIMEOUT_MS
         kwargs["enableRateLimit"] = False
+        kwargs["on_json_response"] = self._decode_ledger_json
         client = ccxt.kraken(kwargs)
         client.nonce = _kraken_time_nonce
         self._ledger_ccxt_client = client
         return client
+
+    @staticmethod
+    def _decode_ledger_json(payload: str) -> object:
+        """Preserve native fractional timestamps for the scoped trade-group proof."""
+        if _EXACT_TRADE_GROUP_READ.get():
+            return json.loads(payload, parse_float=Decimal)
+        return json.loads(payload)
 
     def _close_ledger_ccxt_session(self) -> None:
         """Close the dedicated ledger session when that lazy client exists."""
@@ -3881,9 +3892,21 @@ class KrakenExchangeClient(ExchangeClientBase):
         waits until there is room again.
         """
         method = f"privatePost{operation}"
+        client = self._get_ledger_ccxt_client()
+        call = getattr(client, method)
+
+        def exact_call(query: dict[str, object]) -> object:
+            """Set a short socket timeout only while the private turn owns the client."""
+            original_timeout = client.timeout
+            client.timeout = min(original_timeout, 1_000)
+            try:
+                return call(query)
+            finally:
+                client.timeout = original_timeout
+
         read = partial(
             self._read_private_ledger_payload,
-            getattr(self._get_ledger_ccxt_client(), method),
+            exact_call if _EXACT_TRADE_GROUP_READ.get() else call,
             params,
             method,
             parse_kraken_private_result,
@@ -3900,6 +3923,29 @@ class KrakenExchangeClient(ExchangeClientBase):
             return await read()
         finally:
             _QUEUED_LEDGER_READ.reset(token)
+
+    async def read_spot_trade_group_lookup(
+        self, operation: KrakenPrivateLookupOperation, params: dict[str, object]
+    ) -> dict[str, object]:
+        """Read exact decimals for a Spot trade group without delaying higher-priority reads.
+
+        Args:
+            operation: Native order or trade history endpoint.
+            params: Exact order or trade identifiers and their requested evidence.
+
+        Returns:
+            The native result map with JSON fractional numbers preserved as decimals.
+
+        Raises:
+            ValueError: If the operation is outside the trade-group history lookup.
+        """
+        if operation not in {"QueryOrders", "QueryTrades"}:
+            raise ValueError("Unsupported Kraken Spot trade group history lookup")
+        token = _EXACT_TRADE_GROUP_READ.set(True)
+        try:
+            return await self._read_oneshot_private_result(operation, params, queue=False)
+        finally:
+            _EXACT_TRADE_GROUP_READ.reset(token)
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
         """Read Kraken TradeBalance through this client's private nonce.
@@ -6367,8 +6413,16 @@ class KrakenExchangeClient(ExchangeClientBase):
                     raise
                 attempt = await self._handle_network_error(e, attempt, max_retries, base_delay)
             except Exception as e:
-                logger.error(f"Unexpected error: {e}")
+                self._log_retry_failure(e)
                 raise
+
+    @staticmethod
+    def _log_retry_failure(error: Exception) -> None:
+        """Keep private order and trade proof details out of diagnostics."""
+        if _EXACT_TRADE_GROUP_READ.get():
+            logger.warning("Kraken trade group lookup failed ({})", type(error).__name__)
+        else:
+            logger.error(f"Unexpected error: {error}")
 
     async def _invoke_func(
         self,

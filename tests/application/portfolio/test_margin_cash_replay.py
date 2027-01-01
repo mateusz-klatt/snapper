@@ -18,6 +18,7 @@ from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
 from snapper.application.portfolio.margin_cash_replay import CashPosting
 from snapper.application.portfolio.margin_cash_replay import CashRange
 from snapper.application.portfolio.margin_cash_replay import CashReplay
+from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from tests.helpers.margin_ledger_contract import margin_ledger_contract
@@ -112,6 +113,32 @@ _EMPTY = CashReplay(
     (),
     (),
 )
+_CONSOLIDATED_CASH = replace(
+    _ROUND_TRIP,
+    current=replace(_CURRENT, balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "97.96"))),
+    interval=replace(
+        _INTERVAL,
+        venue_ledger_ids=("b1", "b2"),
+        posting_rules=(CashHalfUpPolicy(_BTC, 2, 2), CashHalfUpPolicy(_EUR, 2, 2)),
+    ),
+    postings=(
+        _posting("b1", "aggregate", "110", _BTC, ("1", "0", "1")),
+        _posting("b2", "aggregate", "110", _EUR, ("-2.02", "0.02", "97.96")),
+    ),
+    fills=tuple(
+        replace(
+            _BUY,
+            scope_sequence=seq,
+            refid=f"part-{seq}",
+            size_text=size,
+            counter_amount_text="1.005",
+            fee_text="0.005",
+            fee_asset=_EUR,
+        )
+        for seq, size in ((8, "0.004"), (9, "0.996"))
+    ),
+    trade_groups=(CashTradeGroup("aggregate", ("part-8", "part-9"), ("b1", "b2")),),
+)
 
 
 def _assert_incomplete(replay: CashReplay, reason: str | None = None) -> None:
@@ -122,6 +149,135 @@ def _assert_incomplete(replay: CashReplay, reason: str | None = None) -> None:
     if reason is not None:
         assert result.reason == reason
     assert result.comparisons == ()
+
+
+def test_consolidated_cash_sums_individually_rounded_legs() -> None:
+    """Use each part's independently posted amounts for a consolidated trade.
+
+    Given two buys with half-unit quote amounts and fees and one subunit base amount,
+    When the proven group cites the two native ledger legs,
+    Then each amount and fee is rounded separately before combining the legs.
+    """
+    result = evaluate_cash_replay(_CONSOLIDATED_CASH)
+    assert (result.status, result.reason) == ("matched", None)
+    actual = Decimal("97.96")
+    assert result.comparisons[1] == CashComparison(_EUR, actual, actual, actual)
+    first, last = _CONSOLIDATED_CASH.fills
+    all_subunit = replace(_CONSOLIDATED_CASH, fills=(first, replace(last, size_text="0.004")))
+    _assert_incomplete(all_subunit, "zero_posted_amount")
+
+
+def test_cash_replay_keeps_consolidated_and_raw_trades_separate() -> None:
+    """Use a certified alias only for its group and keep other trades on raw IDs.
+
+    Given two buys consolidated by Kraken and one unrelated sell under its own ID,
+    When the whole inventory is replayed through the certified ledger sequence,
+    Then both settle independently and clearing the proof leaves the buy unattributed.
+    """
+    grouped = _CONSOLIDATED_CASH
+    first, last = grouped.fills
+    exact_parts = replace(first, size_text="0.01"), replace(last, size_text="0.99")
+    replay = replace(
+        grouped,
+        current=replace(
+            _CURRENT,
+            source_watermark=10,
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "109.24")),
+        ),
+        interval=replace(grouped.interval, venue_ledger_ids=("b1", "b2", "s1", "s2")),
+        postings=(
+            *grouped.postings,
+            _posting("s1", "sell", "120", _BTC, ("-1", "0", "0")),
+            _posting("s2", "sell", "120", _EUR, ("11.30", "0.02", "109.24")),
+        ),
+        fills=(*exact_parts, replace(_SELL, scope_sequence=10)),
+    )
+    assert evaluate_cash_replay(replay).status == "matched"
+    _assert_incomplete(replace(replay, trade_groups=()), "unattributed_trade_legs")
+
+
+@pytest.mark.parametrize(
+    ("groups", "reason"),
+    [
+        ((CashTradeGroup("other", ("part-8", "part-9"), ("b1", "b2")),), "unproven_trade_group"),
+        (
+            (CashTradeGroup("aggregate", ("part-8", "missing"), ("b1", "b2")),),
+            "unproven_trade_group",
+        ),
+        (
+            (CashTradeGroup("aggregate", ("part-8", "part-8"), ("b1", "b2")),),
+            "unproven_trade_group",
+        ),
+        ((CashTradeGroup("aggregate", ("part-8", "part-9"), ("b1",)),), "unproven_trade_group"),
+        (
+            (CashTradeGroup("aggregate", ("part-8", "part-9"), ("b1", "b1", "b2")),),
+            "unproven_trade_group",
+        ),
+        (
+            (CashTradeGroup("aggregate", ("part-8", "part-9"), ("b1", "other-order")),),
+            "unproven_trade_group",
+        ),
+        (
+            (
+                _CONSOLIDATED_CASH.trade_groups[0],
+                CashTradeGroup("other", ("part-8", "part-9"), ("x",)),
+            ),
+            "unproven_trade_group",
+        ),
+        (_CONSOLIDATED_CASH.trade_groups * 2, "ambiguous_trade_group"),
+        ((CashTradeGroup("part-8", ("part-8", "part-9"), ("b1", "b2")),), "ambiguous_trade_group"),
+    ],
+)
+def test_consolidated_cash_requires_unique_membership(
+    groups: tuple[CashTradeGroup, ...], reason: str
+) -> None:
+    """Refuse to associate local fills with unauthenticated or overlapping references.
+
+    Given a valid consolidated ledger and the complete local execution prefix,
+    When the proof leaves a member out, reuses it, or cites different ledger rows,
+    Then the native balance chain cannot establish the match on its own.
+    """
+    _assert_incomplete(replace(_CONSOLIDATED_CASH, trade_groups=groups), reason)
+
+
+@pytest.mark.parametrize("refid", ["aggregate", "part-8"])
+def test_consolidated_cash_refuses_an_extra_posting_under_any_group_reference(refid: str) -> None:
+    """Keep the aggregate binding limited to its exact certified set of native rows.
+
+    Given a complete consolidated trade proof,
+    When the certified interval also carries a posting for the alias or a raw member,
+    Then the extra row cannot share the group's reconciliation.
+    """
+    replay = _CONSOLIDATED_CASH
+    extra = _posting("extra", refid, "110", _BTC, ("0", "0", "1"))
+    interval = replace(replay.interval, venue_ledger_ids=("b1", "b2", "extra"))
+    _assert_incomplete(
+        replace(replay, interval=interval, postings=(*replay.postings, extra)),
+        "unproven_trade_group",
+    )
+
+
+def test_consolidated_cash_still_requires_the_raw_execution_prefix() -> None:
+    """Keep sequence, raw ID uniqueness and economic compatibility independent of aliases.
+
+    Given a proven aggregate for two distinct same-side fills,
+    When the input skips a sequence, repeats a raw fill, or supplies incompatible economics,
+    Then the aggregate cannot cover those inconsistencies.
+    """
+    replay = _CONSOLIDATED_CASH
+    first, last = replay.fills
+    _assert_incomplete(
+        replace(replay, fills=(first, replace(last, scope_sequence=10))), "execution_gap"
+    )
+    duplicate = replace(
+        replay,
+        current=replace(replay.current, source_watermark=10),
+        fills=(first, last, replace(first, scope_sequence=10)),
+    )
+    _assert_incomplete(duplicate, "duplicate_execution")
+    _assert_incomplete(
+        replace(replay, fills=(first, replace(last, side="sell"))), "inconsistent_trade_group"
+    )
 
 
 def test_cash_example_uses_recorded_kraken_postings() -> None:
@@ -587,6 +743,57 @@ _MARGIN_TRIP = replace(
         replace(_SELL, counter_amount_text="101", fee_text="0.03", leverage=2),
     ),
 )
+
+
+def test_consolidated_margin_replays_one_native_event_for_each_settlement() -> None:
+    """Settle a fully closed leveraged cycle from two multi-fill consolidated trades.
+
+    Given two parts per settlement with original execution IDs and exact unrounded fees,
+    When each group resolves to a single native margin row without constituent postings,
+    Then the existing settlement rounding yields the verified closing balance.
+    """
+    buy, sell = _MARGIN_TRIP.fills
+    fills = (
+        replace(buy, refid="b1", size_text="0.4", counter_amount_text="39.995", fee_text="0.01005"),
+        replace(
+            buy,
+            refid="b2",
+            scope_sequence=9,
+            size_text="0.6",
+            counter_amount_text="60.005",
+            fee_text="0.00995",
+        ),
+        replace(
+            sell,
+            refid="s1",
+            scope_sequence=10,
+            size_text="0.4",
+            counter_amount_text="40.005",
+            fee_text="0.01005",
+        ),
+        replace(
+            sell,
+            refid="s2",
+            scope_sequence=11,
+            size_text="0.6",
+            counter_amount_text="60.995",
+            fee_text="0.01995",
+        ),
+    )
+    groups = (
+        CashTradeGroup("buy", ("b1", "b2"), ("m1",)),
+        CashTradeGroup("sell", ("s1", "s2"), ("m2",)),
+    )
+    replay = replace(
+        _MARGIN_TRIP,
+        current=replace(_MARGIN_TRIP.current, source_watermark=11),
+        fills=fills,
+        trade_groups=groups,
+    )
+    result = evaluate_cash_replay(replay)
+    assert (result.status, result.reason) == ("matched", None)
+    total = Decimal("100.95")
+    assert result.comparisons[1] == CashComparison(_EUR, total, total, total)
 
 
 @pytest.mark.parametrize("cash_fills", [False, True])

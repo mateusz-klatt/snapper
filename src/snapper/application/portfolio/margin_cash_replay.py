@@ -2,7 +2,8 @@
 
 A trade without leverage moves both assets of its pair. A trade with leverage
 only moves its fee, its result and what Kraken took to pay for them. It has to
-be opened and closed between the cuts, each in one fill.
+be opened and closed between the cuts. Certified consolidated fills share one
+native settlement event.
 
 This is an offline comparison, not a certificate issuer or an account verdict.
 The caller proves complete inventory, source identity, order, freshness and
@@ -127,6 +128,15 @@ class CashFill:
 
 
 @dataclass(frozen=True)
+class CashTradeGroup:
+    """Certified native ledger reference and its exact local and ledger membership."""
+
+    aggregate_refid: str
+    member_refids: tuple[str, ...]
+    ledger_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class CashReplay:
     """Independent evidence supplied to the cash comparison."""
 
@@ -135,6 +145,7 @@ class CashReplay:
     interval: CashRange
     postings: tuple[CashPosting, ...]
     fills: tuple[CashFill, ...]
+    trade_groups: tuple[CashTradeGroup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -309,17 +320,82 @@ def _add_cash_fill(
     fill: CashFill,
     rules: dict[CashAsset, CashHalfUpPolicy],
     amounts: tuple[Decimal, Decimal, Decimal],
+    refid: str,
 ) -> None:
-    """Derive two expected ledger legs from a single cash execution, fee once."""
+    """Round each fill's legs before accumulating them under its proven ledger reference."""
     size, cost, fee = amounts
     direction = 1 if fill.side == "buy" else -1
     for asset, gross, sign in ((fill.base, size, direction), (fill.quote, cost, -direction)):
         _require(asset in rules, "missing_posting_rule")
         rule = rules[asset]
         amount = _posted(gross, rule.amount_decimals)
-        _require(amount > 0, "zero_posted_amount")
+        _require(amount > 0 or refid != fill.refid, "zero_posted_amount")
         charge = _posted(fee, rule.fee_decimals) if asset == fill.fee_asset else Decimal(0)
-        legs[fill.refid, asset] = _Leg(sign * amount, charge)
+        previous = legs.get((refid, asset), _Leg(Decimal(0), Decimal(0)))
+        legs[refid, asset] = _Leg(previous.amount + sign * amount, previous.fee + charge)
+
+
+def _group_references(replay: CashReplay) -> dict[str, str]:
+    """Bind only distinct, complete groups to the native rows named by their proof."""
+    if not replay.trade_groups:
+        return {}
+    local_refs = {fill.refid for fill in replay.fills}
+    native_ids: dict[str, set[str]] = {}
+    for posting in replay.postings:
+        row = posting.entry
+        native_ids.setdefault(row.refid, set()).add(row.venue_ledger_id)
+    aggregate_refs: set[str] = set()
+    refs: dict[str, str] = {}
+    for group in replay.trade_groups:
+        aggregate = group.aggregate_refid
+        _identity(aggregate, *group.member_refids, *group.ledger_ids)
+        members, ledger_ids = set(group.member_refids), set(group.ledger_ids)
+        _require(
+            aggregate not in local_refs and aggregate not in aggregate_refs,
+            "ambiguous_trade_group",
+        )
+        _require(
+            len(members) == len(group.member_refids) >= 2
+            and members <= local_refs
+            and members.isdisjoint(refs)
+            and members.isdisjoint(native_ids),
+            "unproven_trade_group",
+        )
+        _require(
+            bool(ledger_ids)
+            and len(ledger_ids) == len(group.ledger_ids)
+            and ledger_ids == native_ids.get(aggregate),
+            "unproven_trade_group",
+        )
+        aggregate_refs.add(aggregate)
+        refs.update(dict.fromkeys(members, aggregate))
+    return refs
+
+
+def _check_group_fill(first: CashFill, fill: CashFill) -> None:
+    """Keep every group in the same pair, direction and execution mode."""
+    _require(
+        (first.base, first.quote, first.side, first.leverage)
+        == (fill.base, fill.quote, fill.side, fill.leverage),
+        "inconsistent_trade_group",
+    )
+
+
+def _add_leveraged_fill(
+    trades: dict[str, LeveragedTrade],
+    refid: str,
+    fill: CashFill,
+    amounts: tuple[Decimal, Decimal, Decimal],
+) -> None:
+    """Add raw economics to a single margin settlement event under the native refid."""
+    size, cost, fee = amounts
+    if (previous := trades.get(refid)) is not None:
+        size += previous.size
+        cost += previous.cost
+        fee += previous.fee
+    trades[refid] = LeveragedTrade(
+        refid, fill.base.asset, fill.quote.asset, fill.side, size, cost, fee
+    )
 
 
 def _local_legs(
@@ -328,10 +404,13 @@ def _local_legs(
     """Cover every local sequence exactly once with distinct venue trade identities.
 
     Trades with leverage come back on their own, because they have no legs.
+    Certified groups change only the economic comparison reference.
     """
     seen: set[str] = set()
     legs: _Legs = {}
-    trades: list[LeveragedTrade] = []
+    trades: dict[str, LeveragedTrade] = {}
+    group_refs = _group_references(replay)
+    first_members: dict[str, CashFill] = {}
     for sequence, fill in enumerate(replay.fills, start=anchor.source_watermark + 1):
         _require(fill.wallet_public_id == anchor.wallet_public_id, "foreign_fill")
         _require(
@@ -340,13 +419,15 @@ def _local_legs(
         _require(fill.refid not in seen, "duplicate_execution")
         seen.add(fill.refid)
         amounts = _fill_amounts(fill, replay.interval.margin_free)
+        refid = group_refs.get(fill.refid, fill.refid)
+        if refid != fill.refid:
+            _check_group_fill(first_members.setdefault(refid, fill), fill)
         if fill.leverage is None:
-            _add_cash_fill(legs, fill, rules, amounts)
+            _add_cash_fill(legs, fill, rules, amounts, refid)
         else:
-            trades.append(
-                LeveragedTrade(fill.refid, fill.base.asset, fill.quote.asset, fill.side, *amounts)
-            )
-    return legs, trades
+            _add_leveraged_fill(trades, refid, fill, amounts)
+    _require(all(leg.amount != 0 for leg in legs.values()), "zero_posted_amount")
+    return legs, list(trades.values())
 
 
 def _native_key(
@@ -501,7 +582,9 @@ def _credit_rewards(expected: _Balances, replay: CashReplay) -> None:
     that carries the reference of a local fill is no reward and refuses the comparison.
     ``_native_legs`` has checked the running balance of each one before.
     """
-    fills = {fill.refid for fill in replay.fills}
+    fills = {fill.refid for fill in replay.fills} | {
+        group.aggregate_refid for group in replay.trade_groups
+    }
     for posting in replay.postings:
         row = posting.entry
         if row.is_staking_reward:
