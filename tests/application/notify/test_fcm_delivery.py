@@ -323,11 +323,11 @@ def _run_after_admission(
     monkeypatch: pytest.MonkeyPatch,
     change: Callable[[], Awaitable[None]],
 ) -> None:
-    """Commit a change between the complete admission and the final preview read."""
+    """Commit a change between the complete admission and the final database snapshot."""
     admitted = service._admitted
 
     async def admitted_then_changed(row: AlertDeliveryRow, event: AlertEventRow) -> bool:
-        """Let the delivery pass first, so only the final read can notice the change."""
+        """Let the delivery pass first, so only the final snapshot can notice the change."""
         assert await admitted(row, event)
         await change()
         return True
@@ -504,11 +504,26 @@ async def _set_role(repo: SQLAlchemyRepository, role: str) -> None:
         await session.commit()
 
 
+def _arm(
+    service: FcmDeliveryService,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+    change: Callable[[], Awaitable[None]],
+) -> Callable[[], None]:
+    """Return what makes a change happen during or right after the checks before a send."""
+    repo = service.repo
+    assert isinstance(repo, SQLAlchemyRepository)
+    if moment == "locale_read":
+        return lambda: _run_during_locale_read(repo, monkeypatch, change)
+    return lambda: _run_after_admission(service, monkeypatch, change)
+
+
 async def _assert_admission(
     service: FcmDeliveryService,
     sender: MagicMock,
     event: AlertEventRow,
     expected: Literal["cancelled", "generic", "preview"],
+    arm: Callable[[], None] = lambda: None,
 ) -> None:
     """Send one alert and compare the final admission and the outbox with the expectation."""
 
@@ -516,6 +531,7 @@ async def _assert_admission(
         _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Answer like the provider client, without any provider."""
+        arm()
         admission = await admit()
         if expected == "cancelled":
             assert admission is None
@@ -534,52 +550,63 @@ async def _assert_admission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["locale_read", "after_admission"])
 @pytest.mark.parametrize(
-    ("scope", "change", "expected"),
+    ("case", "expected"),
     [
-        ("desk", "none", "preview"),
-        ("desk", "membership", "cancelled"),
-        ("wallet", "none", "preview"),
-        ("wallet", "membership", "cancelled"),
-        ("wallet", "grant", "cancelled"),
-        ("wallet", "grant_of_admin", "preview"),
-        ("unscoped", "unknown_role", "generic"),
+        (("desk", "none"), "preview"),
+        (("desk", "membership"), "cancelled"),
+        (("wallet", "none"), "preview"),
+        (("wallet", "membership"), "cancelled"),
+        (("wallet", "grant"), "cancelled"),
+        (("wallet", "grant_of_admin"), "preview"),
+        (("wallet", "grant_for_role"), "cancelled"),
+        (("unscoped", "unknown_role"), "generic"),
     ],
 )
-async def test_preview_needs_the_alert_scope_that_holds_after_the_locale_read(
+async def test_preview_needs_the_alert_scope_that_holds_right_before_the_send(
     repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
-    scope: str,
-    change: str,
+    moment: str,
+    case: tuple[str, str],
     expected: Literal["cancelled", "generic", "preview"],
 ) -> None:
     """Never send private text under a desk or wallet scope that ended while it was prepared.
 
     Given: An opted-in binding and an alert that its recipient may see.
-    When: The membership, the wallet grant or the role changes during the locale read.
+    When: The membership, the wallet grant or the role changes during the locale read, or
+        between the complete admission and the final snapshot. In one case the recipient
+        gains notification access in the same moment in which the grant ends.
     Then: A lost scope sends nothing, and a role without notification access gets the hint.
     """
+    scope, change = case
     operator = None if scope == "unscoped" else str(uuid4())
     wallet = str(uuid4()) if scope == "wallet" else None
     if operator is not None:
         await _open_scope(repo, operator, () if wallet is None else (wallet,))
     if change == "grant_of_admin":
         await _set_role(repo, UserRole.ADMIN.value)
+    elif change == "grant_for_role":
+        await _set_role(repo, UserRole.AI_RESEARCHER.value)
     service, sender = await _service(repo, preview_key=bytes(range(32)))
     event = await _event(repo, operator=operator, wallet=wallet)
 
     async def apply() -> None:
-        """Commit the change of this case before the locale is answered."""
+        """Commit the change of this case."""
         if change == "unknown_role":
             await _set_role(repo, "unknown-role")
         elif operator is not None and change != "none":
             await _close_scope(repo, operator, None if change == "membership" else wallet)
+        if change == "grant_for_role":
+            await _set_role(repo, UserRole.VIEWER.value)
 
-    _run_during_locale_read(repo, monkeypatch, apply)
-    await _assert_admission(service, sender, event, expected)
+    await _assert_admission(
+        service, sender, event, expected, _arm(service, monkeypatch, moment, apply)
+    )
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["locale_read", "after_admission"])
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
@@ -593,13 +620,15 @@ async def test_preview_needs_the_alert_scope_that_holds_after_the_locale_read(
 async def test_preview_of_a_wallet_page_needs_every_named_wallet_or_reset_authority(
     repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
+    moment: str,
     change: str,
     expected: Literal["cancelled", "preview"],
 ) -> None:
-    """Apply the stricter rule of live wallet pages to the state after the locale read.
+    """Apply the stricter rule of live wallet pages to the state right before the send.
 
     Given: A live wallet page that names two wallets of two desks, or only a reason.
-    When: One wallet or the halt-reset permission is lost during the locale read.
+    When: One wallet or the halt-reset permission is lost during the locale read, or between
+        the complete admission and the final snapshot.
     Then: The private text needs access to every named wallet or a current reset permission.
     """
     wallet, other_wallet, other_operator = (str(uuid4()) for _ in range(3))
@@ -622,14 +651,15 @@ async def test_preview_of_a_wallet_page_needs_every_named_wallet_or_reset_author
     event = await _event(repo, payload=payload, dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}synthetic")
 
     async def apply() -> None:
-        """Commit the change of this case before the locale is answered."""
+        """Commit the change of this case."""
         if change in {"wallet_revoked", "desk_authority_only"}:
             await _close_scope(repo, other_operator, other_wallet)
         elif change == "reset_authority_revoked":
             await _set_role(repo, UserRole.VIEWER.value)
 
-    _run_during_locale_read(repo, monkeypatch, apply)
-    await _assert_admission(service, sender, event, expected)
+    await _assert_admission(
+        service, sender, event, expected, _arm(service, monkeypatch, moment, apply)
+    )
 
 
 @pytest.mark.asyncio

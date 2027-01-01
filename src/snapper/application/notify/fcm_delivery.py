@@ -23,6 +23,7 @@ from snapper.data.models import NotificationDevice
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
 from snapper.data.repository import Repository
+from snapper.data.repository import read_snapshot
 from snapper.data.repository_types import AlertDeliveryInsertRow
 from snapper.data.repository_types import AlertDeliveryRow
 from snapper.data.repository_types import AlertEventRow
@@ -190,10 +191,11 @@ class FcmDeliveryService:
     ) -> FcmAdmission | None:
         """Decide one send on authority that is read after the preview is prepared.
 
-        A private preview needs the recipient's locale, which is read first. The delivery,
-        the alert and the alert's operator and wallet scope are read after that, and the
-        recipient's role, registration version and charged attempt last. The text comes
-        from the alert that passed these checks, without another await.
+        A private preview needs the recipient's locale, which is read first. Then the
+        delivery and the alert are read again and have to pass every rule. At last one
+        database snapshot decides about the alert's operator and wallet scope together with
+        the recipient's role, the registration version and the charged attempt. The text
+        comes from the alert that passed, without another await.
         """
         preview_key = decrypt_preview_key(target.android_preview_key_encrypted)
         language = None if preview_key is None else await self._recipient_language(row)
@@ -209,9 +211,10 @@ class FcmDeliveryService:
             return None
         if preview_key is None:
             return FcmAdmission()
-        allowed = await AndroidDeviceStore(self.repo).preview_allowed(row, target.id)
-        if allowed is None:
-            return None
+        async with read_snapshot(self.repo) as snapshot:
+            allowed = await AndroidDeviceStore(snapshot).preview_allowed(row, target.id)
+            if allowed is None or await self._scope_ended(event, snapshot):
+                return None
         return FcmAdmission(self._preview(preview_key, event, language) if allowed else None)
 
     async def _recipient_language(self, row: AlertDeliveryRow) -> str | None:
@@ -243,9 +246,13 @@ class FcmDeliveryService:
             return False
         if not await self._policy_admitted(row, event):
             return False
+        return not await self._scope_ended(event, self.repo)
+
+    async def _scope_ended(self, event: AlertEventRow, repo: Repository) -> bool:
+        """Check the alert's scope in the database, also for alerts that aren't critical."""
         authoritative = event.copy()
         authoritative["is_safety_critical"] = True
-        return not await self.scope.should_skip_send(authoritative, self.repo, self.clock())
+        return await self.scope.should_skip_send(authoritative, repo, self.clock())
 
     @staticmethod
     def _scope_matches(row: AlertDeliveryRow, event: AlertEventRow) -> bool:
