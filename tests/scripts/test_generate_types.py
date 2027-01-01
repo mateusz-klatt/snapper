@@ -3277,6 +3277,8 @@ class TestGenerateEntities:
         assert "interface Order" in content
         assert "interface User" in content
         assert "interface Create" in content
+        assert "export type { Side as TradeSide, OrderType } from './ws.generated'" in content
+        assert "export type HeartbeatStatus = HeartbeatData['status']" in content
 
     def test_prints_error_if_ws_schemas_not_found(self, tmp_path: Path, capsys: Any) -> None:
         """Prints error if ws-schemas not found."""

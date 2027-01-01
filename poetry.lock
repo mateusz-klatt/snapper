@@ -308,14 +308,14 @@ files = [
 
 [[package]]
 name = "anyio"
-version = "4.16.0"
+version = "4.17.0"
 description = "High-level concurrency and networking framework on top of asyncio or Trio"
 optional = false
-python-versions = ">=3.10"
+python-versions = ">=3.11"
 groups = ["main", "dev"]
 files = [
-    {file = "anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026"},
-    {file = "anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb"},
+    {file = "anyio-4.17.0-py3-none-any.whl", hash = "sha256:211f4001d0faeb9c51acbb0555f063aa074a1b19f93ae577af258c1a4b6db765"},
+    {file = "anyio-4.17.0.tar.gz", hash = "sha256:2515199c94f945303809de7ec0437b677bee5d6e3900542e3b2d3c437aa39a87"},
 ]
 markers = {dev = "sys_platform != \"emscripten\""}
 
@@ -873,14 +873,14 @@ redis = ["redis (>=2.10.5)"]
 
 [[package]]
 name = "ccxt"
-version = "4.5.99"
+version = "4.6.0"
 description = "A cryptocurrency trading API with more than 100 exchanges in JavaScript / TypeScript / Python / C# / PHP / Go"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "ccxt-4.5.99-py3-none-any.whl", hash = "sha256:d5d7de14bc3ca35375d2da5fe0c87f41c38812119c1125413ea53b8fe871448c"},
-    {file = "ccxt-4.5.99.tar.gz", hash = "sha256:ec566ce71cbbbaad0e5626e920530e05796135fa815aacc331406877088da19b"},
+    {file = "ccxt-4.6.0-py3-none-any.whl", hash = "sha256:51076bf7e4aab10e94c6e0e07a24a507fd31198afd075f80ad28f820399e458d"},
+    {file = "ccxt-4.6.0.tar.gz", hash = "sha256:4e9817c9732ed4ffa93ce5030f9b0ac01154adbebcec303c9304a79ea13b5350"},
 ]
 
 [package.dependencies]
@@ -1837,14 +1837,14 @@ tests = ["asttokens (>=2.1.0)", "coverage-enable-subprocess", "coverage[toml]", 
 
 [[package]]
 name = "fastapi"
-version = "0.170.2"
+version = "0.170.4"
 description = "FastAPI framework, high performance, easy to learn, fast to code, ready for production"
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "fastapi-0.170.2-py3-none-any.whl", hash = "sha256:2ca4cbef1a1bcc0a948802a65b713d07edd2bc47c47fcca001cc8b7926738b15"},
-    {file = "fastapi-0.170.2.tar.gz", hash = "sha256:fc899877963fd03556655e6cd7b470f232911b9d156c00c4cfed686858d58efa"},
+    {file = "fastapi-0.170.4-py3-none-any.whl", hash = "sha256:6d5cb79937df7b60aebc79b1907a8f17e7785dbd1f54e5607db0ba10238b6a9f"},
+    {file = "fastapi-0.170.4.tar.gz", hash = "sha256:76f7a726ad6cfebdf7bee17c546533c9af961db5b24beef91238f221bfdfe5ee"},
 ]
 
 [package.dependencies]
@@ -7285,14 +7285,14 @@ files = [
 
 [[package]]
 name = "typer"
-version = "0.30.3"
+version = "0.31.1"
 description = "Typer, build great CLIs. Easy to code. Based on Python type hints."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "typer-0.30.3-py3-none-any.whl", hash = "sha256:f2d15aae126778b54fdd28ad795618b9c7d62df6b81ced20125ed9c77703e2cd"},
-    {file = "typer-0.30.3.tar.gz", hash = "sha256:fff2bdd2c6e32764c61227ce9c3a631a94af0d049e8a4f01fef528ab5314b9b4"},
+    {file = "typer-0.31.1-py3-none-any.whl", hash = "sha256:b5a177de8d2ecbb324e8793eaca60cfb7e732b50c07ccdaa6951874c3a954208"},
+    {file = "typer-0.31.1.tar.gz", hash = "sha256:522f4f38e1ce9cc6a64a0b101e8cba74f24b474c31d9c499fcd5949ace805685"},
 ]
 
 [package.dependencies]
@@ -8327,4 +8327,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "7924267d17fbfadc58f8f803262929fb3c58e492dc3fa1756a0ec649959a8e81"
+content-hash = "1f14b4cd21f708cb788e06aebf830ce27be0320fab6e60f98d5f327661a77abb"
