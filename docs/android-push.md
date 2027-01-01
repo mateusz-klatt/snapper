@@ -179,6 +179,10 @@ Changing the preview key or choice requires replacing the binding.
 That replacement carries forward current alert preferences only for the same
 active account, Firebase project, installation and FID.
 Preview registration requires the caller's `read:notifications` permission.
+The stored key is encrypted with the key derived from `MASTER_PASSWORD`, and
+`snapper settings-rotate-encryption` does not rewrite it. After that password
+changes, the device receives the generic hint until its owner turns
+**Alert previews** off and on again in the app, which registers a new key.
 
 For an opted-in binding the sender reads the recipient's locale first. It then
 reads the delivery and the alert again and repeats every admission check,
