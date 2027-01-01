@@ -21,6 +21,7 @@ from snapper.application.trade.command_request import parse_shard_key
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import ExecutionMode
 from snapper.core.types import OrderExchange
+from snapper.messaging.schemas.data import HeartbeatData
 from snapper.server.app import create_app
 from tests.application.engine import test_manual_fill_owner as engine_fixtures
 from tests.application.engine.test_named_order_refusal import ALL_ORDERS
@@ -321,6 +322,53 @@ def test_create_order_for_other_market_allowed_under_single_market_refusal(
 
     assert response.status_code == 200
     repo.insert_trade_command.assert_awaited_once()
+
+
+def test_create_order_by_hand_passes_while_the_trader_holds_back_strategies(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+) -> None:
+    """Hold back strategies only when an executor recommends a halt for its wallet.
+
+    An order by hand can be the way out of a position. It waits for the executor instead.
+
+    Given: A trader that has finished its recovery and knows a market of a wallet. The
+        executor of that wallet recommends a halt, because its start takes too long.
+    When: Somebody places an order by hand on this market.
+    Then: The market is halted for strategies. The order is stored with HTTP 200, and the
+        trader has no reason to refuse its command.
+    """
+    coord, _publisher = coordinator
+    coord._lifetime.workers = [MagicMock()]
+    wallet = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+    shard = _shard_key(wallet_public_id=wallet)
+    coord.trade_service.get_position(shard)
+    unfinished_start = HeartbeatData(
+        public_id="heartbeat",
+        timestamp=datetime.now(UTC),
+        session_id="executor",
+        sequence_id=1,
+        component="executor.kraken",
+        sequence=1,
+        status="error",
+        lag_ms=75_000,
+        meta={"venue_health_halt_recommended": True, "venue_health_recovered": False},
+    )
+    coord._handle_executor_heartbeat(
+        "system.heartbeats.executor.kraken.aaaaaaaaaaaa", unfinished_start.to_json().encode()
+    )
+    assert coord.trade_service.is_halted(shard)
+
+    repo = _create_order_repo()
+    _arm_execution_venue(repo, wallet_public_id=wallet)
+    body = _create_order_body()
+    body["payload"]["wallet_public_id"] = wallet
+    response = _post_with_factory(repo, _launcher_with_trader(coord), "/api/orders", body)
+
+    assert response.status_code == 200, response.json()
+    repo.insert_trade_command.assert_awaited_once()
+    command = engine_fixtures._command(exchange="kraken", instrument="BTC-USD")
+    command["shard_key"] = shard
+    assert coord._command_refusal(command) is None
 
 
 def test_create_order_falls_through_when_no_local_trader_refuses(

@@ -1708,7 +1708,8 @@ After a minute the waiting executor reports an error with
 `degraded_code: start_unfinished`, and repeats it with every heartbeat until the
 start is over:
 
-- The trader holds back new orders of this wallet at this venue.
+- The trader holds back new orders of strategies for this wallet at this venue. An
+    order that you place yourself isn't held back: it waits for the executor.
 - `GET /api/health` shows `error`.
 - The administrators get the system alert, for example "start not finished after
     75s, venue away or busy (timeout). A timed close can be overdue".
@@ -1727,8 +1728,12 @@ Once Kraken answers, the executor goes on by itself:
     warns `first pass not over, commands don't wait for it` until the pass is over.
 2. Commands that came in the meantime are worked through. A cancel is carried out.
     A submit older than `TRADE_COMMAND_DISPATCH_TTL_S` is refused, not sent.
-3. The trader lets new orders through again after two good reconciliations, when
-    the executor has also stayed healthy for ten seconds.
+3. The trader lets new orders of strategies through again after two good
+    reconciliations, when the executor has also stayed healthy for ten seconds.
+
+So an order that you place yourself can go before the first good reconciliation, if it
+is younger than the limit in step 2. The STOP and the limits for live trading apply to
+it as always.
 
 There is nothing to restart. A stop ends the waiting at once, and a command that
 waits for the first pass isn't carried out after it. If Kraken works for others and

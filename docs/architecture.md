@@ -810,9 +810,12 @@ the second route when the first one could not be reached. During the wait
 the executor holds its ZMQ sockets and its HTTP connection, but no
 private stream, no database transaction and no lock. After a minute it
 reports an error and recommends a halt; the running executor releases it
-with good reconciliations of its own. Before its order handler takes the
-first command, the Futures executor lets its loop make one pass, so an
-overdue close goes before new orders.
+with good reconciliations of its own. That halt is for signals of
+strategies; an order that somebody places by hand doesn't wait for it.
+Before its order handler takes the first command, the Futures executor
+gives its loop ten seconds for one pass, so an overdue close normally
+goes before new orders. A longer pass is logged and shown in the
+heartbeat, and the commands go on.
 
 Executor heartbeats report honest status derived from these
 supervision seams instead of a hardcoded HEALTHY: active death
