@@ -13155,6 +13155,10 @@ def _register_sqlite_fk_pragma(engine: Any, *, track: bool = True) -> None:
     Function name kept for backward compatibility with existing call
     sites + tests; the wider pragma surface is intentional.
 
+    A connection is remembered for :func:`dispose_repositories` only after its
+    PRAGMAs. If its opening is interrupted before, SQLAlchemy closes it and sends
+    no ``close`` event. A second close at the same time would never return.
+
     Args:
         engine: Sync or async-sync SQLAlchemy engine to register on.
         track: Whether :func:`dispose_repositories` closes the connections.
@@ -13164,17 +13168,17 @@ def _register_sqlite_fk_pragma(engine: Any, *, track: bool = True) -> None:
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
-        driver_connection = getattr(dbapi_connection, "driver_connection", None)
-        if track and driver_connection is not None and hasattr(driver_connection, "close"):
-            _live_aiosqlite_connections[id(driver_connection)] = cast(
-                _ClosableConnection, driver_connection
-            )
         cursor = dbapi_connection.cursor()
         try:
             for pragma in _SQLITE_CONNECT_PRAGMAS:
                 cursor.execute(pragma)
         finally:
             cursor.close()
+        driver_connection = getattr(dbapi_connection, "driver_connection", None)
+        if track and driver_connection is not None and hasattr(driver_connection, "close"):
+            _live_aiosqlite_connections[id(driver_connection)] = cast(
+                _ClosableConnection, driver_connection
+            )
 
     @event.listens_for(engine, "close")
     def _forget_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
