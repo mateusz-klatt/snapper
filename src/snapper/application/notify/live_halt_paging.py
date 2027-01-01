@@ -510,7 +510,7 @@ def _unresolved(protection: HaltProtection) -> bool:
 
 
 def _keep_apart_from_details(row: AlertEventInsertRow) -> None:
-    """Give a page about a gap its own keys.
+    """Give a provisional protection page its own keys.
 
     With the dedup key of the detail page, it would keep the details from ever going out. A
     phone replaces a notification by a later one with the same thread key, so a late retry
@@ -738,7 +738,7 @@ class LiveHaltPagingScanner:
         now: datetime,
         details: tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None],
     ) -> None:
-        """Send one page with all details, and before that one about a gap in them.
+        """Send one page with settled details and an earlier one if they are incomplete.
 
         A complete read that finds nothing to report sends no page, also after a gap. What
         was read during a stop is only reported during the stop: the reads see current
@@ -749,7 +749,9 @@ class LiveHaltPagingScanner:
         gap = isinstance(protection, IncompleteHaltProtection) or kept_orders is None
         if not self._details_due(episode, protection, now, gap=gap):
             return
-        concerns_all = _unresolved(protection) or (gap and episode.active)
+        unresolved = _unresolved(protection)
+        provisional = gap or unresolved
+        concerns_all = unresolved or (gap and episode.active)
         if not (concerns_all or _has_rows(protection, kept_orders)):
             return
         owners = await _wallet_recipients(
@@ -768,14 +770,14 @@ class LiveHaltPagingScanner:
                 row = build_live_halt_alert_row(
                     episode, user, operator, visible, kept_orders=visible_kept
                 )
-                if gap:
+                if provisional:
                     _keep_apart_from_details(row)
                 await self._page(
                     row,
                     now,
                     episode.latched_at,
                     during=episode if episode.active else None,
-                    superseded_by=(_dedup_key(episode, follow_up=True),) if gap else (),
+                    superseded_by=(_dedup_key(episode, follow_up=True),) if provisional else (),
                 )
 
     def _details_due(

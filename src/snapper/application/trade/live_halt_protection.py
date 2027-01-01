@@ -23,6 +23,8 @@ from sqlalchemy.orm import aliased
 
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
+from snapper.data.live_halt_inventory import LIVE_HALT_INVENTORY_VENUES
+from snapper.data.live_halt_inventory import decode_halt_inventory_receipt
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
@@ -35,6 +37,7 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 
 _DETAILS_TIMEOUT_SECONDS: Final = 1.0
@@ -209,7 +212,7 @@ async def read_halt_protection(
     venue_coro = _detail(
         session,
         "venue cancels",
-        partial(_venue_cancels, episode_id=episode_id),
+        partial(_venue_cancels, episode_id=episode_id, latched_at=latched_at, active=active),
         timeout_seconds=detail_timeout_seconds,
     )
     commands_reader = _command_cancels if active else _released_command_cancels
@@ -235,16 +238,18 @@ async def read_halt_protection(
         confirmed.update(venue.confirmed)
     if commands is not None:
         confirmed.update(commands.confirmed)
+    inventory_pending = _inventory_pending(venue, commands)
     state: Literal["pending", "known", "unknown"] = "unknown"
     if venue is not None and commands is not None and not (venue.unknown or commands.unknown):
-        if venue.pending or commands.pending or commands.wallets - venue.wallets:
+        if venue.pending or commands.pending or inventory_pending:
             state = "pending"
         elif not active or positions is not None:
             state = "known"
     orders = tuple(confirmed.values())
     shown = orders if orders or state == "known" else None
     if venue is None or commands is None or (active and positions is None):
-        return IncompleteHaltProtection(state, shown, positions, _show_open_cancel(venue, commands))
+        unresolved = inventory_pending or _show_open_cancel(venue, commands)
+        return IncompleteHaltProtection(state, shown, positions, unresolved)
     return HaltProtection(state, shown, positions)
 
 
@@ -326,6 +331,16 @@ def _protective(order: TradeCommand) -> bool:
 
 
 type _OrderKey = tuple[str | None, str, str | None]
+type _InventoryScope = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _InventoryEvidence:
+    """The configured, discovered, and completed scopes of the venue scans."""
+
+    configured: set[_InventoryScope]
+    discovered: set[_InventoryScope]
+    completed: set[_InventoryScope]
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +351,27 @@ class _CancelEvidence:
     wallets: set[str]
     pending: bool
     unknown: bool
+    inventory: _InventoryEvidence | None = None
+
+
+def _inventory_pending(venue: _CancelEvidence | None, commands: _CancelEvidence | None) -> bool:
+    """Require inventory for exposed wallets and the venues that belong to their scope."""
+    if venue is None:
+        return False
+    exposed = commands.wallets if commands is not None else set()
+    if exposed - venue.wallets:
+        return True
+    inventory = venue.inventory
+    if inventory is None:
+        return False
+    confirmed_wallets = {
+        order.wallet_public_id
+        for order in venue.confirmed.values()
+        if order.wallet_public_id is not None
+    }
+    wallets = exposed | venue.wallets | confirmed_wallets
+    required = {pair for pair in inventory.configured | inventory.discovered if pair[0] in wallets}
+    return bool(required - inventory.completed)
 
 
 def _show_open_cancel(*reads: _CancelEvidence | None) -> bool:
@@ -792,14 +828,38 @@ async def unresolved_halt_orders(
     return targets
 
 
-async def _venue_cancels(session: AsyncSession, episode_id: str) -> _CancelEvidence:
-    """Require a completed post-latch inventory for each exposed wallet."""
-    inventories = await session.scalars(
-        select(Control.detail).where(
-            Control.client_public_id == episode_id, Control.message_type == "live-halt-inventory"
+async def _configured_inventory_scopes(
+    session: AsyncSession, latched_at: datetime
+) -> set[_InventoryScope]:
+    """Read only the wallet and exchange of guarded credentials at the time of the stop."""
+    rows = await session.execute(
+        select(WalletCredential.wallet_public_id, WalletCredential.exchange).where(
+            WalletCredential.exchange.in_(LIVE_HALT_INVENTORY_VENUES),
+            WalletCredential.credential_type != "paper",
+            WalletCredential.timestamp <= latched_at,
+            WalletCredential.known_to > latched_at,
         )
     )
-    wallets = {wallet for wallet in inventories if wallet}
+    return {(wallet, exchange) for wallet, exchange in rows}
+
+
+async def _venue_cancels(
+    session: AsyncSession, episode_id: str, latched_at: datetime, *, active: bool
+) -> _CancelEvidence:
+    """Read venue scan receipts before their order outcomes and keep historical reports readable."""
+    rows = await session.execute(
+        select(Control.detail, Control.payload).where(
+            Control.client_public_id == episode_id,
+            Control.message_type == "live-halt-inventory",
+            Control.outcome.in_(("ok", "accepted")),
+        )
+    )
+    receipts = [
+        receipt
+        for detail, payload in rows
+        if (receipt := decode_halt_inventory_receipt(detail, payload)) is not None
+    ]
+    wallets = {receipt.wallet_public_id for receipt in receipts}
     latest, unknown = await _latest_venue_orders(session, episode_id)
     confirmed = {
         key: facts.order()
@@ -807,4 +867,19 @@ async def _venue_cancels(session: AsyncSession, episode_id: str) -> _CancelEvide
         if facts.protective and facts.venue_status == "canceled"
     }
     pending = any(_unresolved(facts) and facts.protective for facts in latest.values())
-    return _CancelEvidence(confirmed, wallets, pending, unknown)
+    inventory = None
+    if active or any(receipt.venue_scoped for receipt in receipts):
+        inventory = _InventoryEvidence(
+            configured=await _configured_inventory_scopes(session, latched_at),
+            discovered={
+                (facts.wallet_public_id, facts.exchange)
+                for facts in latest.values()
+                if facts.exchange in LIVE_HALT_INVENTORY_VENUES
+            },
+            completed={
+                (receipt.wallet_public_id, receipt.exchange)
+                for receipt in receipts
+                if receipt.exchange is not None
+            },
+        )
+    return _CancelEvidence(confirmed, wallets, pending, unknown, inventory)

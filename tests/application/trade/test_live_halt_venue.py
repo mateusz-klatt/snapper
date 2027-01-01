@@ -30,6 +30,8 @@ from snapper.application.trade.live_halt_protection import unresolved_halt_order
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
 from snapper.core.json_types import JsonObject
+from snapper.data.live_halt_inventory import HaltInventoryReceipt
+from snapper.data.live_halt_inventory import decode_halt_inventory_receipt
 from snapper.data.live_halt_store import latest_order_decisions
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
@@ -136,7 +138,7 @@ def _walutomat_order(order_id: str, minute: int, status: str = "ACTIVE") -> Json
     }
 
 
-async def _walutomat_inventory_audits(
+async def _venue_inventory_audits(
     repository: SQLAlchemyRepository, episode_id: str
 ) -> list[Control]:
     """Read target and completion evidence for one inventory episode."""
@@ -151,6 +153,118 @@ async def _walutomat_inventory_audits(
                 .order_by(Control.id)
             )
         )
+
+
+@pytest.mark.parametrize(
+    ("wallet", "payload", "scope"),
+    [
+        (None, None, None),
+        ("wallet", None, ("wallet", None, False)),
+        ("wallet", "{", None),
+        ("wallet", "[]", None),
+        ("wallet", '{"wallet_public_id":"other","exchange":"kraken"}', None),
+        ("wallet", '{"exchange":"kraken"}', None),
+        ("wallet", '{"wallet_public_id":"wallet"}', ("wallet", None, False)),
+        ("wallet", '{"wallet_public_id":"wallet","exchange":null}', None),
+        ("wallet", '{"wallet_public_id":"wallet","exchange":"paper"}', None),
+        ("wallet", '{"wallet_public_id":"wallet","exchange":"kraken_equities"}', None),
+        (
+            "wallet",
+            '{"wallet_public_id":"wallet","exchange":"walutomat"}',
+            ("wallet", "walutomat", False),
+        ),
+        (
+            "wallet",
+            '{"wallet_public_id":"wallet","exchange":"kraken","inventory_scope":"wallet_venue"}',
+            ("wallet", "kraken", True),
+        ),
+        ("wallet", '{"wallet_public_id":"wallet","inventory_scope":"wallet_venue"}', None),
+        (
+            "wallet",
+            '{"wallet_public_id":"wallet","exchange":"kraken","inventory_scope":"wallet"}',
+            None,
+        ),
+    ],
+)
+def test_decode_halt_inventory_receipt(
+    wallet: str | None, payload: str | None, scope: tuple[str, str | None, bool] | None
+) -> None:
+    """Keep correctly bound historical and venue-specific receipts.
+
+    Given: Legacy, current and malformed inventory evidence from the audit log.
+    When: The receipt decoder resolves its scope.
+    Then: The receipt retains its real scope or is rejected as unsupported evidence.
+    """
+    expected = None if scope is None else HaltInventoryReceipt(*scope)
+    assert decode_halt_inventory_receipt(wallet, payload) == expected
+
+
+async def test_completed_inventory_receipts_are_idempotent_per_venue(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Record both venues exactly once despite legacy evidence and concurrent scans.
+
+    Given: A stop whose wallet has historical receipts, including a wallet-only row.
+    When: Guards scan the same venue concurrently and the second venue separately.
+    Then: Each new venue has one marked receipt and the historical evidence stays intact.
+    """
+    episode = (await stop(halt_repo)).state.episode_id
+    assert episode
+    async with halt_repo.session() as session:
+        write = HaltWrite(SYSTEM_ACTOR, datetime.now(UTC), SequenceTracker())
+        audit_live_halt(
+            session,
+            "live-halt-inventory",
+            {"episode_id": episode, "wallet_public_id": HALT_WALLET},
+            write,
+        )
+        audit_live_halt(
+            session,
+            "live-halt-inventory",
+            {"episode_id": episode, "wallet_public_id": HALT_WALLET, "exchange": "walutomat"},
+            write,
+        )
+        audit_live_halt(
+            session,
+            "live-halt-inventory",
+            {
+                "episode_id": episode,
+                "wallet_public_id": HALT_WALLET,
+                "exchange": "kraken",
+                "error": "read failed",
+            },
+            write,
+        )
+        await session.commit()
+
+    spot, client = _venue(halt_repo)
+    concurrent_scans = asyncio.Barrier(2)
+
+    async def open_orders(*, status: ExchangeOrderStatusEnum) -> list[ExchangeOrderSnapshot]:
+        assert status == ExchangeOrderStatusEnum.OPEN
+        await concurrent_scans.wait()
+        return []
+
+    client.get_orders.side_effect = open_orders
+    await asyncio.gather(spot.enforce(), replace(spot, tracker=SequenceTracker()).enforce())
+    client.get_orders.side_effect = None
+    await spot.enforce()
+    futures = replace(spot, exchange="kraken_futures", tracker=SequenceTracker())
+    await futures.enforce()
+    await futures.enforce()
+    await replace(spot, exchange="walutomat", tracker=SequenceTracker()).enforce()
+
+    audits = await _venue_inventory_audits(halt_repo, episode)
+    assert [
+        decode_halt_inventory_receipt(row.detail, row.payload)
+        for row in audits
+        if row.outcome == "ok"
+    ] == [
+        HaltInventoryReceipt(HALT_WALLET, None, False),
+        HaltInventoryReceipt(HALT_WALLET, "walutomat", False),
+        HaltInventoryReceipt(HALT_WALLET, "kraken", True),
+        HaltInventoryReceipt(HALT_WALLET, "kraken_futures", True),
+    ]
 
 
 async def _age(repository: SQLAlchemyRepository, minutes: int) -> None:
@@ -283,7 +397,7 @@ async def test_walutomat_cancels_the_confirmed_prefix_before_the_next_page(
         lookup.assert_awaited_once_with("missing", "USD-PLN")
         assert [call.args[0] for call in cancel.await_args_list] == ["first", "deferred", "tied"]
 
-    audits = await _walutomat_inventory_audits(halt_repo, state.episode_id)
+    audits = await _venue_inventory_audits(halt_repo, state.episode_id)
     assert audits[1].outcome == "ok"
     assert json.loads(audits[1].payload or "{}")["exchange_order_id"] == "first"
     assert sum(audit.message_type == "live-halt-inventory" for audit in audits) == (
@@ -327,7 +441,7 @@ async def test_walutomat_scan_cannot_finish_the_episode_after_reset(
     await guard.enforce()
 
     cancel.assert_awaited_once_with("first", "USD-PLN")
-    assert [row.message_type for row in await _walutomat_inventory_audits(halt_repo, episode)] == [
+    assert [row.message_type for row in await _venue_inventory_audits(halt_repo, episode)] == [
         "live-halt-venue-cancel"
     ]
 
@@ -361,7 +475,7 @@ async def test_interrupted_walutomat_enforcement_closes_the_scan(
 
     assert closed.is_set()
     cancel.assert_not_awaited()
-    assert await _walutomat_inventory_audits(halt_repo, episode) == []
+    assert await _venue_inventory_audits(halt_repo, episode) == []
 
 
 async def test_admitted_reductions_and_other_wallets_are_left_alone(

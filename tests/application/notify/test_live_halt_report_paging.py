@@ -134,7 +134,8 @@ async def test_a_failed_read_after_the_release_pages_nobody(
     venue.side_effect = None
     venue.return_value = live_halt_protection._CancelEvidence({}, set(), True, False)
     await scanner.run_once(now + timedelta(minutes=67))
-    assert len(_follow_ups(emit)) == 2
+    assert len(_follow_ups(emit, "protection_gap")) == 2
+    assert _follow_ups(emit) == []
 
 
 @pytest.mark.parametrize(
@@ -327,6 +328,51 @@ async def test_a_late_page_about_a_gap_cannot_replace_the_details_on_a_phone(
     assert first["thread_key"] == details["thread_key"] != gap["thread_key"]
 
 
+async def test_the_deadline_page_leaves_room_for_a_late_venue_cancel(
+    halt_repo: SQLAlchemyRepository, scans: _Scans
+) -> None:
+    """Send the final protective cancel even if a pending report already went out.
+
+    Given: One venue has finished and a second has yet to confirm any cancels.
+    When: The deadline passes, then the second venue confirms a protective cancel.
+    Then: Each recipient gets one pending page and one final page in separate threads.
+    """
+    await _latch(halt_repo)
+    pending = HaltProtection("pending", None, ())
+    await scans.run(-6, pending, ())
+    assert scans.gaps() == scans.details() == []
+
+    await scans.run(-4, pending, ())
+    await scans.run(-3, pending, ())
+    assert len(scans.gaps()) == 2
+    assert all("Cancelled protective orders: pending" in page for page in scans.gaps())
+    assert scans.details() == []
+
+    cancel = HaltProtectiveCancel(
+        HALT_WALLET, "kraken_futures", "BTC-USD-PERP", None, "late-stop", "stop-loss", True
+    )
+    known = HaltProtection("known", (cancel,), ())
+    await scans.run(-2, known, ())
+    await scans.run(-1, pending, ())
+    await scans.run(0, known, ())
+
+    assert (
+        scans.recipients("protection_gap")
+        == scans.recipients("protection")
+        == [
+            "user-a",
+            "user-b",
+        ]
+    )
+    assert all("(late-stop)" in page for page in scans.details())
+    first, provisional, final = (
+        call.args[0]
+        for call in scans.emit.await_args_list
+        if call.args[0]["user_public_id"] == "user-a"
+    )
+    assert first["thread_key"] == final["thread_key"] != provisional["thread_key"]
+
+
 @pytest.mark.parametrize("lookup_fails", [False, True])
 async def test_a_gap_is_no_news_for_who_already_has_the_details(
     halt_repo: SQLAlchemyRepository,
@@ -383,7 +429,7 @@ async def test_a_slow_look_at_sent_pages_keeps_the_details_from_nobody(
     Given: An open cancel that is overdue, and user-b, who has no page with details yet.
         To look up the pages of one user takes longer than all reads of a scan may take.
     When: One scan runs.
-    Then: Both users have the details.
+    Then: Every user without the final details gets the pending update.
     """
     names = AsyncMock(return_value={"user-a": "operator-a"})
     monkeypatch.setattr(live_halt_paging, "resolve_portfolio_drift_recipient_operators", names)
@@ -408,7 +454,10 @@ async def test_a_slow_look_at_sent_pages_keeps_the_details_from_nobody(
     monkeypatch.setattr(live_halt_paging, "time", SimpleNamespace(monotonic=lambda: clock.now))
     await scans.run(1, HaltProtection("pending"), ())
 
-    assert scans.recipients("protection") == ["user-a", "user-b"]
+    assert scans.recipients("protection") == (["user-a"] if user_a_has_the_details else [])
+    assert scans.recipients("protection_gap") == (
+        ["user-b"] if user_a_has_the_details else ["user-a", "user-b"]
+    )
 
 
 async def test_a_complete_read_without_findings_ends_a_gap_silently(

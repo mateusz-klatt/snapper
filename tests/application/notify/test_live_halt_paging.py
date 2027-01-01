@@ -415,7 +415,7 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     ]
     seen_episodes: list[str] = []
 
-    async def hang_venue(_session: object, episode_id: str) -> object:
+    async def hang_venue(_session: object, episode_id: str, **_kwargs: object) -> object:
         seen_episodes.append(episode_id)
         await asyncio.Event().wait()
         return None
@@ -1226,7 +1226,7 @@ async def test_released_halt_keeps_overlapping_and_episode_owned_evidence(
     followups = [
         call.args[0]
         for call in emit.await_args_list
-        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection"
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection_gap"
     ]
     assert [row["user_public_id"] for row in followups] == ["user-a", "user-b"]
     assert all(row["title"] == "Live halt protection update" for row in followups)
@@ -1589,7 +1589,7 @@ async def test_released_halt_keeps_resurrected_rejected_command(
     followups = [
         call.args[0]
         for call in emit.await_args_list
-        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection"
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection_gap"
     ]
     assert [row["user_public_id"] for row in followups] == ["user-a", "user-b"]
 
