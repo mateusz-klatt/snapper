@@ -84,6 +84,9 @@ Rotating `MASTER_PASSWORD` (change the `.env` value, rebuild/restart):
   recreate wallet credentials separately (they share the Fernet key
   but are not rewritten by that command) — see `.env.example` for the
   step-by-step order.
+- Android preview keys share the Fernet key too and are not rewritten. Affected
+  devices receive the generic hint until **Alert previews** is turned off and on
+  again in the app.
 
 `SNAPPER_COORDINATOR_INSTANCE_COUNT >= 2` requires a PostgreSQL
 `DB_URL`. On a SQLite backend the coordinator refuses to start with a
