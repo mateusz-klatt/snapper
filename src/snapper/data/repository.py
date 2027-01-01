@@ -50933,7 +50933,7 @@ class AndroidDeviceStore:
             .join(User, User.public_id == NotificationDevice.user_public_id)
             .where(
                 User.is_active.is_(True),
-                *where_active_now(User),
+                where_open_version(User),
                 NotificationDevice.public_id == row["device_public_id"],
                 NotificationDevice.user_public_id == row["user_public_id"],
                 NotificationDevice.configuration_id == row.get("configuration_id"),

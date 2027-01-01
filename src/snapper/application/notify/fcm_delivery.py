@@ -177,54 +177,58 @@ class FcmDeliveryService:
         )
 
         async def admit() -> FcmAdmission | None:
-            """Use the same fresh event for authority checks and preview rendering."""
+            """Repeat the admission once the provider authorization is available."""
             with database_outage_boundary():
-                current = await self.repo.get_delivery_by_public_id(row["public_id"])
-                fresh_event = await self.repo.get_alert_event_by_public_id(
-                    row["alert_event_public_id"]
-                )
-                if (
-                    current is None
-                    or current["status"] != "queued"
-                    or current["attempt_count"] != count
-                    or fresh_event is None
-                    or not await self._admitted(current, fresh_event)
-                ):
-                    return None
-                return await self._admit_preview(row, target, fresh_event)
+                return await self._admit(row, target)
 
         result = await self.sender.send(target.firebase_installation_id, hint, admit)
         with database_outage_boundary():
             await self._apply(row, count, result, self.clock())
 
-    async def _admit_preview(
-        self, row: AlertDeliveryRow, target: NotificationDevice, event: AlertEventRow
+    async def _admit(
+        self, row: AlertDeliveryRow, target: NotificationDevice
     ) -> FcmAdmission | None:
-        """Authorize prepared text only while its recipient and attempt remain current."""
-        encrypted_key = target.android_preview_key_encrypted
-        if encrypted_key is None:
+        """Decide one send on authority that is read after the preview is prepared.
+
+        A private preview needs the recipient's locale, which is read first. The delivery,
+        the alert and the alert's operator and wallet scope are read after that, and the
+        recipient's role, registration version and charged attempt last. The text comes
+        from the alert that passed these checks, without another await.
+        """
+        preview_key = decrypt_preview_key(target.android_preview_key_encrypted)
+        language = None if preview_key is None else await self._recipient_language(row)
+        current = await self.repo.get_delivery_by_public_id(row["public_id"])
+        event = await self.repo.get_alert_event_by_public_id(row["alert_event_public_id"])
+        if (
+            current is None
+            or current["status"] != "queued"
+            or current["attempt_count"] != row["attempt_count"]
+            or event is None
+            or not await self._admitted(current, event)
+        ):
+            return None
+        if preview_key is None:
             return FcmAdmission()
-        preview = await self._render_preview(encrypted_key, event)
         allowed = await AndroidDeviceStore(self.repo).preview_allowed(row, target.id)
         if allowed is None:
             return None
-        return FcmAdmission(preview if allowed else None)
+        return FcmAdmission(self._preview(preview_key, event, language) if allowed else None)
 
-    async def _render_preview(self, encrypted_key: str, event: AlertEventRow) -> FcmPreview | None:
-        """Prepare private text with the same strings and locale as APNs."""
-        key = decrypt_preview_key(encrypted_key)
-        if key is None:
-            return None
-        recipient = event["user_public_id"]
-        languages = await self.repo.get_default_languages_for_users([recipient])
+    async def _recipient_language(self, row: AlertDeliveryRow) -> str | None:
+        """Read the locale that APNs would use for the same recipient."""
+        recipient = row["user_public_id"]
+        return (await self.repo.get_default_languages_for_users([recipient])).get(recipient)
+
+    @staticmethod
+    def _preview(key: bytes, event: AlertEventRow, language: str | None) -> FcmPreview:
+        """Fill in private text with the same strings as APNs."""
         title, body = catalog.resolve_alert_strings(
             payload=event.get("payload"),
             fallback_title=event["title"],
             fallback_body=event["body"],
-            user_language=languages.get(recipient),
+            user_language=language,
             log_context=f"alert_event={event['public_id']}",
         )
-
         return FcmPreview(key, title, body)
 
     async def _admitted(self, row: AlertDeliveryRow, event: AlertEventRow) -> bool:

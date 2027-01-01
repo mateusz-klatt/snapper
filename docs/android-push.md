@@ -179,10 +179,16 @@ Changing the preview key or choice requires replacing the binding.
 That replacement carries forward current alert preferences only for the same
 active account, Firebase project, installation and FID.
 Preview registration requires the caller's `read:notifications` permission.
-After preparing a preview, the sender reads the recipient's current role, the
-registration version and the queued attempt together. A recipient whose role
-no longer grants `read:notifications` receives the generic hint if the
-registration and attempt remain eligible.
+
+For an opted-in binding the sender reads the recipient's locale first. It then
+reads the delivery and the alert again and repeats every admission check,
+including the alert's operator and wallet scope. The last read covers the
+recipient's current role, the registration version and the queued attempt
+together. The text is taken from that same alert revision, with no further read
+before the provider request. Nothing is sent if the alert's scope has ended for
+the recipient, the registration has changed or a newer attempt exists. A
+recipient whose role no longer grants `read:notifications` receives the generic
+hint if the registration and attempt remain eligible.
 
 Schema 2 adds an encrypted `preview` field to the existing data map and sets
 `schema_version` to `2`. AES-256-GCM protects compact UTF-8 JSON containing only

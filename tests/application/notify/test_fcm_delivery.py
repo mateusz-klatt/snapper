@@ -8,6 +8,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -15,19 +16,22 @@ from uuid import uuid4
 import pytest
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.api.schemas.android_devices import AndroidPushConfiguration
 from snapper.api.schemas.android_devices import RegisterAndroidDeviceBody
 from snapper.application.notify.fcm_client import FcmAdmission
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
-from snapper.application.notify.fcm_client import FcmPreview
 from snapper.application.notify.fcm_client import FcmSendResult
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.notify.sidecar import _build_apns_payload
+from snapper.auth.domain.permissions import ROLE_PERMISSIONS
+from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.user_service import UserService
 from snapper.core.json_types import JsonObject
@@ -38,6 +42,8 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
 from snapper.data.models import NotificationDevice
 from snapper.data.models import User
+from snapper.data.models import UserOperatorMembership
+from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
 from snapper.data.repository import SQLAlchemyRepository
@@ -117,7 +123,14 @@ async def _service(
     return service, sender
 
 
-async def _event(repo: SQLAlchemyRepository, *, payload: JsonObject | None = None) -> AlertEventRow:
+async def _event(
+    repo: SQLAlchemyRepository,
+    *,
+    payload: JsonObject | None = None,
+    operator: str | None = None,
+    wallet: str | None = None,
+    dedup_key: str | None = None,
+) -> AlertEventRow:
     """Create a high-priority event while keeping its private text out of provider calls."""
     public_id = await repo.insert_alert_event(
         AlertEventInsertRow(
@@ -130,6 +143,9 @@ async def _event(repo: SQLAlchemyRepository, *, payload: JsonObject | None = Non
             title="Private synthetic title",
             body="Private synthetic account details",
             payload=payload,
+            operator_public_id=operator,
+            wallet_public_id=wallet,
+            dedup_key=dedup_key,
         )
     )
     event = await repo.get_alert_event_by_public_id(public_id)
@@ -266,13 +282,13 @@ async def test_unreadable_preview_key_falls_back_to_generic_delivery(
 
 
 @pytest.mark.asyncio
-async def test_role_replacement_after_preview_keeps_only_the_generic_hint(
+async def test_role_replacement_after_admission_keeps_only_the_generic_hint(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Authorize private text against the active role at final send admission.
+    """Authorize private text against the active role in the last read before the send.
 
-    Given: A viewer with an opted-in device and a rendered private preview.
-    When: An admin replaces the role immediately before final admission.
+    Given: A viewer with an opted-in device whose delivery has just passed admission.
+    When: An admin replaces the role before the final read of the preview permission.
     Then: The same active registration receives only the generic hint.
     """
     service, sender = await _service(repo, preview_key=bytes(range(32)))
@@ -282,30 +298,57 @@ async def test_role_replacement_after_preview_keeps_only_the_generic_hint(
     users = object.__new__(UserService)
     users.repository = repo
     users._tracker = service.tracker
-    render_preview = service._render_preview
 
-    async def render_then_replace_role(
-        encrypted_key: str, event: AlertEventRow
-    ) -> FcmPreview | None:
-        """Commit a same-account role replacement after the private text is ready."""
-        preview = await render_preview(encrypted_key, event)
-        assert preview is not None
+    async def replace_role() -> None:
+        """Commit a same-account role replacement without touching the registration."""
         updated = await users.update_user("synthetic", role=UserRole.AI_RESEARCHER)
         assert updated is not None and updated.public_id == _OWNER and updated.is_active
         assert await devices.list_owned(_OWNER) == original
-        return preview
 
     async def send_generic(
         _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Accept only the opaque hint after notification access is removed."""
+        _run_after_admission(service, monkeypatch, replace_role)
         assert await admit() == FcmAdmission()
         return FcmSendResult("accepted", "accepted", receipt="receipt")
 
-    monkeypatch.setattr(service, "_render_preview", render_then_replace_role)
     sender.send.side_effect = send_generic
     await service.fanout(await _event(repo), _NOW, None)
     assert (await _delivery(repo)).status == "sent"
+
+
+def _run_after_admission(
+    service: FcmDeliveryService,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[], Awaitable[None]],
+) -> None:
+    """Commit a change between the complete admission and the final preview read."""
+    admitted = service._admitted
+
+    async def admitted_then_changed(row: AlertDeliveryRow, event: AlertEventRow) -> bool:
+        """Let the delivery pass first, so only the final read can notice the change."""
+        assert await admitted(row, event)
+        await change()
+        return True
+
+    monkeypatch.setattr(service, "_admitted", admitted_then_changed)
+
+
+def _run_during_locale_read(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[], Awaitable[None]],
+) -> None:
+    """Commit a change while an opted-in delivery is still preparing its text."""
+    read_languages = repo.get_default_languages_for_users
+
+    async def read_after_change(recipients: list[str]) -> dict[str, str | None]:
+        """Apply the change, then answer with the stored locale."""
+        await change()
+        return await read_languages(recipients)
+
+    monkeypatch.setattr(repo, "get_default_languages_for_users", read_after_change)
 
 
 @pytest.mark.asyncio
@@ -344,56 +387,34 @@ async def test_rotation_during_oauth_prevents_fid_send_and_cancels_outbox(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["locale_read", "after_admission"])
 @pytest.mark.parametrize("transition", ["rotation", "newer_attempt", "terminal"])
-async def test_changes_during_preview_preparation_prevent_fid_send(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, transition: str
+async def test_changes_while_a_preview_is_admitted_prevent_fid_send(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, transition: str, moment: str
 ) -> None:
     """Refuse the send if the registration or charged attempt is no longer current.
 
-    Given: A private preview preparing its text for a previously admitted attempt.
-    When: The locale read commits a registration or outbox transition.
+    Given: A private preview for a charged attempt that waits for its final admission.
+    When: The registration or the outbox row changes before or after the authority checks.
     Then: The sender receives no admission and the newer outbox state is preserved.
     """
     service, sender = await _service(repo, preview_key=bytes(range(32)))
-    read_languages = repo.get_default_languages_for_users
-    at = _NOW + timedelta(seconds=1)
 
-    async def read_after_transition(recipients: list[str]) -> dict[str, str | None]:
-        """Commit the transition while the opted-in delivery is resolving its text."""
-        row = await _delivery(repo)
-        if transition == "rotation":
-            store = AndroidConfigurationStore(repo)
-            replacement = service.sender.configuration.model_copy(
-                update={"configuration_id": str(uuid4())}
-            )
-            await store.activate(
-                replacement,
-                (await store.revision()).revision,
-                RegistrationWrite(_OWNER, str(uuid4()), 2, at),
-            )
-        elif transition == "newer_attempt":
-            assert (
-                await repo.begin_delivery_attempt(
-                    row.public_id, transition_at=at, session_id=str(uuid4()), sequence_id=1
-                )
-                == 2
-            )
-        else:
-            assert await repo.finish_android_delivery(
-                row.public_id,
-                AndroidDeliveryResult("sent", 1, receipt="earlier-receipt"),
-                RegistrationWrite(_OWNER, str(uuid4()), 1, at),
-            )
-        return await read_languages(recipients)
+    async def change() -> None:
+        """Commit the transition of this case."""
+        await _commit_transition(service, transition)
 
     async def send_if_admitted(
         _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
     ) -> FcmSendResult:
         """Require cancellation before a provider message can be constructed."""
+        if moment == "after_admission":
+            _run_after_admission(service, monkeypatch, change)
         assert await admit() is None
         return FcmSendResult("cancelled", "binding_or_scope_changed")
 
-    monkeypatch.setattr(repo, "get_default_languages_for_users", read_after_transition)
+    if moment == "locale_read":
+        _run_during_locale_read(repo, monkeypatch, change)
     sender.send.side_effect = send_if_admitted
     await service.fanout(await _event(repo), _NOW, None)
     row = await _delivery(repo)
@@ -404,6 +425,284 @@ async def test_changes_during_preview_preparation_prevent_fid_send(
         assert row.status == "queued" and row.attempt_count == 2
     else:
         assert row.status == "sent" and row.provider_receipt == "earlier-receipt"
+
+
+async def _commit_transition(service: FcmDeliveryService, transition: str) -> None:
+    """Retire the registration or move the outbox row on behalf of another worker."""
+    repo = service.repo
+    assert isinstance(repo, SQLAlchemyRepository)
+    row = await _delivery(repo)
+    at = _NOW + timedelta(seconds=1)
+    if transition == "rotation":
+        store = AndroidConfigurationStore(repo)
+        replacement = service.sender.configuration.model_copy(
+            update={"configuration_id": str(uuid4())}
+        )
+        await store.activate(
+            replacement,
+            (await store.revision()).revision,
+            RegistrationWrite(_OWNER, str(uuid4()), 2, at),
+        )
+    elif transition == "newer_attempt":
+        assert (
+            await repo.begin_delivery_attempt(
+                row.public_id, transition_at=at, session_id=str(uuid4()), sequence_id=1
+            )
+            == 2
+        )
+    else:
+        assert await repo.finish_android_delivery(
+            row.public_id,
+            AndroidDeliveryResult("sent", 1, receipt="earlier-receipt"),
+            RegistrationWrite(_OWNER, str(uuid4()), 1, at),
+        )
+
+
+async def _open_scope(repo: SQLAlchemyRepository, operator: str, wallets: tuple[str, ...]) -> None:
+    """Make the synthetic viewer a member of one desk that holds the listed wallets."""
+    async with repo.session() as session:
+        session.add(
+            UserOperatorMembership(
+                user_public_id=_OWNER,
+                operator_public_id=operator,
+                session_id=str(uuid4()),
+                sequence_id=1,
+                timestamp=_NOW,
+            )
+        )
+        session.add_all(
+            WalletOperatorScopeGrant(
+                operator_public_id=operator,
+                wallet_public_id=wallet,
+                granted_by_user_public_id=_OWNER,
+                scope_kind="instrument",
+                instrument_public_id=str(uuid4()),
+                session_id=str(uuid4()),
+                sequence_id=1,
+                timestamp=_NOW,
+            )
+            for wallet in wallets
+        )
+        await session.commit()
+
+
+async def _close_scope(repo: SQLAlchemyRepository, operator: str, wallet: str | None) -> None:
+    """End the desk membership or one wallet grant without a cancellation event."""
+    model = UserOperatorMembership if wallet is None else WalletOperatorScopeGrant
+    statement = update(model).where(model.operator_public_id == operator)
+    if wallet is not None:
+        statement = statement.where(WalletOperatorScopeGrant.wallet_public_id == wallet)
+    async with repo.session() as session:
+        await session.execute(statement.values(known_to=_NOW + timedelta(seconds=1)))
+        await session.commit()
+
+
+async def _set_role(repo: SQLAlchemyRepository, role: str) -> None:
+    """Set the role in the isolated account fixture."""
+    async with repo.session() as session:
+        await session.execute(update(User).where(User.public_id == _OWNER).values(role=role))
+        await session.commit()
+
+
+async def _assert_admission(
+    service: FcmDeliveryService,
+    sender: MagicMock,
+    event: AlertEventRow,
+    expected: Literal["cancelled", "generic", "preview"],
+) -> None:
+    """Send one alert and compare the final admission and the outbox with the expectation."""
+
+    async def send(
+        _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
+    ) -> FcmSendResult:
+        """Answer like the provider client, without any provider."""
+        admission = await admit()
+        if expected == "cancelled":
+            assert admission is None
+            return FcmSendResult("cancelled", "binding_or_scope_changed")
+        assert admission is not None
+        assert (admission.preview is not None) is (expected == "preview")
+        return FcmSendResult("accepted", "accepted", receipt="receipt")
+
+    sender.send.side_effect = send
+    await service.fanout(event, _NOW, None)
+    sender.send.assert_awaited_once()
+    status = "cancelled_scope" if expected == "cancelled" else "sent"
+    repo = service.repo
+    assert isinstance(repo, SQLAlchemyRepository)
+    assert (await _delivery(repo)).status == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "change", "expected"),
+    [
+        ("desk", "none", "preview"),
+        ("desk", "membership", "cancelled"),
+        ("wallet", "none", "preview"),
+        ("wallet", "membership", "cancelled"),
+        ("wallet", "grant", "cancelled"),
+        ("wallet", "grant_of_admin", "preview"),
+        ("unscoped", "unknown_role", "generic"),
+    ],
+)
+async def test_preview_needs_the_alert_scope_that_holds_after_the_locale_read(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: str,
+    change: str,
+    expected: Literal["cancelled", "generic", "preview"],
+) -> None:
+    """Never send private text under a desk or wallet scope that ended while it was prepared.
+
+    Given: An opted-in binding and an alert that its recipient may see.
+    When: The membership, the wallet grant or the role changes during the locale read.
+    Then: A lost scope sends nothing, and a role without notification access gets the hint.
+    """
+    operator = None if scope == "unscoped" else str(uuid4())
+    wallet = str(uuid4()) if scope == "wallet" else None
+    if operator is not None:
+        await _open_scope(repo, operator, () if wallet is None else (wallet,))
+    if change == "grant_of_admin":
+        await _set_role(repo, UserRole.ADMIN.value)
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    event = await _event(repo, operator=operator, wallet=wallet)
+
+    async def apply() -> None:
+        """Commit the change of this case before the locale is answered."""
+        if change == "unknown_role":
+            await _set_role(repo, "unknown-role")
+        elif operator is not None and change != "none":
+            await _close_scope(repo, operator, None if change == "membership" else wallet)
+
+    _run_during_locale_read(repo, monkeypatch, apply)
+    await _assert_admission(service, sender, event, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("none", "preview"),
+        ("wallet_revoked", "cancelled"),
+        ("desk_authority_only", "cancelled"),
+        ("reset_authority", "preview"),
+        ("reset_authority_revoked", "cancelled"),
+    ],
+)
+async def test_preview_of_a_wallet_page_needs_every_named_wallet_or_reset_authority(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    expected: Literal["cancelled", "preview"],
+) -> None:
+    """Apply the stricter rule of live wallet pages to the state after the locale read.
+
+    Given: A live wallet page that names two wallets of two desks, or only a reason.
+    When: One wallet or the halt-reset permission is lost during the locale read.
+    Then: The private text needs access to every named wallet or a current reset permission.
+    """
+    wallet, other_wallet, other_operator = (str(uuid4()) for _ in range(3))
+    payload: JsonObject = {"reason": "synthetic detail without a wallet"}
+    if not change.startswith("reset_authority"):
+        await _open_scope(repo, str(uuid4()), (wallet,))
+        await _open_scope(repo, other_operator, (other_wallet,))
+        payload = {
+            "open_positions": [{"wallet_public_id": wallet}, {"wallet_public_id": other_wallet}]
+        }
+    if change not in {"none", "wallet_revoked"}:
+        await _set_role(repo, UserRole.ADMIN.value)
+    if change == "desk_authority_only":
+        monkeypatch.setitem(
+            ROLE_PERMISSIONS,
+            UserRole.ADMIN,
+            ROLE_PERMISSIONS[UserRole.ADMIN] - {Permission.RESET_LIVE_HALT},
+        )
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    event = await _event(repo, payload=payload, dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}synthetic")
+
+    async def apply() -> None:
+        """Commit the change of this case before the locale is answered."""
+        if change in {"wallet_revoked", "desk_authority_only"}:
+            await _close_scope(repo, other_operator, other_wallet)
+        elif change == "reset_authority_revoked":
+            await _set_role(repo, UserRole.VIEWER.value)
+
+    _run_during_locale_read(repo, monkeypatch, apply)
+    await _assert_admission(service, sender, event, expected)
+
+
+@pytest.mark.asyncio
+async def test_preview_follows_a_role_change_written_by_a_faster_clock(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read the latest committed role, whatever the clocks of writer and reader say.
+
+    Given: An opted-in viewer and a server whose clock runs one hour ahead.
+    When: That server takes away the notification permission during the locale read.
+    Then: The sender uses the new role at once and sends only the generic hint.
+    """
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    changed_at = datetime.now(UTC) + timedelta(hours=1)
+
+    async def replace_role() -> None:
+        """Close the viewer version and open its successor at the faster clock's time."""
+        async with repo.session() as session:
+            viewer = await session.scalar(select(User).where(User.public_id == _OWNER))
+            assert viewer is not None
+            viewer.known_to = changed_at
+            await session.flush()
+            session.add(
+                User(
+                    public_id=_OWNER,
+                    username=viewer.username,
+                    password_hash=viewer.password_hash,
+                    role=UserRole.AI_RESEARCHER.value,
+                    is_active=True,
+                    created_at=viewer.created_at,
+                    session_id=str(uuid4()),
+                    sequence_id=1,
+                    timestamp=changed_at,
+                )
+            )
+            await session.commit()
+
+    _run_during_locale_read(repo, monkeypatch, replace_role)
+    await _assert_admission(service, sender, await _event(repo), "generic")
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_an_alert_corrected_during_the_locale_read(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Render the same alert revision that passed the final admission.
+
+    Given: An opted-in binding and a queued alert without catalog keys.
+    When: The alert is corrected while the recipient's locale is read.
+    Then: The private preview carries the corrected text and not the earlier one.
+    """
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    event = await _event(repo)
+    corrected = event.copy()
+    corrected["title"] = "Corrected synthetic title"
+
+    async def correct() -> None:
+        """Serve the corrected revision to every later read."""
+        monkeypatch.setattr(repo, "get_alert_event_by_public_id", AsyncMock(return_value=corrected))
+
+    async def send_corrected(
+        _fid: str, _hint: FcmHint, admit: Callable[[], Awaitable[FcmAdmission | None]]
+    ) -> FcmSendResult:
+        """Read the title from the admission that the sender would encrypt."""
+        admission = await admit()
+        assert admission is not None and admission.preview is not None
+        assert admission.preview.title == corrected["title"]
+        return FcmSendResult("accepted", "accepted", receipt="receipt")
+
+    _run_during_locale_read(repo, monkeypatch, correct)
+    sender.send.side_effect = send_corrected
+    await service.fanout(event, _NOW, None)
+    assert (await _delivery(repo)).status == "sent"
 
 
 @pytest.mark.asyncio
