@@ -40,6 +40,7 @@ from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.futures_target_keeper_store import first_keeper_pnl_gap
 from snapper.data.live_loss_store import read_loss_limit
 from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import TradeCommand
@@ -138,17 +139,26 @@ async def _pnl(scope: _Scope) -> JsonObject | None:
     if sample is None:
         return None
     recorded = (sample["realized_pnl"], sample["fee_pnl"], sample["accrual_pnl"])
-    unrealized = sample["unrealized_pnl"]
+    keeper_pnl_missing = (
+        await first_keeper_pnl_gap(
+            scope.repo, scope.wallet_id, anchor["point_time"], sample["point_time"], scope.now
+        )
+        is not None
+    )
+    reasons = json.loads(sample["audit_json"]).get("reason_codes", [])
+    if keeper_pnl_missing:
+        reasons.append("futures_keeper_accounting_missing")
+    unrealized = None if keeper_pnl_missing else sample["unrealized_pnl"]
     return {
         "currency": _VALUATION_CURRENCY,
         "since": _time(anchor["point_time"]),
         "measured_at": _time(sample["point_time"]),
-        "status": sample["valuation_status"],
-        "incomplete_because": json.loads(sample["audit_json"]).get("reason_codes", []),
+        "status": "incomplete" if keeper_pnl_missing else sample["valuation_status"],
+        "incomplete_because": reasons,
         "net": None if unrealized is None else math.fsum((*recorded, unrealized)),
-        "realized": sample["realized_pnl"],
-        "fees": sample["fee_pnl"],
-        "funding_and_interest": sample["accrual_pnl"],
+        "realized": None if keeper_pnl_missing else sample["realized_pnl"],
+        "fees": None if keeper_pnl_missing else sample["fee_pnl"],
+        "funding_and_interest": None if keeper_pnl_missing else sample["accrual_pnl"],
         "unrealized": unrealized,
         "cash": sample["cash_usd"],
         "position_value": sample["position_value_usd"],

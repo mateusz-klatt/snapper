@@ -571,6 +571,34 @@ async def test_pnl_has_a_total_only_when_every_part_is_known(
     assert pnl["measured_at"] == (_START + timedelta(hours=1)).isoformat()
 
 
+async def test_pnl_cannot_hide_omitted_keeper_fills(world: _World) -> None:
+    """A stored complete sample does not certify the missing keeper accounting.
+
+    Given: A complete stored sample with spot equity and incomplete keeper coverage.
+    When: The wallet overview is read.
+    Then: It preserves cash, names the gap, and withholds the aggregate P&L.
+    """
+    anchor = _anchor(world)
+    sample = _sample(anchor, complete=True)
+    with (
+        patch.object(world.repo, "get_portfolio_pnl_anchor", AsyncMock(return_value=anchor)),
+        patch.object(world.repo, "get_latest_portfolio_pnl_sample", AsyncMock(return_value=sample)),
+        patch(
+            "snapper.mcp.wallet_overview.first_keeper_pnl_gap",
+            AsyncMock(return_value=sample["point_time"]),
+        ),
+    ):
+        pnl = cast(JsonObject, (await _overview(world, world.live))["pnl"])
+
+    assert pnl["status"] == "incomplete"
+    assert pnl["incomplete_because"] == ["futures_keeper_accounting_missing"]
+    assert all(
+        pnl[field] is None
+        for field in ("net", "realized", "fees", "funding_and_interest", "unrealized")
+    )
+    assert pnl["cash"] == 50.0
+
+
 async def test_pnl_is_missing_until_the_first_sample(world: _World) -> None:
     """A record that has started but has no sample yet shows no P&L.
 

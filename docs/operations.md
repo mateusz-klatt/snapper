@@ -2517,6 +2517,12 @@ and candle regeneration remain separate operations.
 
 ## Portfolio P&L minimum-activation report
 
+The wallet chart withholds live P&L when a known Futures keeper fill belongs to
+its activation period and the keeper journal is missing from the P&L ledger.
+The chart reports `fill_evidence_gap`, and `get_wallet_overview` reports
+`futures_keeper_accounting_missing`. Observed Spot equity remains available
+when its own evidence is complete.
+
 `snapper pnl-minimum-gate report` (and `check` / `inspect`) reads current
 `PNL_SAMPLE_CALC_VERSION` sample rows without `require_reconciled`. After a
 sample-version bump, the minimum-activation report counts as evidence only once

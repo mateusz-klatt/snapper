@@ -39,6 +39,7 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_target_keeper_store import first_keeper_pnl_gap
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRecord
@@ -144,6 +145,39 @@ async def test_postgresql_journal_write_takes_nowait_lock_before_insert(
     assert compiled.params["client_order_id_m0"] == record.order.client_order_id
     assert compiled.params["event_m0"] == SENT
     assert commit.args == ()
+
+
+async def test_keeper_pnl_gap_uses_effective_and_known_times(database: _Database) -> None:
+    """Only a known filled live round can withhold P&L in its affected epoch.
+
+    Given: A dry-run fill, an unfilled live order, and then a confirmed live fill.
+    When: Reading across the fill and its later completion at two knowledge horizons.
+    Then: The gap begins with the fill and remains until the next unaffected epoch.
+    """
+    repo = database.first
+    wallet = database.scope.wallet_public_id
+    sent = _sent(database.scope)
+    dry_sent = _sent(replace(database.scope, mode="dry_run"))
+    filled_at = _OPENED + timedelta(seconds=5)
+    finished_at = _OPENED + timedelta(minutes=10)
+    learned = datetime.now(UTC) + timedelta(minutes=1)
+    live_fill = KeeperRecord(sent.order, ACCEPTED, sent.side, sent.size, filled_at, sent.price)
+    dry_fill = replace(live_fill, order=dry_sent.order)
+    await store_records(repo, [sent, dry_sent, dry_fill])
+    assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, learned) is None
+
+    await store_records(repo, [live_fill])
+    assert await first_keeper_pnl_gap(repo, wallet, _OPENED, _OPENED, learned) is None
+    assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, _OPENED) is None
+    assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, learned) == filled_at
+    carried_at = filled_at + timedelta(minutes=1)
+    assert await first_keeper_pnl_gap(repo, wallet, carried_at, finished_at, learned) == carried_at
+
+    await store_records(
+        repo, [KeeperRecord(sent.order, FINISHED, sent.side, Decimal(0), finished_at)]
+    )
+    assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, learned) == filled_at
+    assert await first_keeper_pnl_gap(repo, wallet, finished_at, finished_at, learned) is None
 
 
 async def test_records_come_back_unchanged(database: _Database) -> None:
