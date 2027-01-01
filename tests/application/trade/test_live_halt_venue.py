@@ -663,7 +663,12 @@ async def test_ambiguous_inventory_client_id_does_not_hide_orders(
 async def test_futures_stop_requires_explicit_open_order_inventory(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep the STOP scan unconfirmed until Futures returns an explicit inventory."""
+    """Keep the STOP scan unconfirmed until Futures returns an explicit inventory.
+
+    Given: A live STOP and a Futures adapter whose SDK reply has no order list.
+    When: The guard scans first with the missing list and then with an explicit empty list.
+    Then: Only the second scan writes a successful receipt, and neither cancels an order.
+    """
     state = (await stop(halt_repo)).state
     assert state.episode_id is not None
     client = KrakenFuturesExchangeClient()
