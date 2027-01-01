@@ -179,6 +179,30 @@ def test_open_round_shows_what_is_booked_so_far() -> None:
     assert verdict.funding_usd == Decimal("-0.0007")
 
 
+@pytest.mark.parametrize("funding", [None, _ZERO])
+def test_hour_without_an_amount_is_no_booking(funding: Decimal | None) -> None:
+    """An entry that changes nothing says nothing about what Kraken has paid or charged.
+
+    Given: A round that was open at 17:00, and an entry for that hour whose balance stays the
+        same. It names no funding or one of zero.
+    When: The log is judged while the round is open, before the next full hour after its end,
+        and after that hour.
+    Then: There is no booking, so only the last reading has a sum, which is zero.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(16, 1), "a", "0.0003")}
+    log.hour(17, "0", funding=funding)
+    opened = _judge(log, executed, _at(17, 2), finished=False)
+    executed["b"] = log.trade(_at(17, 40), "b", "-0.0003")
+    waiting = _judge(log, executed, _at(18, 1))
+    final = _judge(log, executed)
+
+    assert opened == FundingVerdict("partial", "round_open", ())
+    assert waiting == FundingVerdict("partial", "hour_open", ())
+    assert final == FundingVerdict("complete", "", ())
+    assert [item.funding_usd for item in (opened, waiting, final)] == [None, None, _ZERO]
+
+
 def test_partial_fills_and_closings_belong_to_one_round() -> None:
     """A position may grow and shrink in steps.
 

@@ -470,17 +470,18 @@ def _conclude(
 ) -> FundingVerdict:
     """Add up what was booked for the round, and say whether that is proven to be everything.
 
-    ``hourly`` has the bookings of its full hours, and ``others`` every other entry that
-    belongs to no trade. Those are never counted, but an amount among them keeps the reading
-    from being complete. ``pending`` is the reason why another booking can still follow, or
-    empty.
+    ``hourly`` has the entries of its full hours. One without an amount is no booking.
+    ``others`` has every other entry that belongs to no trade. Those are never counted, but an
+    amount among them keeps the reading from being complete. ``pending`` is the reason why
+    another booking can still follow, or empty.
     """
     if not all(map(_is_in_dollars, hourly)):
         return FundingVerdict("unassigned", "other_currency")
-    booked = [*(trade.money for trade in own if trade.money.funding), *hourly]
+    booked = [*(trade.money for trade in own), *hourly]
     postings = tuple(
-        FundingPosting(entry.entry_id, entry.booked_at, entry.funding or _NOTHING)
+        FundingPosting(entry.entry_id, entry.booked_at, entry.funding)
         for entry in sorted(booked, key=lambda entry: entry.entry_id)
+        if entry.funding
     )
     if pending:
         return FundingVerdict("partial", pending, postings)
