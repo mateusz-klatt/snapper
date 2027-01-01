@@ -7,6 +7,7 @@ it grants no authenticated receive ticket or native financial permission.
 import asyncio
 import json
 import pickle
+import traceback
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -19,8 +20,10 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from typing import cast
+from unittest.mock import MagicMock
 
 import kraken.futures.websocket as futures_websocket
 import pytest
@@ -177,7 +180,7 @@ async def test_failed_accounts_read_retains_safe_identity_but_closes_unhanded_ke
 
 @pytest.mark.parametrize("path", [_KEY_CHECK_PATH, _ACCOUNTS_PATH], ids=["key", "accounts"])
 @pytest.mark.parametrize(
-    ("trouble", "reason_and_wait"),
+    ("trouble", "outage_and_wait"),
     [
         (ReadTimeout(_KEY), ("timeout", None)),
         (BrokenConnection(_KEY), ("connection", None)),
@@ -192,7 +195,7 @@ async def test_an_outage_at_either_read_says_that_waiting_helps(
     monkeypatch: pytest.MonkeyPatch,
     path: str,
     trouble: Exception | VenueAnswer,
-    reason_and_wait: tuple[str, float | None],
+    outage_and_wait: tuple[str, float | None],
 ) -> None:
     """Tell the start of an executor what it waits for, and nothing private.
 
@@ -210,7 +213,7 @@ async def test_an_outage_at_either_read_says_that_waiting_helps(
         with pytest.raises(PrivateOwnerUnavailableError, match="unsuccessful") as caught:
             prepared.require_token()
     assert isinstance(caught.value, ValueError)
-    assert (caught.value.reason, caught.value.retry_after_s) == reason_and_wait
+    assert (caught.value.outage, caught.value.retry_after_s) == outage_and_wait
     assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
@@ -269,7 +272,35 @@ async def test_accounts_that_break_off_say_that_waiting_helps(
         )
         with pytest.raises(PrivateOwnerUnavailableError) as caught:
             prepared.require_token()
-    assert caught.value.reason == "connection"
+    assert caught.value.outage == "connection"
+
+
+@pytest.mark.parametrize("path", [_KEY_CHECK_PATH, _ACCOUNTS_PATH], ids=["key", "accounts"])
+async def test_an_answer_that_takes_too_long_says_that_waiting_helps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Count an answer that isn't complete after half a minute as an outage.
+
+    Given: A venue that answers the key check or the accounts read only bit by bit.
+    When: The preparation ends and its token is wanted.
+    Then: The error names the timeout.
+    """
+    late_s = 0.0
+
+    def let_time_pass(url: str) -> None:
+        """Move the clock of this read on as soon as the request has gone out."""
+        nonlocal late_s
+        late_s = 31.0 if url.endswith(path) else 0.0
+
+    monkeypatch.setattr(account_transport, "monotonic", lambda: monotonic() + late_s)
+    async with native_authority_scenario(tmp_path, monkeypatch) as source:
+        source.adapter.trouble = let_time_pass
+        prepared = await prepare_native_private_owner(
+            source.repository, source.client, source.tracker
+        )
+        with pytest.raises(PrivateOwnerUnavailableError) as caught:
+            prepared.require_token()
+    assert caught.value.outage == "timeout"
 
 
 async def test_changed_external_uid_is_retained_without_replacing_root_or_reading_accounts(
@@ -860,6 +891,36 @@ def _inject_transport_fault(
             return response
 
         monkeypatch.setattr(session, "send", change_response)
+
+
+@pytest.mark.parametrize("is_answered", [False, True], ids=["no-answer", "half-an-answer"])
+async def test_a_failed_accounts_read_prints_nothing_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_answered: bool
+) -> None:
+    """Keep the texts of the HTTP library out of every log.
+
+    Given: An accounts read that fails before its answer or within it, with the key in the
+        text of the original error.
+    When: The error is printed with its whole history.
+    Then: It shows the fixed text, and not the key.
+    """
+    async with native_authority_scenario(tmp_path, monkeypatch) as source:
+        prepared = await prepare_native_private_owner(
+            source.repository, source.client, source.tracker
+        )
+        if is_answered:
+            break_off = MagicMock(side_effect=ChunkedEncodingError(_KEY))
+            monkeypatch.setattr(account_transport, "_entity_bytes", break_off)
+        else:
+            source.adapter.trouble = lambda _url: ReadTimeout(_KEY)
+        try:
+            with pytest.raises(NativeAccountsTransportError) as caught:
+                await _read_accounts(source, prepared)
+        finally:
+            prepared.close()
+    printed = "".join(traceback.format_exception(caught.value))
+    assert "prepared_futures_transport_failed" in printed
+    assert _KEY not in printed
 
 
 async def test_unknown_session_return_cannot_be_mistaken_for_an_original_http_response(

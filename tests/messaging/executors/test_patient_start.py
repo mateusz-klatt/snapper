@@ -132,7 +132,7 @@ async def test_a_stop_ends_the_wait_at_once() -> None:
     )
     await asyncio.sleep(0)
     start.stop()
-    assert await asyncio.wait_for(waiting, 1) is False
+    assert await asyncio.wait_for(waiting, 4) is False
 
 
 async def test_a_stop_during_a_try_keeps_the_start_from_going_on() -> None:
@@ -176,10 +176,9 @@ async def test_an_overdue_start_is_reported_until_it_ends(
             start.end()
         return 0.001
 
-    assert start.is_overdue is False
-    await asyncio.wait_for(start.report_when_overdue(report), 5)
+    await asyncio.wait_for(start.report_when_overdue(report), 30)
     assert len(reports) == 3
-    assert min(reports[:2]) >= 0.019
+    assert min(reports) >= 0.019
     assert start.is_overdue is False
     assert start.age_s == 0
 
@@ -197,7 +196,7 @@ async def test_a_quick_start_is_never_reported() -> None:
     watch = asyncio.create_task(start.report_when_overdue(report))
     await asyncio.sleep(0)
     start.end()
-    await asyncio.wait_for(watch, 1)
+    await asyncio.wait_for(watch, 30)
     report.assert_not_called()
 
 

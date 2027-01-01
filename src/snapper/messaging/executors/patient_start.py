@@ -125,7 +125,7 @@ class PatientStart:
             try:
                 await step()
             except VenueUnavailableError as away:
-                self._note_obstacle(away.reason, name)
+                self._note_obstacle(away.outage, name)
                 asked_for = min(away.retry_after_s or 0.0, _LONGEST_PAUSE_S)
                 await self.wait(max(next(pauses), asked_for))
             else:

@@ -225,18 +225,18 @@ class VenueUnavailableError(Exception):
     somebody may have to change something first.
 
     Attributes:
-        reason: Short public reason, for example ``timeout`` or ``HTTP 503``.
+        outage: Short public reason, for example ``timeout`` or ``HTTP 503``.
         retry_after_s: Seconds that the venue asked to wait, if it named a time.
     """
 
-    def __init__(self, message: str, reason: str, retry_after_s: float | None = None) -> None:
+    def __init__(self, message: str, outage: str, retry_after_s: float | None = None) -> None:
         """Name what couldn't be done, and why.
 
         Args:
             message: Stable name of the step that failed.
-            reason: Short public reason.
+            outage: Short public reason.
             retry_after_s: Seconds that the venue asked to wait.
         """
         super().__init__(message)
-        self.reason = reason
+        self.outage = outage
         self.retry_after_s = retry_after_s

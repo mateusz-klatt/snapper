@@ -1,6 +1,7 @@
 """Exercise real executor startup through native signed source preparation and client cleanup."""
 
 import asyncio
+import re
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -97,6 +98,25 @@ class _SourceStartupExecutor(LocalFuturesExecutor):
             (row.purpose, row.attempt_public_id, row.result_kind) for row in inventory_outcomes
         } == {(row.purpose, row.public_id, "captured") for row in inventory_attempts}
         raise _ReachedRecoveryError("Actual recovery boundary reached")
+
+
+class _StoppedEarlyExecutor(LocalFuturesExecutor):
+    """Get the stop while the start reads its settings, so before there are any sockets."""
+
+    def __init__(self, scenario: NativeAuthorityScenario) -> None:
+        """Keep the sockets that the start opens after the stop."""
+        super().__init__(scenario)
+        self.opened = MagicMock()
+
+    async def _initialize_settings(self) -> None:
+        """Read the settings, and be stopped meanwhile."""
+        await super()._initialize_settings()
+        await self.stop()
+
+    def _setup_zmq_sockets(self, exchange_name: OrderExchange) -> None:
+        """Open the sockets as usual."""
+        super()._setup_zmq_sockets(exchange_name)
+        self.context = self.opened
 
 
 def _at_accounts(
@@ -325,6 +345,25 @@ async def test_a_waiting_actual_start_ends_at_once(
         await executor.stop()
 
 
+async def test_a_stop_before_the_sockets_exist_leaves_none_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close what the start opens after its stop, because nobody else will.
+
+    Given: An executor that is stopped while its start still reads the settings.
+    When: The start goes on, opens its sockets and comes to its venue.
+    Then: It asks the venue nothing, ends without an error and closes the sockets.
+    """
+    async with native_authority_scenario(tmp_path, monkeypatch) as scenario:
+        monkeypatch.setattr(scenario.client._ccxt_client, "load_markets", no_public_markets)
+        executor = _StoppedEarlyExecutor(scenario)
+        await executor.start()
+        executor.opened.destroy.assert_called_once_with(linger=0)
+        assert executor.context is None
+        assert not executor.running and not executor._client_context_active
+        assert scenario.adapter.calls == []
+
+
 async def test_an_overdue_actual_start_reports_until_it_goes_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -369,7 +408,8 @@ async def test_an_overdue_actual_start_reports_until_it_goes_on(
         assert {report.status for report in reports} == {"error"}
         assert [report.sequence for report in reports] == list(range(1, count + 1))
         meta = reports[-1].meta
-        assert str(meta["degraded_reason"]).startswith("start not finished after 0s, venue away")
+        reason = r"start not finished after \d+s, venue away or busy \(timeout\)"
+        assert re.fullmatch(reason, str(meta["degraded_reason"]))
         assert meta["status_reasons"] == [meta["degraded_reason"]]
         expected = {
             "running": False,
