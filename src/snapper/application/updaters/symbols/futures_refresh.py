@@ -90,6 +90,8 @@ async def _refresh_cycle(
             return
         now = datetime.now(UTC)
         ids, unresolved = await _instrument_ids(repository, symbols, held, now)
+        if not (ids or unresolved):
+            return
         observed = await futures_spec_observation_times(repository, ids)
         due = _overdue(ids, observed, now, _REFRESH_AGE)
         if late := _overdue(ids, observed, now, _WARN_AGE):
@@ -99,7 +101,7 @@ async def _refresh_cycle(
             await updater.refresh_known_specs(due)
             fresh_times = await futures_spec_observation_times(repository, due)
             unresolved += len(_overdue(due, fresh_times, datetime.now(UTC), _REFRESH_AGE))
-        if unresolved or not ids:
+        if unresolved:
             logger.warning(
                 "Kraken Futures spec refresh incomplete: {} known contracts, {} still unresolved",
                 len(ids),

@@ -15,6 +15,7 @@ from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import text
 
+from snapper.core.types import AliasChannelEnum
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import InstrumentKindEnum
@@ -22,11 +23,15 @@ from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentSpecObservationSpan
 from snapper.data.models import Position
+from snapper.data.models import Symbol
+from snapper.data.models import SymbolAlias
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import _current_futures_quantity_interpretation
+from snapper.data.repository import where_active
 
 _VENUE: Final = ExchangeEnum.KRAKEN_FUTURES
 _REFRESH_LEASE = text(
@@ -74,20 +79,34 @@ async def futures_refresh_scope(repository: Repository) -> tuple[bool, frozenset
 
 
 async def known_futures_spec_ids(repository: Repository) -> frozenset[str]:
-    """List current, nonexpired Kraken Futures contracts with prior certification.
+    """List current, nonexpired Kraken Futures contracts refreshable by their WS alias.
 
     Args:
-        repository: Database containing instrument and specification revisions.
+        repository: Database containing instruments, specifications, and symbol aliases.
 
     Returns:
-        IDs of Kraken Futures instruments with certified active perpetual or future specifications.
+        IDs with a current WS alias and a certified active perpetual or future specification.
     """
+    now = datetime.now(UTC)
+    ws_alias = (
+        select(SymbolAlias.public_id)
+        .join(Symbol, Symbol.public_id == SymbolAlias.symbol_public_id)
+        .where(
+            SymbolAlias.symbol_public_id == Instrument.symbol_public_id,
+            SymbolAlias.exchange == _VENUE,
+            SymbolAlias.channel == AliasChannelEnum.WS,
+            *where_active(Symbol, now),
+            *where_active(SymbolAlias, now),
+        )
+        .exists()
+    )
     instruments = (
         select(Instrument.public_id)
         .join(InstrumentSpec, InstrumentSpec.instrument_public_id == Instrument.public_id)
         .where(
             Instrument.exchange == _VENUE,
             where_current_revision(Instrument.known_to),
+            *where_active(Instrument, now),
             where_current_revision(InstrumentSpec.known_to),
             InstrumentSpec.status == "active",
             InstrumentSpec.unit_certified.is_(True),
@@ -95,7 +114,8 @@ async def known_futures_spec_ids(repository: Repository) -> frozenset[str]:
             InstrumentSpec.instrument_kind.in_(
                 (InstrumentKindEnum.PERPETUAL, InstrumentKindEnum.FUTURE)
             ),
-            or_(InstrumentSpec.expiry_at.is_(None), InstrumentSpec.expiry_at > datetime.now(UTC)),
+            or_(InstrumentSpec.expiry_at.is_(None), InstrumentSpec.expiry_at > now),
+            ws_alias,
         )
     )
     async with cast(SQLAlchemyRepository, repository).session() as session:
@@ -108,8 +128,8 @@ async def futures_spec_observation_times(
     """Read effective observation times from the exact current specification versions.
 
     An observation span must match the instrument, spec public ID, and spec revision timestamp.
-    An uncertified specification or one missing its original observation cannot vouch for a
-    refresh. Certified, spanless specs fall back to their stored observation time.
+    Uncertified or superseded quantity evidence and missing original observations cannot vouch
+    for a refresh. Certified, spanless specs fall back to their stored observation time.
 
     Args:
         repository: Database holding specifications and observations.
@@ -132,7 +152,7 @@ async def futures_spec_observation_times(
         .scalar_subquery()
     )
     observations = select(
-        InstrumentSpec.instrument_public_id,
+        InstrumentSpec,
         case(
             (
                 and_(
@@ -147,7 +167,16 @@ async def futures_spec_observation_times(
         where_current_revision(InstrumentSpec.known_to),
     )
     async with cast(SQLAlchemyRepository, repository).session() as session:
-        return dict((await session.execute(observations)).all())
+        return {
+            spec.instrument_public_id: (
+                observed_at
+                if _current_futures_quantity_interpretation(
+                    SQLAlchemyRepository._instrument_spec_row(spec)
+                )
+                else None
+            )
+            for spec, observed_at in await session.execute(observations)
+        }
 
 
 @asynccontextmanager

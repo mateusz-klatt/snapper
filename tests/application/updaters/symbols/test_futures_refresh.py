@@ -144,15 +144,44 @@ async def test_refresh_skips_inactive_venue_and_busy_replica(
     case.updater.assert_not_called()
 
 
-async def test_refresh_does_not_invent_missing_instrument(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Retry when configured Futures contract identity is unavailable.
+async def test_refresh_skips_empty_default_wildcard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the default wildcard quiet until there are Futures contracts to track.
 
-    Given: A configured symbol has no active instrument identity yet.
+    Given: A new installation with a wildcard feed and no Futures contracts or live use.
+    When: The scheduler checks the catalog.
+    Then: It returns without looking up observations, fetching specs, or logging a warning.
+    """
+    case = _Case(monkeypatch)
+    case.scope.return_value = False, frozenset()
+    case.settings.instruments = {"kraken_futures": ["*"]}
+    case.catalog.return_value = frozenset()
+    log = MagicMock()
+    monkeypatch.setattr(refresh, "logger", log)
+
+    await case.cycle()
+
+    case.catalog.assert_awaited_once_with(case.repo)
+    case.repo.get_instrument_public_id_by_symbol.assert_not_awaited()
+    case.times.assert_not_awaited()
+    case.updater.assert_not_called()
+    log.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("live", [False, True])
+async def test_refresh_does_not_invent_missing_instrument(
+    monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    """Retry when a configured or live Futures contract identity is unavailable.
+
+    Given: An explicitly configured symbol or a live Futures wallet with an empty wildcard catalog.
     When: The metadata-only refresher checks the configuration.
     Then: It marks the attempt incomplete without writing any spec.
     """
     case = _Case(monkeypatch)
-    case.scope.return_value = False, frozenset()
+    case.scope.return_value = live, frozenset()
+    if live:
+        case.settings.instruments = {"kraken_futures": ["*"]}
+        case.catalog.return_value = frozenset()
     case.repo.get_instrument_public_id_by_symbol.return_value = None
     case.times.return_value = {}
     with pytest.raises(RuntimeError, match="still incomplete"):

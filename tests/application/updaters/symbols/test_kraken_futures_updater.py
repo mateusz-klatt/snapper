@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import sessionmaker
 
@@ -1480,19 +1481,80 @@ class TestRefreshKnownSpecs:
                 _SEED_AT
             }
 
-    def test_duplicate_requested_product_fails_closed(self) -> None:
-        """Reject duplicate requested product definitions in one receipt.
+    @pytest.mark.parametrize("second_kind", ["valid", "invalid", "conflicting"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_duplicate_requested_product_fails_closed(
+        self,
+        spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]],
+        second_kind: str,
+        reverse: bool,
+    ) -> None:
+        """Reject duplicate requested aliases before validating either definition.
 
-        Given: Two entries with the same bound venue product identity.
-        When: The scheduled pass selects definitions for its requested contract.
-        Then: It refuses to interpret them as a single fresh observation.
+        Given: A valid row and a valid, invalid or conflicting row with the same alias.
+        When: The scheduled pass sees the pair in either order.
+        Then: No definition can advance the stored observation.
+        """
+        repo, ids = spec_refresh_catalog
+        updater = KrakenFuturesSymbolUpdaterService()
+        updater.repository = repo
+        updater._last_fetch_observed_at = _REFRESH_AT
+        second = {
+            "valid": _raw_spec("PF_XBTUSD", "XBT"),
+            "invalid": {"symbol": "PF_XBTUSD"},
+            "conflicting": _raw_spec("PF_XBTUSD", "ETH"),
+        }[second_kind]
+        symbols = [_raw_spec("PF_XBTUSD", "XBT"), second]
+        if reverse:
+            symbols.reverse()
+        with pytest.raises(ValueError, match="duplicate requested specifications"):
+            updater._persist_known_specs(symbols, frozenset({ids["BTC-USD-PERP"]}))
+        with repo.get_session() as session:
+            assert set(session.scalars(select(InstrumentSpecObservationSpan.last_observed_at))) == {
+                _SEED_AT
+            }
+
+    @pytest.mark.asyncio
+    async def test_postgresql_lock_timeout_leaves_refresh_retryable(self) -> None:
+        """Set the PG timeout in the writer transaction and release state on failure.
+
+        Given: The shared advisory lock remains held by a competing transaction.
+        When: The PostgreSQL session aborts the bounded acquisition.
+        Then: The scheduler sees the failure, and the session and refresh scope are closed.
         """
         updater = KrakenFuturesSymbolUpdaterService()
-        symbols = [_raw_spec("PF_XBTUSD", "XBT") for _ in range(2)]
-        with pytest.raises(ValueError, match="duplicate requested specifications"):
-            updater._witnessed_known_specs(
-                symbols, {"PF_XBTUSD": ("id", "BTC-USD-PERP")}, _REFRESH_AT
-            )
+        repo = MagicMock(spec=DatabaseRepository)
+        session_context = repo.get_session.return_value
+        session = MagicMock(spec=Session)
+        session_context.__enter__.return_value = session
+        session.info = {}
+        session.get_bind.return_value.dialect.name = "postgresql"
+        timeout = OperationalError(None, None, OSError("lock timeout"))
+        session.execute.side_effect = [None, None, timeout]
+        updater.repository = repo
+
+        async def persist() -> None:
+            """Enter the writer through the scoped refresh entry point."""
+            updater._last_fetch_observed_at = _REFRESH_AT
+            updater._persist_known_specs([], frozenset({"known"}))
+
+        with (
+            patch.object(updater, "start", side_effect=persist),
+            pytest.raises(OperationalError) as error,
+        ):
+            await updater.refresh_known_specs(frozenset({"known"}))
+        assert error.value is timeout
+        isolation, duration, lock = session.execute.call_args_list
+        assert str(isolation.args[0]) == "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+        assert "set_config('lock_timeout'" in str(duration.args[0])
+        assert "THEN CAST(:timeout AS text)" in str(duration.args[0])
+        assert str(duration.args[0]).endswith("END, true)")
+        assert duration.args[1] == {"timeout": "1000ms"}
+        assert "pg_advisory_xact_lock" in str(lock.args[0])
+        session_context.__exit__.assert_called_once()
+        session.commit.assert_not_called()
+        assert updater._spec_refresh_ids is None
+        assert updater._last_fetch_observed_at is None
 
     def test_incomplete_quantity_fields_do_not_certify_an_active_product(self) -> None:
         """Ignore a tradeable definition missing evidence for its lot size.
@@ -1532,6 +1594,50 @@ class TestRefreshKnownSpecs:
                 select(InstrumentSpec).where(InstrumentSpec.instrument_public_id == instrument_id)
             ).one()
             assert (spec.tick_size, spec.spec_observed_at) == (0.5, _SEED_AT)
+
+    @pytest.mark.parametrize("refreshed_contract_size", [1, 2])
+    def test_late_full_catalog_preserves_a_newer_metadata_observation(
+        self,
+        spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]],
+        refreshed_contract_size: int,
+    ) -> None:
+        """Keep the most recent metadata after a delayed full refresh reaches the writer.
+
+        Given: An older fetched catalog and a metadata pass that committed later evidence first.
+        When: The full catalog enters the common writer lock with a conflicting specification.
+        Then: Neither a newer version nor a newer span on an unchanged version can be replaced.
+        """
+        repo, ids = spec_refresh_catalog
+        instrument_id = ids["BTC-USD-PERP"]
+        delayed = KrakenFuturesSymbolUpdaterService()
+        delayed.repository = repo
+        delayed._last_fetch_observed_at = _SEED_AT + timedelta(hours=1)
+        earlier = _raw_spec("PF_XBTUSD", "XBT")
+        earlier["contractSize"] = 3
+        newer = KrakenFuturesSymbolUpdaterService()
+        newer.repository = repo
+        newer._last_fetch_observed_at = _REFRESH_AT
+        refreshed = _raw_spec("PF_XBTUSD", "XBT")
+        refreshed["contractSize"] = refreshed_contract_size
+        newer._persist_known_specs([refreshed], frozenset({instrument_id}))
+
+        delayed._persist_catalog([earlier, _raw_spec("PF_ETHUSD", "ETH")])
+
+        with repo.get_session() as session:
+            active = session.scalars(
+                select(InstrumentSpec).where(
+                    InstrumentSpec.instrument_public_id == instrument_id,
+                    InstrumentSpec.known_to == KNOWN_TO_MAX,
+                )
+            ).one()
+            observations = session.scalars(
+                select(InstrumentSpecObservationSpan.last_observed_at).where(
+                    InstrumentSpecObservationSpan.instrument_public_id == instrument_id
+                )
+            ).all()
+            assert active.contract_size == Decimal(refreshed_contract_size)
+            assert max(observations) == _REFRESH_AT
+            assert _SEED_AT + timedelta(hours=1) not in observations
 
     def test_spec_requires_a_fetch_observation_before_persisting(
         self, spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]]

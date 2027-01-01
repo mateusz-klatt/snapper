@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.types import AliasChannelEnum
 from snapper.data.futures_spec_refresh import futures_refresh_scope
 from snapper.data.futures_spec_refresh import futures_spec_observation_times
 from snapper.data.futures_spec_refresh import futures_spec_refresh_lease
@@ -22,9 +23,13 @@ from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import InstrumentSpecObservationSpan
 from snapper.data.models import Position
+from snapper.data.models import Symbol
+from snapper.data.models import SymbolAlias
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_ETL_VERSION
+from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_SOURCE
 
 _EARLY = datetime(2026, 12, 31, 4, tzinfo=UTC)
 _REVISION = datetime(2026, 12, 31, 5, tzinfo=UTC)
@@ -41,12 +46,17 @@ async def repository() -> AsyncIterator[SQLAlchemyRepository]:
         await connection.run_sync(
             Base.metadata.create_all,
             tables=[
-                Wallet.__table__,
-                WalletCredential.__table__,
-                Instrument.__table__,
-                InstrumentSpec.__table__,
-                InstrumentSpecObservationSpan.__table__,
-                Position.__table__,
+                Base.metadata.tables[model.__tablename__]
+                for model in (
+                    Wallet,
+                    WalletCredential,
+                    Symbol,
+                    SymbolAlias,
+                    Instrument,
+                    InstrumentSpec,
+                    InstrumentSpecObservationSpan,
+                    Position,
+                )
             ],
         )
     try:
@@ -91,11 +101,41 @@ def _specification(
         status=status,
         contract_size=Decimal(1),
         quantity_unit="contract_count",
-        spec_source="test",
-        spec_version="1",
+        native_order_quantity_unit="contract_count",
+        spec_source=FUTURES_SPEC_SOURCE,
+        spec_version=f"{FUTURES_SPEC_ETL_VERSION}:test",
         spec_observed_at=_REVISION,
         unit_certified=certified,
         **_revision(),
+    )
+
+
+def _symbol(instrument: Instrument, *, known_to: datetime = KNOWN_TO_MAX) -> Symbol:
+    """Build the catalog symbol matching an instrument's identity."""
+    return Symbol(
+        native_symbol=uuid4().hex,
+        base="BTC",
+        quote="USD",
+        created_at=_REVISION,
+        **(_revision(known_to=known_to) | {"public_id": instrument.symbol_public_id}),
+    )
+
+
+def _alias(
+    instrument: Instrument,
+    *,
+    channel: AliasChannelEnum = AliasChannelEnum.WS,
+    exchange: str = _FUTURES,
+    known_to: datetime = KNOWN_TO_MAX,
+) -> SymbolAlias:
+    """Build one version of a Kraken Futures WS alias or another requested alias."""
+    return SymbolAlias(
+        symbol_public_id=instrument.symbol_public_id,
+        exchange=exchange,
+        channel=channel,
+        exchange_symbol=uuid4().hex,
+        created_at=_REVISION,
+        **_revision(known_to=known_to),
     )
 
 
@@ -204,6 +244,8 @@ async def test_wildcard_scope_excludes_expired_inactive_and_uncertified_specs(
     )
     async with repository.session() as session:
         session.add_all(contracts)
+        session.add_all(_symbol(instrument) for instrument in contracts)
+        session.add_all(_alias(instrument) for instrument in contracts)
         session.add_all(
             _specification(instrument, kind=kind, expiry=expiry, status=status, certified=certified)
             for instrument, (kind, expiry, status, certified) in zip(
@@ -215,6 +257,41 @@ async def test_wildcard_scope_excludes_expired_inactive_and_uncertified_specs(
     assert await known_futures_spec_ids(repository) == frozenset(
         (contracts[0].public_id, contracts[1].public_id)
     )
+
+
+async def test_wildcard_scope_requires_current_futures_ws_alias(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Leave delisted contracts out of the wildcard while retaining direct observations.
+
+    Given: Certified contracts with current, missing, retired, or mismatched WS aliases.
+    When: Wildcard Futures IDs and a named delisted contract's observation are read.
+    Then: The wildcard uses only the active Kraken Futures WS identity, and the direct read works.
+    """
+    listed, delisted, retired, non_ws, other_venue, retired_symbol = (
+        _instrument() for _ in range(6)
+    )
+    contracts = (listed, delisted, retired, non_ws, other_venue, retired_symbol)
+    async with repository.session() as session:
+        session.add_all(contracts)
+        session.add_all(_specification(instrument) for instrument in contracts)
+        session.add_all(_symbol(instrument) for instrument in contracts[:-1])
+        session.add_all(
+            (
+                _symbol(retired_symbol, known_to=_CLOSED),
+                _alias(listed),
+                _alias(retired, known_to=_CLOSED),
+                _alias(non_ws, channel=AliasChannelEnum.CCXT),
+                _alias(other_venue, exchange="kraken"),
+                _alias(retired_symbol),
+            )
+        )
+        await session.commit()
+
+    assert await known_futures_spec_ids(repository) == frozenset({listed.public_id})
+    assert await futures_spec_observation_times(repository, frozenset({delisted.public_id})) == {
+        delisted.public_id: _REVISION
+    }
 
 
 def _span(
@@ -282,6 +359,43 @@ async def test_observation_times_use_matching_span_and_legacy_fallback(
         legacy.public_id: _REVISION,
         uncertified.public_id: None,
         unknown.public_id: None,
+    }
+
+
+async def test_observation_times_reject_fresh_spans_for_unsupported_quantity_units(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Use the reconciler's quantity interpretation with recent observations.
+
+    Given: Freshly observed specs with current, superseded, or unsupported native units.
+    When: The scheduler reads the exact current specification observations.
+    Then: Unsupported specs remain due for refresh despite fresh matching spans.
+    """
+    vanilla, flexible, old_version, invalid_multiplier = (_instrument() for _ in range(4))
+    contracts = (vanilla, flexible, old_version, invalid_multiplier)
+    vanilla_spec, flexible_spec, old_spec, invalid_spec = (
+        _specification(instrument) for instrument in contracts
+    )
+    vanilla_spec.contract_size = Decimal(2)
+    flexible_spec.native_order_quantity_unit = "base_asset"
+    old_spec.spec_version = "s2a-v2:test"
+    invalid_spec.native_order_quantity_unit = "base_asset"
+    invalid_spec.contract_size = Decimal(2)
+    specs = (vanilla_spec, flexible_spec, old_spec, invalid_spec)
+    now = datetime.now(UTC)
+    async with repository.session() as session:
+        session.add_all(contracts)
+        session.add_all(specs)
+        session.add_all(_span(spec, _REVISION, now) for spec in specs)
+        await session.commit()
+
+    assert await futures_spec_observation_times(
+        repository, frozenset(instrument.public_id for instrument in contracts)
+    ) == {
+        vanilla.public_id: now,
+        flexible.public_id: now,
+        old_version.public_id: None,
+        invalid_multiplier.public_id: None,
     }
 
 

@@ -17,12 +17,15 @@ Native symbol format:
 
 import hashlib
 import json
+from collections.abc import Collection
+from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Any
 from typing import Literal
+from typing import cast
 
 from loguru import logger
 from sqlalchemy import select
@@ -41,16 +44,16 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
-from snapper.data.instrument_spec_observation_spans import (
-    latest_instrument_spec_observation_at_sync,
-)
 from snapper.data.models import Instrument
+from snapper.data.models import InstrumentSpec
+from snapper.data.models import InstrumentSpecObservationSpan
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolAlias
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import SymbolMarketDataChannelCapability
 from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import where_active
+from snapper.data.repository import where_open_version
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_instrument
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_ETL_VERSION
 from snapper.infrastructure.exchanges.futures_spec_provenance import FUTURES_SPEC_SOURCE
@@ -61,6 +64,7 @@ from snapper.infrastructure.exchanges.schemas.kraken_futures import KrakenFuture
 
 _SEQ_KEY_CAPABILITIES = "capabilities"
 _RUNTIME_CHANNEL_SOURCE = "kraken_futures_publisher_runtime"
+_SPEC_REFRESH_LOCK_TIMEOUT_MS = 1000
 
 _INVERSE_TYPES = frozenset({"futures_inverse"})
 _RR_PREFIX = "rr_"
@@ -198,13 +202,19 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
     def _persist_known_specs(
         self, symbols: list[dict[str, Any]], instrument_ids: frozenset[str]
     ) -> None:
-        """Write witnessed definitions under the ordinary catalog transaction lock."""
+        """Write witnessed definitions under the ordinary catalog transaction lock.
+
+        Bound the PostgreSQL wait so a competing writer lets the scheduler retry.
+        Closing the session rolls back a failed attempt and clears the local setting.
+        """
         repository = self.repository
         observed_at = self._last_fetch_observed_at
         if repository is None or observed_at is None:
             raise RuntimeError("Kraken Futures spec refresh has no repository or fetch observation")
         with repository.get_session() as session:
-            DatabaseRepository.acquire_symbol_updater_lock_sync(session)
+            DatabaseRepository.acquire_symbol_updater_lock_sync(
+                session, lock_timeout_ms=_SPEC_REFRESH_LOCK_TIMEOUT_MS
+            )
             now = datetime.now(UTC)
             targets = self._known_spec_targets(session, instrument_ids, now)
             witnessed = self._witnessed_known_specs(symbols, targets, observed_at)
@@ -212,13 +222,9 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
                 raise ValueError(
                     "Kraken Futures catalog supplied no usable requested specifications"
                 )
+            observations = _stored_spec_observations(session, witnessed.keys())
             for instrument_id, schema in witnessed.items():
-                existing = repository.get_instrument_spec_sync(session, instrument_id, now)
-                latest = (
-                    latest_instrument_spec_observation_at_sync(session, existing)
-                    if existing is not None
-                    else None
-                )
+                latest = observations.get(instrument_id)
                 if latest is None or observed_at > latest:
                     self._revise_schema_instrument_spec(
                         session, instrument_id, schema, now, observed_at
@@ -256,21 +262,24 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
         observed_at: datetime,
     ) -> dict[str, KrakenFuturesInstrumentSchema]:
         """Keep only complete definitions that agree with the stored product identity."""
-        witnessed: dict[str, KrakenFuturesInstrumentSchema] = {}
+        requested: dict[str, tuple[str, dict[str, Any]]] = {}
         for raw in symbols:
             alias = raw.get("symbol")
             if not isinstance(alias, str) or alias not in targets:
                 continue
             instrument_id, native_symbol = targets[alias]
+            if instrument_id in requested:
+                raise ValueError(
+                    "Kraken Futures catalog supplied duplicate requested specifications"
+                )
+            requested[instrument_id] = (native_symbol, raw)
+        witnessed: dict[str, KrakenFuturesInstrumentSchema] = {}
+        for instrument_id, (native_symbol, raw) in requested.items():
             schema = self._validate_instrument_schema(raw)
             if schema is None or _build_native_symbol(schema) != native_symbol:
                 continue
             if schema.tradeable and not _instrument_metadata(schema, observed_at).unit_certified:
                 continue
-            if instrument_id in witnessed:
-                raise ValueError(
-                    "Kraken Futures catalog supplied duplicate requested specifications"
-                )
             witnessed[instrument_id] = schema
         return witnessed
 
@@ -298,6 +307,7 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
                 now = datetime.now(UTC)
                 load_stored_catalog(session, ExchangeEnum.KRAKEN_FUTURES, now)
                 observed_at = self._last_fetch_observed_at or now
+                observations = _stored_spec_observations(session)
                 validated_schemas: list[KrakenFuturesInstrumentSchema] = []
                 for raw_instrument in symbols:
                     validated = self._validate_instrument_schema(raw_instrument)
@@ -315,6 +325,7 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
                         schema,
                         now,
                         observed_at,
+                        observations=observations,
                     )
                     if symbol_public_id is None:
                         skipped_count += 1
@@ -415,6 +426,8 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
         schema: KrakenFuturesInstrumentSchema,
         now: datetime,
         observed_at: datetime | None = None,
+        *,
+        observations: Mapping[str, datetime] | None = None,
     ) -> str | None:
         """Persist one validated instrument and return its symbol public ID."""
         symbol_metadata = self._resolve_symbol_metadata(schema)
@@ -454,13 +467,12 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence("instruments"),
         )
-        self._revise_schema_instrument_spec(
-            session,
-            instrument_public_id,
-            schema,
-            now,
-            observed_at or now,
-        )
+        fetched_at = observed_at or now
+        latest = observations.get(instrument_public_id) if observations is not None else None
+        if latest is None or fetched_at > latest:
+            self._revise_schema_instrument_spec(
+                session, instrument_public_id, schema, now, fetched_at
+            )
         return symbol_public_id
 
     @staticmethod
@@ -559,6 +571,41 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
         if schema.last_trading_time:
             return expiry_at, "future", None, None, None, metadata
         return expiry_at, "perpetual", "perpetual_funding", 1, 0.0025, metadata
+
+
+def _stored_spec_observations(
+    session: SyncSession, instrument_ids: Collection[str] | None = None
+) -> dict[str, datetime]:
+    """Read the latest observations of open Futures specs after acquiring the catalog lock."""
+    specs = InstrumentSpec
+    spans = InstrumentSpecObservationSpan
+    latest = (
+        select(spans.last_observed_at)
+        .where(
+            spans.instrument_public_id == specs.instrument_public_id,
+            spans.spec_public_id == specs.public_id,
+            spans.spec_timestamp == specs.timestamp,
+        )
+        .order_by(spans.last_observed_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    statement = (
+        select(specs.instrument_public_id, specs.spec_observed_at, latest)
+        .join(Instrument, Instrument.public_id == specs.instrument_public_id)
+        .where(
+            Instrument.exchange == ExchangeEnum.KRAKEN_FUTURES,
+            where_open_version(Instrument),
+            where_open_version(specs),
+            specs.spec_observed_at.is_not(None),
+        )
+    )
+    if instrument_ids is not None:
+        statement = statement.where(specs.instrument_public_id.in_(instrument_ids))
+    return {
+        instrument_id: cast(datetime, span or stored)
+        for instrument_id, stored, span in session.execute(statement)
+    }
 
 
 def _positive_decimal(value: object) -> Decimal | None:

@@ -33,7 +33,7 @@ from tests.application.updaters.symbols.test_kraken_futures_updater import _make
 _EXCHANGE = "kraken_futures"
 _SYMBOL = "BTC-USD-PERP"
 _QUANTITY = 0.015
-_PREVIOUS_FETCH = _NOW - timedelta(hours=13)
+_PREVIOUS_FETCH = _NOW - timedelta(hours=12)
 _LATEST_FETCH = _NOW - timedelta(seconds=30)
 
 
@@ -80,7 +80,7 @@ async def test_open_futures_position_reconciles_after_contract_reobservation(
 ) -> None:
     """Reconcile the same Futures short after the updater renews its contract evidence.
 
-    Given: The database and venue agree on an open short, but contract evidence is 13 hours old.
+    Given: The database and venue agree on an open short when contract evidence expires at 12 hours.
     When: The existing updater records a fresh observation of the unchanged native contract.
     Then: The same short reconciles without restart and a different venue size still mismatches.
     """
