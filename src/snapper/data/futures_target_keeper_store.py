@@ -263,7 +263,9 @@ async def first_keeper_pnl_gap(
     Confirmed fills never appear in the ordinary execution ledger. Rounds closed
     before activation do not affect its cumulative return. A carried round or
     any confirmed fill since activation makes later results incomplete until the
-    keeper is included. Only records known at the requested horizon count.
+    keeper is included. A recovered fill in the epoch also counts when the
+    journal had already marked the round finished. The read uses only records
+    known at the requested horizon.
 
     Args:
         repository: Database for the keeper journal.
@@ -280,6 +282,9 @@ async def first_keeper_pnl_gap(
     rounds = (
         select(
             func.min(case((filled, record.happened_at))).label("first_fill"),
+            func.min(case((filled & (record.happened_at >= since), record.happened_at))).label(
+                "first_epoch_fill"
+            ),
             func.max(case((record.event == FINISHED, record.happened_at))).label("finished_at"),
         )
         .where(
@@ -291,8 +296,9 @@ async def first_keeper_pnl_gap(
         .group_by(record.instrument, record.trading_day, record.round_number)
         .subquery()
     )
-    query = select(func.min(rounds.c.first_fill)).where(
-        rounds.c.finished_at.is_(None) | (rounds.c.finished_at > since)
+    overlaps_activation = rounds.c.finished_at.is_(None) | (rounds.c.finished_at > since)
+    query = select(
+        func.min(case((overlaps_activation, rounds.c.first_fill), else_=rounds.c.first_epoch_fill))
     )
     async with repository.session() as session:
         first_fill = cast(datetime | None, await session.scalar(query))

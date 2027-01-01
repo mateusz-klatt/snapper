@@ -180,6 +180,46 @@ async def test_keeper_pnl_gap_uses_effective_and_known_times(database: _Database
     assert await first_keeper_pnl_gap(repo, wallet, finished_at, finished_at, learned) is None
 
 
+async def test_keeper_pnl_gap_counts_a_recovered_fill_after_finish(database: _Database) -> None:
+    """A finished marker before activation cannot exclude a later native fill.
+
+    Given: A round finished before activation and two fills received after that.
+    When: Reading after the late receipt with one event on either side of activation.
+    Then: The pre-activation fill is ignored and the later event makes P&L incomplete.
+    """
+    repo = database.first
+    wallet = database.scope.wallet_public_id
+    sent = _sent(database.scope)
+    since = _OPENED + timedelta(minutes=5)
+    until = since + timedelta(minutes=1)
+    after_activation = since + timedelta(seconds=5)
+    opening = KeeperRecord(
+        sent.order, ACCEPTED, sent.side, sent.size, _OPENED + timedelta(seconds=1), sent.price
+    )
+    finished = KeeperRecord(
+        sent.order, FINISHED, sent.side, Decimal(0), since - timedelta(seconds=10)
+    )
+    await store_records(repo, [sent, opening, finished])
+    closing_order = replace(sent.order, purpose="close")
+    earlier_fill = KeeperRecord(
+        closing_order,
+        f"{FILL_PREFIX}{uuid7()}",
+        TradeSideEnum.BUY,
+        sent.size,
+        since - timedelta(seconds=5),
+        sent.price,
+    )
+    await store_records(repo, [earlier_fill])
+    before_later_receipt = datetime.now(UTC)
+    later_fill = replace(
+        earlier_fill, event=f"{FILL_PREFIX}{uuid7()}", happened_at=after_activation
+    )
+    await store_records(repo, [later_fill])
+    assert await first_keeper_pnl_gap(repo, wallet, since, until, before_later_receipt) is None
+    learned_later = datetime.now(UTC) + timedelta(minutes=1)
+    assert await first_keeper_pnl_gap(repo, wallet, since, until, learned_later) == after_activation
+
+
 async def test_records_come_back_unchanged(database: _Database) -> None:
     """Read every kind of record as it was stored.
 
