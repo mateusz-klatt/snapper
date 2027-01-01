@@ -655,8 +655,9 @@ refuse:
 
 - **Orders and cancels** never wait for the counter.
 - **The lookup after a cancel** follows it without a pause. It waits only while the
-    counter has no room, and it ends after eight seconds at most, because an exit
-    can wait behind it.
+    counter has no room. After eight seconds without a turn it is dropped, because an
+    exit can wait behind it, see
+    [Kraken Spot cancel outcomes](order-execution.md#kraken-spot-cancel-outcomes).
 - **The account reading before an order** is three reads. They follow each other
     without a pause. All other reads leave room for one such reading.
 - **All other reads** keep a pause of three seconds, and six before a page of the

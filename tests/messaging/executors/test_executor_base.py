@@ -124,6 +124,8 @@ from snapper.messaging.schemas.data import SettingChangedData
 from snapper.messaging.schemas.messages import MessageParseError
 from snapper.messaging.topics.builders import order_commands_prefix
 from tests.helpers.candle_repair import seed_instrument
+from tests.helpers.command_socket import CommandSocket
+from tests.helpers.command_socket import handle_commands
 from tests.helpers.live_admission import sell_limit_mark
 
 TEST_DB_URL = "sqlite:///:memory:"
@@ -1086,23 +1088,9 @@ async def test_order_handler_unexpected_topic(monkeypatch: pytest.MonkeyPatch) -
     Then: The unexpected topic is ignored.
     """
     ex: Any = MergedDummyExecutor()
-    ex.running = True
-
-    class OneShotSubscriber:
-        def __init__(self) -> None:
-            self.close = lambda: None
-
-        def has_pending(self) -> bool:
-            """Report that no other frame has arrived."""
-            return False
-
-        async def recv_multipart(self) -> tuple[str, bytes]:
-            ex.running = False
-            return ("unexpected.topic", b"{}")
-
-    ex.subscriber = OneShotSubscriber()
-    task = asyncio.create_task(ex._order_handler())
-    await task
+    ex._dispatch_command = AsyncMock()
+    await handle_commands(ex, CommandSocket(("unexpected.topic", b"{}")))
+    ex._dispatch_command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1116,25 +1104,9 @@ async def test_order_handler_malformed_topic(
     Then: The topic is ignored with warning logged.
     """
     ex: Any = MergedDummyExecutor()
-    ex.running = True
-
-    class OneShotSubscriber:
-        """Subscriber returning malformed topic."""
-
-        def __init__(self) -> None:
-            self.close = lambda: None
-
-        def has_pending(self) -> bool:
-            """Report that no other frame has arrived."""
-            return False
-
-        async def recv_multipart(self) -> tuple[str, bytes]:
-            ex.running = False
-            return ("orders.commands.kraken.BTC-USD", b"{}")
-
-    ex.subscriber = OneShotSubscriber()
-    task = asyncio.create_task(ex._order_handler())
-    await task
+    ex._dispatch_command = AsyncMock()
+    await handle_commands(ex, CommandSocket(("orders.commands.kraken.BTC-USD", b"{}")))
+    ex._dispatch_command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1148,25 +1120,13 @@ async def test_order_handler_ignores_unknown_command_topic(
     Then: The topic is ignored (logged at debug level).
     """
     ex: Any = MergedDummyExecutor()
-    ex.running = True
-
-    class OneShotSubscriber:
-        """Subscriber returning unknown command topic."""
-
-        def __init__(self) -> None:
-            self.close = lambda: None
-
-        def has_pending(self) -> bool:
-            """Report that no other frame has arrived."""
-            return False
-
-        async def recv_multipart(self) -> tuple[str, bytes]:
-            ex.running = False
-            return ("orders.commands.kraken.BTC-USD.unknown", b"{}")
-
-    ex.subscriber = OneShotSubscriber()
-    task = asyncio.create_task(ex._order_handler())
-    await task
+    ex._handle_submit_command = AsyncMock()
+    ex._handle_cancel_command = AsyncMock()
+    ex._handle_replace_command = AsyncMock()
+    await handle_commands(ex, CommandSocket(("orders.commands.kraken.BTC-USD.unknown", b"{}")))
+    ex._handle_submit_command.assert_not_awaited()
+    ex._handle_cancel_command.assert_not_awaited()
+    ex._handle_replace_command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1178,28 +1138,10 @@ async def test_order_handler_settings_message(monkeypatch: pytest.MonkeyPatch) -
     Then: Settings update handler is called.
     """
     ex: Any = MergedDummyExecutor()
-    ex.running = True
-
-    class OneShotSubscriber:
-        def __init__(self) -> None:
-            self.close = lambda: None
-
-        def has_pending(self) -> bool:
-            """Report that no other frame has arrived."""
-            return False
-
-        async def recv_multipart(self) -> tuple[str, bytes]:
-            ex.running = False
-            return (
-                "system.settings",
-                b'{"type":"setting_changed","session_id":"","sequence_id":0,"key":"foo","value":"bar"}',
-            )
-
-    ex.subscriber = OneShotSubscriber()
     handle_mock = AsyncMock()
     ex._handle_settings_update = handle_mock
-    task = asyncio.create_task(ex._order_handler())
-    await task
+    change = b'{"type":"setting_changed","session_id":"","sequence_id":0,"key":"foo","value":"bar"}'
+    await handle_commands(ex, CommandSocket(("system.settings", change)))
     handle_mock.assert_called_once()
 
 
@@ -1212,25 +1154,14 @@ async def test_order_handler_wrong_exchange(monkeypatch: pytest.MonkeyPatch) -> 
     Then: The order is not processed.
     """
     ex: Any = MergedDummyExecutor()
-    ex.running = True
     order = cast(Any, make_order())
     order.exchange = "other"
-
-    async def recv_multipart() -> tuple[str, bytes]:
-        ex.running = False
-        return ("orders.commands.kraken.BTC-USD.submit", b"{}")
-
-    ex.subscriber = SimpleNamespace(
-        recv_multipart=AsyncMock(side_effect=recv_multipart),
-        has_pending=lambda: False,
-        close=lambda: None,
-    )
     monkeypatch.setattr(
         "snapper.messaging.executors.base.parse_message",
         lambda _payload: order,
     )
     ex._process_order = AsyncMock()
-    await ex._order_handler()
+    await handle_commands(ex, CommandSocket(("orders.commands.kraken.BTC-USD.submit", b"{}")))
     ex._process_order.assert_not_awaited()
 
 
@@ -1243,22 +1174,13 @@ async def test_order_handler_non_order_message(monkeypatch: pytest.MonkeyPatch) 
     Then: The message is ignored.
     """
     ex: Any = MergedDummyExecutor()
-    ex.running = True
-
-    async def recv_multipart() -> tuple[str, bytes]:
-        ex.running = False
-        return ("orders.commands.kraken.BTC-USD.submit", b"{}")
-
-    ex.subscriber = SimpleNamespace(
-        recv_multipart=AsyncMock(side_effect=recv_multipart),
-        has_pending=lambda: False,
-        close=lambda: None,
-    )
+    ex._process_order = AsyncMock()
     monkeypatch.setattr(
         "snapper.messaging.executors.base.parse_message",
         lambda _payload: SimpleNamespace(type="other", session_id="", sequence_id=0),
     )
-    await ex._order_handler()
+    await handle_commands(ex, CommandSocket(("orders.commands.kraken.BTC-USD.submit", b"{}")))
+    ex._process_order.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -4551,16 +4473,6 @@ class TestExecutorCoverage:
         mock_get_settings.return_value = mock_settings
         service = KrakenOrderExecutor()
         service_any = cast(Any, service)
-        service_any.running = True
-        service_any.subscriber = AsyncMock()
-
-        async def fake_recv() -> tuple[str, bytes]:
-            service_any.running = False
-            return ("orders.commands.kraken.BTC-USD.submit", b"{}")
-
-        service_any.subscriber.recv_multipart = AsyncMock(side_effect=fake_recv)
-
-        service_any.subscriber.has_pending = MagicMock(return_value=False)
         wrong_order = self._create_order(exchange="walutomat")
         process_mock: AsyncMock = AsyncMock()
         service_any._process_order = process_mock
@@ -4568,7 +4480,9 @@ class TestExecutorCoverage:
             "snapper.messaging.executors.base.parse_message",
             return_value=wrong_order,
         ):
-            await service_any._order_handler()
+            await handle_commands(
+                service, CommandSocket(("orders.commands.kraken.BTC-USD.submit", b"{}"))
+            )
         process_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -4587,21 +4501,11 @@ class TestExecutorCoverage:
         mock_get_settings.return_value = mock_settings
         service = KrakenOrderExecutor()
         service_any = cast(Any, service)
-        service_any.running = True
-        service_any.subscriber = AsyncMock()
         service_any._handle_symbol_alias_update = MagicMock()
         payload_bytes = json.dumps(
             {"event": "symbol_aliases_updated", "action": "clear_cache"}
         ).encode("utf-8")
-
-        async def fake_recv() -> tuple[str, bytes]:
-            service_any.running = False
-            return ("system.symbol_aliases", payload_bytes)
-
-        service_any.subscriber.recv_multipart = AsyncMock(side_effect=fake_recv)
-
-        service_any.subscriber.has_pending = MagicMock(return_value=False)
-        await service_any._order_handler()
+        await handle_commands(service, CommandSocket(("system.symbol_aliases", payload_bytes)))
         service_any._handle_symbol_alias_update.assert_called_once_with(
             payload_bytes.decode("utf-8")
         )
@@ -4622,23 +4526,13 @@ class TestExecutorCoverage:
         mock_get_settings.return_value = mock_settings
         service = KrakenOrderExecutor()
         service_any = cast(Any, service)
-        service_any.running = True
-        service_any.subscriber = AsyncMock()
         service_any._process_order = AsyncMock()
         service_any._handle_symbol_alias_update = MagicMock()
-
-        async def fake_recv() -> tuple[str, bytes]:
-            service_any.running = False
-            return ("orders.kraken.invalid", b"{}")
-
-        service_any.subscriber.recv_multipart = AsyncMock(side_effect=fake_recv)
-
-        service_any.subscriber.has_pending = MagicMock(return_value=False)
         with patch(
             "snapper.messaging.executors.base.parse_message",
             side_effect=AssertionError("parse_message should not be called"),
         ):
-            await service_any._order_handler()
+            await handle_commands(service, CommandSocket(("orders.kraken.invalid", b"{}")))
         service_any._process_order.assert_not_awaited()
         service_any._handle_symbol_alias_update.assert_not_called()
 

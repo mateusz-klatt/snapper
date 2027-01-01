@@ -11,6 +11,7 @@ import heapq
 import itertools
 import statistics
 import time
+from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
@@ -31,6 +32,7 @@ from snapper.application.trade.live_loss_account import read_account
 from snapper.config.credentials import CredentialVersion
 from snapper.infrastructure.exchanges import kraken_call_counter
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.implementations import kraken as kr
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
@@ -39,6 +41,7 @@ from snapper.infrastructure.exchanges.kraken_call_counter import STARTER
 from snapper.infrastructure.exchanges.kraken_call_counter import CallLimit
 from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
+from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_READ_BACK_S
 from snapper.infrastructure.rest.tracker import RestCallTracker
 
 _LOWEST: Final = STARTER
@@ -63,14 +66,14 @@ _CREDENTIAL: Final = CredentialVersion(
 )
 _REFUSAL: Final = 'kraken {"error":["EAPI:Rate limit exceeded"]}'
 _CANCELED: Final[dict[str, object]] = {
-    "id": "O1",
-    "symbol": "BTC/EUR",
     "status": "canceled",
-    "side": "buy",
-    "type": "limit",
-    "amount": 1.0,
-    "filled": 0.0,
-    "price": 100.0,
+    "opentm": 1_800_000_000.0,
+    "vol": "1.0",
+    "vol_exec": "0.0",
+    "cost": "0.0",
+    "fee": "0.0",
+    "price": "0.0",
+    "descr": {"pair": "XBTEUR", "type": "buy", "ordertype": "limit", "price": "100.0"},
 }
 _ANSWERS: Final[dict[str, dict[str, object]]] = {
     "OpenOrders": {"open": {}},
@@ -81,6 +84,8 @@ _ANSWERS: Final[dict[str, dict[str, object]]] = {
     "TradeBalance": dict.fromkeys(("eb", "tb", "m", "n", "c", "v", "e", "mf"), "0"),
     "Ledgers": {"ledger": {}, "count": 0},
     "GetApiKeyInfo": {"iban": "AA11 N84G WOW6 WQ7Z"},
+    "CancelOrder": {"count": 1},
+    "QueryOrders": {"O1": _CANCELED},
 }
 
 
@@ -104,20 +109,19 @@ class _Venue:
         self._due: list[tuple[float, int, asyncio.Future[None]]] = []
         self.client = KrakenExchangeClient("key", base64.b64encode(b"secret").decode())
         self.client._wallet_account_id = "account"
-        self.client._ccxt_client.set_markets(
-            [
-                {
-                    "id": "XXBTZEUR",
-                    "altname": "XBTEUR",
-                    "symbol": "BTC/EUR",
-                    "base": "BTC",
-                    "quote": "EUR",
-                    "spot": True,
-                }
-            ]
-        )
+        market = {
+            "id": "XXBTZEUR",
+            "altname": "XBTEUR",
+            "symbol": "BTC/EUR",
+            "base": "BTC",
+            "quote": "EUR",
+            "spot": True,
+        }
+        self.client._ccxt_client.set_markets([market])
+        self.client._ccxt_client.options["marketsByAltname"] = {"XBTEUR": market}
         self.client._call_counter = KrakenCallCounter(limit, lambda: self.now)
         monkeypatch.setattr(kr, "_turn_sleep", self.sleep)
+        monkeypatch.setattr(kr, "_turn_timeout", self._timeout)
         monkeypatch.setattr(kr, "_wall_clock_ms", self._milliseconds)
         monkeypatch.setattr(time, "sleep", self._block)
         monkeypatch.setattr(self.client, "_dispatch_blocking", self._dispatch)
@@ -125,8 +129,6 @@ class _Venue:
         for connection in (self.client._ccxt_client, self.client._get_ledger_ccxt_client()):
             monkeypatch.setattr(connection, "milliseconds", self._milliseconds)
             monkeypatch.setattr(connection, "fetch", self._answer)
-        monkeypatch.setattr(self.client._ccxt_client, "cancel_order", self._cancel)
-        monkeypatch.setattr(self.client._ccxt_client, "fetch_order", self._fetch_order)
 
     def _milliseconds(self) -> int:
         """Return a wall clock that starts long after the epoch."""
@@ -135,6 +137,21 @@ class _Venue:
     def _block(self, seconds: float) -> None:
         """Let time pass inside a request, as the pause of CCXT does."""
         self.now += seconds
+
+    @contextlib.asynccontextmanager
+    async def _timeout(self, seconds: float) -> AsyncIterator[None]:
+        """End the work inside when the clock has moved this far, as ``asyncio.timeout`` does."""
+        async with asyncio.timeout(None) as limit:
+            expiry = asyncio.create_task(self._expire(limit, seconds))
+            try:
+                yield
+            finally:
+                expiry.cancel()
+
+    async def _expire(self, limit: asyncio.Timeout, seconds: float) -> None:
+        """Let one time limit run out."""
+        await self.sleep(seconds)
+        limit.reschedule(asyncio.get_running_loop().time())
 
     async def sleep(self, seconds: float) -> None:
         """Wait until the test has moved the clock this far."""
@@ -179,16 +196,6 @@ class _Venue:
         ):
             return {"error": [], "result": []}
         return {"error": [], "result": _ANSWERS[endpoint]}
-
-    def _cancel(self, *_: object) -> dict[str, object]:
-        """Return the CCXT acknowledgement for one accepted cancel."""
-        self._note("CancelOrder")
-        return {"info": {"error": [], "result": {"count": 1}}}
-
-    def _fetch_order(self, *_: object) -> dict[str, object]:
-        """Report the canceled order."""
-        self._note("QueryOrders")
-        return dict(_CANCELED)
 
     @staticmethod
     async def _settle() -> None:
@@ -416,18 +423,21 @@ async def test_cancel_waits_for_neither_the_counter_nor_a_pause(venue: _Venue) -
 
     Given: A full counter, and a queue of reads that wait for room and for their pause.
     When: An order is canceled.
-    Then: The cancel goes out at once. The read that proves it waits for its turn.
+    Then: The cancel goes out at once. The counter has no room for the read that would prove
+        it before the time for that read is over. So the outcome is unknown, and the read
+        is never sent.
     """
     venue.client._call_counter.fill()
     reads = [asyncio.create_task(venue.read_unpaced()) for _ in range(3)]
     reads.append(asyncio.create_task(_ignore_busy(venue.client.read_trade_balance)))
     await venue.pass_time(1)
     assert venue.sent == []
-    canceled = await venue.finish(venue.client.cancel_order("O1"))
-    assert canceled.id == "O1"
+    with pytest.raises(AmbiguousOrderCancelError, match="could not be verified"):
+        await venue.finish(venue.client.cancel_order("O1"))
     assert venue.times("CancelOrder") == [pytest.approx(1)]
-    assert venue.times("QueryOrders")[0] == pytest.approx(7 * _POINT_S)
+    assert venue.now == pytest.approx(1 + _ROUND_TRIP_S + KRAKEN_CANCEL_READ_BACK_S)
     await venue.finish(asyncio.gather(*reads))
+    assert not venue.times("QueryOrders")
 
 
 async def test_exit_behind_a_cancel_waits_only_for_requests(rested: _Venue) -> None:
@@ -980,12 +990,10 @@ async def test_order_and_cancel_lookups_match_baseline_at_every_level(
 ) -> None:
     """Order and cancel lookups and order account readings match 652c3cd5 at starter and pro.
 
-    Given: A client configured at ``starter`` or ``pro``.
-    When: Cancel read-back (from a full counter), both client-ID lookups
-        (``find_order_by_client_id`` and ``read_wallet_order_report`` from a
-        cold counter), ``get_order`` (from a cold counter), and order account
-        readings (``read_for_order`` and ``wait_for_account_reading`` from a
-        cold counter) run.
+    Given: A client configured at ``starter`` or ``pro``, with a cold counter for each path.
+    When: Cancel read-back, both client-ID lookups (``find_order_by_client_id`` and
+        ``read_wallet_order_report``), ``get_order``, and order account readings
+        (``read_for_order`` and ``wait_for_account_reading``) run.
     Then: Every one of the four paths finishes at the exact ``read_ceiling`` /
         ``order_ceiling`` timing of ``652c3cd5``, without paying the three-point
         background reserve.
@@ -995,12 +1003,10 @@ async def test_order_and_cancel_lookups_match_baseline_at_every_level(
     point_s = 1.0 / limit.fall_per_second
 
     cancel_venue = _Venue(monkeypatch, limit)
-    cancel_venue.client._call_counter.fill()
     canceled = await cancel_venue.finish(cancel_venue.client.cancel_order("O1"))
     assert canceled.id == "O1"
     assert cancel_venue.times("CancelOrder") == [pytest.approx(0.0)]
-    cancel_readback_s = (limit.maximum + 1 - limit.read_ceiling) * point_s
-    assert cancel_venue.times("QueryOrders") == [pytest.approx(cancel_readback_s)]
+    assert cancel_venue.times("QueryOrders") == [pytest.approx(1 * point_s)]
 
     ccxt_lookup = _Venue(monkeypatch, limit)
     assert await ccxt_lookup.finish(ccxt_lookup.client.find_order_by_client_id("cid-1")) is None

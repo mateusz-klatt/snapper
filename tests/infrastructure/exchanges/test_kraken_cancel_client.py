@@ -37,7 +37,7 @@ from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_spot_s
 from snapper.infrastructure.exchanges.kraken_cancel_client import interpret_spot_cancel_send
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_ccxt_call
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
-from snapper.infrastructure.exchanges.kraken_cancel_client import scoped_ccxt_cancel_timeout
+from snapper.infrastructure.exchanges.kraken_cancel_client import scoped_ccxt_cancel_limits
 
 
 class _SyncCcxtDouble:
@@ -91,31 +91,32 @@ def _blackhole_tcp_server() -> Iterator[tuple[str, int]]:
             conn.close()
 
 
-def test_scoped_ccxt_cancel_timeout_overrides_and_restores_real_ccxt_client() -> None:
-    """Temporarily set 5000 ms on a real CCXT client and restore 30000 ms afterwards.
+def test_scoped_ccxt_cancel_limits_overrides_and_restores_real_ccxt_client() -> None:
+    """Temporarily set 5000 ms and no pauses on a real CCXT client.
 
-    Given: A real ``ccxt.kraken`` client configured with a 30000 ms timeout.
-    When: ``run_bounded_ccxt_call`` and ``scoped_ccxt_cancel_timeout`` run normally and raise.
-    Then: The client observes ``KRAKEN_CANCEL_TIMEOUT_MS`` during execution and restores 30000 ms.
+    Given: A real ``ccxt.kraken`` client with a 30000 ms timeout and its own pauses.
+    When: ``run_bounded_ccxt_call`` and ``scoped_ccxt_cancel_limits`` run normally and raise.
+    Then: The client observes the cancel limits during execution and has its own settings
+        again afterwards.
     """
     exchange = ccxt.kraken({"timeout": 30_000})
-    observed: list[int] = []
+    observed: list[tuple[int, bool]] = []
 
-    def capture_ccxt_timeout() -> str:
-        """Record the active CCXT timeout during the bounded call."""
-        observed.append(exchange.timeout)
+    def capture_ccxt_limits() -> str:
+        """Record the active CCXT limits during the bounded call."""
+        observed.append((exchange.timeout, exchange.enableRateLimit))
         return "ok"
 
     try:
-        result = run_bounded_ccxt_call(exchange, capture_ccxt_timeout)
+        result = run_bounded_ccxt_call(exchange, capture_ccxt_limits)
         assert result == "ok"
-        assert observed == [KRAKEN_CANCEL_TIMEOUT_MS]
-        assert exchange.timeout == 30_000
+        assert (exchange.timeout, exchange.enableRateLimit) == (30_000, True)
 
-        with pytest.raises(RuntimeError, match="boom"), scoped_ccxt_cancel_timeout(exchange):
-            assert exchange.timeout == KRAKEN_CANCEL_TIMEOUT_MS
+        with pytest.raises(RuntimeError, match="boom"), scoped_ccxt_cancel_limits(exchange):
+            capture_ccxt_limits()
             raise RuntimeError("boom")
-        assert exchange.timeout == 30_000
+        assert observed == [(KRAKEN_CANCEL_TIMEOUT_MS, False)] * 2
+        assert (exchange.timeout, exchange.enableRateLimit) == (30_000, True)
     finally:
         exchange.session.close()
 

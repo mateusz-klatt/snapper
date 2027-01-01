@@ -483,6 +483,7 @@ _STOP_ORDER_TYPES = frozenset(
 )
 _retry_sleep = asyncio.sleep
 _turn_sleep = asyncio.sleep
+_turn_timeout = asyncio.timeout
 
 
 async def turn_sleep(seconds: float) -> None:
@@ -2778,8 +2779,10 @@ class KrakenExchangeClient(ExchangeClientBase):
         The executor sends one command after another, so an exit can wait behind
         this read. The read follows the cancel without a pause, has the cancel's
         short socket limit and isn't repeated when Kraken refuses it. It ends
-        after :data:`KRAKEN_CANCEL_READ_BACK_S` at the latest. A request that is
-        still under way then keeps the connection until its socket limit.
+        after :data:`KRAKEN_CANCEL_READ_BACK_S` at the latest. A read that still
+        waits for its turn is then never sent. One that is under way keeps the
+        connection until its socket limits end, so the next private request can
+        have to wait about five seconds more.
 
         Args:
             order_id: Exchange order ID.
@@ -2789,10 +2792,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             Order snapshot with current status.
 
         Raises:
-            TimeoutError: If there is no answer in time.
+            TimeoutError: If there is no answer in time, or no turn for the read.
             Exception: If order fetch fails.
         """
-        async with asyncio.timeout(KRAKEN_CANCEL_READ_BACK_S):
+        async with _turn_timeout(KRAKEN_CANCEL_READ_BACK_S):
             return await self.get_order(order_id, symbol, after_cancel=True)
 
     async def get_order(
@@ -6190,6 +6193,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         ahead. A caller-side wall-clock timeout is deliberately not added:
         queued and in-flight timeouts would be indistinguishable and could
         manufacture order-unknown states for orders that were never sent.
+        :meth:`get_order_after_cancel` is the one exception. It only reads, so
+        nothing depends on whether its request went out.
 
         Args:
             invoke: Factory for the coroutine or future performing one call.

@@ -10,13 +10,29 @@ So an exit goes before the cancels that wait in front of it. Cancels in the exit
 asset still go first. Their orders can hold the quantity that the exit needs, and a venue
 can refuse an order that would trade with another order of the same account. Nothing
 passes another submit, a replace or a settings change.
+
+Two limits keep everything else moving. An executor reads only so many commands ahead,
+so a busy socket can't keep it from carrying one out. And only so many commands in a row
+go before an older one, so a series of exits can't hold up a cancel for good.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from typing import Final
 
 from snapper.api.schemas.base import StrictDataSchema
+
+READ_AHEAD_LIMIT: Final = 100
+"""Most commands that an executor keeps. Parsing one takes about 0.1 ms or less."""
+
+OVERTAKING_LIMIT: Final = 4
+"""Most commands in a row that go before an older one.
+
+An exit on Kraken Spot reads the account first, which costs three points. The call counter
+of Kraken's lowest level has room for four such readings. So a fifth exit in a row would
+have to wait anyway, while a cancel doesn't wait for the counter.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,3 +81,52 @@ def next_waiting_command(commands: Sequence[WaitingCommand]) -> int:
         if not command.passable:
             break
     return 0
+
+
+class WaitingCommands:
+    """The commands that an executor has received and not carried out yet."""
+
+    def __init__(self) -> None:
+        """Start without any command."""
+        self._commands: list[WaitingCommand] = []
+        self._overtaking = 0
+
+    def __len__(self) -> int:
+        """Return how many commands wait."""
+        return len(self._commands)
+
+    @property
+    def room(self) -> int:
+        """Return how many more commands may be read ahead.
+
+        Returns:
+            Commands that still fit below the limit.
+        """
+        return READ_AHEAD_LIMIT - len(self._commands)
+
+    def add(self, command: WaitingCommand) -> None:
+        """Put a command behind all others.
+
+        Args:
+            command: The command that arrived last.
+        """
+        self._commands.append(command)
+
+    def take_next(self) -> WaitingCommand:
+        """Remove the command that goes next.
+
+        After :data:`OVERTAKING_LIMIT` commands in a row that went before an older one, the
+        oldest one goes, whatever waits behind it.
+
+        Returns:
+            The command to carry out. At least one has to wait.
+        """
+        is_turn_of_oldest = self._overtaking == OVERTAKING_LIMIT
+        position = 0 if is_turn_of_oldest else next_waiting_command(self._commands)
+        self._overtaking = self._overtaking + 1 if position else 0
+        return self._commands.pop(position)
+
+    def clear(self) -> None:
+        """Forget all commands."""
+        self._commands.clear()
+        self._overtaking = 0

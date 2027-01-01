@@ -259,7 +259,7 @@ from snapper.infrastructure.symbols.functions import is_tradeable
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.executors.waiting_commands import WaitingCommand
-from snapper.messaging.executors.waiting_commands import next_waiting_command
+from snapper.messaging.executors.waiting_commands import WaitingCommands
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -1794,7 +1794,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Initialize waiting commands and the state of the tasks that watch the account."""
         self._spot_account_reread = SpotAccountReread()
         self._order_generation = 0
-        self._waiting_commands: list[WaitingCommand] = []
+        self._waiting_commands = WaitingCommands()
         self._portfolio_reconciliation_tasks: dict[
             _PortfolioReconciliationKey, asyncio.Task[None]
         ] = {}
@@ -3863,7 +3863,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Topic invariant enforced: topic parts must match payload fields.
 
         Commands run one after another. An exit goes before cancels in other
-        assets, see :func:`next_waiting_command`. The command that is being
+        assets, see :class:`WaitingCommands`. The command that is being
         handled is never interrupted.
         """
         exchange_name = self._get_exchange_name()
@@ -3873,9 +3873,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 await asyncio.sleep(0.1)
                 continue
             await self._receive_waiting_commands(self.subscriber)
-            if not self._waiting_commands:
+            if not self.running or not self._waiting_commands:
+                await asyncio.sleep(0)
                 continue
-            command = self._waiting_commands.pop(next_waiting_command(self._waiting_commands))
+            command = self._waiting_commands.take_next()
             self._order_inflight_started = time.monotonic()
             try:
                 if command.topic.startswith(commands_prefix):
@@ -3897,22 +3898,44 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 self._order_inflight_started = None
 
     async def _receive_waiting_commands(self, subscriber: ValidatedSubscriber) -> None:
-        """Take over every frame that has arrived, and wait for one only if there is none.
+        """Take over the frames that have arrived, and wait for one only if there is none.
 
         The frames stay with the executor, so a respawn of the handler doesn't lose them.
-        A frame that can't be read is dropped. Nothing is taken over after a stop.
+        Nothing is taken over after a stop, not even a frame that arrives at that moment.
+
+        It ends when there is no more room, even if the socket holds more frames. Frames
+        that can't be read use up room too. So a socket that always has another frame can't
+        keep the handler from its work. The other frames wait in the socket, and the handler
+        sees an exit among them only when enough commands before it are done.
 
         Args:
             subscriber: Socket of the order commands.
         """
-        while self.running and (not self._waiting_commands or subscriber.has_pending()):
-            try:
-                topic_str, payload_bytes = await subscriber.recv_multipart()
-                payload_str = payload_bytes.decode("utf-8")
-            except ValueError as e:
-                logger.error(f"Poison order frame dropped (already consumed): {e}")
-                continue
-            self._waiting_commands.append(self._waiting_command(topic_str, payload_str))
+        for _ in range(self._waiting_commands.room):
+            if self._waiting_commands and not subscriber.has_pending():
+                return
+            command = await self._receive_command(subscriber)
+            if not self.running:
+                return
+            if command is not None:
+                self._waiting_commands.add(command)
+
+    async def _receive_command(self, subscriber: ValidatedSubscriber) -> WaitingCommand | None:
+        """Receive one frame, and drop it if it can't be read.
+
+        Args:
+            subscriber: Socket of the order commands.
+
+        Returns:
+            The frame and what may go before it, or None for a dropped one.
+        """
+        try:
+            topic_str, payload_bytes = await subscriber.recv_multipart()
+            payload_str = payload_bytes.decode("utf-8")
+        except ValueError as e:
+            logger.error(f"Poison order frame dropped (already consumed): {e}")
+            return None
+        return self._waiting_command(topic_str, payload_str)
 
     def _waiting_command(self, topic: str, payload: str) -> WaitingCommand:
         """Describe a received frame as far as the order of work depends on it.

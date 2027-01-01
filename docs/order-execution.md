@@ -61,10 +61,14 @@ that it doesn't need:
 - Waiting cancels on any pair with the exit's base asset go first. Such an order
     can hold the quantity that the exit sells, or it can match the exit.
 - An exit never goes before another submit or a change of an order's price. Exits
-    keep their order, and so do cancels.
+    keep their order, and so do the cancels of one pair.
+- After four commands in a row that went before an older one, the oldest one goes. So
+    a series of exits can't hold up a cancel for good.
 
-The executor finishes the command that it is working on and sends none twice. While
-it runs, it never drops a waiting cancel, however long that waits.
+The executor reads at most 100 commands ahead. Later ones wait in its socket, and it
+doesn't see an exit among them until enough commands before it are done. It finishes
+the command that it is working on and sends none twice. While it runs, it never drops
+a waiting cancel, however long that waits.
 
 ## Kraken Spot cancel outcomes
 
@@ -79,8 +83,15 @@ because its circuit breaker is open.
 
 The cancel request and the lookup after it have a five-second socket timeout each,
 on CCXT and on the native API. The lookup follows the cancel without a pause and is
-never repeated. It ends after eight seconds at most, because an exit can wait behind
-it. Queueing for the connection can add to the time of the cancel.
+never repeated. The executor waits eight seconds for it at most, because an exit can
+wait behind it.
+
+- **The lookup can have no turn in that time**, when Kraken's call counter is full or
+    other requests are under way. It is then never sent, and the outcome of the cancel
+    is unknown until the reconciliation.
+- **A lookup that is under way keeps the connection** until its socket timeouts end. So
+    the next order can reach Kraken up to 13 seconds after the lookup began, and later
+    if other requests wait in front of it. Queueing adds to the time of the cancel too.
 
 ## Walutomat request validation
 
