@@ -11,6 +11,7 @@ from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
+from typing import Literal
 from typing import Unpack
 from typing import cast
 from unittest.mock import AsyncMock
@@ -5198,6 +5199,57 @@ class TestAccrueEngine:
         await coord_any._accrue_engine("key1", engine, now)
         coord_any._accrue_one_boundary.assert_called_once()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("exchange", "funding_type", "accrual_type"),
+        [
+            ("kraken", "spot_margin_rollover", "rollover"),
+            ("kraken_futures", "perpetual_funding", "funding"),
+        ],
+    )
+    async def test_live_financing_requires_native_postings(
+        self,
+        coord: TraderCoordinator,
+        monkeypatch: pytest.MonkeyPatch,
+        exchange: str,
+        funding_type: str,
+        accrual_type: Literal["funding", "rollover"],
+    ) -> None:
+        """Refuse simulated charges for live Spot margin and Futures exposure.
+
+        Given: A live position is open across a scheduled financing boundary.
+        When: The coordinator scans the engine or applies the boundary directly.
+        Then: Neither path can read a model rate or insert an accrual.
+        """
+        engine = MagicMock()
+        engine.exchange = exchange
+        engine.instrument = "BTC-USD"
+        engine.mode = "live"
+        engine._shard_key = f"{exchange}.BTC-USD.live"
+        opened_at = datetime(2026, 1, 1, tzinfo=UTC)
+        boundary = datetime(2026, 1, 1, 4, tzinfo=UTC)
+        now = datetime(2026, 1, 1, 5, tzinfo=UTC)
+        spec = _make_spec(funding_type=funding_type)
+        position = PositionProjection(
+            position_qty=1.0, entry_price=50000.0, position_opened_at=opened_at
+        )
+        coord.trade_service._shards[engine._shard_key] = MagicMock(position=position)
+        repo = AsyncMock()
+        repo.get_instrument_public_id_by_symbol.return_value = "inst-1"
+        repo.get_instrument_spec.return_value = spec
+        repo.get_last_accrual.return_value = None
+        coord.repository = repo
+        monkeypatch.setattr(coord, "_position_uses_margin", AsyncMock(return_value=True))
+
+        await coord._accrue_engine("key1", engine, now)
+        repo.get_last_accrual.assert_not_awaited()
+
+        await coord._accrue_one_boundary(
+            engine, "inst-1", spec, accrual_type, boundary, position, now
+        )
+        repo.get_funding_rates.assert_not_awaited()
+        repo.insert_accrual.assert_not_awaited()
+
 
 class TestAccrueOneBoundary:
     """Tests for TraderCoordinator._accrue_one_boundary method."""
@@ -5479,8 +5531,8 @@ class TestAccrueOneBoundaryPerpetual:
         engine = MagicMock()
         engine.instrument = "PF_XBTUSD"
         engine.exchange = "kraken_futures"
-        engine._shard_key = "kraken_futures.PF_XBTUSD.live"
-        engine.mode = "live"
+        engine._shard_key = "kraken_futures.PF_XBTUSD.paper"
+        engine.mode = "paper"
         engine.wallet_public_id = "w1"
         engine.operator_public_id = ""
         engine.portfolio = PortfolioTracker(cash=10_000.0)
