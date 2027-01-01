@@ -333,7 +333,7 @@ def _late_cancel_page(
     )
     row["wallet_public_id"] = key[0]
     row["dedup_key"] = f"live_halt.{episode.episode_id}.late_cancel.{token}"
-    row["thread_key"] = f"snapper.live_halt.late.{token}"
+    row["thread_key"] = f"snapper.live_halt.late.{token[:40]}"
     return row
 
 

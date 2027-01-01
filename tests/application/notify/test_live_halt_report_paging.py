@@ -480,6 +480,7 @@ async def test_a_late_protective_cancel_after_a_persisted_final_page(
     assert len({row.dedup_key for row in late}) == 1
     final_threads = {page.thread_key for page in final}
     assert all(row.thread_key and row.thread_key not in final_threads for row in late)
+    assert all(row.thread_key and len(row.thread_key.encode()) <= 64 for row in late)
 
 
 def test_stored_protection_ignores_rows_without_native_identity() -> None:
