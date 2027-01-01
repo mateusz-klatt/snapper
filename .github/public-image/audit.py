@@ -102,6 +102,28 @@ def write_provenance(results: Path, provenance: dict[str, Any]) -> None:
     write_json(results / "base-images.json", bases)
 
 
+def verify_sbom_packages(sboms: list[dict[str, Any]]) -> None:
+    """Check that the inventory covers both the frontend and the runtime."""
+    frontend = [sbom for sbom in sboms if sbom.get("name") == "sbom-ui-build"]
+    if not any(
+        package.get("name") == "react"
+        and package.get("licenseDeclared") not in {None, "", "NONE", "NOASSERTION"}
+        for sbom in frontend
+        for package in sbom.get("packages", [])
+    ):
+        raise ValueError("Frontend package and licence metadata is missing from SPDX")
+    runtime = [sbom for sbom in sboms if sbom.get("name") == "sbom"]
+    if len(runtime) != 1:
+        raise ValueError("Expected one runtime SPDX document")
+    package_names = {
+        str(package.get("name", "")).casefold() for package in runtime[0].get("packages", [])
+    }
+    if "ccxt" not in package_names:
+        raise ValueError("The runtime ccxt package is missing from SPDX")
+    if "orjson" in package_names:
+        raise ValueError("SPDX lists the excluded orjson package")
+
+
 def attestations(
     archive: tarfile.TarFile,
     descriptors: list[dict[str, Any]],
@@ -131,13 +153,7 @@ def attestations(
     if len(provenances) != 1 or not sboms:
         raise ValueError("Expected BuildKit provenance and SPDX for the native image manifest")
     write_provenance(results, provenances[0])
-    packages = [package for sbom in sboms for package in sbom.get("packages", [])]
-    if not any(
-        package.get("name") == "react"
-        and package.get("licenseDeclared") not in {None, "", "NONE", "NOASSERTION"}
-        for package in packages
-    ):
-        raise ValueError("Frontend package and licence metadata is missing from SPDX")
+    verify_sbom_packages(sboms)
     for index, sbom in enumerate(sboms, 1):
         write_json(results / f"sbom-{index}.spdx.json", sbom)
 
@@ -145,7 +161,10 @@ def attestations(
 def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: str) -> None:
     """Match the loaded image to the audited OCI manifest, then inspect every layer."""
     with tarfile.open(image) as archive, tempfile.TemporaryDirectory() as work:
-        scan_input = Path(work)
+        scan_input = Path(work) / "input"
+        scan_input.mkdir()
+        scan_output = Path(work) / "output"
+        scan_output.mkdir()
         reports = scan_input / "reports"
         reports.mkdir()
         with member(archive, "index.json") as index:
@@ -204,11 +223,15 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
                 f"{os.getuid()}:{os.getgid()}",
                 "--mount",
                 f"type=bind,source={scan_input},target=/scan,readonly",
+                "--mount",
+                f"type=bind,source={scan_output},target=/scan-output",
                 _GITLEAKS,
                 "dir",
                 "--redact=100",
                 "--ignore-gitleaks-allow",
                 "--max-archive-depth=2",
+                "--report-format=json",
+                "--report-path=/scan-output/findings.json",
                 "/scan",
             ],
             capture_output=True,
@@ -216,6 +239,10 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
             timeout=600,
         )
         if scan.returncode != 0:
+            findings = scan_output / "findings.json"
+            if findings.is_file():
+                for finding in json.loads(findings.read_text(encoding="utf-8")):
+                    print(json.dumps({"rule": finding["RuleID"], "path": finding["File"]}))
             raise RuntimeError(f"The all-layer secret scan failed (exit {scan.returncode})")
         for report in reports.iterdir():
             shutil.copyfile(report, results / report.name)

@@ -12,6 +12,8 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - poetry.lock
+      - docs/cli.md
       - .github/workflows/public-image.yml
       - .github/public-image/**
 
