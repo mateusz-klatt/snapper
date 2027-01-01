@@ -20,6 +20,7 @@ Database:
 
 User Management:
     - ``init-admin``: Create initial admin user
+    - ``init-paper``: Create one admin and a paper wallet after db-init
     - ``list-users``: List all system users
     - ``reset-password``: Reset user password
     - ``caps-set``: Set a human user's trading caps
@@ -223,6 +224,7 @@ from snapper.data.repository import upsert_scd2
 from snapper.data.repository import where_active_now
 from snapper.data.repository_types import BacktestRunRow
 from snapper.data.seed.loader import load_seed_profile
+from snapper.data.seed.loader import run_paper_setup
 from snapper.data.seed.loader import run_seed
 from snapper.infrastructure.market_data.kraken import run_snapshot_update
 from snapper.infrastructure.market_data.kraken_equities import run_kraken_equities_snapshot_update
@@ -480,6 +482,25 @@ def db_init() -> None:
     cfg = _alembic_cfg(s.db_url)
     command.upgrade(cfg, "head")
     typer.echo("DB initialized")
+
+
+@app.command(name="init-paper")
+def init_paper() -> None:
+    """Create an admin and a paper wallet on a fresh database after db-init.
+
+    Raises:
+        typer.Exit: If the password or database is unsuitable for first use.
+    """
+    password = typer.prompt("Password for admin", hide_input=True, confirmation_prompt=True)
+    try:
+        run_paper_setup(password)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    except sa.exc.SQLAlchemyError as exc:
+        typer.echo("Paper setup failed. Check the database connection and run db-init.", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo("Created admin and the paper wallet. Live trading is halted.")
 
 
 @app.command(name="db-upgrade")

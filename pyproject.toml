@@ -30,16 +30,16 @@ sqlalchemy = {extras = ["asyncio"], version = "^2.1.10"}
 aiosqlite = "^0.22.1"
 pandas = "^3.1.2"
 numpy = "^2.6.0"
-typer = {extras = ["all"], version = "^0.30.3"}
+typer = {extras = ["all"], version = "^0.31.1"}
 python-dotenv = "^1.2.5"
 loguru = "^0.8.0"
 alembic = "^1.20.1"
-fastapi = "^0.170.2"
+fastapi = "^0.170.4"
 uvicorn = {extras = ["standard"], version = "^0.58.0"}
 pyzmq = "^27.3.0"
 pyjwt = "^2.15.1"
 TA-Lib = "^0.8.4"
-ccxt = "^4.5.99"
+ccxt = "^4.6.0"
 certifi = "^2026.11.20"
 urllib3 = "^2.8.0"
 multidict = "^6.9.1"

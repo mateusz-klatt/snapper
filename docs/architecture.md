@@ -1933,6 +1933,10 @@ publisher onto its own process/core removes the contention.
 autostarts (see `snapper.core.types.ProcessAutostartProfileEnum`):
 
 - `all` (default) — every enabled process (single-container / dev).
+- `local` keeps process ownership on one node but skips market data
+  publishers, symbol updaters and delegate runners during automatic
+  startup and desired-state reconciliation. CORE health checks apply
+  the same filter. An operator can still start these processes manually.
 - `api` — everything EXCEPT market-data publishers (the backend
   container: broker, executors, strategies, API).
 - `feed` — ONLY market-data publishers (the feed container). Set by the

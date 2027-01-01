@@ -1390,6 +1390,20 @@ class TestProcessAutostartProfileProperty:
 class TestCoordinatorLabelProperty:
     """``coordinator_label`` maps the autostart profile to a display name."""
 
+    def test_local_profile_has_no_label(self) -> None:
+        """Keep single-container ownership in the LOCAL profile.
+
+        Given: a local installation,
+        When: the application reads the profile and coordinator label,
+        Then: LOCAL passes through and no dedicated coordinator is advertised.
+        """
+        bootstrap = BootstrapSettingsLoader(
+            DB_URL="sqlite:///:memory:", PROCESS_AUTOSTART_PROFILE="local"
+        )
+        settings = AppSettings(bootstrap, settings_service=None)
+        assert settings.process_autostart_profile is ProcessAutostartProfileEnum.LOCAL
+        assert settings.coordinator_label is None
+
     def test_all_profile_has_no_label(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The single-container ``ALL`` profile has no distinct label."""
         monkeypatch.delenv("PROCESS_AUTOSTART_PROFILE", raising=False)
