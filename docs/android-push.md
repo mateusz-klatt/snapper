@@ -59,16 +59,22 @@ value = '''
 '''
 ```
 
-For production, `make migrate-prod` and `make docker-migrate-prod` run
-`db-init` followed by `db-seed --profile prod`. The Docker target validates the
-profile before the migration. The loader checks `data/seed/prod.toml`, then
+For intentional production bootstrap, `make migrate-prod` and
+`make docker-migrate-prod` run `db-init` followed by `db-seed --profile prod`.
+The Docker target validates the profile before the migration. For an
+initialized Docker database, use `make docker-upgrade-prod` for schema-only
+upgrades. The loader checks `data/seed/prod.toml`, then
 `proprietary/data/seed/prod.toml`, then the bundled profile location. The image
 ships only the public `dev` profile. A host override must contain the entire
-intended profile. Docker mounts the deployment's `data` directory at `/app/data`
-during the migration. `make docker-migrate-prod` also mounts an existing
-`proprietary/data/seed` directory read-only for profile validation and seeding.
+intended profile.
+
+Keep the Docker production seed outside the shared `./data` volume.
+`make docker-migrate-prod` mounts the directory selected by `SNAPPER_SEED_DIR`
+read-only at `/app/proprietary/data/seed` for profile validation and seeding.
 The container user (UID 888) must be able to traverse the directories and read
-the profile.
+the profile. Production preflight rejects a seed profile left under shared
+`./data/seed`, where it takes precedence over the mounted profile. See the
+[Docker upgrade procedure](../README.md#upgrading-a-docker-deployment).
 
 Treat the seed as a secret. Database encryption only protects the stored row.
 Keep the source profile, its backups, build contexts and any images containing
@@ -121,11 +127,16 @@ To rotate a key, change public options or recover from a broken sender:
 snapper android-push-apply --profile prod --expected-setting-id 123
 ```
 
-In Docker, run it in a one-shot container that can see the profile:
+In Docker, run it in a one-shot container with the same pulled digest as the
+deployment. Export the release's `SNAPPER_IMAGE` and the path to the private
+profile directory in `SNAPPER_SEED_DIR`. Keep that directory outside shared
+`./data`.
 
 ```sh
-docker compose run --rm --no-deps \
-    -v "$PWD/proprietary/data/seed:/app/proprietary/data/seed:ro" \
+export SNAPPER_IMAGE='klattm/snapper@sha256:<release-digest>'
+export SNAPPER_SEED_DIR='/path/to/private/seed'
+docker compose run --rm --no-deps --pull never \
+    -v "$SNAPPER_SEED_DIR:/app/proprietary/data/seed:ro" \
     snapper android-push-apply --profile prod --expected-setting-id 123
 ```
 

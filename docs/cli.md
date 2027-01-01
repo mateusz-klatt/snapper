@@ -1213,8 +1213,18 @@ snapper db-seed [OPTIONS]
 | `--profile` | string | `dev` | Seed profile name (e.g. dev, prod) |
 | `--check` | flag | off | Only read and validate the profile, without the database |
 
-`make docker-migrate-dev` and `make docker-migrate-prod` run `--check` before `db-init`. A profile
-that is missing, unreadable or invalid then stops them before the database changes.
+`make docker-migrate-prod` runs `--check` before `db-init`, then applies the
+profile. A missing, unreadable or invalid profile stops it before the
+database changes. Use `make docker-migrate-prod` for
+intentional bootstrap. Keep the complete production profile outside the shared
+`./data` volume and use `SNAPPER_SEED_DIR` to select its directory. The profile
+directory is mounted read-only for the one-shot seed commands.
+
+For an initialized production database, export the same full `SNAPPER_IMAGE`
+reference for preflight, migration and Compose startup. Run
+`make docker-release-preflight` to verify the selected image, mounts and CLI
+without database writes, then use `make docker-upgrade-prod` to run `db-init`
+without seeding. See the [Docker upgrade procedure](../README.md#upgrading-a-docker-deployment).
 
 ## Users
 
@@ -2752,8 +2762,10 @@ snapper android-push-apply --profile prod --expected-setting-id 123
 
 The command accepts `prod` or `dev`, checks both versions and writes a new
 encrypted settings row. Restart the API and notification service together to
-apply the decision. For the initial insert use `db-seed`. See
-[configuration decisions](android-push.md#runtime-configuration).
+apply the decision. For the initial insert use `db-seed`. On Docker, use the
+same pinned `SNAPPER_IMAGE` as the deployment and mount the production seed
+directory read-only into the one-shot container. See the
+[Docker example](android-push.md#activation-and-replacement).
 
 ## AI Integration
 

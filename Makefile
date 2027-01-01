@@ -1,5 +1,7 @@
 .PHONY: android-check android-build help system-deps setup setup-full worktree local-plugin mcp-pat py-refresh mcp-refresh actions-refresh refresh update pre-refresh sync-gitlinks sync-docker-tool-pins fmt fmt-fix lint lint-fix typecheck test test-serial test-pg-witness test-integration test-coordinators cov cov-serial cov-xml migrate-dev-sqlite _force-test-db check fix check-all fix-all check-exclusions check-complexity-ratchet check-docstrings check-no-comments check-main-guard check-temporal-mutations check-init-files check-vendor-neutral check-pydantic-routes check-egress-compose check-delegate-boundary check-read-visibility-boundary move-imports run-server uat-db-up uat-db-schema uat-db-refresh uat-setup run-uat run-server-uat dev-uat run-static research-market-snapshots reconcile-aliases run-polygon-aggregates run-polygon-load run-polygon run-polygon-grouped run-polygon-grouped-candles backfill-kraken-equities-candles migrate-dev migrate-prod dev-backend dev-notify dev-all dev-frontend run-broker run-feed run-executor run-trader-zmq zmq-logger ui-setup ui-refresh ui-dev ui-build ui-typecheck ui-lint ui-lint-fix ui-format ui-format-fix ui-dead-code ui-dead-code-fix ui-check ui-fix ui-gen-api-types ui-gen-ws-types ui-gen-zod ui-gen-api-zod ui-gen-entities ui-gen-permissions ui-gen-types ui-check-types ui-test ui-test-serial ui-cov ui-cov-serial ui-i18n-check ui-i18n-check-alerts ui-i18n-check-market ts-bridge bridge-regen bridge-check ios-gen-types ios-i18n-check gen-backend-i18n-catalog docker-build-dev docker-build-prod docker-migrate-dev docker-migrate-prod docker-push docker-run docker-run-static docker-research-market-snapshots docker-reconcile-aliases docker-polygon-aggregates docker-polygon-load docker-polygon docker-polygon-grouped docker-stop restart-frontend restart-backend restart-all server-check docs-pdf sonar-report clean
 
+.PHONY: docker-release-preflight docker-upgrade-prod
+
 help:
 	$(info Snapper Makefile - Authoritative Development Workflow)
 	$(info )
@@ -69,6 +71,8 @@ help:
 	$(info backfill-kraken-equities-candles Backfill Kraken Equities candles from configured instruments)
 	$(info migrate-dev                Run migrations + seed dev data)
 	$(info migrate-prod               Run migrations + seed prod data)
+	$(info docker-release-preflight   Verify the release image, CLI and Compose mounts)
+	$(info docker-upgrade-prod        Migrate an existing production DB without seeding)
 	$(info )
 	$(info UAT [local Postgres, reads $$(UAT_ENV) = .env.uat, never .env]:)
 	$(info uat-db-up      Start the dev-profile Postgres and create the UAT database)
@@ -183,6 +187,11 @@ endif
 DOCKER_NAME := snapper
 IMAGE_NAME := klattm/snapper
 IMAGE_TAG := latest
+SNAPPER_IMAGE ?= $(IMAGE_NAME):$(IMAGE_TAG)
+SNAPPER_STRATEGIES_DIR ?= ./proprietary
+SNAPPER_EXPECTED_REVISION ?= $(IMAGE_REVISION)
+SNAPPER_RELEASE_PYTHON ?= python3
+export SNAPPER_IMAGE SNAPPER_STRATEGIES_DIR
 
 # Which commit an image was built from. Local changes outside data/ add "-dirty",
 # because the image then differs from the commit it names.
@@ -216,14 +225,19 @@ UI_DIR := frontend
 DOCKER_NETWORK ?= snapper_snapper-internal
 DOCKER_NETWORK_ARG = $(if $(DOCKER_NETWORK),$(if $(shell docker network inspect "$(DOCKER_NETWORK)" >$(DEVNULL) 2>&1 && echo yes),--network "$(DOCKER_NETWORK)",$(warning docker network $(DOCKER_NETWORK) not found; one-shot containers use the default bridge and public market-data calls will fail closed)))
 DOCKER_BASE = docker run --env-file "$(CURDIR)/.env" -v "$(CURDIR)/data":/app/data $(DOCKER_NETWORK_ARG)
-DOCKER_RUN = $(DOCKER_BASE) --rm $(IMAGE_NAME):$(IMAGE_TAG)
+DOCKER_RUN = $(DOCKER_BASE) --rm "$(SNAPPER_IMAGE)"
 
 # Mount an existing private seed directory even if its contents cannot be listed.
 # db-seed --check checks access from the container before db-init changes the database.
 SEED_DIR := proprietary/data/seed
 DOCKER_SEED_MOUNT = --mount "type=bind,source=$(CURDIR)/$(SEED_DIR),target=/app/$(SEED_DIR),readonly"
 DOCKER_SEED_ARG = $(if $(wildcard $(SEED_DIR)),$(DOCKER_SEED_MOUNT))
-DOCKER_SEED = $(DOCKER_BASE) $(DOCKER_SEED_ARG) --rm $(IMAGE_NAME):$(IMAGE_TAG) db-seed
+DOCKER_SEED = $(DOCKER_BASE) $(DOCKER_SEED_ARG) --rm "$(SNAPPER_IMAGE)" db-seed
+SNAPPER_SEED_DIR ?= $(SEED_DIR)
+PROD_SEED_SOURCE = $(if $(filter /%,$(SNAPPER_SEED_DIR)),$(SNAPPER_SEED_DIR),$(CURDIR)/$(SNAPPER_SEED_DIR))
+DOCKER_RELEASE_RUN = $(DOCKER_BASE) --pull=never --rm "$(SNAPPER_IMAGE)"
+DOCKER_RELEASE_SEED = $(DOCKER_BASE) --pull=never --rm --mount "type=bind,source=$(PROD_SEED_SOURCE),target=/app/proprietary/data/seed,readonly" "$(SNAPPER_IMAGE)" db-seed
+DOCKER_RELEASE_PREFLIGHT = $(SNAPPER_RELEASE_PYTHON) scripts/check_release_image.py --image "$(SNAPPER_IMAGE)" --strategies-dir "$(SNAPPER_STRATEGIES_DIR)" --expected-revision "$(SNAPPER_EXPECTED_REVISION)"
 GENSCRIPT := @$(VENV_PY) scripts/generate_types.py
 PNPM := @cd $(UI_DIR) && pnpm
 export SKIP_INSTALL_SIMPLE_GIT_HOOKS := 1
@@ -785,10 +799,17 @@ docker-migrate-dev:
 	$(DOCKER_RUN) db-init
 	$(DOCKER_SEED) --profile dev
 
+docker-release-preflight:
+	$(DOCKER_RELEASE_PREFLIGHT)
+
+docker-upgrade-prod: docker-release-preflight
+	$(DOCKER_RELEASE_RUN) db-init
+
 docker-migrate-prod:
-	$(DOCKER_SEED) --profile prod --check
-	$(DOCKER_RUN) db-init
-	$(DOCKER_SEED) --profile prod
+	$(DOCKER_RELEASE_PREFLIGHT) --seed-dir "$(PROD_SEED_SOURCE)"
+	$(DOCKER_RELEASE_SEED) --profile prod --check
+	$(DOCKER_RELEASE_RUN) db-init
+	$(DOCKER_RELEASE_SEED) --profile prod
 
 docker-push:
 	$(if $(IMAGE_TAGS_AGREE),,$(error $(IMAGE_NAME):$(IMAGE_COMMIT_TAG) and $(IMAGE_NAME):$(IMAGE_TAG) are not the same local image. Build this commit first))
