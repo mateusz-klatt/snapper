@@ -117,11 +117,11 @@ def _reject_receipt_constant(value: str) -> Never:
     raise ValueError(f"Private execution receipt contains a non-JSON numeric constant: {value}")
 
 
-def decode_private_execution_receipt(wire_bytes: bytes) -> dict[str, object]:
-    """Strictly reparse stored original evidence before interpreting any financial value.
+def decode_private_execution_receipt(wire_bytes: bytes | str) -> dict[str, object]:
+    """Strictly parse original private evidence before interpreting financial values.
 
     Args:
-        wire_bytes: Original UTF-8 JSON payload, already preserved before interpretation.
+        wire_bytes: Original JSON text or UTF-8 bytes preserved before interpretation.
 
     Returns:
         A unique-key object with exact decimal operands and no non-finite JSON extensions.
