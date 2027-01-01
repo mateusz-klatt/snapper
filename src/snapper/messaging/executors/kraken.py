@@ -54,6 +54,7 @@ from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.data.repository_types import TradeCommandRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
@@ -126,6 +127,9 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         LATE_ACCEPTANCE_S: Kraken can keep a request waiting and accept it until
             the deadline sent with it. The rest covers a difference between
             Kraken's clock and ours, as in the wallet's reservations.
+        CANCEL_REFUSAL_IS_PROVEN: The client reports a cancel that may have
+            reached Kraken as ambiguous. Any other error is Kraken's refusal
+            or a request that was never sent.
 
     Direct construction with an empty ``wallet_public_id`` is for
     tests that inject ``self._credentials`` before ``start()``.
@@ -134,6 +138,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
     LATE_ACCEPTANCE_S: ClassVar[float] = (
         ORDER_DEADLINE + timedelta(seconds=MIN_SETTLEMENT_DELAY_SECONDS)
     ).total_seconds()
+    CANCEL_REFUSAL_IS_PROVEN: ClassVar[bool] = True
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
         """Supervise round-trip evidence and the loss samples on the credentialed executor."""
@@ -168,6 +173,11 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 )
             )
         return tasks
+
+    async def _read_order_after_cancel(self, cancel: OrderCancelData) -> ExchangeOrderSnapshot:
+        """Use the client's read for this case, which also frees the connection in time."""
+        client = self._require_exchange_client()
+        return await client.get_order_after_cancel(cancel.exchange_order_id, cancel.instrument)
 
     async def _resolve_ambiguous_cancel(
         self,

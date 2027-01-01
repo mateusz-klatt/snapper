@@ -1,5 +1,6 @@
 """Unit tests for Kraken Spot 5-second cancel timeout scoping and error classification."""
 
+import asyncio
 import base64
 import json
 import socket
@@ -21,22 +22,22 @@ from kraken.exceptions import KrakenRateLimitExceededError
 from kraken.exceptions import KrakenTemporaryLockoutError
 from kraken.exceptions import KrakenUnknownOrderError
 from kraken.spot import Trade
+from kraken.spot import User
 
 from snapper.infrastructure.exchanges import kraken_cancel_client
-from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
-from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
-from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
+from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_TIMEOUT_MS
 from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_TIMEOUT_S
 from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_ccxt_cancel_method
+from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_spot_sdk_read_back
 from snapper.infrastructure.exchanges.kraken_cancel_client import interpret_spot_cancel_send
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_ccxt_call
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
-from snapper.infrastructure.exchanges.kraken_cancel_client import scoped_ccxt_cancel_timeout
+from snapper.infrastructure.exchanges.kraken_cancel_client import scoped_ccxt_cancel_limits
 
 
 class _SyncCcxtDouble:
@@ -90,31 +91,32 @@ def _blackhole_tcp_server() -> Iterator[tuple[str, int]]:
             conn.close()
 
 
-def test_scoped_ccxt_cancel_timeout_overrides_and_restores_real_ccxt_client() -> None:
-    """Temporarily set 5000 ms on a real CCXT client and restore 30000 ms afterwards.
+def test_scoped_ccxt_cancel_limits_overrides_and_restores_real_ccxt_client() -> None:
+    """Temporarily set 5000 ms and no pauses on a real CCXT client.
 
-    Given: A real ``ccxt.kraken`` client configured with a 30000 ms timeout.
-    When: ``run_bounded_ccxt_call`` and ``scoped_ccxt_cancel_timeout`` run normally and raise.
-    Then: The client observes ``KRAKEN_CANCEL_TIMEOUT_MS`` during execution and restores 30000 ms.
+    Given: A real ``ccxt.kraken`` client with a 30000 ms timeout and its own pauses.
+    When: ``run_bounded_ccxt_call`` and ``scoped_ccxt_cancel_limits`` run normally and raise.
+    Then: The client observes the cancel limits during execution and has its own settings
+        again afterwards.
     """
     exchange = ccxt.kraken({"timeout": 30_000})
-    observed: list[int] = []
+    observed: list[tuple[int, bool]] = []
 
-    def capture_ccxt_timeout() -> str:
-        """Record the active CCXT timeout during the bounded call."""
-        observed.append(exchange.timeout)
+    def capture_ccxt_limits() -> str:
+        """Record the active CCXT limits during the bounded call."""
+        observed.append((exchange.timeout, exchange.enableRateLimit))
         return "ok"
 
     try:
-        result = run_bounded_ccxt_call(exchange, capture_ccxt_timeout)
+        result = run_bounded_ccxt_call(exchange, capture_ccxt_limits)
         assert result == "ok"
-        assert observed == [KRAKEN_CANCEL_TIMEOUT_MS]
-        assert exchange.timeout == 30_000
+        assert (exchange.timeout, exchange.enableRateLimit) == (30_000, True)
 
-        with pytest.raises(RuntimeError, match="boom"), scoped_ccxt_cancel_timeout(exchange):
-            assert exchange.timeout == KRAKEN_CANCEL_TIMEOUT_MS
+        with pytest.raises(RuntimeError, match="boom"), scoped_ccxt_cancel_limits(exchange):
+            capture_ccxt_limits()
             raise RuntimeError("boom")
-        assert exchange.timeout == 30_000
+        assert observed == [(KRAKEN_CANCEL_TIMEOUT_MS, False)] * 2
+        assert (exchange.timeout, exchange.enableRateLimit) == (30_000, True)
     finally:
         exchange.session.close()
 
@@ -176,6 +178,32 @@ def test_run_bounded_spot_sdk_cancel_overrides_and_restores_spot_client_timeout(
     assert run_bounded_spot_sdk_cancel(mock_trade, lambda: mock_trade.cancel_order(txid="X")) == {
         "count": 1
     }
+
+
+def test_bounded_spot_sdk_read_back_limits_only_a_real_client() -> None:
+    """Give a native read after a cancel the cancel's socket limit.
+
+    Given: A native ``kraken.spot.User`` client with its default limit of 10 s, and a mock.
+    When: ``bounded_spot_sdk_read_back`` wraps a read that works and one that fails.
+    Then: The limit is 5 s during each read and 10 s afterwards. The mock's own method is used.
+    """
+    user = User(key="key", secret=base64.b64encode(b"secret").decode())
+    seen: list[int] = []
+
+    def read(order_id: str) -> str:
+        """Record the limit, and fail for an unknown order."""
+        seen.append(user.TIMEOUT)
+        if order_id == "unknown":
+            raise KrakenUnknownOrderError("unknown order")
+        return order_id
+
+    bounded = bounded_spot_sdk_read_back(user, read)
+    assert bounded("O-1") == "O-1"
+    with pytest.raises(KrakenUnknownOrderError):
+        bounded("unknown")
+    assert seen == [KRAKEN_CANCEL_TIMEOUT_S] * 2
+    assert user.TIMEOUT == 10
+    assert bounded_spot_sdk_read_back(MagicMock(), read) is read
 
 
 @pytest.mark.parametrize(
@@ -487,32 +515,84 @@ async def test_kraken_cancel_order_uses_short_ccxt_and_native_timeouts(
             observed_sdk_timeouts.append(trade.TIMEOUT)
             return {"count": 1}
 
+        user = client._get_user_client()
+
+        def fake_native_read(order_id: str) -> dict[str, object]:
+            assert order_id == "O-NATIVE"
+            observed_sdk_timeouts.append(user.TIMEOUT)
+            return {
+                "O-NATIVE": {
+                    "status": "canceled",
+                    "opentm": 1_700_000_000.0,
+                    "vol": "1.0",
+                    "vol_exec": "0.0",
+                    "descr": {
+                        "pair": "XXBTZEUR",
+                        "type": "buy",
+                        "ordertype": "limit",
+                        "price": "200.0",
+                    },
+                }
+            }
+
         monkeypatch.setattr(trade, "cancel_order", fake_native_cancel)
-        native_snap = ExchangeOrderSnapshot(
-            id="O-NATIVE",
-            client_order_id="cid-native",
-            symbol="AAPLx-USD",
-            side=OrderSideEnum.BUY,
-            type=ExchangeOrderTypeEnum.LIMIT,
-            amount=1.0,
-            price=200.0,
-            status=ExchangeOrderStatusEnum.CANCELED,
-            filled=0.0,
-            remaining=1.0,
-            timestamp=1_700_000_000.0,
-        )
-        with (
-            patch(
-                "snapper.infrastructure.exchanges.implementations.kraken.native_to_ccxt",
-                side_effect=ValueError("Unknown native symbol"),
-            ),
-            patch.object(client, "_get_order_native", AsyncMock(return_value=native_snap)),
+        monkeypatch.setattr(user, "get_orders_info", fake_native_read)
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.native_to_ccxt",
+            side_effect=ValueError("Unknown native symbol"),
         ):
-            got = await client.cancel_order("O-NATIVE", "AAPLx-USD")
-        assert got.id == "O-NATIVE"
-        assert observed_sdk_timeouts == [KRAKEN_CANCEL_TIMEOUT_S]
-        assert trade.TIMEOUT == 10
+            got = await client.cancel_order("O-NATIVE", "BTC-EUR")
+        assert (got.id, got.status) == ("O-NATIVE", ExchangeOrderStatusEnum.CANCELED)
+        assert observed_sdk_timeouts == [KRAKEN_CANCEL_TIMEOUT_S, KRAKEN_CANCEL_TIMEOUT_S]
+        assert (trade.TIMEOUT, user.TIMEOUT) == (10, 10)
     finally:
+        await client.disconnect()
+
+
+async def test_read_after_a_cancel_is_sent_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Don't repeat the check of a cancel while an exit can wait behind it.
+
+    Given: A gateway that refuses every read because of too many requests.
+    When: The client reads an order after its cancel, and then reads it in the ordinary way.
+    Then: The read after the cancel fails at the first refusal. The ordinary one is repeated.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret", enable_rate_limit=False)
+    refuse = MagicMock(side_effect=ccxt.RateLimitExceeded("kraken 429 Too Many Requests"))
+    monkeypatch.setattr(client._ccxt_client, "fetch_order", lambda *_: refuse())
+    monkeypatch.setattr(kraken_module, "_retry_sleep", AsyncMock())
+    try:
+        with pytest.raises(ccxt.RateLimitExceeded):
+            await client.get_order_after_cancel("O-1", "BTC-EUR")
+        refuse.assert_called_once()
+        with pytest.raises(ccxt.RateLimitExceeded):
+            await client.get_order("O-1", "BTC-EUR")
+        assert refuse.call_count == 4
+    finally:
+        await client.disconnect()
+
+
+async def test_read_after_a_cancel_ends_at_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the executor back in time when Kraken doesn't answer.
+
+    Given: Kraken accepts a cancel and then doesn't answer the read of its order.
+    When: The time for that read is over.
+    Then: The cancel ends with an unknown outcome. The connection is free again as soon as
+        the request that is under way has ended.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret", enable_rate_limit=False)
+    answer = threading.Event()
+    monkeypatch.setattr(kraken_module, "KRAKEN_CANCEL_READ_BACK_S", 0.05)
+    monkeypatch.setattr(client._ccxt_client, "cancel_order", AsyncMock(return_value={"count": 1}))
+    monkeypatch.setattr(client._ccxt_client, "fetch_order", lambda *_: answer.wait(10))
+    try:
+        with pytest.raises(AmbiguousOrderCancelError, match="could not be verified") as raised:
+            await asyncio.wait_for(client.cancel_order("O-1", "BTC-EUR"), timeout=5)
+        assert isinstance(raised.value.__cause__, TimeoutError)
+        answer.set()
+        await asyncio.wait_for(client._private_rest_lock.acquire(), timeout=5)
+        client._private_rest_lock.release()
+    finally:
+        answer.set()
         await client.disconnect()
 
 
