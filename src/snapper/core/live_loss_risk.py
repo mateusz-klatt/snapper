@@ -15,6 +15,7 @@ Vocabulary:
 - an *outage* is the time since the last valid sample
 """
 
+import re
 from collections.abc import Iterable
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -91,6 +92,9 @@ TRADING_LEDGER_TYPES: Final[frozenset[str]] = (
     frozenset({"trade", "fee", "margin", "rollover", "settled"}) | DERIVATIVES_LEDGER_RESULT_TYPES
 )
 """Trading results that never count as funding."""
+
+_MAX_LEDGER_TEXT: Final[int] = 64
+_UNSIGNED_AMOUNT: Final[re.Pattern[str]] = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 _EARN_MOVES: Final = frozenset(
     {
@@ -509,6 +513,33 @@ def is_derivatives_ledger_result(ledger_type: str, subtype: str, aclass: str) ->
         and currency asset class.
     """
     return ledger_type in DERIVATIVES_LEDGER_RESULT_TYPES and subtype == "" and aclass == "currency"
+
+
+def is_staking_reward(ledger_type: str, subtype: str, aclass: str, amount: str, fee: str) -> bool:
+    """Tell whether a ledger entry has the shape of a staking reward credited to Spot cash.
+
+    The shape proves neither the source nor the value of the credit. A caller that
+    relaxes a check for it must stay safe if the entry turns out to be another credit.
+
+    Args:
+        ledger_type: Kraken's entry type.
+        subtype: Kraken's entry subtype.
+        aclass: Kraken's asset class.
+        amount: Credit before the fee, as Kraken's decimal text.
+        fee: Fee as Kraken's decimal text. Some rewards carry one.
+
+    Returns:
+        True for a ``staking`` entry with an empty subtype in the currency asset class,
+        when the fee leaves a part of the credit. Malformed numbers give False.
+    """
+    if (ledger_type, subtype, aclass) != ("staking", "", "currency"):
+        return False
+    if any(
+        len(text) > _MAX_LEDGER_TEXT or _UNSIGNED_AMOUNT.fullmatch(text) is None
+        for text in (amount, fee)
+    ):
+        return False
+    return Decimal(fee) < Decimal(amount)
 
 
 def is_earn_move(ledger_type: str, subtype: str) -> bool:

@@ -22,6 +22,7 @@ from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.core.live_loss_risk import holds_assets
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.core.live_loss_risk import is_funding
+from snapper.core.live_loss_risk import is_staking_reward
 from snapper.core.live_loss_risk import ledger_cut
 from snapper.core.live_loss_risk import loss_eur
 from snapper.core.live_loss_risk import outage_stage
@@ -302,6 +303,62 @@ def test_ledger_types() -> None:
     assert not is_derivatives_ledger_result("derivativescrossexchangetransfer", "", "currency")
     assert not is_derivatives_ledger_result("transfer", "", "currency")
     assert not is_derivatives_ledger_result("trade", "tradespot", "currency")
+
+
+@pytest.mark.parametrize(
+    "amount,fee",
+    [
+        ("0.0000000002", "0.0000000000"),
+        ("0.0000000102", "0.0000000020"),
+        ("0.00000156", "0"),
+        ("1", "0.99999999"),
+    ],
+)
+def test_staking_reward_may_carry_a_fee(amount: str, fee: str) -> None:
+    """Recognize a reward with and without a fee.
+
+    Given: A staking entry with an empty subtype in the currency class.
+    When: Its fee is zero or takes only a part of the credit.
+    Then: It has the shape of a reward.
+    """
+    assert is_staking_reward("staking", "", "currency", amount, fee)
+
+
+@pytest.mark.parametrize(
+    "ledger_type,subtype,aclass,amount,fee",
+    [
+        ("deposit", "", "currency", "1", "0"),
+        ("transfer", "", "currency", "1", "0"),
+        ("earn", "reward", "currency", "1", "0"),
+        ("staking", "stakingfromspot", "currency", "1", "0"),
+        ("staking", "bonding", "currency", "1", "0"),
+        ("Staking", "", "currency", "1", "0"),
+        ("staking", "", "tokenized_asset", "1", "0"),
+        ("staking", "", "", "1", "0"),
+        ("staking", "", "currency", "0", "0"),
+        ("staking", "", "currency", "-1", "0"),
+        ("staking", "", "currency", "1", "-0.1"),
+        ("staking", "", "currency", "1", "1.00"),
+        ("staking", "", "currency", "1", "1.01"),
+        ("staking", "", "currency", "NaN", "0"),
+        ("staking", "", "currency", "Infinity", "0"),
+        ("staking", "", "currency", "1e3", "0"),
+        ("staking", "", "currency", "1", ""),
+        ("staking", "", "currency", " 1", "0"),
+        ("staking", "", "currency", "1\n", "0"),
+        ("staking", "", "currency", "1", "0." + "0" * 63),
+    ],
+)
+def test_other_entries_are_no_staking_reward(
+    ledger_type: str, subtype: str, aclass: str, amount: str, fee: str
+) -> None:
+    """Refuse every entry that misses one part of the shape.
+
+    Given: An entry with another type, subtype or class, no remaining credit, or a malformed number.
+    When: Its shape is checked.
+    Then: It is no reward, and the check raises nothing.
+    """
+    assert not is_staking_reward(ledger_type, subtype, aclass, amount, fee)
 
 
 def _claim(
