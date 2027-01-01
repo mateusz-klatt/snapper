@@ -11915,9 +11915,9 @@ class Repository(ABC):
 
     @abstractmethod
     async def list_users_with_operator_membership(
-        self, operator_public_id: str, as_of: datetime
+        self, operator_public_id: str, as_of: datetime, *, active_users_only: bool = False
     ) -> list[str]:
-        """User public_ids with active membership in ``operator_public_id`` at ``as_of``."""
+        """List active memberships, optionally requiring an active user at the same time."""
         ...
 
     @abstractmethod
@@ -46589,18 +46589,23 @@ class SQLAlchemyRepository(Repository):
         return committed_count is not None
 
     async def list_users_with_operator_membership(
-        self, operator_public_id: str, as_of: datetime
+        self, operator_public_id: str, as_of: datetime, *, active_users_only: bool = False
     ) -> list[str]:
-        """User public_ids with an active membership in ``operator_public_id``."""
-        async with self.session() as s:
-            result = await s.execute(
-                select(UserOperatorMembership.user_public_id)
-                .where(
-                    UserOperatorMembership.operator_public_id == operator_public_id,
-                    *where_active(UserOperatorMembership, as_of),
-                )
-                .distinct()
+        """List active memberships, optionally requiring an active user at the same time."""
+        statement = (
+            select(UserOperatorMembership.user_public_id)
+            .where(
+                UserOperatorMembership.operator_public_id == operator_public_id,
+                *where_active(UserOperatorMembership, as_of),
             )
+            .distinct()
+        )
+        if active_users_only:
+            statement = statement.join(
+                User, User.public_id == UserOperatorMembership.user_public_id
+            ).where(*where_active(User, as_of), User.is_active.is_(True))
+        async with self.session() as s:
+            result = await s.execute(statement)
             return list(result.scalars().all())
 
     async def is_scope_grant_active(

@@ -40,6 +40,7 @@ async def resolve_portfolio_drift_recipient_operators(
         user_public_ids = await repo.list_users_with_operator_membership(
             operator_public_id,
             now,
+            active_users_only=True,
         )
         for user_public_id in sorted(set(user_public_ids)):
             recipients.setdefault(user_public_id, operator_public_id)
