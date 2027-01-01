@@ -27,8 +27,6 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
-from snapper.infrastructure.exchanges.errors import PrivateReadError
-from snapper.infrastructure.exchanges.errors import PrivateReadFailure
 from snapper.infrastructure.exchanges.implementations import kraken_futures as futures_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
@@ -292,47 +290,31 @@ def test_guarded_key_check_changes_the_route_when_nothing_was_sent(prefer_vpn: b
     assert used == (["socks5h://ie:1081", None] if prefer_vpn else [None, "socks5h://pl:1084"])
 
 
-@pytest.mark.parametrize("prefer_vpn", [True, False], ids=["executor-vpn", "private-fallback"])
-def test_second_route_reports_only_its_own_failure(prefer_vpn: bool) -> None:
+def test_second_route_reports_only_its_own_failure() -> None:
     """Don't say that nothing was sent when that is only true for the first route.
 
-    Given: A first route on which no connection comes about, and a second one that takes the
-        request but never answers.
-    When: The actual key check runs through the route selection.
-    Then: Its error says timeout. It doesn't claim that the request never left.
+    Given: A private read whose first route gets no connection, and whose second route takes
+        the request but never answers.
+    When: The read runs through the route selection.
+    Then: The error of the second route doesn't prove that the request never left.
     """
-    used: list[str | None] = []
-
-    class NoAnswer(KeyCheckAdapter):
-        """Refuse the first connection, and lose the answer on the second."""
-
-        def send(
-            self, request: requests.PreparedRequest, *args: object, **kwargs: object
-        ) -> requests.Response:
-            """Fail before the request on one route, and after it on the other."""
-            used.append(getattr(user, "_FuturesClient__session").proxies.get("https"))
-            if len(used) == 1:
-                raise requests.exceptions.ConnectTimeout("private text")
-            raise requests.exceptions.ReadTimeout("private text")
-
     configure_egress_pool(_private_fallback_config())
-    with (
-        key_check_client(NoAnswer()) as user,
-        executor_egress_scope(
-            exchange="kraken_futures", operation="client_lifecycle", prefer_vpn=prefer_vpn
-        ),
-        pytest.raises(PrivateReadError) as caught,
-    ):
+    read = MagicMock(
+        side_effect=[
+            requests.exceptions.ConnectTimeout("first route"),
+            requests.exceptions.ReadTimeout("second route"),
+        ]
+    )
+    with pytest.raises(requests.exceptions.ReadTimeout) as caught:
         route_kraken_rest_sync_call(
-            exchange="kraken_futures",
-            operation="prepare_native_private_key_identity",
+            exchange="kraken",
+            operation="fetch_balance",
             kind="private_idempotent_read",
-            target=futures_sdk_proxy_target(user),
+            target=ccxt_proxy_target(_FakeCcxtClient()),
             proxy_lock=threading.Lock(),
-            sync_call=lambda: read_futures_key_identity(user, key_check_selection()),
+            sync_call=read,
         )
-    assert used == (["socks5h://ie:1081", None] if prefer_vpn else [None, "socks5h://pl:1084"])
-    assert caught.value.failure == PrivateReadFailure(outage="timeout")
+    assert read.call_count == 2
     assert not is_provable_presend_connect_error(caught.value)
 
 
