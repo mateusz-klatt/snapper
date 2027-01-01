@@ -277,6 +277,8 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
             schema = self._validate_instrument_schema(raw)
             if schema is None or _build_native_symbol(schema) != native_symbol:
                 continue
+            if schema.market_status == "unknown":
+                continue
             if schema.tradeable and not _instrument_metadata(schema, observed_at).unit_certified:
                 continue
             witnessed[instrument_id] = schema
