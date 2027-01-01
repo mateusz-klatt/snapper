@@ -133,18 +133,18 @@ async def _binding(
 
 def _check_capture(
     request: MarginCashObservation, pending: PendingMarginRead, mark: LedgerBoundaryMark
-) -> None:
-    """Reject an unstable account or a read that cannot settle before expiry."""
+) -> str | None:
+    """Check capture authority before retaining usable or refused evidence."""
     capture = pending.capture
     if not capture.watermark_before == capture.watermark_after == mark.source_watermark:
         raise _RefusedError("cut_local_prefix_moved")
-    if not capture.flat_confirmed or not capture.open_orders_absent or not capture.credit_absent:
-        raise _RefusedError("account_capture_checks_failed")
+    refusal = capture.quiet_refusal()
     if (
         not mark.as_of <= capture.started_at <= capture.completed_at <= request.clock()
         or earliest_margin_ledger_pass(capture.completed_at) >= pending.binding.authoritative_until
     ):
-        raise _RefusedError("invalid_cut_clock")
+        raise _RefusedError(refusal or "invalid_cut_clock")
+    return refusal
 
 
 async def _retain(request: MarginCashObservation, pending: PendingMarginRead) -> None:
@@ -188,9 +188,23 @@ async def _capture(request: MarginCashObservation) -> PendingMarginRead:
     if outcome.capture is None:
         raise _RefusedError(outcome.reason)
     pending = PendingMarginRead(str(uuid7()), binding, outcome.capture)
-    _check_capture(request, pending, request.boundary)
-    await _retain(request, pending)
-    return pending
+    refusal = _check_capture(request, pending, request.boundary)
+    if refusal is None:
+        await _retain(request, pending)
+        return pending
+    capture = pending.capture
+    if (
+        capture.open_inventory_json is not None
+        and (capture.position_ids or capture.order_ids)
+        and capture.credit_absent
+    ):
+        try:
+            await _retain(request, pending)
+        except _RefusedError:
+            logger.debug("Kraken open account evidence was not inserted")
+        except Exception as exc:
+            logger.warning("Kraken open account evidence was not retained ({})", type(exc).__name__)
+    raise _RefusedError(refusal)
 
 
 async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> None:
