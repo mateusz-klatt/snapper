@@ -58,6 +58,22 @@ class _Execution(TypedDict):
     fee_usd: str
 
 
+def _number(stored: str) -> Decimal:
+    """Read an exact amount, and refuse one that nobody can add up."""
+    amount = Decimal(stored)
+    if not amount.is_finite():
+        raise ValueError("an amount isn't finite")
+    return amount
+
+
+def _moment(stored: str) -> datetime:
+    """Read a time, and refuse one without a zone, which can't be compared with another."""
+    moment = datetime.fromisoformat(stored)
+    if moment.tzinfo is None:
+        raise ValueError("a time has no zone")
+    return moment
+
+
 def _posting_to_json(posting: FundingPosting) -> _Posting:
     """Write a booking with its exact amount."""
     return {
@@ -71,9 +87,7 @@ def _posting_from_json(stored: JsonObject) -> FundingPosting:
     """Read a booking back."""
     posting = cast(_Posting, stored)
     return FundingPosting(
-        posting["id"],
-        datetime.fromisoformat(posting["booked_at"]),
-        Decimal(posting["amount_usd"]),
+        posting["id"], _moment(posting["booked_at"]), _number(posting["amount_usd"])
     )
 
 
@@ -97,27 +111,30 @@ def _execution_from_json(stored: JsonObject) -> RoundExecution:
         execution_id=execution["id"],
         order_id=execution["order_id"],
         side=TradeSideEnum(execution["side"]),
-        executed_at=datetime.fromisoformat(execution["executed_at"]),
-        size=Decimal(execution["size"]),
-        price_usd=Decimal(execution["price_usd"]),
-        fee_usd=Decimal(execution["fee_usd"]),
+        executed_at=_moment(execution["executed_at"]),
+        size=_number(execution["size"]),
+        price_usd=_number(execution["price_usd"]),
+        fee_usd=_number(execution["fee_usd"]),
     )
 
 
 def _to_reading(row: FuturesKeeperRoundFunding) -> RoundFunding:
-    """Turn a row back into the reading that it holds."""
+    """Turn a row back into the reading that it holds, and check its sum."""
     postings, executions = row.postings, row.executions
+    verdict = FundingVerdict(
+        cast(FundingReadingStatus, row.status),
+        row.reason,
+        None if postings is None else tuple(map(_posting_from_json, postings)),
+        None if executions is None else tuple(map(_execution_from_json, executions)),
+    )
+    if verdict.funding_usd != (None if row.funding_usd is None else _number(row.funding_usd)):
+        raise ValueError("the bookings have another sum")
     return RoundFunding(
         round_public_id=row.round_public_id,
         wallet_public_id=row.wallet_public_id,
         instrument=row.instrument,
         account_digest=row.account_digest,
-        verdict=FundingVerdict(
-            cast(FundingReadingStatus, row.status),
-            row.reason,
-            None if postings is None else tuple(map(_posting_from_json, postings)),
-            None if executions is None else tuple(map(_execution_from_json, executions)),
-        ),
+        verdict=verdict,
         covered_from=row.covered_from,
         covered_until=row.covered_until,
         observed_at=row.observed_at,

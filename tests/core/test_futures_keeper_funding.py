@@ -46,19 +46,28 @@ def _reading(verdict: FundingVerdict, minute: int = 0) -> RoundFunding:
 
 
 @pytest.mark.parametrize(
-    ("postings", "expected"),
-    [(None, None), ((), Decimal(0)), ((_PAID, _GOT), Decimal("-0.0003"))],
+    ("status", "postings", "expected"),
+    [
+        ("partial", None, None),
+        ("partial", (), None),
+        ("partial", (_PAID, _GOT), Decimal("-0.0003")),
+        ("complete", (), Decimal(0)),
+        ("complete", (_PAID, _GOT), Decimal("-0.0003")),
+        ("unassigned", None, None),
+    ],
 )
 def test_sum_tells_nothing_booked_from_nothing_known(
-    postings: tuple[FundingPosting, ...] | None, expected: Decimal | None
+    status: FundingReadingStatus,
+    postings: tuple[FundingPosting, ...] | None,
+    expected: Decimal | None,
 ) -> None:
-    """Zero is a fact about the log, and None means that the log proves nothing.
+    """Zero is an answer only when nothing can follow any more.
 
     Given: Unknown, no, and two bookings with different signs.
-    When: They are added up.
-    Then: The sum is unknown, zero, and the exact difference.
+    When: They are added up in a reading that is complete or not.
+    Then: The sum is the exact difference. Without a booking only a complete reading says zero.
     """
-    assert FundingVerdict("partial", "round_open", postings).funding_usd == expected
+    assert FundingVerdict(status, "", postings).funding_usd == expected
 
 
 @pytest.mark.parametrize(

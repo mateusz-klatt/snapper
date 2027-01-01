@@ -205,28 +205,59 @@ async def test_complete_reading_is_final(
     assert await _stored(repository, reading) == complete
 
 
+def _posting(**values: object) -> dict[str, object]:
+    """Build the only booking of the stored reading as its row holds it."""
+    stored = {"id": 901, "booked_at": _AT.isoformat(), "amount_usd": "-0.000400000000000001"}
+    return stored | values
+
+
+def _execution(**values: object) -> dict[str, object]:
+    """Build an execution as a row holds it."""
+    stored = {
+        "id": "fill-alpha",
+        "order_id": str(uuid7()),
+        "side": "buy",
+        "executed_at": _AT.isoformat(),
+        "size": "0.0003",
+        "price_usd": "94010.5",
+        "fee_usd": "0.0141",
+    }
+    return stored | values
+
+
 @pytest.mark.parametrize(
     ("damage", "error"),
     [
         ({"postings": [{"id": 1}]}, "KeyError"),
-        ({"postings": [{"id": 1, "booked_at": "noon", "amount_usd": "1"}]}, "ValueError"),
-        (
-            {"postings": [{"id": 1, "booked_at": "2026-08-24", "amount_usd": "much"}]},
-            "InvalidOperation",
-        ),
+        ({"postings": [_posting(booked_at="noon")]}, "ValueError"),
+        ({"postings": [_posting(booked_at="2026-08-24T18:00:00")]}, "ValueError"),
+        ({"postings": [_posting(amount_usd="much")]}, "InvalidOperation"),
+        ({"postings": [_posting(amount_usd="sNaN")]}, "ValueError"),
+        ({"postings": [_posting(amount_usd="NaN")]}, "ValueError"),
+        ({"postings": [_posting(amount_usd="Infinity")]}, "ValueError"),
+        ({"postings": [_posting(amount_usd="9E+999999")] * 2}, "Overflow"),
+        ({"postings": [_posting(amount_usd="-0.0005")]}, "ValueError"),
+        ({"postings": None}, "ValueError"),
+        ({"funding_usd": "sNaN"}, "ValueError"),
+        ({"funding_usd": None}, "ValueError"),
         ({"executions": [None]}, "TypeError"),
+        ({"executions": [_execution(executed_at="2026-08-24T18:00:00")]}, "ValueError"),
+        ({"executions": [_execution(size="NaN")]}, "ValueError"),
+        ({"executions": [_execution(price_usd="Infinity")]}, "ValueError"),
+        ({"executions": [_execution(fee_usd="sNaN")]}, "ValueError"),
     ],
 )
 async def test_damaged_row_counts_as_missing(
     repository: SQLAlchemyRepository,
     reading: RoundFunding,
-    damage: dict[str, list[object]],
+    damage: dict[str, object],
     error: str,
 ) -> None:
     """One row that can't be read may not hide the readings of all the other rounds.
 
     Given: Two stored readings, one of which has got a booking or an execution without its
-        values, or with values that are none.
+        values, with values that are none or that nobody can add up, with a time that has no
+        zone, or with a sum that isn't the one of its bookings.
     When: Both are loaded.
     Then: Only the other one comes back, and the log names the damaged one.
     """

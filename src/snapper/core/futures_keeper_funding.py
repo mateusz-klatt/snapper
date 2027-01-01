@@ -91,9 +91,10 @@ class FundingVerdict:
         """Add up the bookings.
 
         Returns:
-            Signed USD, zero when Kraken booked nothing, or None when nothing is proven.
+            Signed USD, or None while nothing is booked or proven. Only a complete reading
+            says zero without a booking, because another one can still follow before that.
         """
-        if self.postings is None:
+        if self.postings is None or (self.status != "complete" and not self.postings):
             return None
         return sum((posting.amount_usd for posting in self.postings), _NOTHING)
 

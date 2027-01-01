@@ -52,7 +52,7 @@ class _Log:
                 old_balance=self.size if asset == _BTC else self.money,
                 new_balance=self.size if asset == _BTC else self.money,
                 profit=_ZERO,
-                fee=_ZERO,
+                fee=None,
                 funding=None,
             ),
             **values,
@@ -148,7 +148,7 @@ def test_round_inside_one_hour_waits_for_the_next_full_hour() -> None:
 
     Given: A round that opened and closed within one hour, without a booking.
     When: The log is judged before and after the next full hour.
-    Then: The sum is zero both times, but only the later reading is complete.
+    Then: Only the later reading is complete, and only that one says zero.
     """
     log = _Log()
     executed = {"a": log.trade(_at(9, 5), "a", "0.0002"), "b": log.trade(_at(9, 9), "b", "-0.0002")}
@@ -158,7 +158,7 @@ def test_round_inside_one_hour_waits_for_the_next_full_hour() -> None:
 
     assert early == FundingVerdict("partial", "hour_open", ())
     assert late == FundingVerdict("complete", "", ())
-    assert early.funding_usd == late.funding_usd == _ZERO
+    assert (early.funding_usd, late.funding_usd) == (None, _ZERO)
 
 
 def test_open_round_shows_what_is_booked_so_far() -> None:
@@ -722,6 +722,7 @@ def test_other_currency_is_never_converted(index: int, values: dict[str, object]
         (-2, {"asset": _BTC}),
         (-2, {"new_balance": Decimal(50)}),
         (-2, {"fee": _ZERO}),
+        (-2, {"fee": None}),
         (-2, {"funding": Decimal("-0.0005")}),
         (-2, {"profit": Decimal("0.0001")}),
         (-2, {"profit": Decimal("0.0001"), "new_balance": Decimal("49.9715")}),
@@ -986,6 +987,143 @@ def test_hour_belongs_to_the_round_that_is_open_at_its_end() -> None:
 
     assert _judge(log, first) == FundingVerdict("complete", "", ())
     assert _judge(log, second).funding_usd == Decimal("0.0001")
+
+
+@pytest.mark.parametrize("is_known", [True, False])
+@pytest.mark.parametrize(
+    ("opened", "first_round", "second_round"),
+    [
+        (_at(17, 59, 59.9), ("complete", "", _ZERO), ("complete", "", Decimal("-0.0004"))),
+        (_at(18), ("unassigned", "shared_hour", None), ("partial", "entry_unclear", None)),
+        (_at(18, 0, 30), ("unassigned", "shared_hour", None), ("partial", "entry_unclear", None)),
+    ],
+)
+def test_late_booking_is_for_whoever_was_there_at_its_hour(
+    opened: datetime,
+    first_round: tuple[str, str, Decimal | None],
+    second_round: tuple[str, str, Decimal | None],
+    is_known: bool,
+) -> None:
+    """Who holds the position when Kraken writes the booking says nothing about its hour.
+
+    Given: A round that ended at 17:50, a second one that opens shortly before, at or after
+        18:00, and a booking for 18:00 that comes almost two minutes late. The log of the
+        second one begins at 18:00 or earlier, so it can lack the first one.
+    When: The log is judged for each of them.
+    Then: The booking belongs to the second round if that one was open at 18:00. Otherwise
+        neither of them gets it, and neither of them is complete without it.
+    """
+    log = _Log()
+    first = {"a": log.trade(_at(17, 20), "a", "0.0003")}
+    first["b"] = log.trade(_at(17, 50), "b", "-0.0003")
+    second = {"c": log.trade(opened, "c", "0.0002")}
+    log.hour(18, "-0.0004", booked_at=_at(18, 1, 50))
+    second["d"] = log.trade(_at(18, 30), "d", "-0.0002")
+
+    earlier = _judge(log, first)
+    if not is_known:
+        del log.entries[:4]
+    later = _judge(log, second)
+
+    assert (earlier.status, earlier.reason, earlier.funding_usd) == first_round
+    assert (later.status, later.reason, later.funding_usd) == second_round
+
+
+@pytest.mark.parametrize(
+    ("closed", "expected"),
+    [
+        (_at(18), FundingVerdict("unassigned", "shared_hour")),
+        (_at(18, 0, 0.2), FundingVerdict("complete", "", ())),
+    ],
+)
+def test_hour_is_somebody_elses_only_if_they_held_the_position_through_it(
+    closed: datetime, expected: FundingVerdict
+) -> None:
+    """A position that ends exactly at the full hour may have nothing to do with its booking.
+
+    Given: A round that ended at 17:10, another one from 17:20 until the full hour or shortly
+        after it, and a booking for that hour behind both.
+    When: The log is judged for the first one.
+    Then: It is complete without the booking only if the other one was open at the hour.
+    """
+    log = _Log()
+    first = {"a": log.trade(_at(17, 1), "a", "0.0003")}
+    first["b"] = log.trade(_at(17, 10), "b", "-0.0003")
+    log.trade(_at(17, 20), "c", "0.0002")
+    log.trade(closed, "d", "-0.0002")
+    log.hour(18, "-0.0004")
+
+    assert _judge(log, first) == expected
+
+
+@pytest.mark.parametrize("late", ["execution", "money", "position"])
+def test_latest_time_of_the_opening_says_whether_an_hour_counts(late: str) -> None:
+    """One wrong time must not give a round the hour before its opening.
+
+    Given: A round whose opening has a time after 17:00 in only one of its three places, and a
+        booking for 17:00 behind it.
+    When: The log is judged.
+    Then: The booking isn't counted, and the reading stays partial.
+    """
+    log = _Log()
+    before, after = _at(16, 59, 50), _at(17, 0, 20)
+    executed = {"a": log.trade(before, "a", "0.0003")}
+    if late == "execution":
+        executed["a"] = replace(executed["a"], executed_at=after)
+    else:
+        index = {"money": 0, "position": 1}[late]
+        log.entries[index] = replace(log.entries[index], booked_at=after)
+    log.hour(17, "-0.0004", booked_at=_at(17, 0, 40))
+    log.hour(18, "-0.0002")
+    executed["b"] = log.trade(_at(18, 30), "b", "-0.0003")
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.reason) == ("partial", "entry_unclear")
+    assert verdict.funding_usd == Decimal("-0.0002")
+
+
+def test_very_late_booking_is_nobodys_even_if_somebody_holds_the_position() -> None:
+    """A booking that stands for no full hour can belong to everybody who was there before.
+
+    Given: A round that was open at 17:00 and ended at 17:50, another one that opened two
+        minutes later, and the booking for 17:00 that comes only at 17:55.
+    When: The log is judged for each of them.
+    Then: No reading is complete, and no sum has that amount.
+    """
+    log = _Log()
+    first = {"a": log.trade(_at(16, 30), "a", "0.0003")}
+    first["b"] = log.trade(_at(17, 50), "b", "-0.0003")
+    second = {"c": log.trade(_at(17, 52), "c", "0.0002")}
+    log.hour(17, "-0.0004", booked_at=_at(17, 55))
+    second["d"] = log.trade(_at(17, 58), "d", "-0.0002")
+
+    assert _judge(log, first) == FundingVerdict("unassigned", "shared_hour")
+    assert _judge(log, second) == FundingVerdict("partial", "entry_unclear", ())
+
+
+@pytest.mark.parametrize("fee", ["0.00004", "0"])
+def test_fee_of_zero_has_to_be_named(fee: str) -> None:
+    """A missing fee is no evidence that nothing was charged.
+
+    Given: A closing whose execution costs nothing or less than Kraken can book, and whose
+        entry in money names a fee of zero or none at all.
+    When: The log is judged.
+    Then: Only the named zero confirms the executions.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
+    executed["b"] = replace(log.trade(_at(9, 50), "b", "-0.0003", fee="0"), fee=Decimal(fee))
+    trades = RoundTrades(_BTC, executed, True)
+
+    named = judge_round_funding(log.entries, trades, _LATER)
+    log.entries[-2] = replace(log.entries[-2], fee=None)
+    missing = judge_round_funding(log.entries, trades, _LATER)
+
+    assert named.status == "complete"
+    assert named.executions is not None
+    assert [item.fee_usd for item in named.executions] == [Decimal("0.0141"), _ZERO]
+    assert missing == FundingVerdict("unassigned", "trade_unclear")
 
 
 def test_entry_with_two_contents_ends_the_reading() -> None:

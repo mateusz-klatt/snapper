@@ -57,7 +57,7 @@ def round_() -> KeeperRound:
     opening = KeeperOrder(scope, _AT.date(), 0, "open", 1)
     closing = KeeperOrder(scope, _AT.date(), 0, "close", 1)
     size = Decimal("0.021")
-    end = _AT + timedelta(minutes=10)
+    end = _AT + timedelta(minutes=70)
     records = (
         KeeperRecord(opening, SENT, TradeSideEnum.BUY, size, _AT),
         KeeperRecord(opening, ACCEPTED, TradeSideEnum.BUY, size, _AT, Decimal("2879.24")),
@@ -212,10 +212,10 @@ def _whole_log(first: str = "0.074", last: str = "-0.109") -> list[dict[str, obj
         _booking(70, -50, info="transfer", contract=None, asset="eur", old_balance=None),
         *_traded(71, 0, "fill-alpha", ("0", "0.013"), fee=first, new_balance=str(opened)),
         *_traded(73, 0, "fill-beta", ("0.013", "0.021000000000000001"), fee=0, **money),
-        _booking(75, 0.01, old_balance=str(opened), new_balance=float(hour), **hourly),
+        _booking(75, 60.01, old_balance=str(opened), new_balance=float(hour), **hourly),
         *_traded(
             76,
-            10,
+            70,
             "fill-gamma",
             ("0.021", "0"),
             old_balance=float(hour),
@@ -345,7 +345,7 @@ async def test_history_deduplicates_and_preserves_signed_fees(
     assert "Nonce" not in headers
     assert headers["APIKey"] == _KEY
     assert headers["Authent"] == (
-        "ifvydFY/NaK3eP77bOjucyT4Bq9wyueacxmHwaNuU9ai3X7ITS2flBDl0OJ2luy1g4elDCO1JfwupySFG7UETw=="
+        "UC8Kj00IHpIx3KQzR9JIzSsl4rwvdHhk5hN7RrvPRLtvzyROHk4bgM1SNGv2EzDR0SpdRKYacy8bNHvOLYTvXA=="
     )
     assert session.calls[1].url.query.endswith(b"continuation_token=next%2B%2F%3D")
     assert session.calls[3].url.path == "/api/history/v3/account-log"
@@ -564,7 +564,7 @@ async def test_funding_reads_every_page_of_the_log(
 ) -> None:
     """A finished round gets every booking and execution, with the covered part of the log.
 
-    Given: A round inside one hour and a log that Kraken answers in three pages.
+    Given: A round over one full hour and a log that Kraken answers in three pages.
     When: The funding is read hours later.
     Then: Every page starts after the last ID, and the reading is complete. The executions
         have their own prices and the fees of the log.
@@ -582,7 +582,7 @@ async def test_funding_reads_every_page_of_the_log(
 
     reading = await _funding(round_)
 
-    until = _AT + timedelta(hours=1, minutes=2)
+    until = _AT + timedelta(hours=3, minutes=2)
     assert reading == RoundFunding(
         round_public_id=round_.first.client_order_id,
         wallet_public_id=_WALLET,
@@ -592,8 +592,8 @@ async def test_funding_reads_every_page_of_the_log(
             "complete",
             "",
             (
-                FundingPosting(75, _AT + timedelta(minutes=0.01), Decimal("-0.0012")),
-                FundingPosting(76, _AT + timedelta(minutes=10), Decimal("-0.0003")),
+                FundingPosting(75, _AT + timedelta(minutes=60.01), Decimal("-0.0012")),
+                FundingPosting(76, _AT + timedelta(minutes=70), Decimal("-0.0003")),
             ),
             tuple(
                 RoundExecution(
@@ -648,7 +648,7 @@ async def test_funding_keeps_a_missing_balance_apart_from_an_unchanged_one(
         missing: Balances that the booking leaves out.
     """
     log = _whole_log()
-    log[5] = _booking(75, 0.01, info="funding rate change", **dict.fromkeys(missing))
+    log[5] = _booking(75, 60.01, info="funding rate change", **dict.fromkeys(missing))
     _install_transport(monkeypatch, _Session([_events(fills), _Page(json.dumps(_logs(log)))]))
 
     reading = await _funding(round_)
@@ -656,6 +656,88 @@ async def test_funding_keeps_a_missing_balance_apart_from_an_unchanged_one(
     assert reading is not None
     assert (reading.verdict.status, reading.verdict.reason) == ("partial", "entry_unclear")
     assert reading.verdict.funding_usd == Decimal("-0.0003")
+
+
+@pytest.mark.parametrize("fee", [{"fee": None}, {}])
+async def test_missing_fee_is_no_fee_of_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    round_: KeeperRound,
+    fills: list[dict[str, object]],
+    fee: dict[str, None],
+) -> None:
+    """Only a fee that Kraken names can be confirmed.
+
+    Given: A complete log, and an execution that cost less than Kraken can book. Its entry in
+        money has an empty fee, or no such field at all, and doesn't change the balance.
+    When: The funding is read.
+    Then: No execution is confirmed, and nothing is funding. With a named zero it is complete.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+        fee: What the entry has instead of a number.
+    """
+    fills[1]["orderData"] = {"fee": "0.00004"}
+    whole, log = _whole_log(), _whole_log()
+    del log[3]["fee"]
+    log[3] |= fee
+    pages = [_Page(json.dumps(_logs(entries))) for entries in (whole, log)]
+    _install_transport(monkeypatch, _Session([_events(fills), pages[0], _events(fills), pages[1]]))
+
+    named, missing = await _funding(round_), await _funding(round_)
+
+    assert named is not None
+    assert named.verdict.status == "complete"
+    assert missing is not None
+    assert missing.verdict == FundingVerdict("unassigned", "trade_unclear")
+
+
+async def test_round_that_ends_at_a_full_hour_is_read_past_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, round_: KeeperRound, fills: list[dict[str, object]]
+) -> None:
+    """Our clock and Kraken's can put the same end before and after a full hour.
+
+    Given: A round that ended shortly before 12:00 by our clock and shortly after it by the
+        entries of Kraken's log, which holds the last trade and the booking of 13:00.
+    When: The funding is read two minutes after 12:00, and then an hour later.
+    Then: The first reading waits for another booking. The second one reaches past 13:00 and is
+        complete with it, so the round can't stay open for ever.
+
+    Args:
+        monkeypatch: Installs the offline HTTP session.
+        round_: Finished round with its journal.
+        fills: Its executions at Kraken.
+    """
+    finished = _AT + timedelta(hours=2, seconds=-1)
+    ended = replace(round_, finished_at=finished)
+    log = _whole_log()
+    for entry in log[-2:]:
+        entry["date"] = (finished + timedelta(seconds=1.1)).isoformat()
+    balance = Decimal(str(log[-2]["new_balance"]))
+    last = _booking(
+        78,
+        180.01,
+        info="funding rate change",
+        realized_funding="-0.0002",
+        old_balance=str(balance),
+        new_balance=str(balance - Decimal("0.0002")),
+    )
+    session = _Session([_events(fills), _Page(json.dumps(_logs(log)))])
+    session.pages += [_events(fills), _Page(json.dumps(_logs([*log, last])))]
+    _install_transport(monkeypatch, session)
+
+    early = await _funding(ended, _AT + timedelta(hours=2, minutes=2))
+    late = await _funding(ended, _AT + timedelta(hours=3, minutes=2, seconds=30))
+
+    assert early is not None
+    assert (early.verdict.status, early.verdict.reason) == ("partial", "hour_open")
+    assert early.covered_until == early.observed_at
+    assert late is not None
+    assert late.verdict.status == "complete"
+    assert late.verdict.funding_usd == Decimal("-0.0017")
+    assert late.covered_until == _AT + timedelta(hours=3, minutes=2)
+    assert late.may_replace(early)
 
 
 async def test_funding_of_an_open_short_round_is_read_until_now(

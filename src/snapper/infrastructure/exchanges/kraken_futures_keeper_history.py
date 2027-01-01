@@ -331,9 +331,9 @@ def _name(raw: object) -> str:
     return _text(raw).upper() if raw else ""
 
 
-def _amount(raw: object) -> Decimal:
-    """Read an optional amount, zero without one."""
-    return _ZERO if raw is None else _decimal(raw)
+def _amount(raw: object) -> Decimal | None:
+    """Read an optional amount. One that Kraken doesn't name is not zero."""
+    return None if raw is None else _decimal(raw)
 
 
 def _balance(raw: object) -> Decimal | None:
@@ -347,7 +347,7 @@ def _balance(raw: object) -> Decimal | None:
 def _log_entry(raw: object) -> FundingLogEntry:
     """Read the fields of one account log entry that tell its funding and its owner."""
     row = _object(raw)
-    entry_id, execution, funding = (row.get(key) for key in ("id", "execution", "realized_funding"))
+    entry_id, execution = row.get("id"), row.get("execution")
     booked_at = datetime.fromisoformat(_text(row.get("date")))
     if type(entry_id) is not int or booked_at.tzinfo is None:
         raise _IncompleteHistoryError("an entry has no ID or no time zone")
@@ -362,9 +362,9 @@ def _log_entry(raw: object) -> FundingLogEntry:
         account=_name(row.get("margin_account")),
         old_balance=_balance(row.get("old_balance")),
         new_balance=_balance(row.get("new_balance")),
-        profit=_amount(row.get("realized_pnl")),
+        profit=_amount(row.get("realized_pnl")) or _ZERO,
         fee=_amount(row.get("fee")),
-        funding=None if funding is None else _decimal(funding),
+        funding=_amount(row.get("realized_funding")),
     )
 
 
@@ -418,8 +418,9 @@ async def read_round_funding(
     """Read the funding and the fees that Kraken has booked for a live round so far.
 
     The log is read from the full hour before the first order on, and for a finished round
-    until the first full hour after its end. Another round or somebody else can have traded
-    the contract in these hours.
+    until the second full hour after its end. The first one brings the last booking. But the
+    end is our time, and if Kraken's own time of the last trade is past that hour, the second
+    one does. Another round or somebody else can have traded the contract in these hours.
 
     Args:
         round_: The round as the journal knows it. At least one order executed something.
@@ -437,7 +438,9 @@ async def read_round_funding(
     first, finished = round_.first, round_.finished_at
     begin = min(state.sent_at for state in round_.openings) - MAX_CLOCK_GAP
     since = full_hour_from(begin) - _HOUR
-    until = now if finished is None else min(now, full_hour_from(finished) + BOOKING_DELAY)
+    until = now
+    if finished is not None:
+        until = min(now, full_hour_from(finished) + _HOUR + BOOKING_DELAY)
     try:
         async with _open_history(credential, account_digest) as history:
             verdict = await _judge_funding(history, round_, since, until)

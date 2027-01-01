@@ -26,6 +26,11 @@ held or traded the contract while the round was open. The position has to begin 
 each of its entries has to follow the one before without a gap and belong to an execution of
 the round.
 
+The booking of a full hour is for whoever held the position at that hour, and not for whoever
+holds it when Kraken writes the entry. If nobody held it then, the amount is left over from the
+hour before. It belongs to a round that ended in that hour, but only if nobody else has traded
+the contract since the hour began.
+
 When a reading is complete
 --------------------------
 A complete reading is final, so nothing in it may be a guess:
@@ -33,15 +38,15 @@ A complete reading is final, so nothing in it may be a guess:
 - The round is over, and the log was read past the next full hour.
 - Every execution of the round has exactly its two entries. They name the contract, the
   executed size, US dollars and the fee of the execution, and they don't contradict each
-  other.
+  other. A fee that Kraken doesn't name is no fee of zero.
 - Profit, fee and funding explain every change of the balance, also with the profit that the
   prices give. So no entry hides an amount that Kraken could book without naming it.
 - All money of the round is in one margin account. From the opening on, every entry there in
   US dollars begins with the balance that the one before left. So no booking is missing. An
   account, a currency or a balance that Kraken doesn't name proves nothing.
 - Every other amount for the contract is the booking of a full hour. It was made at that hour,
-  and the funding alone explains it. A booking at another time may be late and belong to an
-  earlier round.
+  the round was open then, and the funding alone explains it. A booking at another time, or for
+  an hour before the opening, may be late and belong to an earlier round.
 
 Everything else ends as ``partial`` or ``unassigned``, with the reason.
 
@@ -51,7 +56,7 @@ What can't be seen
   than 0.0001 US dollars, so one trade can hide less than 0.0002. An hour can hide less than
   0.0001.
 - A booking that Kraken writes later than two minutes after the first full hour that follows
-  the end of the round.
+  the end of the round, or so late that it looks like the one of another hour.
 - Two mistakes of the log that cancel each other, like two missing bookings that add up to
   zero.
 
@@ -114,7 +119,7 @@ class FundingLogEntry:
             None if Kraken doesn't name it. Only an entry in money may leave it out.
         new_balance: The same after the entry.
         profit: Profit that the entry books, zero without any.
-        fee: Fee that the entry books, zero without any.
+        fee: Fee that the entry names, or None without any.
         funding: Funding that the entry names, or None without any.
     """
 
@@ -129,7 +134,7 @@ class FundingLogEntry:
     old_balance: Decimal | None
     new_balance: Decimal | None
     profit: Decimal
-    fee: Decimal
+    fee: Decimal | None
     funding: Decimal | None
 
     def __post_init__(self) -> None:
@@ -201,12 +206,18 @@ class RoundTrades:
 
 @dataclass(frozen=True, slots=True)
 class _Trade:
-    """One execution of the round with both of its entries."""
+    """One execution of the round with both of its entries and the fee that the money names."""
 
     execution_id: str
     execution: OwnExecution
     money: FundingLogEntry
     position: FundingLogEntry
+    fee: Decimal
+
+    @property
+    def latest_time(self) -> datetime:
+        """Return the latest of Kraken's times, so that a wrong one can't hide a booking."""
+        return max(self.execution.executed_at, self.money.booked_at, self.position.booked_at)
 
 
 def is_contract(name: str) -> bool:
@@ -262,7 +273,7 @@ def _is_explained(entry: FundingLogEntry, profit: Decimal) -> bool:
 
     One allowance is for everything: what is left has to be less than Kraken can book.
     """
-    named = profit - entry.fee + (entry.funding or _NOTHING)
+    named = profit - (entry.fee or _NOTHING) + (entry.funding or _NOTHING)
     return entry.change is not None and abs(entry.change - named) < _STEP
 
 
@@ -278,7 +289,7 @@ def _contradicts(trade: _Trade, symbol: str) -> bool:
         {money.kind, position.kind} != {_TRADE}
         or not {money.contract, position.contract} <= {"", symbol}
         or position.change != trade.execution.change
-        or abs(money.fee - trade.execution.fee) >= _STEP
+        or abs(trade.fee - trade.execution.fee) >= _STEP
         or bool(position.funding and position.funding != money.funding)
         or not _is_explained(money, money.profit)
     )
@@ -298,9 +309,9 @@ def _find_trades(
     for uid, group in groups.items():
         money = [entry for entry in group if entry.asset != trades.symbol]
         position = [entry for entry in group if entry.asset == trades.symbol]
-        if (len(money), len(position)) != (1, 1):
+        if (len(money), len(position)) != (1, 1) or (fee := money[0].fee) is None:
             return FundingVerdict("unassigned", "trade_unclear")
-        found.append(_Trade(uid, trades.executions[uid], money[0], position[0]))
+        found.append(_Trade(uid, trades.executions[uid], money[0], position[0], fee))
     if not all(_is_in_dollars(trade.money) for trade in found):
         return FundingVerdict("unassigned", "other_currency")
     if any(_contradicts(trade, trades.symbol) for trade in found):
@@ -361,18 +372,21 @@ def _has_amount(entry: FundingLogEntry) -> bool:
     return bool(entry.funding) or (not is_contract(entry.asset) and entry.change != 0)
 
 
-def _is_hourly(entry: FundingLogEntry) -> bool:
-    """Report whether an entry without a trade is the booking of a full hour.
+def _is_hourly(entry: FundingLogEntry, opened_at: datetime) -> bool:
+    """Report whether an entry without a trade is the booking of a full hour of the round.
 
-    Only the funding may explain it. The funding of an hour can be less than Kraken can book.
-    Then the balance stays the same, and the entry may leave the amount out.
+    The round has to be open at that hour already. Only the funding may explain the entry. The
+    funding of an hour can be less than Kraken can book. Then the balance stays the same, and
+    the entry may leave the amount out.
     """
+    hour = _booked_hour(entry.booked_at)
     return (
         entry.kind == _HOURLY
         and not is_contract(entry.asset)
         and not (entry.profit or entry.fee)
         and (entry.change == 0 if entry.funding is None else _is_explained(entry, _NOTHING))
-        and _booked_hour(entry.booked_at) is not None
+        and hour is not None
+        and opened_at < hour
     )
 
 
@@ -381,16 +395,18 @@ def _is_leftover(
 ) -> bool | None:
     """Report whether an entry that follows the round's end still belongs to it.
 
-    Kraken books an hour for the position that is open at its end. If nobody holds one then,
-    the amount is left over from that hour. It belongs to the round if nobody else traded in
-    it, and None says that somebody did.
+    Kraken books an hour for the position that is open at its end. If somebody else held one
+    then, the amount is theirs. Otherwise it is left over from that hour. It belongs to the
+    round if nobody else has traded since the hour began, and None says that somebody did. An
+    entry whose time stands for no full hour can't be somebody else's for certain either.
     """
     earlier = [other for other in foreign if other.entry_id < entry.entry_id]
-    sizes = [other.new_balance for other in earlier if other.asset == symbol]
-    if sizes and sizes[-1]:
-        return False
-    hour = _booked_hour(entry.booked_at) or full_hour_from(entry.booked_at)
-    since = hour - _HOUR - _EDGE
+    hour = _booked_hour(entry.booked_at)
+    if hour is not None:
+        sizes = [item for item in earlier if item.asset == symbol and item.booked_at <= hour]
+        if sizes and sizes[-1].new_balance and sizes[-1].booked_at < hour:
+            return False
+    since = (hour or full_hour_from(entry.booked_at)) - _HOUR - _EDGE
     return None if any(other.booked_at > since for other in earlier) else True
 
 
@@ -446,15 +462,18 @@ def _has_a_gap(log: Iterable[FundingLogEntry], booked: Iterable[FundingLogEntry]
 
 
 def _conclude(
-    own: Sequence[_Trade], alone: Sequence[FundingLogEntry], pending: str
+    own: Sequence[_Trade],
+    hourly: Sequence[FundingLogEntry],
+    others: Iterable[FundingLogEntry],
+    pending: str,
 ) -> FundingVerdict:
     """Add up what was booked for the round, and say whether that is proven to be everything.
 
-    ``alone`` has the round's entries that belong to no trade. What isn't the booking of a
-    full hour is never counted, but it keeps the reading from being complete. ``pending`` is
-    the reason why another booking can still follow, or empty.
+    ``hourly`` has the bookings of its full hours, and ``others`` every other entry that
+    belongs to no trade. Those are never counted, but an amount among them keeps the reading
+    from being complete. ``pending`` is the reason why another booking can still follow, or
+    empty.
     """
-    hourly = [entry for entry in alone if _is_hourly(entry)]
     if not all(map(_is_in_dollars, hourly)):
         return FundingVerdict("unassigned", "other_currency")
     booked = [*(trade.money for trade in own if trade.money.funding), *hourly]
@@ -462,10 +481,9 @@ def _conclude(
         FundingPosting(entry.entry_id, entry.booked_at, entry.funding or _NOTHING)
         for entry in sorted(booked, key=lambda entry: entry.entry_id)
     )
-    unclear = [entry for entry in alone if _has_amount(entry) and not _is_hourly(entry)]
     if pending:
         return FundingVerdict("partial", pending, postings)
-    if unclear or _hides_an_amount(own):
+    if any(map(_has_amount, others)) or _hides_an_amount(own):
         return FundingVerdict("partial", "entry_unclear", postings)
     return FundingVerdict("complete", "", postings)
 
@@ -484,10 +502,9 @@ def _judge_position(
     """
     symbol, foreign = trades.symbol, _foreign(log, trades)
     legs = [leg.entry_id for trade in own for leg in (trade.money, trade.position)]
-    last, last_id, limit, pending = own[-1], log[-1].entry_id, read_until, "round_open"
+    last_id, limit, pending = log[-1].entry_id, read_until, "round_open"
     if trades.is_finished:
-        end = max(last.execution.executed_at, last.money.booked_at, last.position.booked_at)
-        last_id, limit = max(legs), full_hour_from(end) + BOOKING_DELAY
+        last_id, limit = max(legs), full_hour_from(own[-1].latest_time) + BOOKING_DELAY
         pending = "hour_open" if read_until < limit else ""
     ids = range(min(legs), last_id + 1)
     doubt = _doubt(own, foreign, ids, is_finished=trades.is_finished)
@@ -500,8 +517,9 @@ def _judge_position(
     alone = _without_trade(since, foreign, symbol, last_id)
     if alone is None:
         return FundingVerdict("unassigned", "shared_hour")
-    verdict = _conclude(own, alone, pending)
-    booked = [*(trade.money for trade in own), *filter(_is_hourly, alone)]
+    hourly = [entry for entry in alone if _is_hourly(entry, own[0].latest_time)]
+    verdict = _conclude(own, hourly, (entry for entry in alone if entry not in hourly), pending)
+    booked = [*(trade.money for trade in own), *hourly]
     if verdict.status == "complete" and _has_a_gap(since, booked):
         return replace(verdict, status="partial", reason="balance_gap")
     return verdict
@@ -535,7 +553,7 @@ def judge_round_funding(
             executed_at=trade.execution.executed_at,
             size=trade.execution.size,
             price_usd=trade.execution.price,
-            fee_usd=trade.money.fee,
+            fee_usd=trade.fee,
         )
         for trade in own
     )

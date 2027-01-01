@@ -1179,7 +1179,9 @@ an execution still carries the assumed taker fee, and then the result is
 estimated too.
 
 `funding_usd` is the funding that Kraken itself booked for the round, above
-zero when it was received. It is never estimated from a rate.
+zero when it was received. It is never estimated from a rate. It is `null`
+while nothing is booked or proven. Only a `complete` round without any booking
+says `0`.
 `funding_status` says how much of it is known:
 
 | `funding_status` | Meaning |

@@ -2044,12 +2044,15 @@ keeper's loop. It sends no order, and no order waits for it. The task needs a
 key that may read the account history, like `round-fee`.
 
 - **When:** two minutes after every full hour, for each live round that was open.
-    The first full hour after the end of a round brings its last booking. One
-    pass per minute reads one round, which uses about 4 of the 100 tokens that
-    Kraken grants for history requests in 10 minutes.
+    The first full hour after the end of a round brings its last booking. If
+    Kraken's own time of the last trade is already past that hour, the next one
+    does. One pass per minute reads one round, which uses about 4 of the 100
+    tokens that Kraken grants for history requests in 10 minutes.
 - **What counts:** only funding in USD that Kraken's log names for the contract
     while the round held the position. The position has to start and end at zero,
-    and nobody else may trade the contract in between.
+    and nobody else may trade the contract in between. The booking of a full hour
+    is for the round that was open at that hour, also if Kraken writes it a minute
+    later, when another round may be open.
 - **When it is complete:** every execution has its entry in money and its entry for
     the position. Profit, fee and funding explain each change of the balance, and
     profit and fee are the ones of the execution. All of it is in one margin
@@ -2079,18 +2082,18 @@ an amount:
 | Status | Reason | Meaning |
 | --- | --- | --- |
 | `partial` | `round_open` | The round still holds its position. |
-| `partial` | `hour_open` | The first full hour after the end isn't over yet. |
+| `partial` | `hour_open` | The first full hour after Kraken's time of the last trade isn't over yet. |
 | `partial` | `balance_gap` | The balance in USD changed between two entries, so the log lacks one. Or the round's entries don't name one margin account, so a missing one wouldn't show. |
 | `partial` | `execution_missing` | Kraken's history lacks an execution of our orders. |
 | `partial` | `entry_missing` | The log lacks an entry of a trade. |
-| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking without its balance, or a profit that the prices don't give. |
-| `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution, for example its fee. |
+| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking for an hour before the opening or without its balance, or a profit that the prices don't give. |
+| `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution, for example its fee, or they name no fee. |
 | `unassigned` | `other_currency` | An amount isn't in USD, or its entry doesn't say so. |
 | `unassigned` | `contract_missing` | Funding names no contract. |
 | `unassigned` | `position_before` | There was a position before the round. |
 | `unassigned` | `foreign_trade` | Somebody else traded the contract during the round. |
 | `unassigned` | `position_left` | There is a position after the round. |
-| `unassigned` | `shared_hour` | Another position has a part in the last booking. |
+| `unassigned` | `shared_hour` | The last booking can belong to another position, or to both. |
 
 [kraken-history-budget]: https://docs.kraken.com/exchange/guides/futures/ratelimits
 
