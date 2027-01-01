@@ -348,9 +348,9 @@ def test_the_served_route_is_the_one_the_coordinator_contains() -> None:
         SimpleNamespace(exchange=accrual_retirement.CONTAINED_EXCHANGE, mode="paper"),
     )
 
-    assert TraderCoordinator._requires_native_rollover(
+    assert TraderCoordinator._requires_native_financing(
         live, accrual_retirement.CONTAINED_FUNDING_TYPE
     )
-    assert not TraderCoordinator._requires_native_rollover(
+    assert not TraderCoordinator._requires_native_financing(
         paper, accrual_retirement.CONTAINED_FUNDING_TYPE
     )

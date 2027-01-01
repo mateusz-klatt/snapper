@@ -1417,7 +1417,9 @@ require native ledger postings. The coordinator skips schedule-based rollover
 both when scanning an engine and before applying an individual boundary, so a
 closed margin lot, a fill-derived residual or a concurrent close cannot create
 another authoritative internal charge. No quantity threshold applies. Financing
-cost in the position model requires native rollover accrual ingestion.
+cost in the position model requires native rollover accrual ingestion. Live
+Kraken Futures also skips model accruals at both entry points. Actual Futures
+funding comes from the exchange account ledger.
 
 Live `margin_ledger_replay` adds a staking reward to the expected balance as a
 credit of its own, once its running balance fits. It never becomes a leg of a
@@ -1580,8 +1582,8 @@ Paper and backtest schedule models retain their existing paths. The coordinator
 still requires consistent durable order or command leverage evidence for every
 fill in the current position cycle before modelling margin rollover. Default
 engine leverage does not establish financing for manual orders. Unknown or mixed
-financing does not authorize a model charge; perpetual funding follows its
-existing path. Historical accruals are preserved without correction or refund.
+financing does not authorize a model charge. Historical accruals are preserved
+without correction or refund.
 
 Startup retains historical internal spot rollover costs only under an exact,
 narrow proof: an untagged shard has one unique, durably proven spot buy, and its
