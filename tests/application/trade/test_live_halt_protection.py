@@ -34,6 +34,7 @@ from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.json_types import JsonObject
+from snapper.data.models import Control
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -134,6 +135,41 @@ async def _inventory_audit(
             HaltWrite(SYSTEM_ACTOR, datetime.now(UTC), SequenceTracker()),
         )
         await session.commit()
+
+
+@pytest.mark.parametrize("payload", ["[]", '{"episode_id":"another-episode"}'])
+async def test_released_stop_rejects_an_invalid_latch_audit(
+    halt_repo: SQLAlchemyRepository, payload: str
+) -> None:
+    """Keep protection unknown when the historical protocol marker is invalid.
+
+    Given: The released episode's audit is not an object or names a different episode.
+    When: The protection reader checks the venue inventory requirement.
+    Then: The marker read fails and the released protection report stays incomplete.
+    """
+    episode = str(uuid7())
+    latched_at = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        session.add(
+            Control(
+                transport="cli",
+                direction="inbound",
+                message_type="live-halt-latch",
+                outcome="ok",
+                payload=payload,
+                client_public_id=episode,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=latched_at,
+            )
+        )
+        await session.commit()
+
+        with pytest.raises(ValueError, match="Invalid stop episode audit"):
+            await live_halt_protection._uses_venue_inventory(session, episode)
+        report = await read_halt_protection(session, episode, latched_at, active=False)
+    assert isinstance(report, IncompleteHaltProtection)
+    assert report.protective_cancels_state == "unknown"
 
 
 async def test_protection_needs_its_first_scan_and_reopens_for_a_new_wallet(
