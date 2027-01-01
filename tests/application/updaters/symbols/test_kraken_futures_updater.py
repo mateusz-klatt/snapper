@@ -1623,6 +1623,7 @@ class TestRefreshKnownSpecs:
 
         delayed._persist_catalog([earlier, _raw_spec("PF_ETHUSD", "ETH")])
 
+        assert delayed._last_update_skipped
         with repo.get_session() as session:
             active = session.scalars(
                 select(InstrumentSpec).where(
@@ -1638,6 +1639,73 @@ class TestRefreshKnownSpecs:
             assert active.contract_size == Decimal(refreshed_contract_size)
             assert max(observations) == _REFRESH_AT
             assert _SEED_AT + timedelta(hours=1) not in observations
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fetch_offset_minutes", [-1, 0, 1])
+    async def test_only_newer_full_catalog_can_retire_an_omitted_product(
+        self,
+        spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]],
+        fetch_offset_minutes: int,
+    ) -> None:
+        """Exclude stale full catalogs from omission handling and publishing.
+
+        Given: A two-product catalog and a metadata pass confirming BTC more recently.
+        When: A full catalog that lists only ETH is persisted before returning to the publisher.
+        Then: Only a newer fetch can retire BTC, refresh ETH, move the marker and publish.
+        """
+        repo, ids = spec_refresh_catalog
+        newer = KrakenFuturesSymbolUpdaterService()
+        newer.repository = repo
+        newer._last_fetch_observed_at = _REFRESH_AT
+        newer._persist_known_specs(
+            [_raw_spec("PF_XBTUSD", "XBT")], frozenset({ids["BTC-USD-PERP"]})
+        )
+        full = KrakenFuturesSymbolUpdaterService(force=True)
+        full.repository = repo
+        observed_at = _REFRESH_AT + timedelta(minutes=fetch_offset_minutes)
+        full._last_fetch_observed_at = observed_at
+        write_time = _REFRESH_AT + timedelta(minutes=30)
+        should_skip = fetch_offset_minutes <= 0
+        with (
+            patch(
+                "snapper.application.updaters.symbols.kraken_futures.datetime", wraps=datetime
+            ) as clock,
+            patch.object(full, "broadcast_cache_invalidation", new_callable=AsyncMock) as publish,
+        ):
+            clock.now.return_value = write_time
+            await full._write_and_publish([_raw_spec("PF_ETHUSD", "ETH")])
+
+        assert full._last_update_skipped is should_skip
+        assert publish.await_count == int(not should_skip)
+        with repo.get_session() as session:
+            btc = session.scalar(
+                select(Instrument.symbol_public_id).where(
+                    Instrument.public_id == ids["BTC-USD-PERP"]
+                )
+            )
+            channels = set(
+                session.scalars(
+                    select(SymbolAlias.channel).where(
+                        SymbolAlias.symbol_public_id == btc, SymbolAlias.known_to == KNOWN_TO_MAX
+                    )
+                )
+            )
+            market_data = session.scalar(
+                select(SymbolExchangeCapability.can_market_data).where(
+                    SymbolExchangeCapability.symbol_public_id == btc,
+                    SymbolExchangeCapability.known_to == KNOWN_TO_MAX,
+                )
+            )
+            eth_evidence = session.scalars(
+                select(InstrumentSpecObservationSpan.last_observed_at).where(
+                    InstrumentSpecObservationSpan.instrument_public_id == ids["ETH-USD-PERP"]
+                )
+            ).all()
+            marker = session.scalars(select(Setting).where(Setting.known_to == KNOWN_TO_MAX)).one()
+            assert channels == ({"ws", "ccxt"} if should_skip else set())
+            assert market_data is should_skip
+            assert max(eth_evidence) == (_SEED_AT if should_skip else observed_at)
+            assert marker.value == (_REFRESH_AT if should_skip else write_time).isoformat()
 
     def test_spec_requires_a_fetch_observation_before_persisting(
         self, spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]]

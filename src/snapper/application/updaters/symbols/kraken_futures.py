@@ -18,7 +18,6 @@ Native symbol format:
 import hashlib
 import json
 from collections.abc import Collection
-from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -292,6 +291,9 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
         ``can_market_data=True``.
         Non-tradeable instruments are skipped.
 
+        A complete catalog can retire products omitted from its receipt, so it
+        must be newer than the existing contract observations before any writes.
+
         Args:
             symbols: List of raw instrument dicts from Kraken Futures API.
         """
@@ -305,9 +307,16 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
                 if not self._enter_locked_update(session, datetime.now(UTC)):
                     return
                 now = datetime.now(UTC)
-                load_stored_catalog(session, ExchangeEnum.KRAKEN_FUTURES, now)
                 observed_at = self._last_fetch_observed_at or now
                 observations = _stored_spec_observations(session)
+                if any(latest >= observed_at for latest in observations.values()):
+                    self._last_update_skipped = True
+                    logger.info(
+                        "Skipping Kraken Futures catalog: a contract observation is already "
+                        "at least as recent as the fetched catalog"
+                    )
+                    return
+                load_stored_catalog(session, ExchangeEnum.KRAKEN_FUTURES, now)
                 validated_schemas: list[KrakenFuturesInstrumentSchema] = []
                 for raw_instrument in symbols:
                     validated = self._validate_instrument_schema(raw_instrument)
@@ -325,7 +334,6 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
                         schema,
                         now,
                         observed_at,
-                        observations=observations,
                     )
                     if symbol_public_id is None:
                         skipped_count += 1
@@ -426,8 +434,6 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
         schema: KrakenFuturesInstrumentSchema,
         now: datetime,
         observed_at: datetime | None = None,
-        *,
-        observations: Mapping[str, datetime] | None = None,
     ) -> str | None:
         """Persist one validated instrument and return its symbol public ID."""
         symbol_metadata = self._resolve_symbol_metadata(schema)
@@ -467,12 +473,9 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
             session_id=self._tracker.session_id,
             sequence_id=self._tracker.next_sequence("instruments"),
         )
-        fetched_at = observed_at or now
-        latest = observations.get(instrument_public_id) if observations is not None else None
-        if latest is None or fetched_at > latest:
-            self._revise_schema_instrument_spec(
-                session, instrument_public_id, schema, now, fetched_at
-            )
+        self._revise_schema_instrument_spec(
+            session, instrument_public_id, schema, now, observed_at or now
+        )
         return symbol_public_id
 
     @staticmethod

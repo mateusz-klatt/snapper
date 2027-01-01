@@ -129,7 +129,16 @@ async def _keep_futures_specs_fresh(
 async def futures_spec_refresh_lifespan(
     repository: Repository, settings: AppSettings, settings_service: SettingsService
 ) -> AsyncIterator[None]:
-    """Own the due Futures refresh task for the API coordinator's lifespan."""
+    """Own the due Futures refresh task for the API coordinator's lifespan.
+
+    Args:
+        repository: Application repository used to read scope and observation times.
+        settings: API process profile and fallback feed configuration.
+        settings_service: Settings reader for the latest Futures feed scope.
+
+    Yields:
+        Control while the API is serving, with the refresh task active only on its owner.
+    """
     if (
         settings.server_api_only
         or settings.coordinator_instance_id != 0
