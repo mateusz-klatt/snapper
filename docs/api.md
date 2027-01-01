@@ -1850,7 +1850,10 @@ A lasting refusal can be followed by an independent opening after two fresh
 loan observations and a clean cash capture. The refused interval keeps its
 original outcome. An earlier mismatch or unresolved drift can report
 `operator_review_required`. A still-authoritative mismatch remains visible.
-The observer keeps an existing authoritative verdict during a skipped check.
+The observer keeps an existing authoritative verdict during a skipped check and
+stores the reason of the newest skipped check beside it. Once that verdict has
+passed its deadline, the `stale` view names the reason in `error`. A later
+comparison or a changed method, credential or opening makes the reason void.
 A new private balance conflict, a failed cash-only check or an unsupported
 posting produces `incomplete` even during the previous verdict's lifetime.
 Without an authoritative verdict, missing evidence also yields `incomplete`.

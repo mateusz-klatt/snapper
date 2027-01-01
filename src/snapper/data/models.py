@@ -2759,6 +2759,29 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
     error: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
 
+class PortfolioMarginCashCaptureRefusal(Base):
+    """Latest deferred capture reason for a wallet's still-authoritative verdict.
+
+    The physical observation and configuration IDs bind the diagnostic to
+    the verdict it accompanied. A diagnostic has no reconciliation authority
+    and can be superseded without changing the observation history.
+    """
+
+    __tablename__ = "portfolio_margin_cash_capture_refusals"
+    __table_args__ = (
+        CheckConstraint(
+            "length(reason) BETWEEN 1 AND 64", name="ck_margin_cash_capture_refusal_reason"
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    verdict_observation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    method_config_revision_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    account_state_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    evaluated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 class PortfolioReconciliationState(TemporalMixin, Base):
     """Current reconciliation truth per live venue account as SCD2 state."""
 
