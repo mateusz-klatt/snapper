@@ -1,6 +1,6 @@
 """Retain the origin of confirmed browser futures keeper openings.
 
-Revises 0100.
+Revises 0102.
 """
 
 from collections.abc import Sequence
@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "0103"
-down_revision: str | None = "0100"
+down_revision: str | None = "0102"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
