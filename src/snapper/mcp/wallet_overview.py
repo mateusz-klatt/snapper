@@ -40,6 +40,7 @@ from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import SETTLEMENT_CURRENCY
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.futures_target_keeper_store import first_keeper_pnl_gap
 from snapper.data.live_loss_store import read_loss_limit
 from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import TradeCommand
@@ -138,14 +139,25 @@ async def _pnl(scope: _Scope) -> JsonObject | None:
     if sample is None:
         return None
     recorded = (sample["realized_pnl"], sample["fee_pnl"], sample["accrual_pnl"])
+    keeper_pnl_missing = (
+        await first_keeper_pnl_gap(
+            scope.repo, scope.wallet_id, anchor["point_time"], sample["point_time"], scope.now
+        )
+        is not None
+    )
+    reasons = json.loads(sample["audit_json"]).get("reason_codes", [])
+    if keeper_pnl_missing:
+        reasons.append("futures_keeper_accounting_missing")
     unrealized = sample["unrealized_pnl"]
     return {
         "currency": _VALUATION_CURRENCY,
         "since": _time(anchor["point_time"]),
         "measured_at": _time(sample["point_time"]),
-        "status": sample["valuation_status"],
-        "incomplete_because": json.loads(sample["audit_json"]).get("reason_codes", []),
-        "net": None if unrealized is None else math.fsum((*recorded, unrealized)),
+        "status": "incomplete" if keeper_pnl_missing else sample["valuation_status"],
+        "incomplete_because": reasons,
+        "net": (
+            None if keeper_pnl_missing or unrealized is None else math.fsum((*recorded, unrealized))
+        ),
         "realized": sample["realized_pnl"],
         "fees": sample["fee_pnl"],
         "funding_and_interest": sample["accrual_pnl"],
@@ -395,8 +407,9 @@ def register_wallet_overview_tool(
             Envelope with these ``details``:
             ``pnl``: newest record in USD since ``since``, live wallets only.
             ``net`` is the sum of the other parts. Costs are negative.
-            With the status ``incomplete`` the value of the positions is
-            missing, and ``incomplete_because`` says why.
+            With status ``incomplete``, ``net`` is unavailable and
+            ``incomplete_because`` says why. If Futures keeper accounting is
+            missing, the components still show the recorded partial result.
             ``positions``: open positions from Snapper's own fills. P&L is in
             the currency of each instrument, so don't add them up.
             ``realized_pnl`` is cumulative for each ``(instrument, mode,
