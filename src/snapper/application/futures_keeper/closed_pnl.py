@@ -67,7 +67,9 @@ def _closed_prices(
     until: datetime,
 ) -> _ClosedPrices | None:
     """Project a closed round wholly inside the requested activation period."""
-    if round_.finished_at is None or round_.has_unknown_result:
+    if round_.finished_at is None or any(
+        state.possible != state.executed for state in round_.openings
+    ):
         return None
     closing_side = TradeSideEnum.SELL if round_.side == TradeSideEnum.BUY else TradeSideEnum.BUY
     openings = _native_fills(round_.openings, events, counts, round_.side)

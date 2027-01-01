@@ -132,6 +132,7 @@ async def test_closed_keeper_prices_refuse_same_side_close(
         "invalid_time",
         "reused_id",
         "bad_side",
+        "not_flat",
         "rounded",
     ],
 )
@@ -160,6 +161,8 @@ async def test_closed_keeper_prices_require_proof(
         records[4] = replace(records[4], event=records[1].event)
     elif gap == "bad_side":
         records[4] = replace(records[4], side=TradeSideEnum.BUY)
+    elif gap == "not_flat":
+        records[4] = replace(records[4], size=Decimal("0.0001"))
     else:
         records[4] = replace(
             records[4], price=Decimal("94100.123456789012345678901234567890123456789")
