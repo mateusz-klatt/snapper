@@ -2168,7 +2168,7 @@ class TestPersistOutageRetry:
         sender = MagicMock()
 
         async def _send_calling_admitted(
-            _fid: str, _hint: object, admitted: Callable[[], Awaitable[bool]]
+            _fid: str, _hint: object, admitted: Callable[[], Awaitable[object]]
         ) -> object:
             await admitted()
             return object()
@@ -2177,7 +2177,9 @@ class TestPersistOutageRetry:
         real_fcm = FcmDeliveryService(repo, sender, SequenceTracker(), MagicMock())
         monkeypatch.setattr(real_fcm, "_admitted", AsyncMock(return_value=True))
         monkeypatch.setattr(repo, "begin_delivery_attempt", AsyncMock(return_value=1))
-        fake_target = MagicMock(firebase_installation_id="fid-1")
+        fake_target = MagicMock(
+            firebase_installation_id="fid-1", android_preview_key_encrypted=None
+        )
         monkeypatch.setattr(
             "snapper.application.notify.fcm_delivery.AndroidDeviceStore.delivery_target",
             AsyncMock(return_value=fake_target),
