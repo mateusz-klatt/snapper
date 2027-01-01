@@ -17,12 +17,11 @@ on:
       - .github/workflows/public-image.yml
       - .github/public-image/**
 
-permissions:
-  contents: read
-
 jobs:
   validate:
-    name: Validate linux/${{ matrix.arch }}
+    name: Validate the public image
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
