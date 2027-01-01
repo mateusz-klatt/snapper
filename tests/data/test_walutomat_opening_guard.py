@@ -429,12 +429,13 @@ async def test_busy_wallet_refuses_only_new_inserts(opening: _Opening) -> None:
     Given: A wallet whose execution fence cannot be acquired.
     When: A writer tries a new opening, retries when free and finally replays while busy.
     Then: Only the retry inserts and the replay recognizes the same row.
+
+    Fence availability is injected so database latency does not decide the outcome.
     """
     repo, anchor = opening.repo, opening.anchor
     with patch.object(
         repository_module, "asyncio", wraps=repository_module.asyncio
     ) as repo_asyncio:
-        # Fence availability is injected. Slow CI database I/O must not decide it.
         repo_asyncio.timeout.side_effect = lambda _budget: nullcontext()
         with patch.object(repo, "_begin_walutomat_opening", return_value=False):
             await _refused(opening, opening.guard, "wallet is busy")
