@@ -422,6 +422,8 @@ async def _store_cancel_confirmation(
         return
     target = halt_order("outside", exchange=order.exchange, status="cancelled")
     target.wallet_public_id = order.wallet_public_id
+    target.instrument = order.instrument
+    target.order_type = order.order_type
     target.reduce_only = order.reduce_only
     sweep = halt_order("sweep", exchange=order.exchange)
     sweep.command_type = "cancel"
@@ -454,11 +456,17 @@ async def _assert_idle_cancel_scan(
 
 
 def _assert_late_cancel_payloads(
-    late: list[AlertEvent], final: list[AlertEvent], wallet_public_id: str
+    late: list[AlertEvent], final: list[AlertEvent], wallet_public_id: str, source: str
 ) -> None:
     """Check that only the new wallet's confirmation appears in a distinct thread."""
     assert all(row.wallet_public_id == wallet_public_id for row in late)
-    assert all("outside-stop" in row.body and "old-stop" not in row.body for row in late)
+    display_id = "(outside)" if source == "command" else "(outside-stop)"
+    assert all(display_id in row.body and "old-stop" not in row.body for row in late)
+    assert all(
+        live_halt_paging._reported_cancels(row.payload)
+        == {(wallet_public_id, "kraken_futures", "outside-stop")}
+        for row in late
+    )
     assert len({row.dedup_key for row in late}) == 1
     final_threads = {page.thread_key for page in final}
     assert all(row.thread_key and row.thread_key not in final_threads for row in late)
@@ -591,7 +599,7 @@ async def test_a_late_protective_cancel_after_a_persisted_final_page(
         )
     assert {row.user_public_id for row in late} == {owner_b, resetter}
     assert len(late) == len(attempted[boundary:]) == 2
-    _assert_late_cancel_payloads(late, final, wallet_b)
+    _assert_late_cancel_payloads(late, final, wallet_b, source)
 
     owners_by_wallet[wallet_b][owner_a] = operator_a
     await restarted.run_once()
