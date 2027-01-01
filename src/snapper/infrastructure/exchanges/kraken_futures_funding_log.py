@@ -10,9 +10,10 @@ What the log looks like
   signed size before and after the trade.
 - At every full hour Kraken books the funding of an open position in an entry of its own,
   without an execution but with the contract.
-- A trade that changes the position books the funding since the last full hour. Kraken keeps
-  the balance with four decimals, so for a small position this is often less than it can
-  book. The log doesn't name it then, and it isn't counted here either.
+- A trade that changes the position books the funding since the last full hour.
+- Kraken rounds every amount to four decimals. Funding that rounds to zero isn't booked. A
+  small position can be open over a full hour without any entry for it, and a trade then
+  names no funding. Nothing was paid, so nothing is missing.
 
 https://docs.kraken.com/api-reference/account-history/get-account-log
 https://support.kraken.com/articles/360057072571-interpreting-the-logs-derivatives
@@ -33,10 +34,12 @@ A complete reading is final, so nothing in it may be a guess:
 - Every execution of the round has exactly its two entries. They name the contract, the
   executed size and US dollars, and they don't contradict each other.
 - Profit, fee and funding explain every change of the balance, also with the profit that the
-  prices give. So no entry hides an amount that Kraken could book without naming it.
-- Every full hour of the open position has a booking in US dollars that was made at that hour,
-  and the funding alone explains it. A balance that Kraken doesn't name explains nothing.
-- The log has no other amount for the contract that fits neither.
+  prices give, and the fee is the one of the execution. So no entry hides an amount that
+  Kraken could book without naming it.
+- From the opening on, every entry in US dollars begins with the balance that the one before
+  left. So no booking is missing. A balance that Kraken doesn't name proves nothing.
+- Every other amount for the contract is the booking of a full hour. It was made at that hour,
+  and the funding alone explains it.
 
 Everything else ends as ``partial`` or ``unassigned``, with the reason.
 """
@@ -88,6 +91,7 @@ class FundingLogEntry:
         asset: The contract for a change of the position, else the currency.
         collateral: Currency that Kraken may name in addition, or empty.
         execution: ID of the execution, or empty.
+        account: Kraken's name of the margin account that has the balance, or empty.
         old_balance: Signed size of the position, or balance of the currency, before the entry.
             None if Kraken doesn't name it. Only an entry in money may leave it out.
         new_balance: The same after the entry.
@@ -103,6 +107,7 @@ class FundingLogEntry:
     asset: str
     collateral: str
     execution: str
+    account: str
     old_balance: Decimal | None
     new_balance: Decimal | None
     profit: Decimal
@@ -381,10 +386,11 @@ def _without_trade(
 
 
 def _hides_an_amount(own: Iterable[_Trade]) -> bool:
-    """Report whether a trade books something else than the profit that the prices give.
+    """Report whether a trade books something else than the prices and the execution give.
 
-    Kraken names the funding of a trade apart from its profit. If the profit ever contained
-    it, the entry would still explain its balance, and only the prices could tell.
+    Kraken names the funding of a trade apart from its profit and its fee. If one of them ever
+    contained it, the entry would still explain its balance, and only the history of executions
+    could tell.
     """
     size, cost = _NOTHING, _NOTHING
     for trade in own:
@@ -395,23 +401,27 @@ def _hides_an_amount(own: Iterable[_Trade]) -> bool:
             profit, value = released - value, released
         if not _is_explained(trade.money, profit):
             return True
+        if abs(trade.money.fee - trade.execution.fee) >= _STEP:
+            return True
         size, cost = size + change, cost + value
     return False
 
 
-def _misses_an_hour(own: Sequence[_Trade], hourly: Iterable[FundingLogEntry]) -> bool:
-    """Report whether a full hour of the open position has no booking.
+def _has_a_gap(log: Iterable[FundingLogEntry], own: Iterable[_Trade]) -> bool:
+    """Report whether the balance in US dollars ever changed without an entry.
 
-    A trade in the first seconds of an hour can come before the booking of the one that has
-    just ended. Then the trade books the amount itself.
+    An hour without a booking can't tell whether it is missing or rounds to zero. The balance
+    can: without a gap nothing was booked that the log doesn't show.
     """
-    booked = {_booked_hour(entry.booked_at) for entry in hourly}
-    trades = [trade.money.booked_at for trade in own if trade.money.funding]
-    hour = full_hour_from(own[0].position.booked_at + _EDGE)
-    while hour < own[-1].position.booked_at:
-        if hour not in booked and not any(hour <= moment <= hour + _EDGE for moment in trades):
+    accounts = {trade.money.account for trade in own}
+    left: dict[str, Decimal | None] = {}
+    for entry in log:
+        if entry.asset != _CURRENCY or entry.account not in accounts:
+            continue
+        expected = left.get(entry.account, entry.old_balance)
+        if entry.change is None or entry.old_balance != expected:
             return True
-        hour += _HOUR
+        left[entry.account] = entry.new_balance
     return False
 
 
@@ -442,8 +452,6 @@ def _conclude(
         return FundingVerdict("partial", "hour_open", postings)
     if unclear or _hides_an_amount(own):
         return FundingVerdict("partial", "entry_unclear", postings)
-    if _misses_an_hour(own, hourly):
-        return FundingVerdict("partial", "hour_missing", postings)
     return FundingVerdict("complete", "", postings)
 
 
@@ -470,7 +478,10 @@ def _judge_position(
     alone = _without_trade(since, foreign, symbol, last_id)
     if alone is None:
         return FundingVerdict("unassigned", "shared_hour")
-    return _conclude(own, alone, read_until, is_finished=trades.is_finished)
+    verdict = _conclude(own, alone, read_until, is_finished=trades.is_finished)
+    if verdict.status == "complete" and _has_a_gap(since, own):
+        return replace(verdict, status="partial", reason="balance_gap")
+    return verdict
 
 
 def judge_round_funding(

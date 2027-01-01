@@ -48,6 +48,7 @@ class _Log:
                 asset=asset,
                 collateral="",
                 execution="",
+                account="FLEX",
                 old_balance=self.size if asset == _BTC else self.money,
                 new_balance=self.size if asset == _BTC else self.money,
                 profit=_ZERO,
@@ -219,61 +220,95 @@ def test_funding_booked_with_a_trade_counts_once() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("hours", "expected"),
-    [
-        ((17, 19), FundingVerdict("partial", "hour_missing")),
-        ((17, 18, 19), FundingVerdict("complete")),
-        ((), FundingVerdict("partial", "hour_missing")),
-    ],
-)
-def test_every_full_hour_of_an_open_position_needs_a_booking(
-    hours: tuple[int, ...], expected: FundingVerdict
+@pytest.mark.parametrize("hours", [(17, 18, 19), (17, 19), (18,), ()])
+def test_hour_without_a_booking_is_complete_if_the_balance_has_no_gap(
+    hours: tuple[int, ...],
 ) -> None:
-    """A missing hour keeps the sum from being final. A booking of zero is a booking.
+    """Kraken books nothing for an hour whose funding rounds to zero.
 
-    Given: A round over three full hours and bookings of zero for some of them.
-    When: The log is judged a day later.
-    Then: It is complete only with all three.
+    Given: A round over three full hours, where Kraken booked something only for some of them.
+    When: The log is judged.
+    Then: It is complete with these amounts, because each balance follows from the one before.
     """
     log = _Log()
     executed = {"a": log.trade(_at(16, 1), "a", "0.0003")}
     for hour in hours:
-        log.hour(hour, "0")
+        log.hour(hour, "-0.0001")
     executed["b"] = log.trade(_at(19, 0, 16), "b", "-0.0003")
 
     verdict = _judge(log, executed)
 
-    assert (verdict.status, verdict.reason) == (expected.status, expected.reason)
-    assert verdict.funding_usd == _ZERO
+    assert (verdict.status, verdict.reason) == ("complete", "")
+    assert verdict.funding_usd == len(hours) * Decimal("-0.0001")
 
 
-@pytest.mark.parametrize(
-    "values",
-    [
-        {"booked_at": _at(9, 40)},
-        {"booked_at": _at(9, 59, 54)},
-        {"booked_at": _at(10, 2, 1)},
-        {"kind": "futures trade"},
-        {"asset": _BTC, "old_balance": _ZERO, "new_balance": _ZERO},
-    ],
-)
-def test_zero_that_is_no_booking_of_the_hour_fills_no_gap(values: dict[str, object]) -> None:
-    """Nothing else can stand in for a missing hour.
+@pytest.mark.parametrize("contract", [_BTC, _ETH])
+@pytest.mark.parametrize("hour", [17, 18, 19])
+def test_missing_booking_leaves_a_gap_in_the_balance(contract: str, hour: int) -> None:
+    """A balance that changed between two entries proves that the log isn't whole.
 
-    Given: A round that was open at 10:00, and instead of the booking of that hour an entry
-        with a zero of another time, kind or asset.
-    When: The log is judged.
-    Then: The hour is missing.
+    Given: The log of a round that lacks the booking of one hour for this or for another
+        contract, also of the hour after the end.
+    When: It is judged.
+    Then: The reading is partial and has the other amounts.
     """
     log = _Log()
-    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
-    log.hour(10, "0", **values)
-    executed["b"] = log.trade(_at(10, 50), "b", "-0.0003", funding="-0.0003")
+    executed = {"a": log.trade(_at(16, 1), "a", "0.0003")}
+    log.hour(17, "-0.0004")
+    log.hour(17, "0.0002", contract=_ETH)
+    log.hour(18, "-0.0001")
+    log.hour(18, "0.0003", contract=_ETH)
+    executed["b"] = log.trade(_at(18, 20), "b", "-0.0003")
+    log.hour(19, "-0.0002")
+    log.hour(19, "0.0001", contract=_ETH)
+    log.add(_at(19, 1), "USD", kind="transfer", contract="")
+    (missing,) = [
+        entry
+        for entry in log.entries
+        if entry.booked_at == _at(hour, 0, 0.488) and entry.contract == contract
+    ]
+    log.entries.remove(missing)
 
     verdict = _judge(log, executed)
 
-    assert (verdict.status, verdict.reason) == ("partial", "hour_missing")
+    assert (verdict.status, verdict.reason) == ("partial", "balance_gap")
+    counted = Decimal("-0.0007") - (_ZERO if contract == _ETH else missing.funding or _ZERO)
+    assert verdict.funding_usd == counted
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ({}, "complete"),
+        ({"account": "CASH", "old_balance": Decimal(7), "new_balance": Decimal(3)}, "complete"),
+        ({"asset": "EUR", "old_balance": Decimal(7), "new_balance": Decimal(3)}, "complete"),
+        ({"old_balance": Decimal(7), "new_balance": Decimal(7)}, "partial"),
+        ({"new_balance": None}, "partial"),
+        ({"old_balance": None, "new_balance": None}, "partial"),
+    ],
+)
+def test_only_the_balance_of_the_same_account_has_to_follow(
+    values: dict[str, object], expected: str
+) -> None:
+    """Other currencies and other margin accounts have balances of their own.
+
+    Given: A round and a transfer in between, which has the same balance, belongs to another
+        account or currency, or names no balance or one that doesn't fit.
+    When: The log is judged.
+    Then: Only the balance in US dollars of the round's own account counts.
+    """
+    log = _Log()
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
+    transfer = log.add(_at(9, 20), "USD", kind="transfer", contract="")
+    log.entries[-1] = replace(transfer, **values)
+    executed["b"] = log.trade(_at(9, 50), "b", "-0.0003", funding="-0.0003")
+
+    verdict = _judge(log, executed)
+
+    assert (verdict.status, verdict.reason) == (
+        expected,
+        "" if expected == "complete" else "balance_gap",
+    )
     assert verdict.funding_usd == Decimal("-0.0003")
 
 
@@ -359,51 +394,54 @@ def test_profit_has_to_be_the_one_of_the_prices(
     assert (verdict.status, verdict.reason) == expected
 
 
-def test_hour_that_rounds_to_nothing_is_booked() -> None:
-    """Kraken can't book less than 0.0001 dollars, and may not name such an amount.
+@pytest.mark.parametrize(
+    ("fee", "expected"),
+    [
+        ("0.01410158", ("complete", "")),
+        ("0.0140001", ("complete", "")),
+        ("0.0142", ("partial", "entry_unclear")),
+        ("0.014", ("partial", "entry_unclear")),
+    ],
+)
+def test_fee_has_to_be_the_one_of_the_execution(fee: str, expected: tuple[str, str]) -> None:
+    """Kraken rounds the fee that it books, and nothing else may be in it.
 
-    Given: A round that was open at 10:00, and a booking of that hour that leaves the balance
-        as it was and names no amount.
+    Given: A closing whose booked fee is 0.0141, and its fee in the history of executions.
     When: The log is judged.
-    Then: It is complete with zero.
+    Then: It is complete only if both differ by less than Kraken can book.
     """
-    log = _Log()
-    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
-    log.hour(10, "0", funding=None)
-    executed["b"] = log.trade(_at(10, 50), "b", "-0.0003")
+    log, executed = _round()
+    executed["close"] = replace(executed["close"], fee=Decimal(fee))
 
     verdict = _judge(log, executed)
 
-    assert (verdict.status, verdict.funding_usd) == ("complete", _ZERO)
+    assert (verdict.status, verdict.reason) == expected
 
 
 @pytest.mark.parametrize(
-    ("second", "named", "expected"),
+    "values",
     [
-        (1, {"funding": "-0.0004"}, "complete"),
-        (5, {"funding": "-0.0004"}, "complete"),
-        (6, {"funding": "-0.0004"}, "partial"),
-        (1, {}, "partial"),
+        {"funding": None},
+        {"kind": "something else"},
+        {"booked_at": _at(9, 40)},
+        {"asset": _BTC, "old_balance": _ZERO, "new_balance": _ZERO},
     ],
 )
-def test_closing_right_after_a_full_hour_can_book_that_hour(
-    second: int, named: dict[str, str], expected: str
-) -> None:
-    """A closing can come before the booking of the hour that has just ended.
+def test_entry_that_changes_nothing_disturbs_nobody(values: dict[str, object]) -> None:
+    """Without an amount there is nothing to give to anyone.
 
-    Given: A round that opened two seconds before 17:00 and closed some seconds after 18:00,
-        and no booking for both hours.
+    Given: A round that was open at 10:00, and an entry for its contract that books nothing.
     When: The log is judged.
-    Then: Only 18:00 matters, and a closing in its first seconds that names funding covers it.
+    Then: It is complete with the amount of the closing.
     """
     log = _Log()
-    executed = {"a": log.trade(_at(16, 59, 58), "a", "0.0003")}
-    executed["b"] = log.trade(_at(18, 0, second), "b", "-0.0003", **named)
+    executed = {"a": log.trade(_at(9, 5), "a", "0.0003")}
+    log.hour(10, "0", **values)
+    executed["b"] = log.trade(_at(10, 50), "b", "-0.0003", funding="-0.0003")
 
     verdict = _judge(log, executed)
 
-    assert verdict.status == expected
-    assert verdict.reason == ("" if expected == "complete" else "hour_missing")
+    assert (verdict.status, verdict.funding_usd) == ("complete", Decimal("-0.0003"))
 
 
 def test_entries_before_the_round_are_left_out() -> None:
@@ -637,21 +675,18 @@ def test_other_contracts_and_other_entries_are_left_out() -> None:
     When: The log is judged.
     Then: The sum is the one of the round alone.
     """
-    log, executed = _round()
-    plain = _judge(log, executed)
-    first = log.entries[3]
-    log.entries += [
-        replace(first, entry_id=601, contract=_ETH),
-        replace(first, entry_id=602, contract="", asset=_ETH),
-        replace(first, entry_id=603, contract="", funding=None, kind="transfer"),
-        replace(first, entry_id=604, asset=_BTC, funding=None, new_balance=first.old_balance),
-    ]
-    log.entries.sort(key=lambda entry: entry.booked_at)
-    log.entries = [replace(item, entry_id=index) for index, item in enumerate(log.entries, 1)]
+    log = _Log()
+    executed = {"a": log.trade(_at(16, 1), "a", "0.0003")}
+    log.hour(17, "-0.0004")
+    log.hour(17, "0.0009", contract=_ETH)
+    log.add(_at(17, 20), _ETH, contract="", funding=Decimal("0.0009"))
+    log.hour(18, "25", kind="transfer", contract="", funding=None)
+    log.add(_at(18, 30), _BTC)
+    executed["b"] = log.trade(_at(18, 40), "b", "-0.0003", funding="0.0001")
 
     verdict = _judge(log, executed)
 
-    assert (verdict.status, verdict.funding_usd) == ("complete", plain.funding_usd)
+    assert (verdict.status, verdict.funding_usd) == ("complete", Decimal("-0.0003"))
 
 
 def test_booking_after_the_end_of_the_round_still_counts() -> None:
@@ -796,7 +831,7 @@ def test_position_without_its_size_is_refused(field: str) -> None:
 def test_confirmed_executions_keep_the_booked_fee(is_alone: bool) -> None:
     """The log proves what was traded even if the funding can't be given to the round.
 
-    Given: A round whose closing has another fee in the history of executions than in the
+    Given: A round whose closing has more decimals in the history of executions than in the
         account log, alone or next to a trade by hand.
     When: The log is judged.
     Then: Both executions are there, oldest first, with the fee that was booked.
@@ -806,8 +841,8 @@ def test_confirmed_executions_keep_the_booked_fee(is_alone: bool) -> None:
     if not is_alone:
         log.trade(_at(9, 20), "somebody", "0.0001")
         log.trade(_at(9, 30), "somebody else", "-0.0001")
-    closing = log.trade(_at(9, 50), "a", "-0.0002", price="94010.5", fee="-0.0019")
-    executed = {"a": replace(closing, fee=Decimal("0.0094"))} | executed
+    closing = log.trade(_at(9, 50), "a", "-0.0002", price="94010.5", fee="0.0094")
+    executed = {"a": replace(closing, fee=Decimal("0.00940105"))} | executed
 
     verdict = judge_round_funding(log.entries, RoundTrades(_BTC, executed, True), _LATER)
 
@@ -819,7 +854,7 @@ def test_confirmed_executions_keep_the_booked_fee(is_alone: bool) -> None:
             "b", "order-b", TradeSideEnum.BUY, _at(9, 5), size, price, Decimal("0.0141")
         ),
         RoundExecution(
-            "a", "order-a", TradeSideEnum.SELL, _at(9, 50), size, price, Decimal("-0.0019")
+            "a", "order-a", TradeSideEnum.SELL, _at(9, 50), size, price, Decimal("0.0094")
         ),
     )
 

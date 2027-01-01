@@ -5,13 +5,11 @@ under ``event.execution.execution``. The order has an account UID, tradeable, di
 and client ID. The execution example shows no fee currency.
 https://docs.kraken.com/api-reference/account-history/get-execution-events
 
-The REST account log example shows ``execution``, ``fee`` and ``collateral``; the
-account-log feed documents ``collateral`` as the entry's currency and ``execution``
-as the associated execution UID. Require corroborating USD futures trade entries.
-Entries of the account log that Kraken sent us named the currency as ``asset`` instead.
-:mod:`snapper.infrastructure.exchanges.kraken_futures_funding_log` judges the funding.
+The account log is the only place that says what Kraken has charged. It names the currency
+as ``asset`` and leaves ``collateral`` empty, and it rounds every amount to four decimals. So
+its fee differs from the one of the execution by less than 0.0001 US dollars.
+:mod:`snapper.infrastructure.exchanges.kraken_futures_funding_log` matches both histories.
 https://docs.kraken.com/api-reference/account-history/get-account-log
-https://docs.kraken.com/exchange/api-reference/futures-websocket/account_log
 
 The history connection sends no nonce, which Kraken documents as optional. Its
 limited GET requests use a separate private egress transport and history budget.
@@ -47,7 +45,6 @@ from loguru import logger
 from snapper.core.futures_keeper_funding import FundingVerdict
 from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import MAX_CLOCK_GAP
-from snapper.core.futures_target_keeper import SETTLE_TIME
 from snapper.core.futures_target_keeper import KeeperOrderState
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
@@ -65,9 +62,8 @@ _HOST = {"production": "futures.kraken.com", "demo": "demo-futures.kraken.com"}
 _SYMBOL = {"BTC-USD-PERP": "PF_XBTUSD", "ETH-USD-PERP": "PF_ETHUSD"}
 _EXECUTION_COUNT = 100
 _MAX_EXECUTION_PAGES = 4
-_LOG_COUNT = 50
-_FUNDING_LOG_COUNT = 500
-_MAX_FUNDING_LOG_PAGES = 10
+_LOG_COUNT = 500
+_MAX_LOG_PAGES = 10
 _BALANCE_DECIMALS = 8
 _REFUSALS = frozenset(
     {
@@ -81,8 +77,6 @@ _REFUSALS = frozenset(
         "unknownError",
     }
 )
-_MAX_WINDOW = timedelta(hours=48)
-_PADDING = SETTLE_TIME + MAX_CLOCK_GAP
 _LOOKUP_TIMEOUT = 15.0
 _HOUR = timedelta(hours=1)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -332,80 +326,6 @@ def _covers_orders(found: dict[str, OwnExecution], orders: dict[str, KeeperOrder
     return bool(found) and all(totals[key] == order.executed for key, order in orders.items())
 
 
-async def _usd_fees(history: _History, window: _Window, found: dict[str, OwnExecution]) -> Decimal:
-    """Verify the currency of every execution fee using a complete futures trade log page."""
-    page, _, token = await history.get(
-        "account-log",
-        {
-            "since": window.since,
-            "before": window.before,
-            "count": _LOG_COUNT,
-            "info": "futures trade",
-        },
-    )
-    rows = _rows(page, "logs")
-    if token is not None or len(rows) >= _LOG_COUNT:
-        raise _IncompleteHistoryError
-    confirmed: set[str] = set()
-    for raw in rows:
-        row = _object(raw)
-        uid = row.get("execution")
-        if not isinstance(uid, str) or uid not in found:
-            continue
-        if row.get("info") != "futures trade" or str(row.get("contract")).upper() != window.symbol:
-            continue
-        fee = row.get("fee")
-        if fee is None:
-            continue
-        if str(row.get("collateral")).upper() != "USD" or _decimal(fee) != found[uid].fee:
-            raise _IncompleteHistoryError
-        confirmed.add(uid)
-    if confirmed != found.keys():
-        raise _IncompleteHistoryError
-    return sum((fill.fee for fill in found.values()), _ZERO)
-
-
-async def read_round_fee(
-    round_: KeeperRound,
-    account_digest: str,
-    credential: KrakenHistoryCredential,
-) -> Decimal | None:
-    """Return a proven USD fee for a finished live keeper round.
-
-    Args:
-        round_: The journal snapshot for one finished live round.
-        account_digest: Existing binding for the round's Kraken account and environment.
-        credential: Stored Kraken Futures credential and its selected environment.
-
-    Returns:
-        The signed fee total in USD, or None when complete evidence is unavailable.
-
-    Raises:
-        HistoryAccessDeniedError: Kraken rejected authentication or access to history.
-    """
-    finished = round_.finished_at
-    if finished is None or round_.first.scope.mode != "live":
-        return None
-    orders = _orders(round_)
-    since = min(state.sent_at for state in orders.values()) - _PADDING
-    before = max(finished, round_.last_sent_at) + _PADDING
-    if before - since > _MAX_WINDOW:
-        return None
-    if any(order.outcome is None and order.executed != order.size for order in orders.values()):
-        return None
-    if round_.has_unknown_result:
-        return None
-    window = _window(since, before, round_)
-    try:
-        async with _open_history(credential, account_digest) as history:
-            found = await _executions(history, window, orders)
-            return (
-                await _usd_fees(history, window, found) if _covers_orders(found, orders) else None
-            )
-    except AllRoutesQuarantinedError, HTTPError, DecimalException, TimeoutError, ValueError:
-        return None
-
-
 def _name(raw: object) -> str:
     """Read an optional name in capital letters, empty without one."""
     return _text(raw).upper() if raw else ""
@@ -439,6 +359,7 @@ def _log_entry(raw: object) -> FundingLogEntry:
         asset=_name(row.get("asset")),
         collateral=_name(row.get("collateral")),
         execution=_text(execution) if execution else "",
+        account=_name(row.get("margin_account")),
         old_balance=_balance(row.get("old_balance")),
         new_balance=_balance(row.get("new_balance")),
         profit=_amount(row.get("realized_pnl")),
@@ -457,11 +378,11 @@ async def _account_log(history: _History, window: _Window) -> list[FundingLogEnt
         "since": window.since,
         "before": window.before,
         "sort": "asc",
-        "count": _FUNDING_LOG_COUNT,
+        "count": _LOG_COUNT,
     }
     found: list[FundingLogEntry] = []
     cursor = 0
-    for _ in range(_MAX_FUNDING_LOG_PAGES):
+    for _ in range(_MAX_LOG_PAGES):
         page, _, token = await history.get("account-log", params)
         rows = [_log_entry(raw) for raw in _rows(page, "logs")]
         ids = [row.entry_id for row in rows]
@@ -470,7 +391,7 @@ async def _account_log(history: _History, window: _Window) -> list[FundingLogEnt
         if min(ids, default=cursor) < cursor:
             raise _IncompleteHistoryError("the account log goes back")
         found.extend(rows)
-        if len(rows) < _FUNDING_LOG_COUNT:
+        if len(rows) < _LOG_COUNT:
             return found
         if ids != sorted(ids):
             raise _IncompleteHistoryError("a full page of the account log isn't in order")
@@ -494,7 +415,7 @@ async def _judge_funding(
 async def read_round_funding(
     round_: KeeperRound, account_digest: str, credential: KrakenHistoryCredential, now: datetime
 ) -> RoundFunding | None:
-    """Read the funding that Kraken has booked for a live round so far.
+    """Read the funding and the fees that Kraken has booked for a live round so far.
 
     The log is read from the full hour before the first order on, and for a finished round
     until the first full hour after its end. Another round or somebody else can have traded
@@ -529,7 +450,7 @@ async def read_round_funding(
     ) as error:
         is_ours = isinstance(error, (FundingLogError, _IncompleteHistoryError))
         detail = str(error) if is_ours else type(error).__name__
-        logger.warning("Futures funding: reading {} failed: {}", first.client_order_id, detail)
+        logger.warning("Futures history: reading {} failed: {}", first.client_order_id, detail)
         return None
     return RoundFunding(
         round_public_id=first.client_order_id,

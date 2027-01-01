@@ -2005,21 +2005,29 @@ executor does. It uses the credential's demo or production environment and
 defaults to production for credentials that omit the environment.
 
 The JSON output shows `estimated_fee_usd` beside `real_fee_usd`. The estimate
-uses 0.05% of the executed value recorded by the keeper. A zero or negative real
-fee represents a verified zero charge or rebate. `null` means the real USD fee
-is unknown. `history_access_denied` means Kraken refused authentication or
-history access with the stored key. The command needs the round's saved account
-binding, complete execution quantities for each order, and corroborating USD
-currency evidence.
-It excludes funding and leaves unknown and non-USD currencies unconverted.
+uses 0.05% of the executed value recorded by the keeper. The real fee is what
+Kraken's account log booked for the round's executions. Kraken rounds each fee to
+0.0001 USD, so the two can differ a little. A zero or negative real fee is a
+verified zero charge or rebate. Funding isn't part of it.
+
+`null` means that the real fee isn't proven. `real_fee_status` says why:
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | The log confirms every execution, and the change of the balance agrees with each fee. |
+| `unknown` | The keeper itself doesn't know how the round ended. |
+| `missing_account_binding` | The round has no saved Kraken account. |
+| `wallet_credential_unavailable` | The wallet has no usable Kraken Futures key. |
+| `history_access_denied` | Kraken refuses this key to read the account history. |
+| `history_unreadable` | Kraken didn't answer, or its answer contradicts itself. The warning in the output names the problem. |
+| `execution_missing`, `entry_missing`, `trade_unclear`, `other_currency` | The history doesn't prove the trades, see [the table below](#funding-of-the-live-rounds). |
 
 The lookup follows executor egress policy in the CLI process. It uses the private
 route by default, or tries the configured executor VPN path first when opted in.
 The history connection has no nonce and is separate from the keeper's clients.
-The lookup covers up to 48 hours around the round, up to four execution pages,
-and one account-log page. Rate limiting or a full account-log page leaves the
-real fee unknown.
-The lookup can delay other readers that use Kraken's [history request budget][kraken-history-budget].
+The lookup reads the executions and the account log from the full hour before the
+round until the one after it, with up to four and ten pages.
+It can delay other readers that use Kraken's [history request budget][kraken-history-budget].
 Keeper order requests and fill recovery use the separate derivatives budget.
 The fee comparison is read-only and serves operator review. Trading and loss
 accounting continue to use their existing journal evidence.
@@ -2039,11 +2047,13 @@ key that may read the account history, like `round-fee`.
     while the round held the position. The position has to start and end at zero,
     and nobody else may trade the contract in between.
 - **When it is complete:** every execution has its entry in money and its entry for
-    the position. Profit, fee and funding explain each change of the balance, the
-    profit is the one that the prices give, and every full hour of the open
-    position has its own booking. Otherwise the amount stays `partial` or
-    `unassigned`. Kraken keeps the balance with four decimals, so it doesn't book
-    funding below that when a position closes, and it isn't counted here either.
+    the position. Profit, fee and funding explain each change of the balance, and
+    profit and fee are the ones of the execution. Each entry in USD begins with the
+    balance that the one before left, so no booking is missing. Otherwise the
+    amount stays `partial` or `unassigned`.
+- **Small positions:** Kraken rounds every amount to 0.0001 USD and books nothing
+    if that gives zero. So a small position can be open over a full hour and have
+    no funding at all. Its reading is complete with zero.
 - **Where:** `futures_keeper_round_funding` holds one row per round with Kraken's
     ID and time of every booking, the executions with their prices and booked
     fees, and the part of the log that was read. A complete reading is final. A
@@ -2062,10 +2072,10 @@ an amount:
 | --- | --- | --- |
 | `partial` | `round_open` | The round still holds its position. |
 | `partial` | `hour_open` | The first full hour after the end isn't over yet. |
-| `partial` | `hour_missing` | A full hour of the open position has no booking. |
+| `partial` | `balance_gap` | The balance in USD changed between two entries, so the log lacks one. |
 | `partial` | `execution_missing` | Kraken's history lacks an execution of our orders. |
 | `partial` | `entry_missing` | The log lacks an entry of a trade. |
-| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking without its balance, or a profit that the prices don't give. |
+| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking without its balance, or a profit or a fee that the execution doesn't give. |
 | `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution. |
 | `unassigned` | `other_currency` | An amount isn't in USD. |
 | `unassigned` | `contract_missing` | Funding names no contract. |

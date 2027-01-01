@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -45,6 +46,8 @@ _AT = datetime(2026, 8, 24, 10, tzinfo=UTC)
 _TIME = int(_AT.timestamp() * 1000)
 _KEY = "invented-history-key"
 _SECRET = "dGVzdC1zZWNyZXQ="
+_NOW = _AT + timedelta(hours=5)
+_BINDING = keeper_account_digest(_ACCOUNT, "demo")
 
 
 @pytest.fixture
@@ -149,43 +152,110 @@ def _events(fills: list[dict[str, object]], **extra: object) -> _Page:
     )
 
 
-def _log_entry(uid: str, fee: float | int, **extra: object) -> dict[str, object]:
-    """Build an invented account-log entry with an explicit fee and currency."""
+def _logs(entries: Sequence[object], **extra: object) -> dict[str, object]:
+    """Wrap account log entries in the documented page."""
+    return {"accountUid": _ACCOUNT, "logs": entries} | extra
+
+
+def _booking(entry_id: int, minute: float, **values: object) -> dict[str, object]:
+    """Build one account log entry with every field that Kraken documents.
+
+    The balance stays the same unless the values say something else.
+    """
     entry: dict[str, object] = {
+        "id": entry_id,
+        "date": (_AT + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z"),
+        "asset": "usd",
         "info": "futures trade",
-        "execution": uid,
-        "fee": fee,
-        "collateral": "usd",
-        "contract": "PF_ETHUSD",
+        "booking_uid": f"invented-{entry_id}",
+        "margin_account": "flex",
+        "old_balance": 12.5,
+        "new_balance": 12.5,
+        "old_average_entry_price": None,
+        "new_average_entry_price": None,
+        "trade_price": None,
+        "mark_price": None,
+        "realized_pnl": None,
+        "fee": None,
+        "execution": "",
+        "collateral": None,
+        "contract": "pf_ethusd",
+        "funding_rate": None,
+        "realized_funding": None,
     }
-    return entry | extra
+    return entry | values
 
 
-def _log(*entries: dict[str, object]) -> _Page:
-    """Encode a complete account-log page."""
-    return _Page(json.dumps({"accountUid": _ACCOUNT, "logs": entries}))
+def _traded(
+    entry_id: int, minute: float, uid: str, sizes: tuple[str, str], **money: object
+) -> list[dict[str, object]]:
+    """Build both entries of one execution, first the money and then the position."""
+    size = {"asset": "pf_ethusd", "old_balance": sizes[0], "new_balance": sizes[1]}
+    return [
+        _booking(entry_id, minute, execution=uid, **money),
+        _booking(entry_id + 1, minute, execution=uid, **size),
+    ]
+
+
+def _whole_log(first: str = "0.074", last: str = "-0.109") -> list[dict[str, object]]:
+    """Build the log of the finished round, with the funding of an hour and of the closing.
+
+    Each balance follows from the one before. Two values have the noise of a binary fraction.
+    """
+    opened = Decimal("12.5") - Decimal(first)
+    hour = opened - Decimal("0.0012")
+    closed = hour - Decimal(last) - Decimal("0.0003")
+    money = {"old_balance": str(opened), "new_balance": str(opened)}
+    hourly = {"info": "funding rate change", "funding_rate": -0.7, "realized_funding": -0.0012}
+    closing = {"realized_pnl": 0.0, "fee": last, "realized_funding": -0.0003}
+    return [
+        _booking(70, -50, info="transfer", contract=None, asset="eur", old_balance=None),
+        *_traded(71, 0, "fill-alpha", ("0", "0.013"), fee=first, new_balance=str(opened)),
+        *_traded(73, 0, "fill-beta", ("0.013", "0.021000000000000001"), fee=0, **money),
+        _booking(75, 0.01, old_balance=str(opened), new_balance=float(hour), **hourly),
+        *_traded(
+            76,
+            10,
+            "fill-gamma",
+            ("0.021", "0"),
+            old_balance=float(hour),
+            new_balance=f"{closed}00000000001",
+            **closing,
+        ),
+    ]
+
+
+async def _funding(
+    round_: KeeperRound,
+    now: datetime = _NOW,
+    secret: str = _SECRET,
+    environment: KrakenHistoryEnvironment = KrakenHistoryEnvironment.DEMO,
+) -> RoundFunding | None:
+    """Read the funding with a fake key and a demo-bound account digest."""
+    credential = KrakenHistoryCredential(environment, _KEY, secret)
+    return await history.read_round_funding(round_, _BINDING, credential, now)
 
 
 async def _lookup(
     round_: KeeperRound, environment: KrakenHistoryEnvironment = KrakenHistoryEnvironment.DEMO
 ) -> Decimal | None:
-    """Read with a fake key and a demo-bound account digest."""
-    binding = keeper_account_digest(_ACCOUNT, "demo")
-    return await history.read_round_fee(
-        round_, binding, KrakenHistoryCredential(environment, _KEY, _SECRET)
-    )
+    """Add up the fees that the log confirms, or return None if it doesn't confirm them all."""
+    reading = await _funding(round_, environment=environment)
+    if reading is None or reading.verdict.executions is None:
+        return None
+    return sum((execution.fee_usd for execution in reading.verdict.executions), Decimal(0))
 
 
-async def test_history_skips_finished_round_with_missing_close(
+async def test_execution_that_the_journal_does_not_know_is_not_the_rounds(
     monkeypatch: pytest.MonkeyPatch,
     round_: KeeperRound,
     fills: list[dict[str, object]],
 ) -> None:
-    """Keep the round fee unknown when a closing execution is missing from the journal.
+    """A round whose closing got lost isn't flat in Kraken's log.
 
     Given: History includes the first close but the journal records only an empty retry.
-    When: The keeper finishes the round and requests its actual fee.
-    Then: The client skips history instead of reporting only the opening fee.
+    When: The keeper finishes the round and its funding is read.
+    Then: The position is left after the round's own orders, so the funding is unassigned.
 
     Args:
         monkeypatch: Installs the offline HTTP session.
@@ -205,29 +275,29 @@ async def test_history_skips_finished_round_with_missing_close(
     )
     (finished,) = read_rounds(records)
     assert finished.has_unknown_result
-    logs = _log(
-        _log_entry("fill-alpha", 0.074),
-        _log_entry("fill-beta", 0),
-        _log_entry("fill-gamma", -0.109),
+    _install_transport(
+        monkeypatch, _Session([_events(fills), _Page(json.dumps(_logs(_whole_log())))])
     )
-    session = _Session([_events(fills), logs])
-    _install_transport(monkeypatch, session)
-    assert await _lookup(finished) is None
-    assert not session.calls
+
+    reading = await _funding(finished)
+
+    assert reading is not None
+    assert (reading.verdict.status, reading.verdict.reason) == ("unassigned", "position_left")
 
 
-@pytest.mark.parametrize("fees", [(0.074, -0.109), (0, 0)])
+@pytest.mark.parametrize("fees", [("0.074", "-0.109"), ("0", "0")])
 async def test_history_deduplicates_and_preserves_signed_fees(
     monkeypatch: pytest.MonkeyPatch,
     round_: KeeperRound,
     fills: list[dict[str, object]],
-    fees: tuple[float, float],
+    fees: tuple[str, str],
 ) -> None:
     """Compare a complete round using only its signed, currency-proven executions.
 
-    Given: Several pages containing a repeated execution and unrelated executions and bookings.
+    Given: Several pages containing a repeated execution and unrelated executions, and a log
+        that has rounded the fees and repeats an entry.
     When: The bounded history requests retrieve all executions and their currency evidence.
-    Then: The client sums each fill once with Decimal and keeps zero and rebates as real values.
+    Then: The client sums each fee of the log once and keeps zero and rebates as real values.
 
     Args:
         monkeypatch: Installs the offline HTTP session.
@@ -236,8 +306,8 @@ async def test_history_deduplicates_and_preserves_signed_fees(
         fees: Opening charge and closing rebate or verified zero amounts.
     """
     first_fee, last_fee = fees
-    fills[0]["orderData"] = {"fee": str(first_fee)}
-    fills[2]["orderData"] = {"fee": str(last_fee)}
+    fills[0]["orderData"] = {"fee": str(Decimal(first_fee) + Decimal("0.00004"))}
+    fills[2]["orderData"] = {"fee": str(Decimal(last_fee) - Decimal("0.00004"))}
     order = {
         "clientId": round_.first.client_order_id,
         "accountUid": _ACCOUNT,
@@ -257,26 +327,17 @@ async def test_history_deduplicates_and_preserves_signed_fees(
     page = _events([fills[0], *foreign], continuationToken="next+/=")
     page.headers["Next-Continuation-Token"] = "next+/="
     repeated = _wire(fills[0]) | {"uid": "another-event-for-the-same-execution"}
+    log = _whole_log(first_fee, last_fee)
     session = _Session(
         [
             page,
             _events([fills[0]], elements=[repeated], continuationToken="other"),
             _events(fills[1:]),
-            _log(
-                _log_entry("fill-alpha", first_fee),
-                _log_entry("fill-beta", 0),
-                _log_entry("fill-gamma", last_fee),
-                _log_entry("fill-alpha", first_fee),
-                _log_entry("fill-alpha", 2, info="funding rate change"),
-                _log_entry("fill-alpha", 3, contract="PF_XBTUSD"),
-                _log_entry("foreign-exec", 2),
-                _log_entry("fill-alpha", 3) | {"fee": None},
-                _log_entry("unused", 2, info="funding rate change") | {"execution": None},
-            ),
+            _Page(json.dumps(_logs([*log, log[1]]))),
         ]
     )
     _install_transport(monkeypatch, session)
-    assert await _lookup(round_) == Decimal(str(first_fee)) + Decimal(str(last_fee))
+    assert await _lookup(round_) == Decimal(first_fee) + Decimal(last_fee)
     url, headers = session.calls[0].url, session.calls[0].headers
     assert url.host == "demo-futures.kraken.com"
     assert url.path == "/api/history/v3/executions"
@@ -284,7 +345,7 @@ async def test_history_deduplicates_and_preserves_signed_fees(
     assert "Nonce" not in headers
     assert headers["APIKey"] == _KEY
     assert headers["Authent"] == (
-        "p8dqOCbMPA62TUdvSjHfaua7LO08z6z+A4swwTrsefhjdUu8dJj1806mk14vlZevZuwspQRKNjLqJow6tTcYjw=="
+        "ifvydFY/NaK3eP77bOjucyT4Bq9wyueacxmHwaNuU9ai3X7ITS2flBDl0OJ2luy1g4elDCO1JfwupySFG7UETw=="
     )
     assert session.calls[1].url.query.endswith(b"continuation_token=next%2B%2F%3D")
     assert session.calls[3].url.path == "/api/history/v3/account-log"
@@ -324,10 +385,6 @@ async def test_history_deduplicates_and_preserves_signed_fees(
         "price",
         "no-price",
         "unresolved",
-        "long",
-        "unfinished",
-        "dry-run",
-        "secret",
     ],
 )
 async def test_history_falls_back_when_execution_evidence_is_incomplete(
@@ -351,12 +408,7 @@ async def test_history_falls_back_when_execution_evidence_is_incomplete(
     pages, round_, environment = _execution_problem(monkeypatch, round_, fills, problem)
     session = _Session(pages)
     _install_transport(monkeypatch, session)
-    if problem == "secret":
-        invalid = KrakenHistoryCredential(environment, _KEY, "invalid base64!")
-        found = await history.read_round_fee(round_, "unused", invalid)
-    else:
-        found = await _lookup(round_, environment)
-    assert found is None
+    assert await _lookup(round_, environment) is None
     assert all(request.url.path.endswith("/executions") for request in session.calls)
 
 
@@ -366,34 +418,18 @@ def _execution_problem(
     fills: list[dict[str, object]],
     problem: str,
 ) -> tuple[list[_Page | BaseException], KeeperRound, KrakenHistoryEnvironment]:
-    """Build the selected timeout, malformed response or inappropriate round."""
+    """Build the selected timeout, malformed response or a round with an unknown outcome."""
     page = _events(fills, continuationToken="same-token")
-    valid_order = round_.openings[0]
-    variants = {
-        "long": replace(round_, finished_at=_AT + timedelta(days=3)),
-        "unfinished": replace(round_, finished_at=None),
-        "dry-run": replace(
-            round_,
-            openings=(
-                replace(
-                    valid_order,
-                    order=replace(
-                        valid_order.order, scope=replace(round_.first.scope, mode="dry_run")
-                    ),
-                ),
-            ),
-        ),
-        "unresolved": replace(
-            round_, openings=(replace(valid_order, executed=Decimal(0), outcome=None),)
-        ),
-    }
+    if problem == "unresolved":
+        opening = replace(round_.openings[0], executed=Decimal(0), outcome=None)
+        round_ = replace(round_, openings=(opening,))
     if problem in {"full", "overflow"}:
         monkeypatch.setattr(history, "_EXECUTION_COUNT", 3)
     if problem == "token-disagreement":
         page.headers["Next-Continuation-Token"] = "another-token"
     return (
         _bad_pages(fills, page)[problem],
-        variants.get(problem, round_),
+        round_,
         (
             KrakenHistoryEnvironment.PRODUCTION
             if problem == "environment"
@@ -433,30 +469,34 @@ def _bad_pages(
         "fee-text": [_events([fills[0] | {"orderData": {"fee": "?"}}, *fills[1:]])],
         "fee-infinite": [_events([fills[0] | {"orderData": {"fee": "Infinity"}}, *fills[1:]])],
         "timestamp-type": [_events([fills[0] | {"timestamp": str(_TIME)}, *fills[1:]])],
-        "timestamp-outside": [_events([fills[0] | {"timestamp": _TIME - 300000}, *fills[1:]])],
+        "timestamp-outside": [_events([fills[0] | {"timestamp": _TIME - 7_200_000}, *fills[1:]])],
         "quantity": [_events([fills[0] | {"quantity": "0"}, *fills[1:]])],
         "price": [_events([fills[0] | {"price": "0"}, *fills[1:]])],
         "no-price": [_events([fills[0] | {"price": None}, *fills[1:]])],
-        "unresolved": [],
-        "long": [],
-        "unfinished": [],
-        "dry-run": [],
-        "secret": [],
+        "unresolved": [_events(fills)],
     }
 
 
 @pytest.mark.parametrize(
-    "problem", ["currency", "missing", "full", "continued", "different-fee", "bad-fee"]
+    "values",
+    [
+        {"collateral": "FEE"},
+        {"asset": "eur"},
+        {"fee": "0.075"},
+        {"fee": True},
+        {"execution": "fill-foreign"},
+    ],
 )
 async def test_history_requires_complete_usd_bookings(
     monkeypatch: pytest.MonkeyPatch,
     round_: KeeperRound,
     fills: list[dict[str, object]],
-    problem: str,
+    values: dict[str, object],
 ) -> None:
     """Check that execution amounts alone cannot prove a USD fee.
 
-    Given: Complete executions with incomplete or conflicting account-log evidence.
+    Given: Complete executions, and a log whose first entry in money has another currency, a
+        fee that its balance doesn't show, a damaged fee, or another execution.
     When: Kraken's reported fees are compared with the trade bookings.
     Then: The real USD fee stays unknown.
 
@@ -464,20 +504,11 @@ async def test_history_requires_complete_usd_bookings(
         monkeypatch: Installs the offline HTTP session.
         round_: Journal round selected for reconciliation.
         fills: Invented matches for the opening and closing orders.
-        problem: Condition that makes a trade booking unusable.
+        values: What is wrong with the entry.
     """
-    beta = _log_entry("fill-beta", 0)
-    gamma = _log_entry("fill-gamma", -0.109)
-    alpha = _log_entry("fill-alpha", 0.074)
-    logs = {
-        "currency": _log(alpha | {"collateral": "FEE"}, beta, gamma),
-        "missing": _log(beta, gamma),
-        "full": _log(*([alpha] * 48), beta, gamma),
-        "continued": replace(_log(alpha, beta, gamma), headers={"Next-Continuation-Token": "more"}),
-        "different-fee": _log(alpha | {"fee": 0.075}, beta, gamma),
-        "bad-fee": _log(alpha | {"fee": True}, beta, gamma),
-    }
-    session = _Session([_events(fills), logs[problem]])
+    log = _whole_log()
+    log[1] |= values
+    session = _Session([_events(fills), _Page(json.dumps(_logs(log)))])
     _install_transport(monkeypatch, session)
     assert await _lookup(round_) is None
     assert len(session.calls) == 2
@@ -507,15 +538,11 @@ async def test_history_denial_has_no_private_details(
     _install_transport(monkeypatch, session)
     credential = KrakenHistoryCredential(KrakenHistoryEnvironment.DEMO, _KEY, _SECRET)
     with pytest.raises(HistoryAccessDeniedError) as error:
-        await history.read_round_fee(round_, keeper_account_digest(_ACCOUNT, "demo"), credential)
+        await history.read_round_funding(round_, _BINDING, credential, _NOW)
     assert not error.value.args
     assert error.value.__cause__ is None
     assert _SECRET not in caplog.text + repr(credential) + repr(error.value) + repr(session.calls)
     assert _KEY not in repr(credential)
-
-
-_NOW = _AT + timedelta(hours=5)
-_BINDING = keeper_account_digest(_ACCOUNT, "demo")
 
 
 @pytest.fixture
@@ -527,67 +554,6 @@ def log_messages() -> Iterator[list[str]]:
         yield lines
     finally:
         logger.remove(sink)
-
-
-def _booking(entry_id: int, minute: float, **values: object) -> dict[str, object]:
-    """Build one account log entry with every field that Kraken documents.
-
-    The balance stays the same unless the values say something else.
-    """
-    entry: dict[str, object] = {
-        "id": entry_id,
-        "date": (_AT + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z"),
-        "asset": "usd",
-        "info": "futures trade",
-        "booking_uid": f"invented-{entry_id}",
-        "margin_account": "flex",
-        "old_balance": 12.5,
-        "new_balance": 12.5,
-        "old_average_entry_price": None,
-        "new_average_entry_price": None,
-        "trade_price": None,
-        "mark_price": None,
-        "realized_pnl": None,
-        "fee": None,
-        "execution": "",
-        "collateral": None,
-        "contract": "pf_ethusd",
-        "funding_rate": None,
-        "realized_funding": None,
-    }
-    return entry | values
-
-
-def _traded(
-    entry_id: int, minute: float, uid: str, sizes: tuple[float, float], **money: object
-) -> list[object]:
-    """Build both entries of one execution, first the money and then the position."""
-    size = {"asset": "pf_ethusd", "old_balance": sizes[0], "new_balance": sizes[1]}
-    return [
-        _booking(entry_id, minute, execution=uid, **money),
-        _booking(entry_id + 1, minute, execution=uid, **size),
-    ]
-
-
-def _whole_log() -> list[object]:
-    """Build the log of the finished round, with the funding of an hour and of the closing."""
-    hourly = {"info": "funding rate change", "funding_rate": -0.7, "realized_funding": -0.0012}
-    last = {"realized_pnl": 0.0, "fee": -0.109, "realized_funding": -0.0003}
-    return [
-        _booking(70, -50, info="transfer", contract=None, asset="eur", old_balance=None),
-        *_traded(71, 0, "fill-alpha", (0, 0.013), fee=0.074, new_balance=12.426),
-        *_traded(73, 0, "fill-beta", (0.013, 0.021000000000000001), fee=0),
-        _booking(75, 0.01, new_balance=12.4988, **hourly),
-        *_traded(76, 10, "fill-gamma", (0.021, 0), new_balance=12.608700000000001, **last),
-    ]
-
-
-async def _funding(
-    round_: KeeperRound, now: datetime = _NOW, secret: str = _SECRET
-) -> RoundFunding | None:
-    """Read the funding with a fake key and a demo-bound account digest."""
-    credential = KrakenHistoryCredential(KrakenHistoryEnvironment.DEMO, _KEY, secret)
-    return await history.read_round_funding(round_, _BINDING, credential, now)
 
 
 async def test_funding_reads_every_page_of_the_log(
@@ -605,7 +571,7 @@ async def test_funding_reads_every_page_of_the_log(
         round_: Finished round with its journal.
         fills: Its executions at Kraken.
     """
-    monkeypatch.setattr(history, "_FUNDING_LOG_COUNT", 4)
+    monkeypatch.setattr(history, "_LOG_COUNT", 4)
     log = _whole_log()
     session = _Session([_events(fills), _Page(json.dumps(_logs(log[:4])))])
     session.pages += [_Page(json.dumps(_logs(log[4:]))), _Page(json.dumps(_logs([])))]
@@ -656,11 +622,6 @@ async def test_funding_reads_every_page_of_the_log(
     }
     assert executions == bounds | {"tradeable": "PF_ETHUSD", "count": "100"}
     assert pages == [bounds, bounds | {"from": "74"}, bounds | {"from": "78"}]
-
-
-def _logs(entries: list[object], **extra: object) -> dict[str, object]:
-    """Wrap account log entries in the documented page."""
-    return {"accountUid": _ACCOUNT, "logs": entries} | extra
 
 
 @pytest.mark.parametrize("missing", [("old_balance", "new_balance"), ("new_balance",)])
@@ -724,7 +685,7 @@ async def test_funding_of_an_open_short_round_is_read_until_now(
         "orderData": {"fee": "0.03"},
     }
     log = [
-        *_traded(5, 0, "fill-short", (0, -0.021)),
+        *_traded(5, 0, "fill-short", ("0", "-0.021")),
         _booking(
             7, 60.01, info="funding rate change", realized_funding="0.002", new_balance="12.502"
         ),
@@ -830,7 +791,7 @@ async def test_funding_that_cannot_be_read_is_no_reading(
 
     assert await _funding(round_) is None
     assert log_messages == [
-        f"Futures funding: reading {round_.first.client_order_id} failed: {logged}"
+        f"Futures history: reading {round_.first.client_order_id} failed: {logged}"
     ]
 
 
@@ -864,14 +825,14 @@ async def test_funding_needs_pages_that_go_forward(
         case: Which entries of the whole log every page has, and how the problem is named.
     """
     pages, logged = case
-    monkeypatch.setattr(history, "_FUNDING_LOG_COUNT", 4)
+    monkeypatch.setattr(history, "_LOG_COUNT", 4)
     log = _whole_log()
     answers = [_Page(json.dumps(_logs([log[index] for index in page]))) for page in pages]
     _install_transport(monkeypatch, _Session([_events(fills), *answers]))
 
     assert await _funding(round_) is None
     assert log_messages == [
-        f"Futures funding: reading {round_.first.client_order_id} failed: {logged}"
+        f"Futures history: reading {round_.first.client_order_id} failed: {logged}"
     ]
 
 
@@ -889,8 +850,8 @@ async def test_funding_gives_up_on_an_endless_log(
         round_: Finished round with its journal.
         fills: Its executions at Kraken.
     """
-    monkeypatch.setattr(history, "_FUNDING_LOG_COUNT", 1)
-    monkeypatch.setattr(history, "_MAX_FUNDING_LOG_PAGES", 2)
+    monkeypatch.setattr(history, "_LOG_COUNT", 1)
+    monkeypatch.setattr(history, "_MAX_LOG_PAGES", 2)
     pages = [_Page(json.dumps(_logs([_booking(index, 0)]))) for index in (1, 2)]
     session = _Session([_events(fills), *pages])
     _install_transport(monkeypatch, session)

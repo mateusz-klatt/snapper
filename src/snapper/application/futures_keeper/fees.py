@@ -1,5 +1,7 @@
 """Read an operator's fee comparison using the selected wallet's credential."""
 
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
 
 from cryptography.fernet import InvalidToken
@@ -18,7 +20,7 @@ from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import HistoryAccessDeniedError
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryCredential
 from snapper.infrastructure.exchanges.kraken_futures_keeper_history import KrakenHistoryEnvironment
-from snapper.infrastructure.exchanges.kraken_futures_keeper_history import read_round_fee
+from snapper.infrastructure.exchanges.kraken_futures_keeper_history import read_round_funding
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_pool import initialize_executor_egress
 
@@ -29,7 +31,10 @@ _CREDENTIAL_ERRORS = (CredentialNotFoundError, InvalidToken, ValueError)
 async def _wallet_fee(
     repository: Repository, settings: SettingsService, round_: KeeperRound, account_digest: str
 ) -> tuple[Decimal | None, str]:
-    """Resolve the same wallet key and process-local egress preference as the executor."""
+    """Read what the account log booked, with the executor's wallet key and egress preference.
+
+    The status names the condition that failed if the log doesn't confirm every execution.
+    """
     try:
         values = await CredentialResolver(repository).get_credentials(
             exchange=_EXCHANGE, wallet_public_id=round_.first.scope.wallet_public_id
@@ -48,12 +53,19 @@ async def _wallet_fee(
         with executor_egress_scope(
             exchange=_EXCHANGE, operation="keeper_fee_history", prefer_vpn=prefer_vpn
         ):
-            real = await read_round_fee(round_, account_digest, credential)
+            reading = await read_round_funding(
+                round_, account_digest, credential, datetime.now(UTC)
+            )
     except HistoryAccessDeniedError:
         return None, "history_access_denied"
     finally:
         await settings.shutdown()
-    return real, "unknown" if real is None else "verified"
+    if reading is None:
+        return None, "history_unreadable"
+    if reading.verdict.executions is None:
+        return None, reading.verdict.reason
+    fees = (execution.fee_usd for execution in reading.verdict.executions)
+    return sum(fees, Decimal(0)), "verified"
 
 
 async def describe_round_fee(
