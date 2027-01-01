@@ -700,22 +700,33 @@ async def test_funding_needs_every_execution(
 @pytest.mark.parametrize(
     "failure",
     [
-        (_Page("private-error", status=429), "_IncompleteHistoryError"),
-        (ConnectError("invented connection failure"), "ConnectError"),
-        (TimeoutError(), "TimeoutError"),
-        (AllRoutesQuarantinedError("invented"), "AllRoutesQuarantinedError"),
-        (_Page(json.dumps(_logs([], accountUid=_FOREIGN))), "_IncompleteHistoryError"),
-        (_Page(json.dumps(_logs([], continuationToken="more"))), "_IncompleteHistoryError"),
-        (_Page(json.dumps(_logs([_booking(1, 0, id="1")]))), "_IncompleteHistoryError"),
-        (_Page(json.dumps(_logs([_booking(1, 0, date=None)]))), "_IncompleteHistoryError"),
-        (_Page(json.dumps(_logs([_booking(1, 0, date="today")]))), "ValueError"),
+        (_Page("private-error", status=429), "Kraken answered HTTP 429"),
         (
-            _Page(json.dumps(_logs([_booking(1, 0, date="2026-08-24T10:00:00")]))),
-            "_IncompleteHistoryError",
+            _Page('{"error":"apiLimitExceeded"}', status=400),
+            "Kraken refused the request: apiLimitExceeded",
+        ),
+        (ConnectError("a private host"), "ConnectError"),
+        (TimeoutError(), "TimeoutError"),
+        (AllRoutesQuarantinedError("a private route"), "AllRoutesQuarantinedError"),
+        (_Page(json.dumps(_logs([], accountUid=_FOREIGN))), "another account answered"),
+        (
+            _Page(json.dumps(_logs([], continuationToken="more"))),
+            "the account log has pages of another kind",
+        ),
+        (_Page(json.dumps({"accountUid": _ACCOUNT})), "the list of logs is missing"),
+        (
+            _Page(json.dumps(_logs([_booking(1, 0, id="1")]))),
+            "an entry has no ID or no time zone",
         ),
         (
+            _Page(json.dumps(_logs([_booking(1, 0, date="2026-08-24T10:00:00")]))),
+            "an entry has no ID or no time zone",
+        ),
+        (_Page(json.dumps(_logs([_booking(1, 0, date=None)]))), "a text is missing"),
+        (_Page(json.dumps(_logs([_booking(1, 0, date="today")]))), "ValueError"),
+        (
             _Page(json.dumps(_logs([_booking(1, 0, asset="pf_ethusd", old_balance=None)]))),
-            "_IncompleteHistoryError",
+            "a number is missing",
         ),
         (
             _Page(json.dumps(_logs([_booking(1, 0), _booking(1, 1)]))),

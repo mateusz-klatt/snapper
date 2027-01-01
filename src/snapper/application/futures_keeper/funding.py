@@ -90,6 +90,7 @@ class KrakenFundingSource:
         """
         account = await self.read_account()
         if account is None:
+            logger.info("Futures funding: the executor hasn't proved its Kraken account yet")
             return None
         return await read_round_funding(round_, account, self.credential, now)
 

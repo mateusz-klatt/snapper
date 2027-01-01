@@ -98,7 +98,7 @@ class HistoryAccessDeniedError(Exception):
 
 
 class _IncompleteHistoryError(ValueError):
-    """The bounded lookup cannot establish a real fee."""
+    """Kraken's answer doesn't prove what was asked. The text names no private value."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,24 +122,24 @@ class _Execution:
 def _object(raw: object) -> dict[str, object]:
     """Require a JSON object at the next level of the response."""
     if not isinstance(raw, dict):
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("an object is missing")
     return cast(dict[str, object], raw)
 
 
 def _text(raw: object) -> str:
     """Require a nonempty string from the response."""
     if not isinstance(raw, str) or not raw:
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("a text is missing")
     return raw
 
 
 def _decimal(raw: object) -> Decimal:
     """Read a finite Kraken decimal without passing through a binary float."""
     if type(raw) not in (str, int, Decimal):
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("a number is missing")
     value = Decimal(cast(str | int | Decimal, raw))
     if not value.is_finite():
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("a number isn't finite")
     return value
 
 
@@ -147,7 +147,7 @@ def _rows(page: dict[str, object], field: str) -> list[object]:
     """Require an array even on an empty page."""
     raw = page.get(field)
     if not isinstance(raw, list):
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError(f"the list of {field} is missing")
     return cast(list[object], raw)
 
 
@@ -158,7 +158,7 @@ def _continuation(page: dict[str, object], header: str | None) -> str | None:
         return header
     token = _text(body)
     if header is not None and header != token:
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("the next page has two names")
     return token
 
 
@@ -195,17 +195,17 @@ class _History:
             if response.status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
                 raise HistoryAccessDeniedError
             if response.status_code not in {HTTPStatus.OK, HTTPStatus.BAD_REQUEST}:
-                raise _IncompleteHistoryError
+                raise _IncompleteHistoryError(f"Kraken answered HTTP {response.status_code}")
             page = _object(
                 json.loads(await response.aread(), parse_float=Decimal, parse_constant=Decimal)
             )
             if page.get("error") == "authenticationError":
                 raise HistoryAccessDeniedError
             if response.status_code != HTTPStatus.OK:
-                raise _IncompleteHistoryError
+                raise _IncompleteHistoryError(f"Kraken refused the request: {page.get('error')}")
             account = _text(page.get("accountUid"))
             if keeper_account_digest(account, self.environment) != self.account_digest:
-                raise _IncompleteHistoryError
+                raise _IncompleteHistoryError("another account answered")
             token = _continuation(page, response.headers.get("Next-Continuation-Token"))
         finally:
             await response.aclose()
@@ -255,7 +255,7 @@ def _matching_execution(
     stamp = execution.get("timestamp")
     quantity = _decimal(execution.get("quantity"))
     if type(stamp) is not int or not window.since <= stamp < window.before or quantity <= 0:
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("an execution has a wrong time or size")
     fee = _decimal(_object(execution.get("orderData")).get("fee"))
     return _text(execution.get("uid")), _Execution(client_id, quantity, fee)
 
@@ -273,7 +273,7 @@ def _collect_executions(
         if match is not None:
             uid, fill = match
             if found.setdefault(uid, fill) != fill:
-                raise _IncompleteHistoryError
+                raise _IncompleteHistoryError("one execution came with different values")
 
 
 async def _executions(
@@ -297,15 +297,15 @@ async def _executions(
             or page["len"] != len(rows)
             or len(rows) > _EXECUTION_COUNT
         ):
-            raise _IncompleteHistoryError
+            raise _IncompleteHistoryError("a page of executions has a wrong length")
         _collect_executions(rows, account, window, orders, found)
         if token is None and len(rows) < _EXECUTION_COUNT:
             return found
         if not token or token in tokens or not rows:
-            raise _IncompleteHistoryError
+            raise _IncompleteHistoryError("the executions have no next page")
         tokens.add(token)
         params["continuation_token"] = token
-    raise _IncompleteHistoryError
+    raise _IncompleteHistoryError("there are too many executions")
 
 
 def _covers_orders(found: dict[str, _Execution], orders: dict[str, KeeperOrderState]) -> bool:
@@ -409,7 +409,7 @@ def _log_entry(raw: object) -> FundingLogEntry:
     entry_id, execution, funding = (row.get(key) for key in ("id", "execution", "realized_funding"))
     booked_at = datetime.fromisoformat(_text(row.get("date")))
     if type(entry_id) is not int or booked_at.tzinfo is None:
-        raise _IncompleteHistoryError
+        raise _IncompleteHistoryError("an entry has no ID or no time zone")
     asset = _name(row.get("asset"))
     return FundingLogEntry(
         entry_id=entry_id,
@@ -440,12 +440,12 @@ async def _account_log(history: _History, window: _Window) -> list[FundingLogEnt
         page, _, token = await history.get("account-log", params)
         rows = [_log_entry(raw) for raw in _rows(page, "logs")]
         if token is not None:
-            raise _IncompleteHistoryError
+            raise _IncompleteHistoryError("the account log has pages of another kind")
         found.extend(rows)
         if len(rows) < _FUNDING_LOG_COUNT:
             return found
         params["from"] = max(row.entry_id for row in found) + 1
-    raise _IncompleteHistoryError
+    raise _IncompleteHistoryError("the account log is too long")
 
 
 async def _judge_funding(
@@ -503,7 +503,8 @@ async def read_round_funding(
         TimeoutError,
         ValueError,
     ) as error:
-        detail = str(error) if isinstance(error, FundingLogError) else type(error).__name__
+        is_ours = isinstance(error, (FundingLogError, _IncompleteHistoryError))
+        detail = str(error) if is_ours else type(error).__name__
         logger.warning("Futures funding: reading {} failed: {}", first.client_order_id, detail)
         return None
     return RoundFunding(

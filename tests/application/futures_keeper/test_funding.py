@@ -305,12 +305,15 @@ async def test_task_survives_every_error_and_ends_with_the_executor(
     assert log_messages == ["Futures funding: a pass failed: OSError"]
 
 
-async def test_source_reads_only_for_the_proven_account(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_source_reads_only_for_the_proven_account(
+    monkeypatch: pytest.MonkeyPatch, log_messages: list[str]
+) -> None:
     """Without the account that the executor proved, an answer can't be trusted.
 
     Given: An executor whose account isn't proven yet, and then is.
     When: The source is asked for a round.
-    Then: Only the second question reaches Kraken, with the key and the account.
+    Then: Only the second question reaches Kraken, with the key and the account, and the log
+        says why the first one didn't.
     """
     round_ = _round(closed_strategy_round())
     answer = _reading(round_, _COMPLETE, _DUE)
@@ -323,6 +326,7 @@ async def test_source_reads_only_for_the_proven_account(monkeypatch: pytest.Monk
     read.assert_not_awaited()
     assert await source(round_, _DUE) == answer
     read.assert_awaited_once_with(round_, "digest", credential, _DUE)
+    assert log_messages == ["Futures funding: the executor hasn't proved its Kraken account yet"]
 
 
 async def test_late_answer_is_not_stored_over_a_newer_one(desk: _Desk) -> None:
