@@ -13,8 +13,10 @@ from snapper.application.portfolio.margin_cash_cycle import MarginCashCycle
 from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_method
 from snapper.application.portfolio.margin_cash_cycle import margin_cash_key_current
 from snapper.application.portfolio.margin_cash_observation import PendingMarginRead
+from snapper.application.portfolio.margin_cash_writer import restore_pending_margin_cash_capture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
+from snapper.data.margin_cash_pending import list_eligible_margin_cash_pending
 from snapper.data.margin_cash_pending import load_margin_cash_pending
 from tests.application.portfolio.test_margin_cash_writer import _CAPTURE
 from tests.data.test_margin_capture_binding import _observe
@@ -155,6 +157,52 @@ async def test_refusal_keeps_original_raw_evidence_and_deadline(cycle: MarginCas
         assert row.authoritative_until == pending.binding.authoritative_until
         assert row.venue_account_state_id == cycle.identity.state_id
         assert row.venue_account_observation_id == pending.binding.observation_id
+
+
+async def test_open_inventory_is_already_refused_when_the_row_commits(
+    cycle: MarginCashCycle,
+) -> None:
+    """Bind the raw evidence and refusal in the same wallet transaction.
+
+    Given: A stable read with an open native lot.
+    When: The capture is retained and a fresh cycle tries to find candidates.
+    Then: The original facts are available for inspection but never eligible for settlement.
+    """
+    base = await _reading(cycle)
+    inventory = '{"orders":{},"positions":{"T1":{"ordertxid":"O1","vol":"1.0"}}}'
+    pending = replace(
+        base, capture=replace(base.capture, position_ids=("T1",), open_inventory_json=inventory)
+    )
+    async with cycle.repository.live_wallet_writer(WALLET) as session:
+        assert await cycle.append(session, pending)
+        await session.rollback()
+    assert await _decision(cycle, pending) is None
+    async with cycle.repository.live_wallet_writer(WALLET) as session:
+        assert await load_margin_cash_pending(session, pending.public_id) is None
+    async with cycle.repository.live_wallet_writer(WALLET) as session:
+        assert await cycle.append(session, pending)
+        await session.commit()
+    assert not cycle.owns(pending)
+    assert not replace(cycle).owns(pending)
+    decision = await _decision(cycle, pending)
+    assert decision is not None
+    assert (decision.status, decision.reason) == ("refused", "account_capture_position_not_flat")
+    async with cycle.repository.live_wallet_writer(WALLET) as session:
+        row = await load_margin_cash_pending(session, pending.public_id)
+        assert row is not None
+        assert restore_pending_margin_cash_capture(row).open_inventory_json == inventory
+        assert not await list_eligible_margin_cash_pending(
+            session, row.scope, wire_end_at=cycle.clock(), now=cycle.clock(), limit=1
+        )
+        legacy = replace(
+            row,
+            raw_evidence={
+                key: value for key, value in row.raw_evidence.items() if key != "open_inventory_v1"
+            },
+        )
+        recovered = restore_pending_margin_cash_capture(legacy)
+        assert recovered.open_inventory_json is None
+        assert recovered.position_ids == ("T1",)
 
 
 async def test_candidate_cannot_cross_method_poll_or_clock(cycle: MarginCashCycle) -> None:

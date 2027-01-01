@@ -120,6 +120,7 @@ def prepare_pending_margin_cash_capture(
             "trade_balance_json": trade_balance_text(capture.trade_balance),
             "position_ids": list(capture.position_ids),
             "order_ids": list(capture.order_ids),
+            "open_inventory_v1": capture.open_inventory_json,
         },
     )
 
@@ -151,6 +152,7 @@ def restore_pending_margin_cash_capture(pending: MarginCashPendingCapture) -> Ma
     raw = pending.raw_evidence
     balances = raw.get("balances_json")
     trade_balance = raw.get("trade_balance_json")
+    inventory = raw.get("open_inventory_v1")
     if not isinstance(balances, str) or not isinstance(trade_balance, str):
         raise ValueError("Missing stored Kraken account evidence")
     if not isinstance(json.loads(balances), dict):
@@ -168,6 +170,7 @@ def restore_pending_margin_cash_capture(pending: MarginCashPendingCapture) -> Ma
         ),
         position_ids=_stored_identifiers(raw.get("position_ids")),
         order_ids=_stored_identifiers(raw.get("order_ids")),
+        open_inventory_json=inventory if isinstance(inventory, str) else None,
     )
 
 
@@ -232,17 +235,6 @@ def _refused_capture(reason: str) -> MarginCashCaptureSettlement:
     return MarginCashCaptureSettlement(settled=None, reason=reason)
 
 
-def _check_quiet_account_capture(capture: MarginCutCapture) -> str | None:
-    """Separate an open position, a working order and unverified account credit."""
-    if not capture.flat_confirmed:
-        return "account_capture_position_not_flat"
-    if not capture.open_orders_absent:
-        return "account_capture_open_orders_not_excluded"
-    if not capture.credit_absent:
-        return "account_capture_credit_not_excluded"
-    return None
-
-
 def settle_margin_cash_capture(
     capture: MarginCutCapture,
     proof: NativeWindowProof,
@@ -292,7 +284,7 @@ def _settle_margin_cash_capture(
         or not _same_native_scope(proof.scope, capture.scope)
     ):
         return _refused_capture("native_window_scope_mismatch")
-    refusal = _check_quiet_account_capture(capture)
+    refusal = capture.quiet_refusal()
     if refusal is not None:
         return _refused_capture(refusal)
     start, end = proof.wire_start_second, proof.wire_end_second

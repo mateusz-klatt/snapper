@@ -722,6 +722,18 @@ an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
 
+A cash capture reports `account_capture_position_not_flat`,
+`account_capture_open_orders_not_excluded`, or
+`account_capture_credit_not_excluded` when the corresponding quiet-account
+check fails. For a stable read that lists open positions or orders and
+passes the capture's credit check, the observer stores a bounded set of
+native inventory fields with an immutable `refused` disposition. The
+private evidence includes opening trade and order identities, original
+quantity and closed quantity, and the terms and executed quantity of
+waiting orders. If all fields exceed the 64 KiB archive limit, the capture
+still reports the refusal and the inventory is omitted. Cash settlement
+selects only undisposed captures.
+
 Kraken's staking rewards are part of the comparison. A reward is a ledger entry of
 type `staking` with an empty subtype and the asset class `currency`, whose fee is
 smaller than its amount. It has to fit the running balance of its asset. Then its

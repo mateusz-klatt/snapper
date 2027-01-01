@@ -168,7 +168,15 @@ class MarginCashCycle:
         capture = prepare_pending_margin_cash_capture(pending.capture, scope, attempt)
         if not await append_margin_cash_pending(session, capture):
             return False
-        self._candidate = pending.public_id
+        refusal = pending.capture.quiet_refusal()
+        if refusal is None:
+            self._candidate = pending.public_id
+        else:
+            await record_margin_cash_pending_disposition(
+                session,
+                self.identity.wallet_public_id,
+                MarginCashPendingDisposition(pending.public_id, "refused", refusal, self.clock()),
+            )
         return True
 
     def owns(self, pending: PendingMarginRead) -> bool:
