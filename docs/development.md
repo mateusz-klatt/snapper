@@ -831,13 +831,20 @@ Snapper's `ccxt` clients for Kraken Spot and Kraken Futures are set to use
 
 After the install, the build stage requires a clean `pip check`, removes
 `orjson`, and fails unless `orjson` is gone, the Kraken SDK, `ccxt` and the
-Snapper command line still import, and `pip check` now reports one line and
-nothing else. Inside the image, `pip check` therefore prints this line, with
-the locked SDK version, and exits with status 1:
+Snapper command line still import, the installed `python-kraken-sdk` is the
+version that the step names, and `pip check` now ends with status 1 and
+prints one line and nothing else, on stdout and stderr together. Inside the
+image, `pip check` therefore prints this line and exits with status 1:
 
 ```text
 python-kraken-sdk 3.5.1 requires orjson, which is not installed.
 ```
+
+The step names the one SDK version whose use of `orjson` was read. When
+`poetry.lock` moves to another `python-kraken-sdk`, the build stops and
+`tests/docker/test_dockerfile_unified.py` fails. Then check that the new
+version still imports `orjson` only in its `kraken` command line tool, and
+change the version in the build step and in the line above.
 
 `poetry.lock` still lists `orjson`, because the lock records what the SDK
 declares. With the first fixed `orjson` release, update the lock and delete the
