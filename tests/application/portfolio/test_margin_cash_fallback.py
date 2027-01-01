@@ -23,6 +23,10 @@ from snapper.application.portfolio.margin_cash_fallback import _current_certifie
 from snapper.application.portfolio.margin_cash_fallback import _incomplete
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data.margin_cash_pending import MarginCashPendingCapture
+from snapper.data.margin_cash_pending import append_margin_cash_pending
+from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerification
+from snapper.data.margin_cash_verdict_store import require_margin_cash_bound_account_clock
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import VenueAccountState
@@ -56,6 +60,89 @@ async def _count(repo: SQLAlchemyRepository) -> int:
     """Count all committed observations, including historical versions."""
     async with repo.session() as session:
         return await session.scalar(select(func.count(PortfolioReconciliationObservation.id))) or 0
+
+
+async def _refresh_account(
+    repo: SQLAlchemyRepository, previous: MarginCashFallback, observed_at: datetime
+) -> MarginCashFallback:
+    """Commit a newer ordinary snapshot with the same cash and flat positions."""
+    sequence = previous.sequence_id + 1
+    state_id = await repo.record_venue_account_snapshot(
+        {
+            "wallet_public_id": previous.wallet_public_id,
+            "exchange": "kraken",
+            "mode": "live",
+            "balance_status": "observed",
+            "position_status": "observed",
+            "valuation_status": "native_only",
+            "balances_json": fixtures._BALANCES,
+            "open_positions_json": "[]",
+            "balance_observed_at": observed_at,
+            "position_observed_at": observed_at,
+            "authoritative_until": observed_at + timedelta(minutes=5),
+            "error": None,
+            "session_id": previous.session_id,
+            "sequence_id": sequence,
+            "bus_time": observed_at,
+        }
+    )
+    return replace(previous, state_id=state_id, sequence_id=sequence)
+
+
+async def _certify_recovery(
+    case: fixtures._PreparedVerdict, previous: MarginCashFallback, observed_at: datetime
+) -> datetime:
+    """Certify a new cut on the live repository writer using the established fixture proof."""
+    repo = case.repository
+    snapshot = await _refresh_account(repo, previous, observed_at)
+    scope = case.pending.scope
+    cut_at = observed_at + timedelta(seconds=5)
+    receipt = fixtures._receipt(scope, cut_at)
+    async with repo.session() as session:
+        state = await session.get(VenueAccountState, snapshot.state_id)
+        assert state is not None
+        pending = fixtures._candidate(scope, state, cut_at)
+        session.add(receipt)
+        assert await append_margin_cash_pending(session, pending)
+        await session.commit()
+
+    closing = fixtures._cut(pending, receipt, case.opening["public_id"], opening=False)
+    certificate = case.evidence.certificate.copy()
+    certificate["public_id"] = str(uuid7())
+    certificate["closing_cut_public_id"] = closing["public_id"]
+    certificate["native_manifest_ref"] = "synthetic-recovery-terminal-chain"
+    certificate["authoritative_until"] = pending.authoritative_until
+    settled = replace(
+        case.evidence.settled,
+        terminal_receipt_id=receipt.observation_id,
+        cutoff_text=closing["cutoff_text"],
+        authoritative_until=pending.authoritative_until,
+    )
+    loan = replace(case.evidence.loan_evidence, cut_public_id=closing["public_id"])
+
+    async def reverify(
+        session: AsyncSession, candidate: MarginCashPendingCapture, checked_at: datetime
+    ) -> MarginCashVerdictVerification:
+        """Check the new physical snapshot before accepting the fixture's venue proof."""
+        assert candidate == pending
+        assert await require_margin_cash_bound_account_clock(session, candidate) < checked_at
+        return MarginCashVerdictVerification(settled, loan, certificate["native_manifest_ref"])
+
+    checked_at = receipt.completed_at + timedelta(seconds=1)
+    evaluation = fixtures._evaluation(checked_at, closing, certificate)
+    evaluation["sequence_id"] = snapshot.sequence_id
+    evidence = replace(
+        case.evidence,
+        closing=closing,
+        certificate=certificate,
+        settled=settled,
+        loan_evidence=loan,
+        reverify=reverify,
+    )
+    with patch("snapper.data.repository.datetime", wraps=datetime) as clock:
+        clock.now.return_value = checked_at
+        await repo.record_certified_margin_cash_verdict(evaluation, evidence)
+    return checked_at
 
 
 def test_fallback_only_declassifies_known_reason_codes() -> None:
@@ -309,6 +396,129 @@ async def test_concurrent_certified_result_survives_until_its_deadline(
     view = build_portfolio_reconciliation_view(after, late)
     assert view.effective_status == "incomplete" and view.error == "missing_anchor"
     assert not view.is_authoritative and view.expected is None and view.last_full_outcome is None
+
+
+async def test_deferred_trade_balance_refusal_survives_expiry_without_another_poll(
+    cash_verdict: fixtures._PreparedVerdict,
+) -> None:
+    """Keep a public capture diagnostic once the original certificate expires.
+
+    Given: A valid Kraken cash certificate and a newer poll whose TradeBalance timed out.
+    When: A fresh reader checks the wallet on both sides of the certificate deadline.
+    Then: The valid result survives through its deadline and only the reason remains afterward,
+        also when newer account entries have moved the source of that result.
+    """
+    repo = cash_verdict.repository
+    request = replace(await _request(cash_verdict), reason="trade_balance_unavailable")
+    now = cash_verdict.evaluation["bus_time"]
+    await repo.record_certified_margin_cash_verdict(cash_verdict.evaluation, cash_verdict.evidence)
+    await record_margin_cash_fallback(repo, request, now)
+    assert await _count(repo) == 1
+    reader = SQLAlchemyRepository(repo.db_url, caller_disposes=True)
+    try:
+        (context,) = await reader.get_portfolio_reconciliation_read_contexts(
+            [request.wallet_public_id]
+        )
+    finally:
+        await reader.engine.dispose()
+    deadline = cash_verdict.pending.authoritative_until
+    current = build_portfolio_reconciliation_view(context, deadline)
+    assert current.is_authoritative and current.effective_status == "matched"
+    assert current.error is None
+    late = deadline + timedelta(microseconds=1)
+    stale = build_portfolio_reconciliation_view(context, late)
+    assert (stale.effective_status, stale.error) == ("stale", "trade_balance_unavailable")
+    assert not stale.is_authoritative
+    assert stale.expected is stale.actual is stale.difference is stale.tolerance is None
+    assert stale.last_full_observation_id is None
+    assert context["account_state"]["balance_status"] == "observed"
+    assert context["account_state"]["balances_json"] == fixtures._BALANCES
+
+    refusal = context["margin_capture_refusal"]
+    for inapplicable in (
+        replace(refusal, wallet_public_id=str(uuid7())),
+        replace(refusal, verdict_observation_id=refusal.verdict_observation_id + 1),
+        replace(refusal, method_config_revision_id=refusal.method_config_revision_id + 1),
+        replace(refusal, evaluated_at=now - timedelta(microseconds=1)),
+        replace(refusal, evaluated_at=late + timedelta(microseconds=1)),
+        replace(refusal, reason="private exchange response"),
+    ):
+        assert (
+            build_portfolio_reconciliation_view(
+                {**context, "margin_capture_refusal": inapplicable}, late
+            ).error
+            is None
+        )
+    authority = context["margin_authority"]
+    assert authority is not None
+    for ineligible in (
+        replace(authority, opening_is_current=False),
+        replace(authority, credential_is_current=False),
+    ):
+        assert (
+            build_portfolio_reconciliation_view(
+                {**context, "margin_authority": ineligible}, late
+            ).error
+            is None
+        )
+    moved = build_portfolio_reconciliation_view(
+        {**context, "margin_authority": replace(authority, source_is_current=False)}, late
+    )
+    assert (moved.effective_status, moved.error) == ("stale", "trade_balance_unavailable")
+    assert not moved.is_authoritative
+
+
+async def test_newest_deferred_refusal_is_replaced_by_a_new_certified_verdict(
+    cash_verdict: fixtures._PreparedVerdict,
+) -> None:
+    """Expose the latest capture diagnostic until a fresh comparison succeeds.
+
+    Given: A valid Kraken verdict and an ordinary poll whose TradeBalance timed out.
+    When: Another successful balance poll encounters a different capture refusal, then a later
+        eligible capture certifies a new comparison on the same wallet.
+    Then: Expiry shows the newer reason without adding a verdict, and the recovered comparison
+        never inherits the old diagnostic.
+    """
+    repo = cash_verdict.repository
+    request = replace(await _request(cash_verdict), reason="trade_balance_unavailable")
+    now = cash_verdict.evaluation["bus_time"]
+    await repo.record_certified_margin_cash_verdict(cash_verdict.evaluation, cash_verdict.evidence)
+    wallets = [request.wallet_public_id]
+    (certified,) = await repo.get_portfolio_reconciliation_read_contexts(wallets)
+    assert certified["state"] is not None
+    retained = PreservedMarginCashVerdict(certified["state"]["current_observation_id"])
+    assert await record_margin_cash_fallback(repo, request, now) == retained
+
+    refreshed_at = now + timedelta(seconds=1)
+    refreshed = await _refresh_account(repo, request, refreshed_at)
+    newest = replace(refreshed, reason="open_orders_unavailable")
+    assert await record_margin_cash_fallback(repo, newest, refreshed_at) == retained
+    assert await record_margin_cash_fallback(repo, request, refreshed_at) is None
+    assert await _count(repo) == 1
+
+    (before,) = await repo.get_portfolio_reconciliation_read_contexts(wallets)
+    prior_refusal = before["margin_capture_refusal"]
+    assert prior_refusal.account_state_id == newest.state_id
+    assert before["account_state"]["balance_status"] == "observed"
+    assert before["account_state"]["balances_json"] == fixtures._BALANCES
+    assert before["account_state"]["balance_observed_at"] == refreshed_at
+    deadline = cash_verdict.pending.authoritative_until
+    current = build_portfolio_reconciliation_view(before, deadline)
+    assert current.is_authoritative and current.error is None
+    stale = build_portfolio_reconciliation_view(before, deadline + timedelta(microseconds=1))
+    assert (stale.effective_status, stale.error) == ("stale", newest.reason)
+    assert not stale.is_authoritative and stale.expected is stale.actual is None
+
+    recovered_at = await _certify_recovery(cash_verdict, newest, deadline + timedelta(seconds=1))
+    assert await _count(repo) == 2
+    (after,) = await repo.get_portfolio_reconciliation_read_contexts(wallets)
+    recovered = build_portfolio_reconciliation_view(after, recovered_at)
+    assert recovered.is_authoritative and recovered.effective_status == "matched"
+    assert recovered.current_observation_id != prior_refusal.verdict_observation_id
+    assert recovered.error is None and recovered.authoritative_until is not None
+    later = recovered.authoritative_until + timedelta(microseconds=1)
+    expired = build_portfolio_reconciliation_view(after, later)
+    assert (expired.effective_status, expired.error) == ("stale", None)
 
 
 async def test_fallback_rechecks_the_current_certificate_source(
