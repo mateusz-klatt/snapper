@@ -370,6 +370,47 @@ async def test_open_round_allows_child_close_and_operator_flat_override(
     assert next_open.status == "queued"
 
 
+async def test_close_needs_the_wallet_account_and_environment_of_its_opening(
+    sqlite_cluster: _Cluster,
+) -> None:
+    """Refuse a close whose verified binding isn't the one of its opening.
+
+    Given: An open position of one wallet, native account and environment.
+    When: Its owner asks for a close with a binding that differs in one of the three, and then
+        with a new key of the same account.
+    Then: The store refuses the first three as a mismatch and accepts the last one.
+    """
+    actor = str(uuid7())
+    binding = _binding()
+    open_id, _ = await _open_round_in_db(sqlite_cluster.first, binding, actor, "o-1")
+    later = _NOW + timedelta(minutes=1)
+    others = (
+        replace(binding, wallet_public_id=str(uuid7())),
+        replace(binding, native_account_id=str(uuid7())),
+        replace(binding, environment="demo"),
+    )
+    async with sqlite_cluster.second.session() as session:
+        for number, other in enumerate(others):
+            with pytest.raises(KeeperRequestConflictError) as refused:
+                await enqueue_close_request(
+                    session, _close_req(other, actor, open_id, f"c-{number}"), now=later
+                )
+            assert refused.value.code == REQUEST_CLOSE_TARGET_MISMATCH
+
+    rotated = _binding(
+        wallet_id=binding.wallet_public_id, account_id=binding.native_account_id, digest_char="b"
+    )
+    async with sqlite_cluster.second.session() as session:
+        close = await enqueue_close_request(
+            session, _close_req(rotated, actor, open_id, "c-new-key"), now=later
+        )
+        await session.commit()
+    assert (close.parent_open_public_id, close.credential_public_id) == (
+        open_id,
+        rotated.credential_public_id,
+    )
+
+
 async def test_bound_sent_uncertainty_retains_slot_and_requires_conclusive_settlement(
     sqlite_cluster: _Cluster,
 ) -> None:

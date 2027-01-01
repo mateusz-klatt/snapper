@@ -1899,13 +1899,16 @@ gates new browser openings. After the operator drill, it can be set to JSON
     the idempotency key. Submit those terms, the UUID, the proof and
     `confirmed_real_money: true` to `POST /api/futures-keeper/live/open`.
     The keeper rechecks the owner, switches, STOP, strategy reservation,
-    loss guard, journal, current account and price evidence. The venue
-    processes the opening before the earliest applicable deadline.
+    loss guard, journal, current account and price evidence. An unknown loss
+    result or an account mismatch that is stored after the claim stops the
+    order as well. The venue processes the opening before the earliest
+    applicable deadline.
 - `POST /api/futures-keeper/live/close/confirmation` signs the selected
     wallet and the handle of its exact opening. Submit both, the issued UUID
     and proof, and `confirmed_close: true` to
     `POST /api/futures-keeper/live/close`. Every attempt uses reduce-only
     and requires the opening's original native account and environment.
+    A close doesn't depend on the loss guard.
     A verified replacement credential for that same account can resume a
     blocked close once the executor loads it.
 - `GET /api/futures-keeper/live/requests/{request_public_id}` returns the

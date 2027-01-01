@@ -83,6 +83,20 @@ class KeeperLossState:
     account_mismatch: bool = False
     foreign_position_since: datetime | None = None
 
+    @property
+    def blocks_openings(self) -> bool:
+        """Report whether a stored fact forbids every new opening of this wallet and mode.
+
+        A loop replaces the stored flags with its own fresh evidence before it opens anything.
+        A flag that stands after that comes from somebody else, so it counts until the next look.
+        """
+        return (
+            self.trip is not None
+            or self.account_mismatch
+            or self.unknown_since is not None
+            or self.foreign_position_since is not None
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class KeeperLossReset:

@@ -1772,7 +1772,104 @@ def test_close_is_accepted_after_a_proven_credential_rotation(
 
 
 @pytest.mark.parametrize(
-    "change", ["keeper", "mode", "trading", "stop", "owner", "web", "flat", "credential"]
+    ("account_mismatch", "code"),
+    [(False, "loss_result_unknown"), (True, "loss_account_mismatch")],
+    ids=["unknown", "account"],
+)
+def test_close_leaves_while_a_stored_loss_flag_blocks_openings(
+    harness: _Harness, account_mismatch: bool, code: str
+) -> None:
+    """Close a position although the stored loss guard refuses every opening.
+
+    Given: A filled browser opening, and then a stored unknown loss or wrong account.
+    When: The owner closes, and the flag is stored again after a restarted keeper has prepared
+        the order.
+    Then: The state refuses openings, and the venue still gets the reduce-only close.
+    """
+    binding = harness.binding
+    clock = FakeClock(harness.now)
+    tables = KeeperTables(harness.repo, harness.settings, selection=_selection(binding))
+    venue = _LedgerVenue(tables, clock)
+    opening = harness.client.post(
+        "/api/futures-keeper/live/open", json=harness.open_body(), headers=harness.cookie_headers()
+    )
+    assert opening.status_code == 202
+    anyio.run(FuturesTargetKeeper(tables, venue, binding.wallet_public_id, clock).make_pass)
+    assert venue.sizes[ETH] > 0
+
+    async def store_flag() -> None:
+        """Say as another loop of this wallet that nobody knows its loss."""
+        await KeeperTables(harness.repo, harness.settings).set_loss_unknown(
+            binding.wallet_public_id, "live", clock.now, account_mismatch=account_mismatch
+        )
+
+    anyio.run(store_flag)
+    state = harness.client.get("/api/futures-keeper/live/state").json()
+    assert state["live_obstacle_code"] == code
+    close = harness.client.post(
+        "/api/futures-keeper/live/close",
+        json=harness.close_body(opening.json()["request"]["public_id"]),
+        headers=harness.cookie_headers(),
+    )
+    assert close.status_code == 202
+
+    clock.now += ORDER_PAUSE * 2
+    venue.before_dispatch = store_flag
+    anyio.run(FuturesTargetKeeper(tables, venue, binding.wallet_public_id, clock).make_pass)
+    assert venue.guard_decisions == [True, True]
+    assert [record.order.purpose for record in venue.sent] == ["open", "close"]
+    assert venue.sizes[ETH] == 0
+
+
+@pytest.mark.parametrize(
+    "other", ["wallet", "exchange", "mode", "environment", "credential", "account"]
+)
+def test_close_needs_the_loaded_client_of_its_own_opening(harness: _Harness, other: str) -> None:
+    """Refuse a close as soon as one part of the loaded client belongs to something else.
+
+    Given: A filled browser opening, and the loaded client that opened it.
+    When: The last check runs for that client, and then with a single part of it exchanged.
+    Then: Only the unchanged client may close.
+    """
+    binding = harness.binding
+    selection = _selection(binding)
+    tables = KeeperTables(harness.repo, harness.settings, selection=selection)
+    _open_through_keeper(harness)
+    instructions = anyio.run(tables.read_instructions)
+    request = instructions.active_manual_request(KeeperScope(binding.wallet_public_id, "live", ETH))
+    assert request is not None
+    assert anyio.run(tables.manual_close_is_current, request)
+
+    if other == "account":
+        request = replace(request, native_account_id=str(uuid7()))
+    else:
+        part = {
+            "wallet": {"wallet_public_id": str(uuid7())},
+            "exchange": {"exchange": "kraken"},
+            "mode": {"mode": "paper"},
+            "environment": {"environment": "demo"},
+            "credential": {"credential_public_id": str(uuid7())},
+        }[other]
+        tables = KeeperTables(
+            harness.repo, harness.settings, selection=selection.model_copy(update=part)
+        )
+    assert not anyio.run(tables.manual_close_is_current, request)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "keeper",
+        "mode",
+        "trading",
+        "stop",
+        "owner",
+        "web",
+        "flat",
+        "credential",
+        "loss_unknown",
+        "loss_account",
+    ],
 )
 def test_browser_open_revalidates_current_authority_after_claim(
     harness: _Harness,
@@ -1781,8 +1878,8 @@ def test_browser_open_revalidates_current_authority_after_claim(
     """Stop a claimed opening when an operator or owner setting changes before delivery.
 
     Given: A valid browser opening has committed its claim to the journal.
-    When: A fresh setting or mode, the stop, a newer operator flat, a deactivation or another
-        credential arrives before the send.
+    When: A fresh setting or mode, the stop, a newer operator flat, a deactivation, another
+        credential or a stored flag of the loss guard arrives before the send.
     Then: The guarded venue receives no opening.
     """
     clock = FakeClock(harness.now)
@@ -1803,6 +1900,13 @@ def test_browser_open_revalidates_current_authority_after_claim(
                 await session.commit()
         elif change == "credential":
             await _rotate_credential(harness, harness.binding.native_account_id, "production")
+        elif change in {"loss_unknown", "loss_account"}:
+            await KeeperTables(harness.repo, harness.settings).set_loss_unknown(
+                harness.binding.wallet_public_id,
+                "live",
+                clock.now,
+                account_mismatch=change == "loss_account",
+            )
         elif change == "flat":
             clock.now += timedelta(seconds=1)
             harness.settings.values[FUTURES_KEEPER_REQUEST] = KeeperRequest(
