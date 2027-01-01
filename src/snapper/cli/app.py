@@ -106,6 +106,7 @@ from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
 from snapper.application.backtest.config import resolve_commission_bps
+from snapper.application.backtest.options import pin_funding_policy
 from snapper.application.backtest.progress import noop_publish
 from snapper.application.backtest.runner import BacktestRunnerProcess
 from snapper.application.engine.trader import TraderCoordinator
@@ -199,6 +200,7 @@ from snapper.core.event_loop_watchdog import exits_when_loop_stops
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessAutostartProfileEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.archive_symbols import safe_path
@@ -3000,6 +3002,7 @@ async def _execute_cli_backtest(
     )
     lease.claim()
     try:
+        exchange = next(iter(config.instruments))
         try:
             config_hash = compute_fingerprint(config, for_pairing=True)
         except Exception:
@@ -3008,9 +3011,11 @@ async def _execute_cli_backtest(
             row={
                 "wallet_public_id": config.wallet_public_id,
                 "strategy_name": config.strategy_class,
-                "strategy_params": config.strategy_params,
+                "strategy_params": pin_funding_policy(
+                    config.strategy_params, exchange, config.target_execution_exchange, default=True
+                ),
                 "instrument_public_id": instrument_id,
-                "exchange": next(iter(config.instruments)),
+                "exchange": exchange,
                 "timeframe": config.timeframe,
                 "start_date": config.start_date,
                 "end_date": config.end_date,
@@ -3020,6 +3025,7 @@ async def _execute_cli_backtest(
                 "slippage_bps": config.slippage_bps,
                 "commission_bps": config.commission_bps,
                 "config_hash": config_hash,
+                "target_execution_exchange": config.target_execution_exchange,
                 "created_by_user_id": "cli",
                 "process_name": owner,
             },
@@ -3091,6 +3097,7 @@ def backtest_run(
         float | None,
         typer.Option("--commission-bps", help="Default: the exchange's paper trading fee"),
     ] = None,
+    target_execution_exchange: Annotated[str | None, typer.Option("--execution-exchange")] = None,
 ) -> None:
     """Run a backtest synchronously via CLI.
 
@@ -3114,6 +3121,7 @@ def backtest_run(
         commission_bps: Per-fill commission in basis points. Without it the run
             pays the fee that paper trading charges for the exchange. Zero means
             no fee.
+        target_execution_exchange: Optional venue for simulated execution.
     """
     start_dt = _parse_utc(start)
     end_dt = _parse_utc(end)
@@ -3152,6 +3160,7 @@ def backtest_run(
             fill_model=BacktestFillModel(fill_model),
             slippage_bps=slippage_bps,
             commission_bps=charged_bps,
+            target_execution_exchange=cast(OrderExchange | None, target_execution_exchange),
         )
         await _execute_cli_backtest(
             config, bt_repo, bootstrap.db_url, resolved_instrument_public_id
@@ -3287,11 +3296,19 @@ def backtest_rerun(
         timeframe=original["timeframe"],
         initial_cash=original["initial_cash"],
         wallet=original["wallet_public_id"],
-        params_json=json_mod.dumps(original.get("strategy_params", {})),
+        params_json=json_mod.dumps(
+            pin_funding_policy(
+                original.get("strategy_params", {}),
+                original["exchange"],
+                original.get("target_execution_exchange"),
+                default=False,
+            )
+        ),
         execution_mode=original.get("execution_mode", "direct_db"),
         fill_model=original.get("fill_model", "market"),
         slippage_bps=original.get("slippage_bps", 0.0),
         commission_bps=original.get("commission_bps", 0.0),
+        target_execution_exchange=original.get("target_execution_exchange"),
     )
 
 

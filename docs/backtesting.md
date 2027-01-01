@@ -245,10 +245,19 @@ own parameters.
   with queued orders, it logs a warning and stores their count in
   `extra_metrics.unfilled_orders_at_end`. Set `0` to opt into the
   legacy same-bar-close price.
-- `accrue_funding` defaults to `false`. When enabled, the engine loads
-  signed historical `perpetual_funding` rows for mapped perpetual
-  contracts at the candle snapshot. At a funding boundary the existing
-  holder pays a positive rate and receives a negative rate. The
+- `accrue_funding` defaults to `true` for new runs using a native Kraken
+  Futures feed with the same execution venue. Set it to `false` to omit
+  funding on purpose. Earlier saved runs with no funding option retain
+  their previous `false` policy on rerun. The engine loads signed historical
+  `perpetual_funding` rows for mapped perpetual contracts at the candle
+  snapshot. Missing hours produce a `metric_warning` event and increment
+  `extra_metrics.futures_funding_warnings`. The result lists trading fees
+  in `extra_metrics.trading_fees` and the signed cost of applied funding
+  in `extra_metrics.futures_funding_cost`, with the model named in
+  `extra_metrics.futures_funding_model`. The `hourly_events` model settles
+  observed funding events and does not prorate partial holding hours. At a
+  funding boundary a long position pays a positive rate and receives a
+  negative rate. The
   simulator uses the candle open for a print at the opening boundary.
   With same-close execution it uses the candle close for a print at the
   closing boundary, before executing closing orders. Between those

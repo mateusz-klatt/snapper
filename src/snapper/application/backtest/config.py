@@ -13,7 +13,9 @@ from pydantic import field_validator
 
 from snapper.api.schemas.base import StrictBody
 from snapper.application.backtest.calendar import parse_timeframe
+from snapper.application.backtest.options import BacktestOptions
 from snapper.application.backtest.options import backtest_options
+from snapper.application.backtest.options import native_futures_feed
 from snapper.application.backtest.options import strategy_only_params
 from snapper.application.backtest.options import validate_backtest_params
 from snapper.config.settings import get_bootstrap_settings
@@ -195,6 +197,18 @@ class BacktestConfig(StrictBody):
         return v
 
 
+def effective_backtest_options(config: BacktestConfig) -> BacktestOptions:
+    """Resolve the default funding policy for the run's observed and execution venues."""
+    options = backtest_options(config.strategy_params)
+    if "accrue_funding" in options.model_fields_set:
+        return options
+    native_kraken_futures = any(
+        instruments and native_futures_feed(exchange, config.target_execution_exchange)
+        for exchange, instruments in config.instruments.items()
+    )
+    return options.model_copy(update={"accrue_funding": native_kraken_futures})
+
+
 def compute_fingerprint(
     config: BacktestConfig,
     snapshot_as_of: datetime | None = None,
@@ -242,7 +256,7 @@ def compute_fingerprint(
         "end_date": config.end_date.isoformat(),
         "initial_balance": config.initial_balance,
         "strategy_params": strategy_only_params(config.strategy_params),
-        "execution_options": backtest_options(config.strategy_params).model_dump(mode="json"),
+        "execution_options": effective_backtest_options(config).model_dump(mode="json"),
         "timeframe": config.timeframe,
         "fill_model": config.fill_model,
         "slippage_bps": config.slippage_bps,

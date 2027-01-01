@@ -88,6 +88,26 @@ class TestRunToConfigDict:
         result = run_to_config_dict(row)
         assert result["strategy_params"] == {"fast": 10}
 
+    @pytest.mark.parametrize("stored", [None, True, False])
+    def test_preserves_persisted_funding_policy(self, stored: bool | None) -> None:
+        """Keep the funding policy that applied when a Futures run was created.
+
+        Given: A stored Futures run with a legacy omission or an explicit funding switch.
+        When: Translating the row into worker configuration.
+        Then: A legacy omission uses the old default and explicit choices survive.
+        """
+        row = _make_run_row()
+        row["exchange"] = ExchangeEnum.KRAKEN_FUTURES
+        if stored is not None:
+            row["strategy_params"]["_backtest"] = {"accrue_funding": stored}
+
+        result = run_to_config_dict(row)
+
+        assert result["strategy_params"] == {
+            "fast": 10,
+            "_backtest": {"accrue_funding": stored is True},
+        }
+
     def test_operator_public_id_none(self) -> None:
         """None operator_public_id passes through."""
         row = _make_run_row()

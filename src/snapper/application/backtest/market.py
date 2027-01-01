@@ -4,13 +4,15 @@ from collections import deque
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
+from math import isfinite
 
 from snapper.application.backtest.calendar import parse_timeframe
 from snapper.application.backtest.calendar import periods_per_year
 from snapper.application.backtest.config import BacktestConfig
+from snapper.application.backtest.config import effective_backtest_options
 from snapper.application.backtest.metrics import MetricWarning
 from snapper.application.backtest.options import BacktestOptions
-from snapper.application.backtest.options import backtest_options
+from snapper.application.backtest.options import native_futures_feed
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.updaters.symbols.polygon_cash_profile import POLYGON_CASH_PROFILE_SOURCE
 from snapper.core.types import AssetTypeEnum
@@ -20,6 +22,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository_types import FundingRateRow
 
 MarketKey = tuple[str, str]
+FUNDING_METRIC = "futures_funding"
 
 
 @dataclass
@@ -29,6 +32,7 @@ class FundingAccruals:
     rates: dict[MarketKey, deque[FundingRateRow]] = field(default_factory=dict)
     marks: dict[MarketKey, float] = field(default_factory=dict)
     open_costs: dict[str, float] = field(default_factory=dict)
+    net_cost: float = 0.0
 
     def advance(
         self,
@@ -62,6 +66,7 @@ class FundingAccruals:
         charge = quantity * mark * rate
         portfolio.accrue_funding(instrument, charge)
         self.open_costs[instrument] = self.open_costs.get(instrument, 0.0) + charge
+        self.net_cost += charge
 
 
 @dataclass
@@ -88,25 +93,30 @@ async def load_market(
     Returns:
         Market calendar and optional funding for this simulation.
     """
-    options = backtest_options(config.strategy_params)
+    options = effective_backtest_options(config)
     funding = FundingAccruals()
     has_equity_session = False
     warnings: list[MetricWarning] = []
     for exchange, instruments in config.instruments.items():
         for instrument in instruments:
             market = (exchange, instrument)
-            instrument_id = await _resolve_market(repository, market, snapshot_as_of, options)
+            needs_funding = options.accrue_funding and native_futures_feed(
+                exchange, config.target_execution_exchange
+            )
+            instrument_id = await _resolve_market(repository, market, snapshot_as_of, needs_funding)
             if exchange == ExchangeEnum.POLYGON:
                 uses_sessions = await _uses_equity_calendar(
                     repository, instrument, instrument_id, snapshot_as_of, warnings
                 )
                 has_equity_session = has_equity_session or uses_sessions
-            if options.accrue_funding and instrument_id is not None:
-                rows = await _load_funding(
+            if needs_funding:
+                rows, warning = await _load_funding(
                     repository, market, instrument_id, config, snapshot_as_of
                 )
                 if rows:
                     funding.rates[market] = deque(rows)
+                if warning is not None:
+                    warnings.append(warning)
     equity_run = (config.start_date, config.end_date) if has_equity_session else None
     return BacktestMarket(
         periods_per_year(config.timeframe, equity_run),
@@ -118,11 +128,11 @@ async def load_market(
 
 
 async def _resolve_market(
-    repository: Repository, market: MarketKey, snapshot_as_of: datetime, options: BacktestOptions
+    repository: Repository, market: MarketKey, snapshot_as_of: datetime, needs_funding: bool
 ) -> str | None:
     """Resolve instruments that require calendar or funding metadata."""
     exchange, instrument = market
-    if exchange == ExchangeEnum.POLYGON or options.accrue_funding:
+    if exchange == ExchangeEnum.POLYGON or needs_funding:
         return await repository.get_instrument_public_id_by_symbol(
             instrument, exchange, snapshot_as_of
         )
@@ -168,18 +178,26 @@ async def _uses_equity_calendar(
 async def _load_funding(
     repository: Repository,
     market: MarketKey,
-    instrument_id: str,
+    instrument_id: str | None,
     config: BacktestConfig,
     snapshot_as_of: datetime,
-) -> list[FundingRateRow]:
+) -> tuple[list[FundingRateRow], MetricWarning | None]:
     """Read finalized, signed funding rates for a perpetual contract."""
-    exchange, _ = market
-    if config.target_execution_exchange not in (None, exchange):
-        return []
+    exchange, instrument = market
+    if instrument_id is None:
+        return [], MetricWarning(FUNDING_METRIC, f"Unresolved contract {instrument}.")
+    ambiguous = config.target_execution_exchange is None and any(
+        market_exchange != exchange and instrument in instruments
+        for market_exchange, instruments in config.instruments.items()
+    )
+    if ambiguous:
+        return [], MetricWarning(
+            FUNDING_METRIC, f"{instrument} has multiple feeds without a single execution venue."
+        )
     spec = await repository.get_instrument_spec(instrument_id, as_of=snapshot_as_of)
     if spec is not None and spec["instrument_kind"] not in (None, InstrumentKindEnum.PERPETUAL):
-        return []
-    return await repository.get_funding_rates(
+        return [], None
+    rows = await repository.get_funding_rates(
         instrument_public_id=instrument_id,
         exchange=exchange,
         rate_type="perpetual_funding",
@@ -187,4 +205,28 @@ async def _load_funding(
         as_of=snapshot_as_of,
         range_start=config.start_date,
         range_end=config.end_date,
+    )
+    usable = [row for row in rows if isfinite(row["rate"])]
+    return usable, _kraken_futures_coverage(instrument, usable, config)
+
+
+def _kraken_futures_coverage(
+    instrument: str, rows: list[FundingRateRow], config: BacktestConfig
+) -> MetricWarning | None:
+    """Report missing hourly rates inside a native Kraken Futures run window."""
+    start_hour = int(config.start_date.timestamp() // 3600)
+    end_hour = int(config.end_date.timestamp() // 3600)
+    if not rows:
+        return MetricWarning(
+            FUNDING_METRIC,
+            f"No usable funding rates for {instrument}. {end_hour - start_hour} expected hours.",
+        )
+    covered_hours = {int(row["effective_from"].timestamp() // 3600) for row in rows}
+    missing_hours = (
+        end_hour - start_hour - sum(start_hour < hour <= end_hour for hour in covered_hours)
+    )
+    if not missing_hours:
+        return None
+    return MetricWarning(
+        FUNDING_METRIC, f"{instrument} is missing {missing_hours} hourly historical funding rates."
     )

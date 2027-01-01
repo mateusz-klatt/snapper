@@ -4,6 +4,7 @@ from pydantic import Field
 
 from snapper.api.schemas.base import StrictBody
 from snapper.core.json_types import JsonObject
+from snapper.core.types import ExchangeEnum
 
 _OPTIONS_KEY = "_backtest"
 
@@ -34,6 +35,24 @@ def backtest_options(params: JsonObject) -> BacktestOptions:
         Validated simulation settings with defaults applied.
     """
     return BacktestOptions.model_validate(params.get(_OPTIONS_KEY, {}))
+
+
+def native_futures_feed(exchange: str, target_exchange: str | None) -> bool:
+    """Check whether a Kraken Futures feed can also supply execution prices."""
+    return exchange == ExchangeEnum.KRAKEN_FUTURES and target_exchange in (None, exchange)
+
+
+def pin_funding_policy(
+    params: JsonObject, exchange: str, target_exchange: str | None, *, default: bool
+) -> JsonObject:
+    """Persist a native Futures default without overriding a recorded choice."""
+    if not native_futures_feed(exchange, target_exchange):
+        return params
+    options = backtest_options(params)
+    if "accrue_funding" in options.model_fields_set:
+        return params
+    configured = options.model_dump(mode="json", exclude_unset=True)
+    return {**params, _OPTIONS_KEY: {**configured, "accrue_funding": default}}
 
 
 def strategy_only_params(params: JsonObject) -> JsonObject:
