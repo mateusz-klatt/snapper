@@ -185,10 +185,10 @@ changes, the device receives the generic hint until its owner turns
 **Alert previews** off and on again in the app, which registers a new key.
 
 For an opted-in binding the sender reads the recipient's locale first. It then
-reads the delivery and the alert again and repeats every admission check,
-including the alert's operator and wallet scope. The last read covers the
-recipient's current role, the registration version and the queued attempt
-together. The text is taken from that same alert revision, with no further read
+reads the delivery and the alert again and repeats every admission check. At last
+one database snapshot decides about the alert's operator and wallet scope together
+with the recipient's current role, the registration version and the queued
+attempt. The text is taken from that same alert revision, with no further read
 before the provider request. Nothing is sent if the alert's scope has ended for
 the recipient, the registration has changed or a newer attempt exists. A
 recipient whose role no longer grants `read:notifications` receives the generic

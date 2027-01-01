@@ -50864,6 +50864,30 @@ class DatabaseRepository:
             return
 
 
+@asynccontextmanager
+async def read_snapshot(repo: Repository) -> AsyncIterator[Repository]:
+    """Answer all reads of one decision from the same instant.
+
+    Every repository method opens its own session, so a change can fall between two reads
+    that belong together. Here they share one read-only transaction with a single snapshot:
+    ``REPEATABLE READ`` on PostgreSQL, and an explicit deferred transaction on SQLite, whose
+    driver begins none for a ``SELECT``.
+
+    Args:
+        repo: The repository to read from. It isn't changed.
+
+    Yields:
+        A view of the repository, for reading inside the block only.
+    """
+    async with repo.session() as session, session.begin():
+        is_postgresql = repo.dialect_name == "postgresql"
+        pin = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+        await session.execute(text(pin if is_postgresql else "BEGIN"))
+        view = copy.copy(cast(SQLAlchemyRepository, repo))
+        view.session_factory = cast(async_sessionmaker[AsyncSession], lambda: nullcontext(session))
+        yield view
+
+
 class AndroidDeviceStore:
     """Separate Android queries prevent accidental admission to the APNs sender."""
 
