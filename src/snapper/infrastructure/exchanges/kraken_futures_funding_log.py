@@ -31,6 +31,9 @@ holds it when Kraken writes the entry. If nobody held it then, the amount is lef
 hour before. It belongs to a round that ended in that hour, but only if nobody else has traded
 the contract since the hour began.
 
+Kraken can't know the funding of an hour before the hour is over. So an entry from shortly
+before a full hour isn't the booking of that hour.
+
 When a reading is complete
 --------------------------
 A complete reading is final, so nothing in it may be a guess:
@@ -44,9 +47,10 @@ A complete reading is final, so nothing in it may be a guess:
 - All money of the round is in one margin account. From the opening on, every entry there in
   US dollars begins with the balance that the one before left. So no booking is missing. An
   account, a currency or a balance that Kraken doesn't name proves nothing.
-- Every other amount for the contract is the booking of a full hour. It was made at that hour,
-  the round was open then, and the funding alone explains it. A booking at another time, or for
-  an hour before the opening, may be late and belong to an earlier round.
+- Every other amount for the contract is the booking of a full hour. It was made at that hour
+  or at most two minutes later, the round was open at the hour, and the funding alone explains
+  it. A booking at another time, or for an hour before the opening, may be late and belong to
+  an earlier round.
 
 Everything else ends as ``partial`` or ``unassigned``, with the reason.
 
@@ -216,9 +220,9 @@ class _Trade:
     fee: Decimal
 
     @property
-    def latest_time(self) -> datetime:
-        """Return the latest of Kraken's times, so that a wrong one can't hide a booking."""
-        return max(self.execution.executed_at, self.money.booked_at, self.position.booked_at)
+    def times(self) -> tuple[datetime, datetime, datetime]:
+        """Return all of Kraken's times, because one of them alone could be wrong."""
+        return self.execution.executed_at, self.money.booked_at, self.position.booked_at
 
 
 def is_contract(name: str) -> bool:
@@ -248,7 +252,7 @@ def full_hour_from(moment: datetime) -> datetime:
 
 def _booked_hour(moment: datetime) -> datetime | None:
     """Return the full hour that a booking of this time stands for, or None without one."""
-    hour = (moment + _EDGE).replace(minute=0, second=0, microsecond=0)
+    hour = moment.replace(minute=0, second=0, microsecond=0)
     return hour if moment - hour <= BOOKING_DELAY else None
 
 
@@ -391,35 +395,46 @@ def _is_hourly(entry: FundingLogEntry, opened_at: datetime) -> bool:
     )
 
 
-def _is_leftover(
-    entry: FundingLogEntry, foreign: Iterable[FundingLogEntry], symbol: str
+def _is_held(foreign: Iterable[FundingLogEntry], symbol: str, hour: datetime) -> bool:
+    """Report whether somebody else held the position through a full hour."""
+    sizes = [item for item in foreign if item.asset == symbol and item.booked_at <= hour]
+    return bool(sizes) and sizes[-1].booked_at < hour and bool(sizes[-1].new_balance)
+
+
+def _follows(
+    entry: FundingLogEntry, closing: _Trade, foreign: Iterable[FundingLogEntry], symbol: str
 ) -> bool | None:
     """Report whether an entry that follows the round's end still belongs to it.
 
-    Kraken books an hour for the position that is open at its end. If somebody else held one
-    then, the amount is theirs. Otherwise it is left over from that hour. It belongs to the
-    round if nobody else has traded since the hour began, and None says that somebody did. An
-    entry whose time stands for no full hour can't be somebody else's for certain either.
+    Kraken books an hour for the position that is open at its end. If the round held one then,
+    the amount is the round's, and if somebody else did, it is theirs. Otherwise it is left
+    over from that hour. It belongs to the round if nobody else has traded since the hour
+    began. None says that somebody else has traded, so that nobody can tell. An entry whose
+    time stands for no full hour can't be somebody else's for certain either.
     """
     earlier = [other for other in foreign if other.entry_id < entry.entry_id]
     hour = _booked_hour(entry.booked_at)
-    if hour is not None:
-        sizes = [item for item in earlier if item.asset == symbol and item.booked_at <= hour]
-        if sizes and sizes[-1].new_balance and sizes[-1].booked_at < hour:
-            return False
+    if hour is not None and min(closing.times) > hour:
+        earlier = [other for other in earlier if other.entry_id > closing.position.entry_id]
+    elif hour is not None and _is_held(earlier, symbol, hour):
+        return False
     since = (hour or full_hour_from(entry.booked_at)) - _HOUR - _EDGE
     return None if any(other.booked_at > since for other in earlier) else True
 
 
 def _without_trade(
-    log: Iterable[FundingLogEntry], foreign: Sequence[FundingLogEntry], symbol: str, last_id: int
+    log: Iterable[FundingLogEntry],
+    closing: _Trade,
+    foreign: Sequence[FundingLogEntry],
+    symbol: str,
+    last_id: int,
 ) -> list[FundingLogEntry] | None:
     """Return the round's entries that belong to no trade, or None if it shares an amount."""
     found = []
     for entry in log:
         if entry.execution or symbol not in {entry.asset, entry.contract}:
             continue
-        is_ours = entry.entry_id <= last_id or _is_leftover(entry, foreign, symbol)
+        is_ours = entry.entry_id <= last_id or _follows(entry, closing, foreign, symbol)
         if is_ours is None and _has_amount(entry):
             return None
         if is_ours:
@@ -506,7 +521,7 @@ def _judge_position(
     legs = [leg.entry_id for trade in own for leg in (trade.money, trade.position)]
     last_id, limit, pending = log[-1].entry_id, read_until, "round_open"
     if trades.is_finished:
-        last_id, limit = max(legs), full_hour_from(own[-1].latest_time) + BOOKING_DELAY
+        last_id, limit = max(legs), full_hour_from(max(own[-1].times)) + BOOKING_DELAY
         pending = "hour_open" if read_until < limit else ""
     ids = range(min(legs), last_id + 1)
     doubt = _doubt(own, foreign, ids, is_finished=trades.is_finished)
@@ -516,10 +531,10 @@ def _judge_position(
     since = [*(entry for entry in log if entry.entry_id in ids), *after]
     if _has_nameless_funding(since):
         return FundingVerdict("unassigned", "contract_missing")
-    alone = _without_trade(since, foreign, symbol, last_id)
+    alone = _without_trade(since, own[-1], foreign, symbol, last_id)
     if alone is None:
         return FundingVerdict("unassigned", "shared_hour")
-    hourly = [entry for entry in alone if _is_hourly(entry, own[0].latest_time)]
+    hourly = [entry for entry in alone if _is_hourly(entry, max(own[0].times))]
     verdict = _conclude(own, hourly, (entry for entry in alone if entry not in hourly), pending)
     booked = [*(trade.money for trade in own), *hourly]
     if verdict.status == "complete" and _has_a_gap(since, booked):

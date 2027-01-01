@@ -1054,30 +1054,102 @@ def test_late_booking_is_for_whoever_was_there_at_its_hour(
 
 
 @pytest.mark.parametrize(
-    ("closed", "expected"),
+    ("closed", "first_round", "second_round"),
     [
-        (_at(18), FundingVerdict("unassigned", "shared_hour")),
-        (_at(18, 0, 0.2), FundingVerdict("complete", "", ())),
+        (_at(18), ("unassigned", None), ("unassigned", None)),
+        (_at(18, 0, 0.2), ("complete", _ZERO), ("complete", Decimal("-0.0004"))),
     ],
 )
-def test_hour_is_somebody_elses_only_if_they_held_the_position_through_it(
-    closed: datetime, expected: FundingVerdict
+def test_hour_is_for_the_round_that_held_the_position_through_it(
+    closed: datetime,
+    first_round: tuple[str, Decimal | None],
+    second_round: tuple[str, Decimal | None],
 ) -> None:
     """A position that ends exactly at the full hour may have nothing to do with its booking.
 
     Given: A round that ended at 17:10, another one from 17:20 until the full hour or shortly
         after it, and a booking for that hour behind both.
-    When: The log is judged for the first one.
-    Then: It is complete without the booking only if the other one was open at the hour.
+    When: The log is judged for each of them.
+    Then: The second one gets the booking, and the first one is complete without it. But if the
+        second one ended exactly at the hour, neither of them gets it.
     """
     log = _Log()
     first = {"a": log.trade(_at(17, 1), "a", "0.0003")}
     first["b"] = log.trade(_at(17, 10), "b", "-0.0003")
-    log.trade(_at(17, 20), "c", "0.0002")
-    log.trade(closed, "d", "-0.0002")
+    second = {"c": log.trade(_at(17, 20), "c", "0.0002")}
+    second["d"] = log.trade(closed, "d", "-0.0002")
     log.hour(18, "-0.0004")
 
-    assert _judge(log, first) == expected
+    earlier, later = _judge(log, first), _judge(log, second)
+
+    assert (earlier.status, earlier.funding_usd) == first_round
+    assert (later.status, later.funding_usd) == second_round
+
+
+def test_hour_is_unclear_if_the_position_changes_hands_before_its_booking() -> None:
+    """Who held the position at the hour and who holds it at the booking can be two rounds.
+
+    Given: A round that ended at 17:10, one from 17:20 until 0.2 seconds after 18:00, and one
+        that opens 0.1 seconds later, still before the booking.
+    When: The log is judged for each of them.
+    Then: The booking can't be the first one's. The other two can't be told apart.
+    """
+    log = _Log()
+    first = {"a": log.trade(_at(17, 1), "a", "0.0003")}
+    first["b"] = log.trade(_at(17, 10), "b", "-0.0003")
+    second = {"c": log.trade(_at(17, 20), "c", "0.0002")}
+    second["d"] = log.trade(_at(18, 0, 0.2), "d", "-0.0002")
+    third = {"e": log.trade(_at(18, 0, 0.3), "e", "0.0001")}
+    log.hour(18, "-0.0004")
+    third["f"] = log.trade(_at(18, 20), "f", "-0.0001")
+
+    assert _judge(log, first) == FundingVerdict("complete", "", ())
+    assert _judge(log, second) == FundingVerdict("unassigned", "shared_hour")
+    assert _judge(log, third) == FundingVerdict("partial", "entry_unclear", ())
+
+
+@pytest.mark.parametrize(
+    ("booked", "first_round", "second_round"),
+    [
+        (_at(17, 59, 56), ("partial", "entry_unclear", None), ("complete", "", _ZERO)),
+        (_at(17, 59, 59), ("unassigned", "shared_hour", None), ("partial", "entry_unclear", None)),
+        (_at(18), ("complete", "", _ZERO), ("complete", "", Decimal("-0.0004"))),
+        (_at(18, 0, 0.488), ("complete", "", _ZERO), ("complete", "", Decimal("-0.0004"))),
+        (_at(18, 2), ("complete", "", _ZERO), ("complete", "", Decimal("-0.0004"))),
+        (_at(18, 2, 1), ("complete", "", _ZERO), ("partial", "entry_unclear", None)),
+    ],
+)
+def test_booking_is_for_an_hour_that_is_over(
+    booked: datetime,
+    first_round: tuple[str, str, Decimal | None],
+    second_round: tuple[str, str, Decimal | None],
+) -> None:
+    """Kraken can't know the funding of an hour before that hour is over.
+
+    Given: A round that ended at 17:10, another one that opens two seconds before 18:00, and a
+        booking from before the second opening, from shortly before 18:00, or from then on.
+    When: Each of them is judged with the part of the log that is read for it.
+    Then: From 18:00 until two minutes later the amount is the second one's, which held the
+        position. Otherwise nobody gets it, and a round that it could belong to isn't complete.
+    """
+    log, opened = _Log(), _at(17, 59, 58)
+    first = {"a": log.trade(_at(17, 1), "a", "0.0003")}
+    first["b"] = log.trade(_at(17, 10), "b", "-0.0003")
+    if booked < opened:
+        log.hour(18, "-0.0004", booked_at=booked)
+    second = {"c": log.trade(opened, "c", "0.0002")}
+    if booked > opened:
+        log.hour(18, "-0.0004", booked_at=booked)
+    second["d"] = log.trade(_at(18, 30), "d", "-0.0002")
+    whole = log.entries
+
+    log.entries = [entry for entry in whole if entry.booked_at <= _at(18, 2)]
+    earlier = _judge(log, first)
+    log.entries = [entry for entry in whole if entry.booked_at >= _at(17)]
+    later = _judge(log, second)
+
+    assert (earlier.status, earlier.reason, earlier.funding_usd) == first_round
+    assert (later.status, later.reason, later.funding_usd) == second_round
 
 
 @pytest.mark.parametrize("late", ["execution", "money", "position"])
