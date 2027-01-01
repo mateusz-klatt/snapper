@@ -37,6 +37,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from math import isfinite
 from typing import Protocol
 
 from loguru import logger
@@ -57,6 +58,43 @@ _TIME_LIMIT = timedelta(seconds=45)
 _LOOK_AGAIN_SECONDS = 0.25
 _LIVE_SPOT = ("kraken", "live", "production")
 _wait = asyncio.sleep
+_MAX_OPEN_INVENTORY_BYTES = 64 * 1024
+_POSITION_FIELDS = frozenset(
+    {
+        "ordertxid",
+        "posstatus",
+        "pair",
+        "type",
+        "ordertype",
+        "time",
+        "vol",
+        "vol_closed",
+        "cost",
+        "fee",
+        "margin",
+        "terms",
+        "rollovertm",
+        "oflags",
+    }
+)
+_ORDER_FIELDS = frozenset(
+    {
+        "status",
+        "opentm",
+        "starttm",
+        "expiretm",
+        "vol",
+        "vol_exec",
+        "cost",
+        "fee",
+        "price",
+        "stopprice",
+        "limitprice",
+        "oflags",
+        "timeinforce",
+    }
+)
+_ORDER_TERMS = frozenset({"pair", "type", "ordertype", "price", "price2", "leverage"})
 
 
 class MarginCutReader(Protocol):
@@ -168,6 +206,7 @@ class MarginCutCapture:
     trade_balance: KrakenTradeBalance
     position_ids: tuple[str, ...]
     order_ids: tuple[str, ...]
+    open_inventory_json: str | None = None
 
     def balances(self) -> JsonObject:
         """Return a fresh copy of the extended balances.
@@ -177,6 +216,20 @@ class MarginCutCapture:
         """
         rows: JsonObject = json.loads(self.balances_json)
         return rows
+
+    def quiet_refusal(self) -> str | None:
+        """Check the account findings required for a quiet cash cut.
+
+        Returns:
+            The first refusal reason or None when all findings support a quiet cut.
+        """
+        if not self.flat_confirmed:
+            return "account_capture_position_not_flat"
+        if not self.open_orders_absent:
+            return "account_capture_open_orders_not_excluded"
+        if not self.credit_absent:
+            return "account_capture_credit_not_excluded"
+        return None
 
     @property
     def flat_confirmed(self) -> bool:
@@ -298,6 +351,47 @@ async def _watermark(request: MarginCutRequest, selection: ExecutionClientSelect
     return value
 
 
+def _evidence_fields(row: object, fields: frozenset[str]) -> JsonObject:
+    """Keep the original scalar values of known fields in a venue row."""
+    if not isinstance(row, dict):
+        return {}
+    return {
+        name: value
+        for name, value in row.items()
+        if name in fields
+        and (
+            isinstance(value, str)
+            and len(value) <= 128
+            or type(value) is int
+            or isinstance(value, float)
+            and isfinite(value)
+        )
+    }
+
+
+def _open_inventory_json(positions: dict[str, object], orders: dict[str, object]) -> str | None:
+    """Preserve native IDs and the evidence fields used to explain open activity."""
+    order_rows: JsonObject = {}
+    for order_id, row in orders.items():
+        evidence = _evidence_fields(row, _ORDER_FIELDS)
+        if isinstance(row, dict) and isinstance(row.get("descr"), dict):
+            evidence["descr"] = _evidence_fields(row["descr"], _ORDER_TERMS)
+        order_rows[order_id] = evidence
+    payload = json.dumps(
+        {
+            "positions": {
+                trade_id: _evidence_fields(row, _POSITION_FIELDS)
+                for trade_id, row in positions.items()
+            },
+            "orders": order_rows,
+        },
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return payload if len(payload) <= _MAX_OPEN_INVENTORY_BYTES else None
+
+
 async def _capture(request: MarginCutRequest) -> MarginCutCapture:
     """Read everything once, in the documented order."""
     client, credential, selection = request.client, request.credential, _selection(request)
@@ -334,6 +428,7 @@ async def _capture(request: MarginCutRequest) -> MarginCutCapture:
         trade_balance=trade_balance,
         position_ids=tuple(sorted(positions)),
         order_ids=tuple(sorted(open_orders)),
+        open_inventory_json=_open_inventory_json(positions, open_orders),
     )
 
 

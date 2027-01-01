@@ -1,6 +1,7 @@
 """One attempt to read a Kraken Spot account for a cash cut."""
 
 import asyncio
+import json
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC
@@ -188,12 +189,65 @@ async def test_everything_is_read_once_and_in_order() -> None:
         trade_balance=_FLAT,
         position_ids=(),
         order_ids=(),
+        open_inventory_json='{"orders":{},"positions":{}}',
     )
     assert (
         capture.flat_confirmed,
         capture.open_orders_absent,
         capture.credit_absent,
     ) == (True, True, True)
+
+
+async def test_open_lots_and_order_terms_keep_the_native_evidence() -> None:
+    """Retain the fields needed to identify lots, partial fills and reservations.
+
+    Given: Two lots on one opening order, a malformed row and a partly filled limit.
+    When: The native replies are captured.
+    Then: Original precision and all IDs survive while unrelated text is dropped.
+    """
+    account = _Account()
+    lot = {
+        "ordertxid": "O1",
+        "pair": "XXBTZEUR",
+        "type": "buy",
+        "vol": "0.0100000000",
+        "vol_closed": "0.0000000001",
+        "rollovertm": "1798750000",
+    }
+    account.replies["OpenPositions"] = {
+        "T1": {**lot, "unexpected": "ignore"},
+        "T2": {**lot, "cost": float("nan")},
+        "T3": None,
+    }
+    account.replies["OpenOrders"] = {
+        "open": {
+            "O2": {
+                "vol": "1.25",
+                "vol_exec": "0.375",
+                "descr": {
+                    "pair": "XBTEUR",
+                    "type": "buy",
+                    "price": "48054.3",
+                    "order": "ignore",
+                },
+                "cl_ord_id": "ignore",
+            },
+        },
+    }
+    capture = await _captured(account)
+    assert capture.position_ids == ("T1", "T2", "T3")
+    assert capture.order_ids == ("O2",)
+    assert capture.open_inventory_json is not None
+    assert json.loads(capture.open_inventory_json) == {
+        "positions": {"T1": lot, "T2": lot, "T3": {}},
+        "orders": {
+            "O2": {
+                "vol": "1.25",
+                "vol_exec": "0.375",
+                "descr": {"pair": "XBTEUR", "type": "buy", "price": "48054.3"},
+            },
+        },
+    }
 
 
 async def test_the_comparison_reads_the_captured_balances() -> None:
