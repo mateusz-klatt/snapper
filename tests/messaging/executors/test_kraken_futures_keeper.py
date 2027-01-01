@@ -124,6 +124,11 @@ class _Desk:
         assert isinstance(self.executor._futures_funding, _Funding)
         return self.executor._futures_funding
 
+    def has_passed(self) -> bool:
+        """Move the clock, and report whether the loop has ended a pass since."""
+        self.clock.move_to("09:04")
+        return self.keeper.passed_at == at("09:04")
+
     async def run_until(self, is_done: Callable[[], bool]) -> None:
         """Run the executor's loops inside its identity until something is true."""
         with executor_egress_scope(
@@ -196,13 +201,7 @@ async def test_nothing_reaches_kraken_while_the_switch_is_off(desk: _Desk) -> No
     Then: Kraken got no request, and the heartbeat has nothing to say.
     """
     desk.executor._credentials = {"api_key": KEY, "api_secret": SECRET, "environment": "demo"}
-
-    def has_passed() -> bool:
-        """Move the clock, and report whether a pass has ended since."""
-        desk.clock.move_to("09:04")
-        return desk.keeper.passed_at == at("09:04")
-
-    await desk.run_until(has_passed)
+    await desk.run_until(desk.has_passed)
     assert desk.kraken.identities == set()
     assert desk.kraken.made_with == [(KEY, SECRET, True)]
     assert desk.executor._heartbeat_warning_reasons(0.0, 0.0, {}) == []
@@ -283,16 +282,16 @@ async def test_funding_is_read_with_the_same_account(
     """Read the funding of the account that the executor trades with.
 
     Given: A key for the real or the demo environment.
-    When: The executor runs its tasks.
-    Then: The reader makes its passes with this key, this environment, the wallet, and the
-        account that the executor has proved.
+    When: The executor runs its tasks until each has made a pass.
+    Then: The reader has this key, this environment, the wallet, and the account that the
+        executor has proved.
     """
     monkeypatch.setattr(
         module.KeeperTables, "read_account_digest", AsyncMock(return_value=ACCOUNT_DIGEST)
     )
     desk.executor._credentials = {"api_key": KEY, "api_secret": SECRET, **named}
 
-    await desk.run_until(lambda: bool(desk.funding.passes))
+    await desk.run_until(lambda: desk.has_passed() and bool(desk.funding.passes))
 
     source = desk.funding._source
     assert isinstance(source, KrakenFundingSource)
