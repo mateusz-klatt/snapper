@@ -134,6 +134,7 @@ _HEALTH_FROM_BEST_TO_WORST: Final = (
 )
 TRADER_COORDINATOR_PROCESS: Final[str] = "trader_coordinator"
 _MARKET_DATA_PUBLISHER_TAGS: Final[frozenset[str]] = frozenset({"market-data", "publisher"})
+_SYMBOL_UPDATER_TAGS: Final[frozenset[str]] = frozenset({"maintenance", "symbols"})
 _DELEGATE_PROCESS_TAGS: Final[frozenset[str]] = frozenset({"delegate", "runner"})
 _ZMQ_BROKER_TAGS: Final[frozenset[str]] = frozenset({"zmq", "broker"})
 _COORDINATOR_HOST_PROCESS_NAMES: Final[dict[ProcessAutostartProfileEnum, str]] = {
@@ -714,12 +715,12 @@ class ProcessLauncherService:
 
         Derived from the autostart profile (``API`` -> "API", ``FEED`` ->
         "Feed", ``STRATEGY`` -> "Strategies"); ``None`` for the single-container
-        ``ALL`` profile. Emitted alongside :meth:`coordinator_topic_slug` on the
+        ``ALL`` and ``LOCAL`` profiles. Emitted alongside :meth:`coordinator_topic_slug` on the
         summary snapshot so cross-container consumers can render the friendly
         container name instead of the raw ``coord-<id>`` slug.
 
         Returns:
-            The container label, or ``None`` for the ``ALL`` profile.
+            The container label, or ``None`` for a single-container profile.
         """
         return self.settings.coordinator_label
 
@@ -2076,7 +2077,9 @@ class ProcessLauncherService:
         Splits the ingest tier off the FastAPI loop via
         :attr:`AppSettings.process_autostart_profile`:
 
-        - ``ALL``: every process is included (single-container / dev).
+        - ``ALL`` and ``LOCAL``: every process belongs to this node. The
+          latter limits automatic starts in :meth:`_profile_manages_state`
+          so manual controls remain local.
         - ``API``: every process EXCEPT market-data publishers and delegate
           workloads (backend).
         - ``FEED``: ONLY market-data publishers (dedicated feed container).
@@ -2093,7 +2096,7 @@ class ProcessLauncherService:
         Independently of the profile, ``zmq_broker_embedded=False``
         excludes the ``zmq_broker`` process (:func:`is_zmq_broker`) and
         ``strategies_embedded=False`` excludes role-STRATEGY processes
-        on the API and ALL branches: a dedicated container then owns
+        on the API, ALL and LOCAL branches: a dedicated container then owns
         them, this node must never start duplicates, and ownership
         resolution treats them as remotely managed. Both checks use
         ``is False`` so mocked settings fall through to the embedded
@@ -2103,7 +2106,7 @@ class ProcessLauncherService:
             config: The process configuration under consideration.
 
         Returns:
-            True when the process should autostart on this node.
+            True when the process belongs to this coordinator.
         """
         profile = self.settings.process_autostart_profile
         if profile is ProcessAutostartProfileEnum.FEED:
@@ -2124,6 +2127,26 @@ class ProcessLauncherService:
         if profile is ProcessAutostartProfileEnum.API:
             return not is_market_data_publisher(config.tags) and not is_delegate_process(
                 config.tags
+            )
+        return True
+
+    def _profile_manages_state(self, config: ProcessConfigModel) -> bool:
+        """Select locally owned processes for startup, reconciliation and health checks.
+
+        LOCAL leaves publishers, symbol updaters and delegate runners under
+        manual control. Disabled configurations still reach reconciliation
+        so it can stop a previously started process.
+        """
+        if not self.autostart_includes(config):
+            return False
+        if (
+            config.enabled
+            and self.settings.process_autostart_profile is ProcessAutostartProfileEnum.LOCAL
+        ):
+            return not (
+                is_market_data_publisher(config.tags)
+                or _SYMBOL_UPDATER_TAGS.issubset(config.tags)
+                or is_delegate_process(config.tags)
             )
         return True
 
@@ -2193,7 +2216,7 @@ class ProcessLauncherService:
         First closes the runs that dead process managers have left. Then loads
         configurations, sorts by priority (lower first), and starts
         each enabled process that the current autostart profile selects
-        (see :meth:`autostart_includes`). Tracks success/failure counts.
+        (see :meth:`_profile_manages_state`). Tracks success/failure counts.
 
         Raises:
             CoreProcessStartupError: If any enabled CORE process fails to start.
@@ -2217,7 +2240,7 @@ class ProcessLauncherService:
             if not config.enabled:
                 disabled_count += 1
                 continue
-            if not self.autostart_includes(config):
+            if not self._profile_manages_state(config):
                 filtered_count += 1
                 continue
             try:
@@ -2528,7 +2551,7 @@ class ProcessLauncherService:
 
         Args:
             config: An owned process config (caller has already checked
-                :meth:`autostart_includes`).
+                :meth:`_profile_manages_state`).
         """
         name = config.name
         running = name in self.started_processes
@@ -2580,7 +2603,7 @@ class ProcessLauncherService:
 
         The periodic reconcile a remote coordinator runs (~every 10s): reads
         live desired-state from :meth:`get_process_configs` and, for each
-        config THIS node owns (:meth:`autostart_includes`), applies the §3
+        config selected by :meth:`_profile_manages_state`, applies the §3
         state matrix — start an enabled-but-stopped process (unless it is
         parked or mid-backoff, which the watchdog owns), stop a
         disabled-but-running/pending/parked one, and bounce a process whose
@@ -2605,7 +2628,7 @@ class ProcessLauncherService:
                 _RECONCILE_CONFIG_FETCH_TIMEOUT_S,
             )
             for config in configs:
-                if not self.autostart_includes(config):
+                if not self._profile_manages_state(config):
                     continue
                 try:
                     await asyncio.wait_for(self._reconcile_one(config), _RECONCILE_ONE_TIMEOUT_S)
@@ -5653,9 +5676,10 @@ class ProcessLauncherService:
     async def _get_core_process_health(self) -> HealthStatus:
         """Check health of enabled long-running CORE processes.
 
-        Returns "healthy" when all enabled long-running CORE processes are
-        running, or "error" when any are missing. Disabled CORE processes
-        and completed one-shot CORE processes are ignored.
+        Returns "healthy" when all enabled long-running CORE processes
+        required by the active profile are running, or "error" when any
+        are missing. Disabled, manual-only and completed one-shot CORE
+        processes are ignored.
 
         An ``ON_FAILURE`` CORE process that reached a benign TERMINAL-CLEAN
         state under its current config generation is also accepted, NOT reported
@@ -5719,7 +5743,7 @@ class ProcessLauncherService:
             )
             if (
                 config.enabled
-                and self.autostart_includes(config)
+                and self._profile_manages_state(config)
                 and config.role is ProcessRoleEnum.CORE
                 and config.lifecycle is ProcessLifecycleEnum.LONG_RUNNING
                 and config.name not in self.started_processes

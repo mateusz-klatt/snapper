@@ -22,12 +22,17 @@ from typing import cast
 from uuid import UUID
 
 from sqlalchemy import Table
+from sqlalchemy import case
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import FILL_PREFIX
+from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPurpose
@@ -244,6 +249,60 @@ def _canonical_wallets(wallet_public_ids: Iterable[str]) -> set[str]:
         except ValueError:
             continue
     return found
+
+
+async def first_keeper_pnl_gap(
+    repository: KeeperRepository,
+    wallet_public_id: str,
+    since: datetime,
+    until: datetime,
+    as_of: datetime,
+) -> datetime | None:
+    """Find when a live keeper round would be missing from cumulative wallet P&L.
+
+    Confirmed fills never appear in the ordinary execution ledger. Rounds closed
+    before activation do not affect its cumulative return. A carried round or
+    any confirmed fill since activation makes later results incomplete until the
+    keeper is included. A recovered fill in the epoch also counts when the
+    journal had already marked the round finished. The read uses only records
+    known at the requested horizon.
+
+    Args:
+        repository: Database for the keeper journal.
+        wallet_public_id: Exact wallet whose P&L is being read.
+        since: Inclusive P&L activation instant.
+        until: Inclusive effective time of the last requested point.
+        as_of: Inclusive time at which the journal evidence was known.
+
+    Returns:
+        First affected instant, or ``None`` if there is no relevant keeper fill.
+    """
+    record = FuturesKeeperRecord
+    filled = (record.event == ACCEPTED) | record.event.startswith(FILL_PREFIX)
+    rounds = (
+        select(
+            func.min(case((filled, record.happened_at))).label("first_fill"),
+            func.min(case((filled & (record.happened_at >= since), record.happened_at))).label(
+                "first_epoch_fill"
+            ),
+            func.max(case((record.event == FINISHED, record.happened_at))).label("finished_at"),
+        )
+        .where(
+            record.wallet_public_id == wallet_public_id,
+            record.mode == "live",
+            record.happened_at <= until,
+            record.recorded_at <= as_of,
+        )
+        .group_by(record.instrument, record.trading_day, record.round_number)
+        .subquery()
+    )
+    overlaps_activation = rounds.c.finished_at.is_(None) | (rounds.c.finished_at > since)
+    query = select(
+        func.min(case((overlaps_activation, rounds.c.first_fill), else_=rounds.c.first_epoch_fill))
+    )
+    async with repository.session() as session:
+        first_fill = cast(datetime | None, await session.scalar(query))
+    return None if first_fill is None else max(since, first_fill)
 
 
 async def load_keeper_scope_rounds(

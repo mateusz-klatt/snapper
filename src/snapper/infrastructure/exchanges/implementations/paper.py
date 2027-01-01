@@ -191,6 +191,19 @@ class PaperExchangeClient(ExchangeClientBase):
                 order.remaining = order.amount
         logger.info("Paper Trading System disconnected")
 
+    def _event_timestamp(self, replay_timestamp: float | None) -> float:
+        """Use signal time only for historical replay.
+
+        A new paper instrument can be registered after the signal. Dating
+        acceptance or execution to that signal would put the first fill
+        outside its instrument's price history.
+        """
+        if replay_timestamp is not None and (
+            self.start_time is not None or self.end_time is not None
+        ):
+            return replay_timestamp
+        return time.time()
+
     async def create_order(self, request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
         """Create a simulated order.
 
@@ -239,7 +252,9 @@ class PaperExchangeClient(ExchangeClientBase):
                 "zero/NaN price would simulate a poisoned fill"
             )
         order_id = str(uuid.uuid4())
-        timestamp = request.signaled_at.timestamp() if request.signaled_at else time.time()
+        timestamp = self._event_timestamp(
+            request.signaled_at.timestamp() if request.signaled_at else None
+        )
         logger.info(
             f"PAPER ORDER: {request.side.value} {request.amount} {request.symbol} @ {request.price}"
         )
@@ -407,6 +422,7 @@ class PaperExchangeClient(ExchangeClientBase):
             if fill_price is None:
                 order.status = ExchangeOrderStatusEnum.CANCELED
                 order.remaining = order.amount
+                order.timestamp = self._event_timestamp(order.timestamp)
                 cancel = ExecutionUpdate(
                     order_id=order.id,
                     exec_type="canceled",
@@ -432,6 +448,7 @@ class PaperExchangeClient(ExchangeClientBase):
             rate = get_bootstrap_settings().paper_fee_rate(terms.venue)
             if not self._order_still_fillable(order):
                 return
+            order.timestamp = self._event_timestamp(order.timestamp)
             execution = ExecutionUpdate(
                 order_id=order.id,
                 exec_type="trade",

@@ -2962,12 +2962,10 @@ def generate_entities(project_root: Path) -> None:
         " * for datetime fields and camelCase for field names.",
         " */",
         "",
-        "// Re-export common types from generated schemas",
-        "export type {",
-        "  Side1 as TradeSide,",
-        "  OrderType,",
-        "  Status2 as HeartbeatStatus,",
-        "} from './ws.generated'",
+        "import type { HeartbeatData } from './ws.generated'",
+        "",
+        "export type { Side as TradeSide, OrderType } from './ws.generated'",
+        "export type HeartbeatStatus = HeartbeatData['status']",
         "",
     ]
 
