@@ -1,4 +1,4 @@
-"""Tests for ``Repository.get_latest_candles_for_instruments``.
+"""Tests for batched latest-candle and restart-seed reads.
 
 The market cache's prewarm replaced ~3000 sequential per-instrument
 reads with this batched reader. The predicate must stay byte-equivalent
@@ -10,6 +10,7 @@ unfloored one without ever shrinking cache coverage.
 """
 
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
@@ -28,6 +29,7 @@ from sqlalchemy.dialects.postgresql import asyncpg as pg_asyncpg
 from snapper.application.services.market_cache import MarketCacheService
 from snapper.application.services.market_persist_policy import MarketPersistPolicy
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import Candle
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
@@ -394,6 +396,108 @@ async def test_chunking_bounds_parameters_per_set_based_statement(
     assert len(selects) == 3
     assert set(result) == set(pids)
     assert all(len(rows) == 3 for rows in result.values())
+
+
+@pytest.mark.asyncio
+async def test_seed_reads_batch_symbols_in_one_half_open_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve scalar candle and catalog scope while cutting the query count.
+
+    Given: Two Kraken instruments, an empty instrument, a repeated symbol, and another venue.
+    When: Reading one minute range as of before a correction, in batches of two symbols.
+    Then: Two queries return only the old Kraken rows, retaining the provisional flag.
+    """
+    repo = await _repo(tmp_path)
+    monkeypatch.setattr(SQLAlchemyRepository, "_CANDLE_SEED_SYMBOL_BATCH_SIZE", 2)
+    btc = await _instrument(repo, "BTC-USD")
+    eth = await _instrument(repo, "ETH-USD")
+    await _instrument(repo, "SOL-USD")
+    try:
+        symbol_public_id = await resolve_symbol_public_id(repo, "BTC-USD", as_of=datetime.now(UTC))
+        assert symbol_public_id is not None
+        _, other = await repo.ensure_instrument(
+            symbol_public_id=symbol_public_id,
+            exchange="kraken_futures",
+            session_id="test-session",
+            sequence_id=1,
+            timestamp=datetime.now(UTC),
+        )
+        start = _BASE_TS + timedelta(minutes=1)
+        end = _BASE_TS + timedelta(minutes=3)
+        rows = _candle_rows(btc, 4)
+        rows[1]["complete"] = False
+        await repo.upsert_candles(rows)
+        await repo.upsert_candles(_candle_rows(eth, 4))
+        await repo.upsert_candles(_candle_rows(other, 4))
+        await repo.upsert_candles(_candle_rows(btc, 4, timeframe="1h"))
+        as_of = datetime.now(UTC)
+        await repo.upsert_candles(
+            [{**rows[1], "complete": True, "timestamp": as_of + timedelta(seconds=1)}]
+        )
+        expected = {
+            native: await repo.get_candles(
+                native, "1m", start, end - timedelta(microseconds=1), "kraken", as_of
+            )
+            for native in ("BTC-USD", "ETH-USD")
+        }
+
+        selects: list[str] = []
+
+        def _count_sql(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+            selects.append(statement)
+
+        event.listen(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+        try:
+            actual = [
+                (symbol, candles)
+                async for symbol, candles in repo.iter_candle_seed_rows(
+                    ("BTC-USD", "ETH-USD", "BTC-USD", "SOL-USD", "UNKNOWN-USD"),
+                    "kraken",
+                    start,
+                    end,
+                    as_of,
+                )
+            ]
+        finally:
+            event.remove(repo.engine.sync_engine, "before_cursor_execute", _count_sql)
+
+        assert actual == list(expected.items())
+        assert len(selects) == 2
+        assert [row["open_at"] for row in expected["BTC-USD"]] == [
+            start,
+            start + timedelta(minutes=1),
+        ]
+        assert [row["complete"] for row in expected["BTC-USD"]] == [False, True]
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_seed_rejects_duplicate_visible_minute(tmp_path: Path) -> None:
+    """Reject overlapping versions before emitting an ambiguous symbol's rows.
+
+    Given: A normal 1m row and a corrupt overlapping historical version.
+    When: Both versions are visible at the seed's pinned clock.
+    Then: The reader refuses to yield rows for that instrument.
+    """
+    repo = await _repo(tmp_path)
+    try:
+        instrument = await _instrument(repo, "BTC-USD")
+        [row] = _candle_rows(instrument, 1)
+        await repo.upsert_candles([row])
+        as_of = datetime.now(UTC)
+        async with repo.session() as session, session.begin():
+            session.add(Candle(**{**row, "known_to": as_of + timedelta(seconds=1)}))
+        async with aclosing(
+            repo.iter_candle_seed_rows(
+                ["BTC-USD"], "kraken", _BASE_TS, _BASE_TS + timedelta(minutes=1), as_of
+            )
+        ) as reader:
+            with pytest.raises(RuntimeError, match="duplicate visible minutes"):
+                await anext(reader)
+    finally:
+        await repo.engine.dispose()
 
 
 @pytest.mark.asyncio

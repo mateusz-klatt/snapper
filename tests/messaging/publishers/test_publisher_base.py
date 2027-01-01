@@ -13015,6 +13015,94 @@ async def test_historical_candle_repair_defers_a_rolled_back_commit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing_prefix_minute", [False, True])
+async def test_live_minutes_publish_during_daily_candle_seed(missing_prefix_minute: bool) -> None:
+    """Keep the minute path live and publish the proven daily window exactly once.
+
+    Given a restart two minutes before the daily boundary and a delayed history read,
+    when the remaining minute frames arrive past the boundary while the read waits,
+    then the minute frames publish immediately and only a fully proven daily bar follows.
+
+    Args:
+        missing_prefix_minute: Whether the durable prefix has an interior gap.
+    """
+    publisher: Any = DummyPublisher(symbols=["BTC-USD"])
+    day = datetime(2026, 6, 14, tzinfo=UTC)
+    minute = timedelta(minutes=1)
+    cutoff = day + 1438 * minute
+    as_of = cutoff + timedelta(seconds=20)
+    start_read = asyncio.Event()
+    release_read = asyncio.Event()
+    start_witness = Mock()
+    prefix = [
+        {
+            "open_at": day + index * minute,
+            "open": 100.0,
+            "high": 110.0,
+            "low": 90.0,
+            "close": 100.0 + index / 1000,
+            "volume": 2.0,
+            "vwap": 100.0,
+            "trades": 1,
+            "complete": True,
+            "timestamp": day + (index + 1) * minute,
+        }
+        for index in range(1438)
+        if not (missing_prefix_minute and index == 720)
+    ]
+
+    async def delayed_prefix(*args: object) -> AsyncIterator[tuple[str, list[Any]]]:
+        """Hold the historical read until the native minute path has published.
+
+        Args:
+            *args: The batched candle read parameters to record.
+
+        Yields:
+            The symbol and its history strictly before the live cut.
+        """
+        start_witness(*args)
+        start_read.set()
+        await release_read.wait()
+        yield "BTC-USD", prefix
+
+    aggregator = base_module.DeferredCandleAggregator(["1d"], seed_cutoff=cutoff, live_epoch=cutoff)
+    publisher._candle_aggregator = aggregator
+    publisher.repository = SimpleNamespace(iter_candle_seed_rows=delayed_prefix)
+    publisher._ensure_instrument = AsyncMock(return_value="instrument")
+    publisher._resolve_live_candle_public_id = AsyncMock(return_value="native-bar")
+    publisher._publish_message = AsyncMock()
+    publisher._enqueue_finalized_candles = Mock()
+    publisher._publish_synthesized_candle = AsyncMock()
+    live = [_candle_update(begin=cutoff + index * minute, volume=10 + index) for index in range(4)]
+    seed = asyncio.create_task(
+        publisher._complete_deferred_candle_seed(aggregator, ["BTC-USD"], as_of)
+    )
+    try:
+        await start_read.wait()
+        for frame in live:
+            await publisher._handle_candle_stream_item(frame, ExchangeEnum.KRAKEN, "kraken", "1m")
+        assert publisher._publish_message.await_count == len(live)
+        assert publisher._enqueue_finalized_candles.call_count == len(live)
+        publisher._publish_synthesized_candle.assert_not_awaited()
+        assert not seed.done()
+    finally:
+        release_read.set()
+        await seed
+
+    start_witness.assert_called_once_with(["BTC-USD"], "kraken", day, cutoff, as_of)
+    if missing_prefix_minute:
+        publisher._publish_synthesized_candle.assert_not_awaited()
+        return
+    uninterrupted = CandleAggregator(["1d"])
+    updates = [publisher._candle_update_from_row(row, "BTC-USD") for row in prefix]
+    expected = [candle for frame in [*updates, *live] for _, candle in uninterrupted.fold(frame)]
+    assert len(expected) == 1
+    publisher._publish_synthesized_candle.assert_awaited_once_with(
+        expected[0], ExchangeEnum.KRAKEN, "1d"
+    )
+
+
+@pytest.mark.asyncio
 async def test_seed_aggregator_rebuilds_open_bucket_excluding_current_minute() -> None:
     """Verify restart seed folds completed 1m and skips the current minute.
 

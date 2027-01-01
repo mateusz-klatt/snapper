@@ -19,6 +19,7 @@ from collections.abc import Callable
 from collections.abc import Container
 from collections.abc import Iterable
 from collections.abc import Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -106,6 +107,7 @@ from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_T
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.candle_aggregator import LateCandleDrop
 from snapper.messaging.publishers.candle_aggregator import SeededIncompleteWindow
+from snapper.messaging.publishers.candle_seed_buffer import DeferredCandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupRepairWindow
 from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
 from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
@@ -130,6 +132,7 @@ from snapper.utils.logging import set_log_context
 _EXCHANGE_NOT_INIT_MSG = "Exchange client not initialized"
 _REPO_NOT_INIT_MSG = "Repository not initialized"
 _CANDLE_SWEEP_INTERVAL_S: Final[float] = 1.0
+_CANDLE_SEED_TIMEOUT_S: Final[float] = 120.0
 
 _TICK_WRITE_QUEUE_MAX = 20_000
 _TICK_WRITER_DROP_LOG_INTERVAL_S = 30.0
@@ -1007,6 +1010,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_consumer_tasks: list[asyncio.Task[None]] = []
         self._initialize_completion_state()
         self._candle_flush_loop_task: asyncio.Task[None] | None = None
+        self._candle_seed_task: asyncio.Task[None] | None = None
+        self._candle_seed_as_of: datetime | None = None
         self._candle_repair_loop_task: asyncio.Task[None] | None = None
         self._pending_candle_repairs, self._unprotected_candle_repairs = (
             collections.OrderedDict(),
@@ -1410,6 +1415,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         higher_timeframes = [timeframe for timeframe in timeframes if timeframe != "1m"]
         supported_higher = [tf for tf in higher_timeframes if tf in SUPPORTED_SYNTHESIS_TIMEFRAMES]
         self._candle_aggregator = None
+        self._candle_seed_as_of = None
         self._minute_emitter = self._create_minute_emitter()
         if supported_higher:
             return await self._configure_synthesized_candle_consumers(
@@ -1459,16 +1465,27 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 f"continuous-corpus feed — forward-fill is forced OFF (it would manufacture bars "
                 f"the strategy was never validated on)"
             )
-        self._candle_aggregator = CandleAggregator(
-            supported_higher,
-            forward_fill=forward_fill,
-            flush_grace_seconds=self._candle_flush_grace_seconds(),
-        )
-        self._configure_candle_grid(self._candle_aggregator)
-        await self._seed_aggregator_from_db(
-            symbols_to_subscribe, supported_higher, datetime.now(UTC)
-        )
-        self._candle_aggregator.set_live_epoch(self._candle_live_epoch())
+        flush_grace = self._candle_flush_grace_seconds()
+        if self._publishes_during_candle_seed():
+            seed_as_of = datetime.now(UTC)
+            self._candle_seed_as_of = seed_as_of
+            self._candle_aggregator = DeferredCandleAggregator(
+                supported_higher,
+                seed_cutoff=CandleAggregator._floor(seed_as_of, 60),
+                live_epoch=seed_as_of,
+                forward_fill=forward_fill,
+                flush_grace_seconds=flush_grace,
+            )
+            self._configure_candle_grid(self._candle_aggregator)
+        else:
+            self._candle_aggregator = CandleAggregator(
+                supported_higher, forward_fill=forward_fill, flush_grace_seconds=flush_grace
+            )
+            self._configure_candle_grid(self._candle_aggregator)
+            await self._seed_aggregator_from_db(
+                symbols_to_subscribe, supported_higher, datetime.now(UTC)
+            )
+            self._candle_aggregator.set_live_epoch(self._candle_live_epoch())
         self._voided_candle_windows.clear()
         self._candle_repair_loop_task = asyncio.create_task(
             self._candle_repair_loop(self._get_data_exchange())
@@ -1704,6 +1721,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         tasks.extend(self._candle_consumer_tasks)
         self._candle_writer_task = asyncio.create_task(self._candle_writer_loop())
         tasks.append(self._candle_writer_task)
+        aggregator = self._candle_aggregator
+        seed_as_of = self._candle_seed_as_of
+        if isinstance(aggregator, DeferredCandleAggregator) and seed_as_of is not None:
+            self._candle_seed_task = asyncio.create_task(
+                self._complete_deferred_candle_seed(aggregator, symbols_to_subscribe, seed_as_of)
+            )
+            tasks.append(self._candle_seed_task)
         self._tick_consumer_task = asyncio.create_task(
             self._supervise_consumer("tick", partial(self._tick_loop, symbols_to_subscribe))
         )
@@ -2090,6 +2114,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         bar on a clean shutdown.
         """
         self._candle_shutdown_repair_drain_active = self._candle_writer_can_drain()
+        if self._candle_seed_task is not None:
+            self._candle_seed_task.cancel()
+        await self._await_shutdown_task(self._candle_seed_task)
+        self._candle_seed_task = None
+        self._candle_seed_as_of = None
         if self._candle_flush_loop_task is not None:
             self._candle_flush_loop_task.cancel()
         await self._await_shutdown_task(self._candle_flush_loop_task)
@@ -2721,6 +2750,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
         Returns:
             ``True`` if forward-fill may be enabled for this publisher.
+        """
+        return False
+
+    def _publishes_during_candle_seed(self) -> bool:
+        """Return whether the venue starts its minute stream while loading the candle seed.
+
+        Returns:
+            Whether the venue supports buffering only the higher-timeframe inputs.
         """
         return False
 
@@ -4765,6 +4802,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Args:
             exchange: Exchange name for synthesized repair publication.
         """
+        seed_task = self._candle_seed_task
+        if seed_task is not None:
+            await asyncio.shield(seed_task)
         while self.running:
             try:
                 await self._wait_for_candle_repair()
@@ -6508,6 +6548,151 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         )
         return topic, message
 
+    async def _complete_deferred_candle_seed(
+        self, aggregator: DeferredCandleAggregator, symbols: list[str], as_of: datetime
+    ) -> None:
+        """Restore higher windows while the minute consumer and writer keep running.
+
+        Args:
+            aggregator: The live aggregator holding synthesis operations during startup.
+            symbols: The original subscription symbols, possibly a wildcard.
+            as_of: The startup instant used for both the cut minute and the database snapshot.
+        """
+        started = monotonic()
+        try:
+            async with asyncio.timeout(_CANDLE_SEED_TIMEOUT_S):
+                symbols_seeded, rows_read = await self._read_deferred_candle_seed(
+                    aggregator, symbols, as_of
+                )
+                aggregator.protect_seed_windows_through(datetime.now(UTC))
+                await self._replay_deferred_candle_seed(aggregator)
+        except Exception as exc:
+            resumed_at = self._feed_break_resume_at()
+            aggregator.protect_seed_windows_through(resumed_at)
+            voided = aggregator.abort_seed_replay(resumed_at)
+            self._recover_voided_candle_windows([_CandleRepairKey(*key) for key in voided])
+            logger.warning(
+                "{}: higher candle seed abandoned after {:.2f}s: {}",
+                self._get_exchange_name(),
+                monotonic() - started,
+                type(exc).__name__,
+            )
+            return
+        logger.info(
+            "{}: higher candle seed finished with {} symbols and {} rows in {:.2f}s",
+            self._get_exchange_name(),
+            symbols_seeded,
+            rows_read,
+            monotonic() - started,
+        )
+
+    async def _replay_deferred_candle_seed(self, aggregator: DeferredCandleAggregator) -> None:
+        """Publish the completed startup windows in the same order as their live inputs.
+
+        Args:
+            aggregator: The seeded aggregator with an ordered queue of synthesis operations.
+
+        Raises:
+            RuntimeError: Startup inputs were lost before the handoff could complete.
+        """
+        exchange = self._get_data_exchange()
+        replayed = 0
+        while not aggregator.finish_seed_replay():
+            effects = aggregator.replay_next_seed_operation()
+            if effects is None:
+                raise RuntimeError("higher candle seed input buffer lost continuity")
+            candles, voided = effects
+            self._recover_voided_candle_windows([_CandleRepairKey(*key) for key in voided])
+            self._drain_aggregator_repair_signals()
+            for timeframe, candle in candles:
+                if aggregator.seed_replay_invalidated:
+                    raise RuntimeError("higher candle seed input buffer lost continuity")
+                await self._publish_synthesized_candle(candle, exchange, timeframe)
+            replayed += 1
+            if replayed % 256 == 0:
+                await asyncio.sleep(0)
+
+    async def _read_deferred_candle_seed(
+        self, aggregator: DeferredCandleAggregator, symbols: list[str], as_of: datetime
+    ) -> tuple[int, int]:
+        """Read the common history range once and seed the proven prefixes per symbol.
+
+        Args:
+            aggregator: The aggregator receiving only persisted minutes before the cut.
+            symbols: The original subscription symbols, possibly a wildcard.
+            as_of: The fixed startup snapshot time.
+
+        Returns:
+            The number of symbols read and the number of persisted minute rows read.
+
+        Raises:
+            RuntimeError: The higher-timeframe buffer exceeded its startup limit.
+        """
+        repository = self.repository
+        if repository is None:
+            return 0, 0
+        exchange = self._get_exchange_name()
+        cutoff = CandleAggregator._floor(as_of, 60)
+        last_open = cutoff - timedelta(minutes=1)
+        starts = {
+            timeframe: start
+            for timeframe in aggregator.timeframes
+            if (start := self._seed_read_start(aggregator, timeframe, cutoff, last_open))
+            is not None
+        }
+        if not starts:
+            return 0, 0
+        seed_symbols = await self._resolve_seed_symbols(repository, symbols, exchange, as_of)
+        symbols_read = rows_read = 0
+        rows_by_symbol = repository.iter_candle_seed_rows(
+            seed_symbols, exchange, min(starts.values()), cutoff, as_of
+        )
+        async with aclosing(rows_by_symbol) as reader:
+            async for symbol, rows in reader:
+                if aggregator.seed_replay_invalidated:
+                    raise RuntimeError("higher candle seed input buffer lost continuity")
+                self._seed_proven_candle_prefixes(aggregator, symbol, rows, starts, last_open)
+                symbols_read += 1
+                rows_read += len(rows)
+                if symbols_read % 16 == 0:
+                    await asyncio.sleep(0.01)
+        return symbols_read, rows_read
+
+    def _seed_proven_candle_prefixes(
+        self,
+        aggregator: DeferredCandleAggregator,
+        symbol: str,
+        rows: list[CandleRow],
+        starts: dict[str, datetime],
+        last_open: datetime,
+    ) -> None:
+        """Seed each startup window whose entire persisted prefix is finalized.
+
+        Args:
+            aggregator: The aggregator holding live inputs separately from this history.
+            symbol: Native subscription symbol for the rows.
+            rows: Ascending pre-cutoff persisted minutes for this symbol.
+            starts: Beginning of the applicable seed window per timeframe.
+            last_open: Opening time of the last minute strictly before the cut.
+        """
+        minute = timedelta(minutes=1)
+        expected = last_open
+        for row in reversed(rows):
+            if row["open_at"] != expected or not row["complete"]:
+                break
+            expected -= minute
+        candidates = rows[len(rows) - (last_open - expected) // minute :]
+        candles = [self._candle_update_from_row(row, symbol) for row in candidates]
+        for timeframe, start in starts.items():
+            if start <= expected:
+                continue
+            count = (last_open - start) // minute + 1
+            for candle in candles[-count:]:
+                aggregator.seed_1m(timeframe, candle)
+            self._record_derived_repair_unknown_stats(
+                _CandleRepairKey(symbol, timeframe, start), candidates[-count:]
+            )
+
     async def _seed_aggregator_from_db(
         self, symbols: list[str], higher: list[str], now: datetime | None = None
     ) -> None:
@@ -6533,15 +6718,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         sealed ``complete=True`` with a pre-close ``timestamp`` by
         :class:`NativeCandleFinalizer` — is correctly treated as final.
 
-        Known Phase-1 residual: if the seed itself crosses a minute boundary (it
-        starts late in a minute and finishes after the next minute has closed),
-        the minute that closed mid-seed is neither seeded (excluded as the
-        current-at-start minute) nor consumed live (live begins after it closed)
-        and was never captured by any consumer — so the higher-TF window closing
-        right then can emit one minute short. This is a narrow,
-        restart-timing-specific race on a latent publish-only path; the robust
-        fix (a durable per-bar completeness signal so such a window is detected
-        and suppressed/recovered) is deferred to the persistence phase.
+        This synchronous seed is used by venues that bootstrap before starting
+        live consumption. A minute that closes during their seed is available
+        only if the venue supplies it when its consumer attaches.
 
         When the restart lands in the FIRST minute of a window (the current
         window has no completed minutes yet), the immediately-PREVIOUS window is
