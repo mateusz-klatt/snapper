@@ -13,7 +13,7 @@ on:
       - Dockerfile
       - .dockerignore
       - .github/workflows/public-image.yml
-      - scripts/public-image/**
+      - .github/public-image/**
 
 permissions:
   contents: read
@@ -103,7 +103,7 @@ jobs:
           REVISION: ${{ steps.source.outputs.revision }}
         run: |
           loaded_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-          python3 scripts/public-image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
+          python3 .github/public-image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
       - name: Check the runtime dependency exclusion
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
@@ -126,12 +126,12 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
-          python3 -u scripts/public-image/first_start.py "$IMAGE" | tee "$ARTIFACTS/first-start.txt"
+          python3 -u .github/public-image/first_start.py "$IMAGE" | tee "$ARTIFACTS/first-start.txt"
       - name: Run the documented offline backtest
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
-          bash scripts/public-image/offline-backtest.sh "$CANDIDATE/docs/cli.md" \
+          bash .github/public-image/offline-backtest.sh "$CANDIDATE/docs/cli.md" \
             | tee "$ARTIFACTS/offline-backtest.txt"
       - name: Save inspection and smoke-test results
         if: ${{ !cancelled() && steps.source.outcome == 'success' }}

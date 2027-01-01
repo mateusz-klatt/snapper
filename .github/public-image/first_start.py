@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -212,15 +213,29 @@ def correct_pnl(client: Client, timeline: str) -> bool:
     )
 
 
+def report_failure(container: str, sensitive: tuple[str | None, ...]) -> None:
+    """Share recent server diagnostics after redacting the generated credentials."""
+    with suppress(OSError, subprocess.SubprocessError):
+        result = docker("logs", "--tail", "100", container, check=False)
+        if result.returncode == 0:
+            log = result.stdout + result.stderr
+            for secret in sensitive:
+                if secret:
+                    log = log.replace(secret, "<redacted>")
+            print(log)
+
+
 def smoke(image: str) -> None:
     """Run setup, login, the paper round and restart in an isolated volume."""
     name = f"snapper-public-check-{secrets.token_hex(4)}"
     volume = f"{name}-data"
     password = secrets.token_urlsafe(24)
+    master_key = secrets.token_hex(32)
+    client = Client()
     with tempfile.TemporaryDirectory() as work:
         env_file = Path(work) / "snapper.env"
         env_file.touch(mode=0o600)
-        env_file.write_text(f"MASTER_PASSWORD={secrets.token_hex(32)}\n", encoding="utf-8")
+        env_file.write_text(f"MASTER_PASSWORD={master_key}\n", encoding="utf-8")
         args = ("--pull=never", "--env-file", str(env_file), "-v", f"{volume}:/app/data")
         docker("volume", "create", volume)
         try:
@@ -249,7 +264,6 @@ def smoke(image: str) -> None:
                 image,
                 "server",
             )
-            client = Client()
             wait_for(client.ready, "server did not become healthy")
             status, body = client.request("/")
             require(status == 200 and b"<html" in body.lower(), "dashboard is served")
@@ -288,6 +302,9 @@ def smoke(image: str) -> None:
             require(client.request("/api/auth/me")[0] == 200, "session survives restart")
             require(paper_wallet(client) == wallet, "paper wallet identity survives restart")
             require(correct_pnl(client, timeline), "paper P&L survives restart")
+        except Exception:
+            report_failure(name, (master_key, password, *(cookie.value for cookie in client.jar)))
+            raise
         finally:
             docker("rm", "-f", name, f"{name}-init", check=False)
             docker("volume", "rm", volume, check=False)
