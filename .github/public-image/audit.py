@@ -146,6 +146,8 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
     """Match the loaded image to the audited OCI manifest, then inspect every layer."""
     with tarfile.open(image) as archive, tempfile.TemporaryDirectory() as work:
         scan_input = Path(work)
+        reports = scan_input / "reports"
+        reports.mkdir()
         with member(archive, "index.json") as index:
             index_content = index.read()
         descriptors = json.loads(index_content)["manifests"]
@@ -173,7 +175,7 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
         ):
             raise ValueError("Required OCI labels are missing or inconsistent")
         write_json(scan_input / "image-config.json", config)
-        attestations(archive, descriptors, digest, results)
+        attestations(archive, descriptors, digest, reports)
         layers = [
             {
                 "digest": layer["digest"],
@@ -182,7 +184,7 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
             for index, layer in enumerate(manifest["layers"], 1)
         ]
         write_json(
-            results / "image-layers.json",
+            reports / "image-layers.json",
             {
                 "loaded_image": loaded_digest,
                 "manifest": digest,
@@ -213,11 +215,13 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
             check=False,
             timeout=600,
         )
+        if scan.returncode != 0:
+            raise RuntimeError(f"The all-layer secret scan failed (exit {scan.returncode})")
+        for report in reports.iterdir():
+            shutil.copyfile(report, results / report.name)
         write_json(
             results / "secret-scan.json", {"scanner": _GITLEAKS, "exit_code": scan.returncode}
         )
-        if scan.returncode != 0:
-            raise RuntimeError(f"The all-layer secret scan failed (exit {scan.returncode})")
         print(f"Audited {len(layers)} layers and the configuration of {digest}")
 
 

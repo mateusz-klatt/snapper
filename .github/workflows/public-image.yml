@@ -97,6 +97,7 @@ jobs:
           docker image load --input "$ARCHIVE"
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
       - name: Inspect all image layers and attestations
+        id: audit
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         env:
@@ -105,7 +106,7 @@ jobs:
           loaded_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
           python3 .github/public-image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
       - name: Check the runtime dependency exclusion
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash
         run: |
           docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
@@ -123,24 +124,24 @@ jobs:
               raise SystemExit("orjson distribution metadata ships in the image")
           PY
       - name: Exercise Kraken REST and WebSocket codecs offline
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash
         run: |
           docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
             -I - < .github/public-image/exchange_codecs.py 2>&1 | tee "$ARTIFACTS/exchange-codecs.txt"
       - name: Exercise first start and a paper round trip
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash
         run: |
           python3 -u .github/public-image/first_start.py "$IMAGE" | tee "$ARTIFACTS/first-start.txt"
       - name: Run the documented offline backtest
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash
         run: |
           bash .github/public-image/offline-backtest.sh "$CANDIDATE/docs/cli.md" \
             | tee "$ARTIFACTS/offline-backtest.txt"
       - name: Save inspection and smoke-test results
-        if: ${{ !cancelled() && steps.source.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: public-image-${{ matrix.arch }}-${{ steps.source.outputs.revision }}
