@@ -1248,6 +1248,14 @@ symbol updates or delegate runners, use `PROCESS_AUTOSTART_PROFILE=local snapper
 This profile retains local process controls. The live trading mode and wallet
 credentials govern order permissions independently.
 
+The setup resolves instrument identities for Kraken Spot pairs that the
+bundled catalog marks tradable and maps to a REST symbol. It leaves existing
+and retired identities alone. It does not import quotes or certify exchange
+specifications. The first paper order creates the corresponding simulated
+instrument. Outside historical replay, the simulator records when it accepts
+and fills each order. The original signal time remains available for latency
+measurement.
+
 ### `init-admin`
 
 Creates only the initial administrator user. For a complete paper setup,
@@ -2936,6 +2944,51 @@ stderr — HTTP error bodies are passed through a JWT-shape redaction
 helper before printing.
 
 ## Backtesting
+
+### Offline backtest in Docker
+
+Use the local image from the [Docker first start](../README.md#start-a-local-paper-account).
+This example generates 90 artificial one-minute candles and runs a bundled
+strategy. It uses a disposable database with no mounted files or network.
+The generated prices and results never enter the paper account.
+
+```bash
+docker run --rm -i --network none --entrypoint sh "$IMAGE" -eu <<'SH'
+snapper db-init
+python - <<'PY'
+import csv
+import math
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from pathlib import Path
+
+path = Path("data/polygon/cache/minute/BTC-USD/2026/2026-01-05.csv")
+path.parent.mkdir(parents=True, exist_ok=True)
+start = datetime(2026, 1, 5, 15, tzinfo=UTC)
+price = 100
+with path.open("x", newline="") as stream:
+    writer = csv.writer(stream)
+    writer.writerow(["timestamp", "open", "high", "low", "close", "volume"])
+    for i in range(90):
+        close = round(100 + 10 * math.sin(i / 4), 2)
+        timestamp = (start + timedelta(minutes=i)).isoformat()
+        high, low = max(price, close) + 1, min(price, close) - 1
+        writer.writerow([timestamp, price, high, low, close, 100])
+        price = close
+PY
+snapper polygon-load-csv --symbol BTC-USD --timespan minute
+snapper update-underlyings
+snapper backtest-run --strategy RSIReversion --exchange polygon \
+  --instrument BTC-USD --timeframe 1m --params '{"period":5}' \
+  --start 2026-01-05T15:00:00Z --end 2026-01-05T16:30:00Z
+snapper backtest-list --status completed
+SH
+```
+
+Look for 90 loaded candles, 90 equity points and one completed run. The
+engine counts individual fills. The CLI's summary counts trades with a
+realized result. This checks the data and execution path only.
 
 ### `backtest-run`
 

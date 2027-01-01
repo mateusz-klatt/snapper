@@ -38,6 +38,8 @@ from uuid import uuid7
 import bcrypt
 from loguru import logger
 from sqlalchemy import create_engine
+from sqlalchemy import insert
+from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.pool import NullPool
@@ -56,7 +58,15 @@ from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.core.live_order_risk import require_live_trading_mode
+from snapper.core.types import AliasChannelEnum
+from snapper.core.types import AssetTypeEnum
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Instrument
+from snapper.data.models import Symbol
+from snapper.data.models import SymbolAlias
+from snapper.data.models import SymbolExchangeCapability
+from snapper.data.models import where_current_revision
 from snapper.infrastructure.exchanges.reconciliation_policy import account_mode_for_exchange
 from snapper.infrastructure.exchanges.reconciliation_policy import is_reconciliation_method_allowed
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
@@ -1422,11 +1432,61 @@ def _require_fresh_database(conn: Connection) -> None:
     else:
         conn.exec_driver_sql(
             "LOCK TABLE users, operators, wallets, user_operator_memberships, wallet_credentials, "
-            "portfolio_reconciliation_method_configs, settings IN SHARE ROW EXCLUSIVE MODE"
+            "portfolio_reconciliation_method_configs, settings, symbols, symbol_aliases, "
+            "symbol_exchange_capabilities, instruments IN SHARE ROW EXCLUSIVE MODE"
         )
     mode = conn.execute(text("SELECT 1 FROM settings WHERE key = :key"), {"key": LIVE_TRADING_MODE})
     if mode.first() or any(_bootstrap_counts(conn).values()):
         raise ValueError("Paper setup requires a fresh database. Existing data was left unchanged.")
+
+
+def _seed_paper_source_instruments(conn: Connection, tracker: SequenceTracker) -> None:
+    """Resolve the bundled Kraken Spot catalog for manual paper orders.
+
+    The manual ticket needs a source identity before its first order. Any prior
+    version of the same symbol and venue reserves that key, including a retired
+    instrument. The simulator owns creation of the separate paper identity.
+
+    Args:
+        conn: Connection holding the setup transaction and catalog locks.
+        tracker: Shared setup session and per-table sequence counters.
+    """
+    now = datetime.now(UTC)
+    capability = SymbolExchangeCapability
+    prior_identity = select(Instrument.id).where(
+        Instrument.symbol_public_id == Symbol.public_id,
+        Instrument.exchange == ExchangeEnum.KRAKEN,
+    )
+    candidates = (
+        select(Symbol.public_id)
+        .join(capability, capability.symbol_public_id == Symbol.public_id)
+        .join(SymbolAlias, SymbolAlias.symbol_public_id == Symbol.public_id)
+        .where(
+            Symbol.asset_type.in_((AssetTypeEnum.CRYPTO, AssetTypeEnum.FOREX)),
+            capability.exchange == ExchangeEnum.KRAKEN,
+            capability.source == "seed",
+            capability.can_trade.is_(True),
+            SymbolAlias.exchange == capability.exchange,
+            SymbolAlias.channel == AliasChannelEnum.REST,
+            SymbolAlias.exchange_symbol != "",
+            ~prior_identity.exists(),
+        )
+        .order_by(Symbol.native_symbol)
+    )
+    for model in (Symbol, capability, SymbolAlias):
+        candidates = candidates.where(
+            model.timestamp <= now, where_current_revision(model.known_to)
+        )
+    for symbol_id in conn.scalars(candidates).all():
+        conn.execute(
+            insert(Instrument).values(
+                symbol_public_id=symbol_id,
+                exchange=ExchangeEnum.KRAKEN,
+                timestamp=now,
+                session_id=tracker.session_id,
+                sequence_id=tracker.next_sequence("instruments"),
+            )
+        )
 
 
 def run_paper_setup(password: str) -> None:
@@ -1457,6 +1517,7 @@ def run_paper_setup(password: str) -> None:
                 operators=[SeedOperator(label="default", description="Paper trading operator")],
                 users=[admin],
             )
+            _seed_paper_source_instruments(conn, tracker)
     finally:
         engine.dispose()
 

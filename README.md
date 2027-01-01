@@ -761,6 +761,20 @@ Use `docker restart snapper-paper` to restart. Keep the same volume and
 `snapper.env` when replacing the container. Never regenerate the encryption key
 or repeat the account setup during an upgrade.
 
+### Try a simulated order
+
+On the fresh installation, open Positions and load the paper wallet's USD
+P&L before trading. This establishes the starting point for the chart.
+In Orders, use the new order form and check that the wallet says **paper**.
+Choose Kraken as the price source, BTC-USD and a limit buy of 0.0001 at
+50,000 USD. Wait for the full execution before selling the same quantity
+with a limit of 51,000 USD. Check both executions and fees in the history.
+
+These are synthetic test prices. The paper simulator fills a priced order
+at its limit. Market orders need a recent reference price, which a fresh
+offline database lacks. To exercise historical data independently, run
+the [offline backtest](docs/cli.md#offline-backtest-in-docker).
+
 ### Developer builds and Compose
 
 ```bash
