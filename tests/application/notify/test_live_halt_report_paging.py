@@ -328,18 +328,21 @@ async def test_a_late_page_about_a_gap_cannot_replace_the_details_on_a_phone(
     assert first["thread_key"] == details["thread_key"] != gap["thread_key"]
 
 
+@pytest.mark.parametrize(
+    "initial", [HaltProtection("pending", None, ()), _NOTHING], ids=["pending", "known-empty"]
+)
 async def test_the_deadline_page_leaves_room_for_a_late_venue_cancel(
-    halt_repo: SQLAlchemyRepository, scans: _Scans
+    halt_repo: SQLAlchemyRepository, scans: _Scans, initial: HaltProtection
 ) -> None:
     """Send the final protective cancel even if a pending report already went out.
 
-    Given: One venue has finished and a second has yet to confirm any cancels.
-    When: The deadline passes, then the second venue confirms a protective cancel.
+    Given: Protection is initially pending or known with no cancellations to report.
+    When: A venue-only protective order is pending at the deadline and then confirmed cancelled.
     Then: Each recipient gets one pending page and one final page in separate threads.
     """
     await _latch(halt_repo)
     pending = HaltProtection("pending", None, ())
-    await scans.run(-6, pending, ())
+    await scans.run(-6, initial, ())
     assert scans.gaps() == scans.details() == []
 
     await scans.run(-4, pending, ())

@@ -23,6 +23,7 @@ from sqlalchemy.orm import aliased
 
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
+from snapper.data.live_halt_inventory import LIVE_HALT_INVENTORY_SCOPE
 from snapper.data.live_halt_inventory import LIVE_HALT_INVENTORY_VENUES
 from snapper.data.live_halt_inventory import decode_halt_inventory_receipt
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
@@ -364,13 +365,10 @@ def _inventory_pending(venue: _CancelEvidence | None, commands: _CancelEvidence 
     inventory = venue.inventory
     if inventory is None:
         return False
-    confirmed_wallets = {
-        order.wallet_public_id
-        for order in venue.confirmed.values()
-        if order.wallet_public_id is not None
-    }
-    wallets = exposed | venue.wallets | confirmed_wallets
-    required = {pair for pair in inventory.configured | inventory.discovered if pair[0] in wallets}
+    if inventory.configured and not inventory.completed:
+        return True
+    wallets = exposed | venue.wallets | {wallet for wallet, _ in inventory.discovered}
+    required = {pair for pair in inventory.configured if pair[0] in wallets} | inventory.discovered
     return bool(required - inventory.completed)
 
 
@@ -843,6 +841,26 @@ async def _configured_inventory_scopes(
     return {(wallet, exchange) for wallet, exchange in rows}
 
 
+async def _uses_venue_inventory(session: AsyncSession, episode_id: str) -> bool:
+    """Check the protocol marker recorded when this stop began."""
+    payload = await session.scalar(
+        select(Control.payload)
+        .where(
+            Control.client_public_id == episode_id,
+            Control.message_type == "live-halt-latch",
+            Control.outcome == "ok",
+        )
+        .order_by(Control.id)
+        .limit(1)
+    )
+    if payload is None:
+        return False
+    document: object = json.loads(payload)
+    if not isinstance(document, dict) or document.get("episode_id", episode_id) != episode_id:
+        raise ValueError("Invalid stop episode audit")
+    return document.get("inventory_scope") == LIVE_HALT_INVENTORY_SCOPE
+
+
 async def _venue_cancels(
     session: AsyncSession, episode_id: str, latched_at: datetime, *, active: bool
 ) -> _CancelEvidence:
@@ -857,7 +875,8 @@ async def _venue_cancels(
     receipts = [
         receipt
         for detail, payload in rows
-        if (receipt := decode_halt_inventory_receipt(detail, payload)) is not None
+        if (receipt := decode_halt_inventory_receipt(detail, payload, episode_id=episode_id))
+        is not None
     ]
     wallets = {receipt.wallet_public_id for receipt in receipts}
     latest, unknown = await _latest_venue_orders(session, episode_id)
@@ -868,7 +887,11 @@ async def _venue_cancels(
     }
     pending = any(_unresolved(facts) and facts.protective for facts in latest.values())
     inventory = None
-    if active or any(receipt.venue_scoped for receipt in receipts):
+    if (
+        active
+        or any(receipt.venue_scoped for receipt in receipts)
+        or await _uses_venue_inventory(session, episode_id)
+    ):
         inventory = _InventoryEvidence(
             configured=await _configured_inventory_scopes(session, latched_at),
             discovered={

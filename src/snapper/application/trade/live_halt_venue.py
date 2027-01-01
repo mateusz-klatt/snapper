@@ -468,7 +468,9 @@ class LiveHaltVenueGuard:
             )
             scope = (self.wallet_public_id, self.exchange)
             for payload in payloads:
-                receipt = decode_halt_inventory_receipt(self.wallet_public_id, payload)
+                receipt = decode_halt_inventory_receipt(
+                    self.wallet_public_id, payload, episode_id=episode_id
+                )
                 if receipt is not None and (receipt.wallet_public_id, receipt.exchange) == scope:
                     return
             audit_live_halt(

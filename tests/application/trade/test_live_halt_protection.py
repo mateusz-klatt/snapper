@@ -15,6 +15,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from snapper.application.trade import live_halt
 from snapper.application.trade import live_halt_protection
 from snapper.application.trade import live_halt_sweep
 from snapper.application.trade.live_halt import HaltWrite
@@ -82,10 +83,11 @@ async def _stopped(repository: SQLAlchemyRepository) -> tuple[str, datetime]:
     return state.episode_id, state.latched_at
 
 
-@pytest.fixture
-async def multi_venue_stop(halt_repo: SQLAlchemyRepository) -> tuple[str, datetime]:
-    """Stop an exposed wallet with both Spot and Futures reader credentials."""
-    async with halt_repo.session() as session:
+async def _seed_venue_credentials(
+    repository: SQLAlchemyRepository, credentials: tuple[tuple[str, str], ...]
+) -> None:
+    """Record configured venue scopes without usable credentials."""
+    async with repository.session() as session:
         session.add_all(
             [
                 WalletCredential(
@@ -98,30 +100,116 @@ async def multi_venue_stop(halt_repo: SQLAlchemyRepository) -> tuple[str, dateti
                     sequence_id=1,
                     timestamp=datetime.now(UTC),
                 )
-                for wallet, venue in (
-                    (HALT_WALLET, "kraken"),
-                    (HALT_WALLET, "kraken_futures"),
-                    (str(uuid7()), "walutomat"),
-                )
+                for wallet, venue in credentials
             ]
         )
         await session.commit()
+
+
+@pytest.fixture
+async def multi_venue_stop(halt_repo: SQLAlchemyRepository) -> tuple[str, datetime]:
+    """Stop an exposed wallet with both Spot and Futures reader credentials."""
+    await _seed_venue_credentials(
+        halt_repo,
+        ((HALT_WALLET, "kraken"), (HALT_WALLET, "kraken_futures"), (str(uuid7()), "walutomat")),
+    )
     await seed_position(halt_repo, 1)
     return await _stopped(halt_repo)
 
 
 async def _inventory_audit(
-    repository: SQLAlchemyRepository, episode: str, message_type: str, fields: JsonObject
+    repository: SQLAlchemyRepository,
+    episode: str,
+    message_type: str,
+    fields: JsonObject,
+    *,
+    wallet: str = HALT_WALLET,
 ) -> None:
     """Record a durable audit event for the wallet during this episode."""
     async with repository.session() as session:
         audit_live_halt(
             session,
             message_type,
-            {"episode_id": episode, "wallet_public_id": HALT_WALLET, **fields},
+            {"episode_id": episode, "wallet_public_id": wallet, **fields},
             HaltWrite(SYSTEM_ACTOR, datetime.now(UTC), SequenceTracker()),
         )
         await session.commit()
+
+
+async def test_protection_needs_its_first_scan_and_reopens_for_a_new_wallet(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Wait for the first venue scan and include a wallet that only has a native order.
+
+    Given: Two configured venues for separate wallets without local exposure or commands.
+    When: Spot first reports no orders and another guard later confirms a protective cancel.
+    Then: The report is pending before any scan, and the newly discovered wallet needs its own scan.
+    """
+    other_wallet = str(uuid7())
+    await _seed_venue_credentials(
+        halt_repo, ((HALT_WALLET, "kraken"), (other_wallet, "kraken_futures"))
+    )
+    episode, latched_at = await _stopped(halt_repo)
+    async with halt_repo.session() as session:
+        first = await read_halt_protection(session, episode, latched_at)
+    assert first == HaltProtection("pending", None, ())
+
+    await _inventory_audit(halt_repo, episode, "live-halt-inventory", {"exchange": "kraken"})
+    async with halt_repo.session() as session:
+        scanned = await read_halt_protection(session, episode, latched_at)
+    assert scanned == HaltProtection("known", (), ())
+
+    await _inventory_audit(
+        halt_repo,
+        episode,
+        "live-halt-venue-target",
+        {
+            "exchange": "kraken_futures",
+            "instrument": "ETH-USD-PERP",
+            "client_order_id": None,
+            "exchange_order_id": "venue-only-limit",
+            "order_type": "limit",
+            "reduce_only": False,
+            "venue_status": "open",
+        },
+        wallet=other_wallet,
+    )
+    async with halt_repo.session() as session:
+        discovering = await read_halt_protection(session, episode, latched_at)
+    assert discovering == HaltProtection("pending", None, ())
+
+    await _inventory_audit(
+        halt_repo,
+        episode,
+        "live-halt-venue-cancel",
+        {
+            "exchange": "kraken_futures",
+            "instrument": "ETH-USD-PERP",
+            "client_order_id": None,
+            "exchange_order_id": "venue-only-stop",
+            "order_type": "stop-loss",
+            "reduce_only": True,
+            "venue_status": "canceled",
+        },
+        wallet=other_wallet,
+    )
+    async with halt_repo.session() as session:
+        reopened = await read_halt_protection(session, episode, latched_at)
+    assert reopened.protective_cancels_state == "pending"
+    assert reopened.cancelled_protective_orders is not None
+    assert [row.wallet_public_id for row in reopened.cancelled_protective_orders] == [other_wallet]
+
+    await _inventory_audit(
+        halt_repo,
+        episode,
+        "live-halt-inventory",
+        {"exchange": "kraken_futures"},
+        wallet=other_wallet,
+    )
+    async with halt_repo.session() as session:
+        final = await read_halt_protection(session, episode, latched_at)
+    assert final.protective_cancels_state == "known"
+    assert final.cancelled_protective_orders == reopened.cancelled_protective_orders
 
 
 async def test_protection_waits_for_each_venue_and_keeps_late_cancel(
@@ -219,27 +307,47 @@ async def test_protection_adds_a_guarded_scope_that_appears_during_the_stop(
 
 
 @pytest.mark.parametrize(
-    ("fields", "released_state"),
+    ("new_protocol", "fields", "released_state"),
     [
-        ({}, "known"),
-        ({"exchange": "kraken"}, "known"),
-        ({"exchange": "kraken", "inventory_scope": "wallet_venue"}, "pending"),
+        (False, {}, "known"),
+        (False, {"exchange": "kraken"}, "known"),
+        (True, None, "pending"),
+        (True, {"exchange": "kraken"}, "pending"),
+        (True, {"exchange": "kraken", "inventory_scope": "wallet_venue"}, "pending"),
     ],
 )
 async def test_released_stop_uses_its_original_inventory_contract(
     halt_repo: SQLAlchemyRepository,
-    multi_venue_stop: tuple[str, datetime],
-    fields: JsonObject,
+    monkeypatch: pytest.MonkeyPatch,
+    new_protocol: bool,
+    fields: JsonObject | None,
     released_state: str,
 ) -> None:
     """Keep old released stops readable and preserve venue gaps for newly released stops.
 
-    Given: A stop with two live venue credentials and only one receipt.
+    Given: A stop with two live venue credentials and at most one receipt.
     When: The episode is read while active and again after the owner can release it.
     Then: Active details are pending, and released details use the recorded scope contract.
     """
-    episode, latched_at = multi_venue_stop
-    await _inventory_audit(halt_repo, episode, "live-halt-inventory", fields)
+
+    def legacy_audit(
+        session: AsyncSession, message_type: str, document: JsonObject, write: HaltWrite
+    ) -> None:
+        """Use the latch audit shape emitted before the venue-specific protocol."""
+        original = dict(document)
+        original.pop("inventory_scope", None)
+        audit_live_halt(session, message_type, original, write)
+
+    await _seed_venue_credentials(
+        halt_repo, ((HALT_WALLET, "kraken"), (HALT_WALLET, "kraken_futures"))
+    )
+    await seed_position(halt_repo, 1)
+    with monkeypatch.context() as legacy:
+        if not new_protocol:
+            legacy.setattr(live_halt, "audit_live_halt", legacy_audit)
+        episode, latched_at = await _stopped(halt_repo)
+    if fields is not None:
+        await _inventory_audit(halt_repo, episode, "live-halt-inventory", fields)
     async with halt_repo.session() as session:
         active = await read_halt_protection(session, episode, latched_at)
     assert active.protective_cancels_state == "pending"

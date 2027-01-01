@@ -25,9 +25,9 @@ class HaltInventoryReceipt:
 
 
 def decode_halt_inventory_receipt(
-    wallet_public_id: str | None, payload: str | None
+    wallet_public_id: str | None, payload: str | None, *, episode_id: str
 ) -> HaltInventoryReceipt | None:
-    """Return the wallet and venue from inventory evidence with a matching wallet binding.
+    """Return inventory evidence bound to the selected wallet and episode.
 
     A row with only the wallet in its detail field, or with a matching JSON
     wallet and no exchange field, is historical wallet-level evidence. A valid
@@ -37,9 +37,10 @@ def decode_halt_inventory_receipt(
     Args:
         wallet_public_id: Wallet recorded in the control log detail.
         payload: Optional legacy or venue-scoped JSON evidence.
+        episode_id: Episode recorded in the control log, which legacy payloads may omit.
 
     Returns:
-        A supported receipt when the wallet and venue evidence agree, otherwise None.
+        A supported receipt when its scope agrees with the control row, otherwise None.
     """
     if not wallet_public_id:
         return None
@@ -50,6 +51,8 @@ def decode_halt_inventory_receipt(
     except ValueError:
         return None
     if not isinstance(document, dict) or document.get("wallet_public_id") != wallet_public_id:
+        return None
+    if document.get("episode_id", episode_id) != episode_id:
         return None
     venue_scoped = "inventory_scope" in document
     if venue_scoped and document["inventory_scope"] != LIVE_HALT_INVENTORY_SCOPE:

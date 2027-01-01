@@ -175,8 +175,21 @@ async def _venue_inventory_audits(
         ),
         (
             "wallet",
-            '{"wallet_public_id":"wallet","exchange":"kraken","inventory_scope":"wallet_venue"}',
+            (
+                '{"episode_id":"episode","wallet_public_id":"wallet","exchange":"kraken",'
+                '"inventory_scope":"wallet_venue"}'
+            ),
             ("wallet", "kraken", True),
+        ),
+        ("wallet", '{"episode_id":"other","wallet_public_id":"wallet"}', None),
+        ("wallet", '{"episode_id":null,"wallet_public_id":"wallet"}', None),
+        (
+            "wallet",
+            (
+                '{"episode_id":"other","wallet_public_id":"wallet","exchange":"kraken",'
+                '"inventory_scope":"wallet_venue"}'
+            ),
+            None,
         ),
         ("wallet", '{"wallet_public_id":"wallet","inventory_scope":"wallet_venue"}', None),
         (
@@ -196,7 +209,7 @@ def test_decode_halt_inventory_receipt(
     Then: The receipt retains its real scope or is rejected as unsupported evidence.
     """
     expected = None if scope is None else HaltInventoryReceipt(*scope)
-    assert decode_halt_inventory_receipt(wallet, payload) == expected
+    assert decode_halt_inventory_receipt(wallet, payload, episode_id="episode") == expected
 
 
 async def test_completed_inventory_receipts_are_idempotent_per_venue(
@@ -204,7 +217,7 @@ async def test_completed_inventory_receipts_are_idempotent_per_venue(
 ) -> None:
     """Record both venues exactly once despite legacy evidence and concurrent scans.
 
-    Given: A stop whose wallet has historical receipts, including a wallet-only row.
+    Given: A stop with historical receipts and a conflicting same-venue receipt.
     When: Guards scan the same venue concurrently and the second venue separately.
     Then: Each new venue has one marked receipt and the historical evidence stays intact.
     """
@@ -235,6 +248,27 @@ async def test_completed_inventory_receipts_are_idempotent_per_venue(
             },
             write,
         )
+        session.add(
+            Control(
+                transport="system",
+                direction="inbound",
+                message_type="live-halt-inventory",
+                outcome="ok",
+                detail=HALT_WALLET,
+                payload=json.dumps(
+                    {
+                        "episode_id": str(uuid7()),
+                        "wallet_public_id": HALT_WALLET,
+                        "exchange": "kraken",
+                        "inventory_scope": "wallet_venue",
+                    }
+                ),
+                client_public_id=episode,
+                session_id=write.tracker.session_id,
+                sequence_id=write.tracker.next_sequence("live_halt.control"),
+                timestamp=write.now,
+            )
+        )
         await session.commit()
 
     spot, client = _venue(halt_repo)
@@ -256,12 +290,13 @@ async def test_completed_inventory_receipts_are_idempotent_per_venue(
 
     audits = await _venue_inventory_audits(halt_repo, episode)
     assert [
-        decode_halt_inventory_receipt(row.detail, row.payload)
+        decode_halt_inventory_receipt(row.detail, row.payload, episode_id=episode)
         for row in audits
         if row.outcome == "ok"
     ] == [
         HaltInventoryReceipt(HALT_WALLET, None, False),
         HaltInventoryReceipt(HALT_WALLET, "walutomat", False),
+        None,
         HaltInventoryReceipt(HALT_WALLET, "kraken", True),
         HaltInventoryReceipt(HALT_WALLET, "kraken_futures", True),
     ]
@@ -801,8 +836,8 @@ async def test_reconciles_unclaimed_cancel_timeout_once_venue_confirms_canceled(
         belonging to another wallet.
     When: The timed-out order disappears from open orders and ``get_order`` reports
         ``canceled``.
-    Then: Only the wallet's missing order is reconciled, protection becomes known
-        with the confirmed protective cancel, and reset succeeds without override.
+    Then: The confirmed protective cancel is shown immediately. Protection becomes known
+        after the other wallet finishes its scan, and reset succeeds without override.
     """
     await set_live_mode(halt_repo, "halted")
     state = (await stop(halt_repo)).state
@@ -863,7 +898,7 @@ async def test_reconciles_unclaimed_cancel_timeout_once_venue_confirms_canceled(
         unresolved = await unresolved_halt_orders(session, state.episode_id, state.latched_at)
         assert unresolved == [f"{other_wallet}:kraken:venue-other-wallet"]
         protection = (await live_halt_status(session)).protection
-        assert protection.protective_cancels_state == "known"
+        assert protection.protective_cancels_state == "pending"
         assert protection.cancelled_protective_orders is not None
         assert [row.exchange_order_id for row in protection.cancelled_protective_orders] == [
             "venue-manual"
@@ -877,6 +912,8 @@ async def test_reconciles_unclaimed_cancel_timeout_once_venue_confirms_canceled(
         )
     )
     await other_guard.enforce()
+    async with halt_repo.session() as session:
+        assert (await live_halt_status(session)).protection.protective_cancels_state == "known"
     async with halt_repo.session() as session:
         await reset_live_halt(session, "confirmed", OWNER_ACTOR, episode_id=state.episode_id)
         await session.commit()
