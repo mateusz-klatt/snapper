@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Request
+from fastapi import Response
 
 from snapper.api.schemas.android_devices import AndroidDeviceListResponse
 from snapper.api.schemas.android_devices import AndroidDeviceResponse
@@ -19,6 +20,7 @@ from snapper.api.schemas.android_devices import AndroidRegistrationStateResponse
 from snapper.api.schemas.android_devices import RegisterAndroidDeviceCommand
 from snapper.api.schemas.android_devices import UuidText
 from snapper.application.notify.android_config import AndroidPushRuntime
+from snapper.auth.dependencies import enforce_permission
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
@@ -30,12 +32,17 @@ from snapper.data.android_devices import registration_revision
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
 from snapper.data.repository import Repository
+from snapper.infrastructure.security.android_push_preview import decode_preview_key
+from snapper.infrastructure.security.android_push_preview import prepare_preview_registration
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.json_body import json_body
 from snapper.server.json_body import openapi_schema
 
 router = APIRouter(prefix="/devices/android", tags=["devices"])
+
+_PREVIEW_HEADER = "X-Snapper-Android-Preview"
+_PREVIEW_KEY_HEADER = "X-Snapper-Android-Preview-Key"
 
 
 def get_android_push_runtime(request: Request) -> AndroidPushRuntime:
@@ -64,6 +71,7 @@ def _stamp(request: Request, owner: str) -> RegistrationWrite:
 @router.get("/config")
 async def android_push_config(
     request: Request,
+    response: Response,
     principal: Annotated[AuthPrincipal, Depends(require_authentication)],
     runtime: Annotated[AndroidPushRuntime, Depends(get_android_push_runtime)],
     repo: Annotated[Repository, Depends(get_repository_dependency)],
@@ -72,6 +80,7 @@ async def android_push_config(
 
     Args:
         request: Request supplying response provenance.
+        response: Response used to advertise the optional preview protocol.
         principal: Authenticated caller; no trading permission is required.
         runtime: Process-local public options and sender readiness.
         repo: Repository used to verify the persisted configuration head.
@@ -85,6 +94,8 @@ async def android_push_config(
         configuration
     ):
         configuration = None
+    if configuration is not None:
+        response.headers[_PREVIEW_HEADER] = "2"
     payload = AndroidPushConfigInfo(
         session_id=stamp.session_id,
         sequence_id=stamp.sequence_id,
@@ -160,6 +171,17 @@ def _admit(command: RegisterAndroidDeviceCommand, runtime: AndroidPushRuntime, o
         raise HTTPException(409, "android_push_package_mismatch")
 
 
+def _preview_key(request: Request) -> bytes | None:
+    """Treat a single valid key header as opt-in without reflecting its contents."""
+    values = request.headers.getlist(_PREVIEW_KEY_HEADER)
+    if not values:
+        return None
+    key = decode_preview_key(values[0]) if len(values) == 1 else None
+    if key is None:
+        raise HTTPException(422, "android_push_preview_key_invalid")
+    return key
+
+
 @router.post(
     "",
     openapi_extra=openapi_schema(RegisterAndroidDeviceCommand),
@@ -189,9 +211,13 @@ async def register_android_device(
         The accepted owned registration receipt without its FID.
     """
     _admit(command, runtime, principal.user_public_id)
+    preview_key = _preview_key(request)
+    if preview_key is not None:
+        enforce_permission(principal, Permission.READ_NOTIFICATIONS)
+    preview = prepare_preview_registration(preview_key)
     stamp = _stamp(request, principal.user_public_id)
     try:
-        payload = await AndroidDeviceStore(repo).register(command.payload, stamp)
+        payload = await AndroidDeviceStore(repo).register(command.payload, stamp, preview=preview)
     except AndroidRegistrationError as error:
         raise HTTPException(409, str(error)) from error
     return AndroidDeviceResponse(
