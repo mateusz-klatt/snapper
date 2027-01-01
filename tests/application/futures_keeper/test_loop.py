@@ -138,19 +138,20 @@ async def test_first_pass_or_stop_releases_who_waits_for_it(
 ) -> None:
     """Let the executor's commands go as soon as the overdue closes are done.
 
-    Given: A loop whose first pass takes its time, and somebody who waits for it.
+    Given: A loop whose first pass takes its time, because the database does, and somebody
+        who waits for it.
     When: The pass ends, or the loop is stopped.
     Then: Nobody was released before, and now nobody has to wait any more. Only after the
         pass may the commands begin.
     """
     may_end = asyncio.Event()
 
-    async def make_pass() -> bool:
+    async def read_instructions() -> KeeperInstructions:
         """Take as long as the test wants."""
         await may_end.wait()
-        return False
+        return world.tables.instructions
 
-    monkeypatch.setattr(world.keeper, "make_pass", make_pass)
+    monkeypatch.setattr(world.tables, "read_instructions", read_instructions)
     loop = asyncio.create_task(world.keeper.run())
     waiting = asyncio.create_task(world.keeper.wait_for_first_pass(30))
     for _ in range(10):
@@ -166,6 +167,62 @@ async def test_first_pass_or_stop_releases_who_waits_for_it(
         may_end.set()
         world.keeper.stop()
         await loop
+
+
+@pytest.mark.parametrize("missing", ["read_position", "read_instructions", "load", "a step"])
+async def test_pass_that_could_not_close_releases_nobody(
+    world: _World, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Keep the executor's commands waiting until every overdue close could go.
+
+    Given: A live position that should have been closed five minutes ago. The first pass can't
+        read the position, the settings or the records, or its step for the contract fails.
+    When: That pass ends, and the next one reads everything.
+    Then: The first pass releases nobody. It sends the close only if just the settings are
+        missing, because the end is stored with the order. But the settings could hold another
+        wish to close. After the second pass the close has been sent once, and the commands may
+        begin.
+    """
+    world.tables.records = _opened()
+    world.kraken.sizes[ETH] = LOT
+    look = AsyncMock(side_effect=ValueError("unreadable"))
+    with monkeypatch.context() as patched:
+        if missing == "a step":
+            patched.setattr(world.keeper, "_look", look)
+        failures = {missing}
+        patched.setattr(world.kraken, "failures", failures)
+        patched.setattr(world.tables, "failures", failures)
+        await world.passes("15:05")
+    assert len(world.kraken.sent) == (missing == "read_instructions")
+    assert not world.keeper.has_made_a_pass
+
+    await world.passes("15:05:15")
+    assert [(item.side, item.size) for item in world.kraken.sent] == [(SELL, LOT)]
+    assert world.keeper.has_made_a_pass
+
+
+@pytest.mark.parametrize("rehearsed", [False, True], ids=["flat", "rehearsed-position"])
+async def test_pass_without_a_real_position_releases_who_waits(
+    world: _World, rehearsed: bool
+) -> None:
+    """Hold up no command for a position that nobody has.
+
+    Given: No open live position, and a venue that doesn't tell any position. Either nothing is
+        open at all, or only a rehearsed position, which is overdue.
+    When: The first pass ends.
+    Then: The commands may begin.
+    """
+    if rehearsed:
+        world.tables.records = [
+            replace(
+                record,
+                order=replace(record.order, scope=replace(record.order.scope, mode="dry_run")),
+            )
+            for record in _opened()
+        ]
+    world.kraken.failures = {"read_position"}
+    await world.passes("15:05")
+    assert world.keeper.has_made_a_pass
 
 
 async def test_patience_for_the_first_pass_has_an_end(world: _World) -> None:

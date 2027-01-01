@@ -1723,11 +1723,13 @@ Once Kraken answers, the executor goes on by itself:
 
 1. The Futures loop makes its first pass and closes what is overdue. Commands wait
     for this pass, but not longer than 10 seconds, because one of them can be an exit.
-    So this order is best effort. If the pass takes longer, every command goes on, and
-    a new order can go before an overdue close. The log says so then. The heartbeat
-    warns `first pass not over, commands don't wait for it` until the pass is over.
+    So this order is best effort. If the pass takes longer, or can't read an open
+    position, every command goes on after that time, and a new order can go before an
+    overdue close. The log says so then. The heartbeat warns
+    `no complete pass yet, commands don't wait for it` until a pass has read everything.
 2. Commands that came in the meantime are worked through. A cancel is carried out.
-    A submit older than `TRADE_COMMAND_DISPATCH_TTL_S` is refused, not sent.
+    A submit older than `TRADE_COMMAND_DISPATCH_TTL_S` is refused, not sent. If you
+    have switched that limit off, old orders are sent too.
 3. The trader lets new orders of strategies through again after two good
     reconciliations, when the executor has also stayed healthy for ten seconds.
 
@@ -1735,10 +1737,14 @@ So an order that you place yourself can go before the first good reconciliation,
 is younger than the limit in step 2. The STOP and the limits for live trading apply to
 it as always.
 
-There is nothing to restart. A stop ends the waiting at once, and a command that
-waits for the first pass isn't carried out after it. If Kraken works for others and
-the alert stays, look at the reason in it and check the network and the VPN route of
-the executor.
+There is nothing to restart. A stop ends a pause at once. A try that is under way
+ends first, which can take half a minute. A command that waits for the first pass
+isn't carried out after a stop.
+
+If Kraken works for others and the alert stays, look at the reason in it and check
+the network and the VPN route of the executor. An alert without a reason usually
+means that Kraken's public list of markets can't be read. The executor needs it
+first and asks for it every 5 seconds.
 
 The Spot executor makes no such check in its start. If its start takes longer than
 a minute for another reason, it reports the same code.

@@ -533,7 +533,7 @@ async def test_commands_that_overtake_the_loop_are_reported(
     def has_warning() -> bool:
         """Look for the warning in the reasons of the next heartbeat."""
         reasons = executor._heartbeat_warning_reasons(0.0, 0.0, {})
-        return "futures keeper: first pass not over, commands don't wait for it" in reasons
+        return "futures keeper: no complete pass yet, commands don't wait for it" in reasons
 
     lines: list[str] = []
     sink = logger.add(lines.append, format="{message}", level="WARNING")
@@ -552,7 +552,7 @@ async def test_commands_that_overtake_the_loop_are_reported(
     finally:
         logger.remove(sink)
     assert found == [False, True, False]
-    assert sum("hasn't ended its first pass after 0.02s" in line for line in lines) == 1
+    assert sum("After 0.02s the futures loop has not made" in line for line in lines) == 1
 
 
 async def test_native_startup_failure_without_context_retains_the_original_error(

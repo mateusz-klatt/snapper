@@ -493,7 +493,12 @@ def _run_private_idempotent_read[ResultT](
     proxy_lock: AbstractContextManager[object],
     sync_call: Callable[[], ResultT],
 ) -> ResultT:
-    """Execute a private read direct first, with one safe fallback attempt."""
+    """Execute a private read direct first, with one safe fallback attempt.
+
+    The fallback runs after the first error has been handled. Otherwise that error would
+    be in the chain of the second one, which would then look like a request that never
+    left.
+    """
     try:
         return _run_private_direct(
             exchange=exchange,
@@ -508,15 +513,15 @@ def _run_private_idempotent_read[ResultT](
         fallback = _reserve_private_fallback(exchange, target_host)
         if fallback is None:
             raise
-        try:
-            return _execute_with_proxy(
-                target=target,
-                proxy_lock=proxy_lock,
-                proxy_url=fallback.proxy_url,
-                sync_call=sync_call,
-            )
-        finally:
-            fallback.release()
+    try:
+        return _execute_with_proxy(
+            target=target,
+            proxy_lock=proxy_lock,
+            proxy_url=fallback.proxy_url,
+            sync_call=sync_call,
+        )
+    finally:
+        fallback.release()
 
 
 def _run_private_direct[ResultT](

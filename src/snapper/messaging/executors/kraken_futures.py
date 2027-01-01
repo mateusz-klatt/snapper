@@ -209,9 +209,9 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         """Let the futures loop make its first pass before any command, if it is quick.
 
         While the executor was away, the loop couldn't close a position at its time. That
-        close goes before new orders. This is best effort: a loop that gets no answer
-        doesn't hold up the commands for long, because one of them can be an exit. Then new
-        orders go before the close too.
+        close goes before new orders. A pass that couldn't read a position doesn't count.
+        This is best effort: a loop that gets no answer doesn't hold up the commands for
+        long, because one of them can be an exit. Then new orders go before the close too.
 
         A stop ends the wait, and no command is carried out after it. The handler only
         waits for the end of the executor then, so that nobody starts it again.
@@ -224,8 +224,8 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         self._commands_overtook_loop = keeper is not None and not keeper.has_made_a_pass
         if self._commands_overtook_loop:
             logger.warning(
-                "[kraken_futures] The futures loop hasn't ended its first pass after "
-                f"{_FIRST_PASS_PATIENCE_S:g}s. Commands go on now, also before an overdue close"
+                f"[kraken_futures] After {_FIRST_PASS_PATIENCE_S:g}s the futures loop has not made a "
+                "complete pass yet. Commands go on now, also before an overdue close"
             )
         await super()._order_handler()
 
@@ -270,7 +270,7 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         if age >= _KEEPER_PASS_LIMIT:
             reasons.append(f"futures keeper: last pass {age.total_seconds():.0f}s ago")
         if self._commands_overtook_loop and not keeper.has_made_a_pass:
-            reasons.append("futures keeper: first pass not over, commands don't wait for it")
+            reasons.append("futures keeper: no complete pass yet, commands don't wait for it")
         reasons.extend(f"futures keeper: {problem}" for problem in keeper.problems)
         return reasons
 

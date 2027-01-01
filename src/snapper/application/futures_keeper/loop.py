@@ -552,7 +552,6 @@ class FuturesTargetKeeper:
         """Make one pass after the other until the task is cancelled or :meth:`stop` is called."""
         while not self._end.is_set():
             is_busy = await self.make_pass()
-            self._first_pass.set()
             await self._rest(BUSY_PAUSE if is_busy else IDLE_PAUSE)
 
     def stop(self) -> None:
@@ -565,19 +564,20 @@ class FuturesTargetKeeper:
 
     @property
     def has_made_a_pass(self) -> bool:
-        """Report whether the first pass is over, and with it the closes that were overdue.
+        """Report whether a pass has looked at everything that could be overdue to close.
 
         Returns:
-            True from the end of the first pass, and after a stop.
+            True from the end of the first complete pass, and after a stop.
         """
         return self._first_pass.is_set()
 
     async def wait_for_first_pass(self, patience: float) -> bool:
-        """Wait until the first pass is over, the patience is, or the loop has to end.
+        """Wait until the first complete pass is over, the patience is, or the loop has to end.
 
         A pass begins with the closes that are due. So whoever waits here normally doesn't
-        go before a close that became overdue while the executor was away. That is best
-        effort: nobody waits longer than the patience for a slow pass.
+        go before a close that became overdue while the executor was away. A pass that
+        couldn't read what it needs for a close doesn't count. That is best effort: nobody
+        waits longer than the patience.
 
         Args:
             patience: Most seconds to wait.
@@ -623,11 +623,26 @@ class FuturesTargetKeeper:
         await self._sync_manual_requests(instructions)
         self.statuses = tuple(statuses)
         has_database = answer is not None and all(desk.is_known for desk in self._desks.values())
+        if has_database and self._could_close(visits):
+            self._first_pass.set()
         self.problems = _name_problems(statuses, has_database)
         self.passed_at = self._clock()
         return not has_database or any(
             instructions.allows(desk.mode) or not all(book.is_done for book in desk.books.values())
             for desk in self._desks.values()
+        )
+
+    def _could_close(self, visits: Sequence[Sequence[_ObservedBook | KeeperStatus]]) -> bool:
+        """Report whether the pass saw the position of every open live round.
+
+        Without it nothing was closed, and the next pass comes only after a pause.
+        """
+        return all(
+            isinstance(item, _ObservedBook)
+            and (item.look.position is not None or all(entry.is_over for entry in item.rounds))
+            for desk, observed in zip(self._desks.values(), visits, strict=True)
+            if desk.mode == "live"
+            for item in observed
         )
 
     async def _sync_manual_requests(self, instructions: KeeperInstructions) -> None:

@@ -813,9 +813,9 @@ reports an error and recommends a halt; the running executor releases it
 with good reconciliations of its own. That halt is for signals of
 strategies; an order that somebody places by hand doesn't wait for it.
 Before its order handler takes the first command, the Futures executor
-gives its loop ten seconds for one pass, so an overdue close normally
-goes before new orders. A longer pass is logged and shown in the
-heartbeat, and the commands go on.
+gives its loop ten seconds for a pass that reads every open position, so
+an overdue close normally goes before new orders. After that time the
+commands go on, and the log and the heartbeat say so.
 
 Executor heartbeats report honest status derived from these
 supervision seams instead of a hardcoded HEALTHY: active death
