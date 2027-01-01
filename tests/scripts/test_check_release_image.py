@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
 from typing import TypedDict
+from unittest.mock import Mock
+from unittest.mock import patch
 
 import pytest
 
@@ -53,9 +55,13 @@ class Docker:
     failure: str = ""
     compose_output: str | None = None
     inspect_output: str | None = None
+    volume_metadata: dict[str, object] = field(default_factory=dict)
+    project: str | None = "release"
+    volume_listing: str = ""
+    volume_probe_status: int = 0
 
     def run(self, arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        """Simulate image inspection, Compose configuration, and CLI help only."""
+        """Simulate inspection, Compose configuration, and isolated probes."""
         self.calls.append((arguments, kwargs["env"]))
         operation = arguments[1]
         if operation == self.failure:
@@ -63,7 +69,18 @@ class Docker:
         if operation == "image":
             output = self.inspect_output or json.dumps([self.image_record])
         elif operation == "compose":
-            output = self.compose_output or json.dumps({"services": self.services})
+            output = self.compose_output or json.dumps(
+                {"services": self.services, "volumes": self.volume_metadata, "name": self.project}
+            )
+        elif operation == "volume":
+            output = self.volume_listing
+        elif "--mount" in arguments:
+            assert operation == "run" and arguments[-2] == "-c"
+            if self.volume_probe_status:
+                raise subprocess.CalledProcessError(
+                    self.volume_probe_status, arguments, _PRIVATE, _PRIVATE
+                )
+            output = ""
         else:
             assert operation == "run" and arguments[-1] == "--help"
             command = arguments[-2]
@@ -85,6 +102,7 @@ def docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Docker:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("SNAPPER_IMAGE", "some-other-image:old")
     monkeypatch.setenv("SNAPPER_STRATEGIES_DIR", "some-other-strategies")
+    (tmp_path / "private/src").mkdir(parents=True)
     services: dict[str, Service] = {
         name: {"image": _IMAGE, "volumes": []} for name in _RUNTIME_SERVICES
     }
@@ -106,6 +124,11 @@ def docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Docker:
     )
     monkeypatch.setattr(check_release_image.subprocess, "run", instance.run)
     return instance
+
+
+def _named_data(key: str = "database") -> dict[str, object]:
+    """Mount a named Compose volume at the runtime data root."""
+    return {"type": "volume", "source": key, "target": "/app/data"}
 
 
 def _arguments(*extra: str) -> list[str]:
@@ -168,6 +191,217 @@ def test_preflight_has_no_runtime_or_seed_side_effects(
     assert f"Image ID {_IMAGE_ID}" in output.out
     assert f"Repository digests {_IMAGE}" in output.out
     assert f"OCI revision {_REVISION}" in output.out
+
+
+@pytest.mark.parametrize("missing", (False, True), ids=("inaccessible", "missing"))
+def test_strategy_src_must_exist_and_be_searchable(
+    docker: Docker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    """Refuse a broken strategy source before running an image probe.
+
+    Given: The declared source is absent or unreadable by the deployment user.
+    When: Release preflight checks the source directory.
+    Then: It refuses the release without creating a directory or running a container.
+    """
+    strategy_source = tmp_path / "private/src"
+    if missing:
+        strategy_source.rmdir()
+    access = Mock(return_value=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(check_release_image.os, "access", access)
+        assert check_release_image.main(_arguments()) == 1
+    if missing:
+        access.assert_not_called()
+        assert not strategy_source.exists()
+    else:
+        access.assert_called_once_with(strategy_source, os.R_OK | os.X_OK)
+    assert len(docker.calls) == 2
+
+
+def test_readable_strategy_src_symlink_is_resolved(docker: Docker, tmp_path: Path) -> None:
+    """Use the same canonical source when verifying a symlinked strategy directory.
+
+    Given: The checkout's src symlink points at a readable strategy source directory.
+    When: Release preflight compares both Compose strategy binds.
+    Then: It accepts the resolved directory as the intended source.
+    """
+    source = tmp_path / "private/src"
+    external = tmp_path / "strategy source"
+    source.rmdir()
+    external.mkdir()
+    source.symlink_to(external, target_is_directory=True)
+    assert check_release_image.main(_arguments()) == 0
+    assert len(docker.calls) == 3
+
+
+def test_named_data_probe_uses_resolved_existing_volume_name(docker: Docker) -> None:
+    """Inspect an existing volume once under its actual daemon name.
+
+    Given: Two runtime services share an externally named data volume.
+    When: Release preflight inspects the data directory.
+    Then: The exact listed name is mounted read-only and the only program checks seed absence.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.services["snapper-feed"]["volumes"].append(_named_data())
+    docker.volume_metadata = {"database": {"name": "existing_runtime_data", "external": True}}
+    docker.volume_listing = "other_runtime_data\nx\nexisting_runtime_data\n"
+    assert check_release_image.main(_arguments()) == 0
+    volume, probe, help_probe = docker.calls[2:]
+    assert volume == (["docker", "volume", "ls", "--format", "{{.Name}}"], None)
+    assert probe == (
+        [
+            "docker",
+            "run",
+            "--network=none",
+            "--read-only",
+            "--pull=never",
+            "--rm",
+            "--mount",
+            "type=volume,source=existing_runtime_data,target=/release-data,readonly,volume-nocopy",
+            "--entrypoint",
+            "python",
+            _IMAGE,
+            "-I",
+            "-B",
+            "-c",
+            check_release_image._VOLUME_SEED_PROBE,
+        ],
+        None,
+    )
+    assert help_probe[0][-2:] == ["db-init", "--help"]
+
+
+@pytest.mark.parametrize("status", (1, 2), ids=("seed-present", "seed-inaccessible"))
+def test_failed_named_volume_probe_stops_before_cli_help(
+    docker: Docker, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    """Fail closed when seed absence cannot be shown.
+
+    Given: The read-only probe detects a seed entry or cannot inspect it.
+    When: Release preflight checks the data volume.
+    Then: It refuses the release and does not print container output.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.volume_metadata = {"database": {"name": "release_database"}}
+    docker.volume_listing = "release_database\n"
+    docker.volume_probe_status = status
+    assert check_release_image.main(_arguments()) == 1
+    assert len(docker.calls) == 4
+    output = capsys.readouterr()
+    assert "contains a seed entry or could not be checked" in output.err
+    assert _PRIVATE not in output.err
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), ((None, 1), (FileNotFoundError, 0), (PermissionError, 2))
+)
+def test_volume_probe_uses_lstat_and_only_accepts_absence(
+    error: type[OSError] | None, status: int
+) -> None:
+    """Check the container probe without starting a container.
+
+    Given: A seed path exists, is absent, or its mode prevents inspection.
+    When: The isolated probe runs its single stat operation.
+    Then: Only confirmed absence returns a successful status.
+    """
+    with patch.object(Path, "lstat", autospec=True, side_effect=error) as stat, pytest.raises(
+        SystemExit
+    ) as result:
+        exec(check_release_image._VOLUME_SEED_PROBE, {})
+    stat.assert_called_once_with(Path("/release-data/seed"))
+    assert result.value.code == status
+
+
+@pytest.mark.parametrize("configuration", ({}, {"driver": "local", "driver_opts": {}}))
+def test_missing_compose_default_volume_is_left_for_compose_to_create(
+    docker: Docker, configuration: dict[str, object]
+) -> None:
+    """Accept a missing ordinary Compose volume without mounting it during preflight.
+
+    Given: The only resolved data volume is an absent default local volume.
+    When: Release preflight confirms its absence in the daemon's listing.
+    Then: No volume probe is started and Compose remains responsible for creating it later.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.volume_metadata = {"database": {"name": "release_database", **configuration}}
+    docker.volume_listing = "release_database_backup\n"
+    assert check_release_image.main(_arguments()) == 0
+    assert [arguments[1] for arguments, _ in docker.calls] == ["image", "compose", "volume", "run"]
+    assert docker.calls[-1][0][-2:] == ["db-init", "--help"]
+
+
+@pytest.mark.parametrize(
+    "configuration",
+    (
+        {"external": True},
+        {"name": "custom_runtime_name"},
+        {"driver": "custom-driver"},
+        {"driver_opts": {"device": "/private"}},
+    ),
+    ids=("external", "custom-name", "custom-driver", "driver-options"),
+)
+def test_missing_custom_volume_is_rejected(
+    docker: Docker, configuration: dict[str, object]
+) -> None:
+    """Never implicitly create a non-default runtime data volume.
+
+    Given: The selected custom or external volume does not exist in the daemon.
+    When: Release preflight validates the volume.
+    Then: It fails before starting an isolated container.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.volume_metadata = {"database": {"name": "release_database", **configuration}}
+    assert check_release_image.main(_arguments()) == 1
+    assert [arguments[1] for arguments, _ in docker.calls] == ["image", "compose", "volume"]
+
+
+@pytest.mark.parametrize("metadata", ({}, {"database": {}}, {"database": {"name": "a,b"}}))
+def test_unverifiable_volume_identity_is_rejected(
+    docker: Docker, metadata: dict[str, object]
+) -> None:
+    """Require a syntactically valid resolved Docker volume name.
+
+    Given: The resolved volume name is unavailable or invalid as a mount source.
+    When: Release preflight loads the Compose model.
+    Then: It refuses before a daemon volume lookup or a mount probe.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.volume_metadata = metadata
+    assert check_release_image.main(_arguments()) == 1
+    assert len(docker.calls) == 2
+
+
+def test_anonymous_data_volume_is_rejected(docker: Docker) -> None:
+    """Fail if the data mount cannot be linked to an existing named volume.
+
+    Given: The runtime data mount declares no named volume source.
+    When: Release preflight resolves the mount.
+    Then: It refuses before a volume lookup or a container probe.
+    """
+    docker.services["snapper"]["volumes"][0] = {"type": "volume", "target": "/app/data"}
+    assert check_release_image.main(_arguments()) == 1
+    assert len(docker.calls) == 2
+
+
+@pytest.mark.parametrize("failed_listing", (False, True), ids=("invalid-output", "daemon-error"))
+def test_unverifiable_volume_listing_does_not_allow_a_mount(
+    docker: Docker, capsys: pytest.CaptureFixture[str], failed_listing: bool
+) -> None:
+    """Keep unverifiable daemon state distinct from confirmed volume absence.
+
+    Given: Docker cannot provide a reliable list of existing volumes.
+    When: Release preflight checks the resolved data volume.
+    Then: It refuses without trying a mount and without printing daemon output.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.volume_metadata = {"database": {"name": "release_database"}}
+    if failed_listing:
+        docker.failure = "volume"
+    else:
+        docker.volume_listing = f"header {_PRIVATE}"
+    assert check_release_image.main(_arguments()) == 1
+    assert [arguments[1] for arguments, _ in docker.calls] == ["image", "compose", "volume"]
+    assert _PRIVATE not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("command", ("db-seed", "android-push-apply"))

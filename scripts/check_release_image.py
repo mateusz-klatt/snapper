@@ -34,6 +34,17 @@ _SEED_OPTIONS: Final = {
 _DATA_TARGET: Final = PurePosixPath("/app/data")
 _PRIVATE_SEED_TARGET: Final = PurePosixPath("/app/proprietary/data/seed")
 _ANSI_ESCAPE: Final = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_VOLUME_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_VOLUME_SEED_PROBE: Final = """\
+from pathlib import Path
+try:
+    Path('/release-data/seed').lstat()
+except FileNotFoundError:
+    raise SystemExit(0) from None
+except OSError:
+    raise SystemExit(2) from None
+raise SystemExit(1)
+"""
 
 
 class PreflightError(Exception):
@@ -56,6 +67,15 @@ class Mount:
     target: PurePosixPath
     source: Path | None
     read_only: bool
+    volume_key: str | None = None
+
+
+@dataclass(frozen=True)
+class DataVolume:
+    """Resolved Docker volume identity and whether Compose may create it later."""
+
+    name: str
+    allow_missing: bool
 
 
 def _read_command(arguments: list[str], failure: str, *, env: dict[str, str] | None = None) -> str:
@@ -120,13 +140,15 @@ def _service_mounts(service: dict[str, object], name: str) -> tuple[Mount, ...]:
         if not isinstance(target, str) or not target.startswith("/"):
             raise PreflightError(failure)
         source = entry.get("source")
+        mount_type = entry.get("type")
         bind_source = None
-        if entry.get("type") == "bind":
+        if mount_type == "bind":
             if not isinstance(source, str) or not source:
                 raise PreflightError(failure)
             bind_source = Path(source).resolve()
         target_path = PurePosixPath(posixpath.normpath("/" + target.lstrip("/")))
-        mounts.append(Mount(target_path, bind_source, entry.get("read_only") is True))
+        volume_key = source if mount_type == "volume" and isinstance(source, str) else None
+        mounts.append(Mount(target_path, bind_source, entry.get("read_only") is True, volume_key))
     return tuple(mounts)
 
 
@@ -144,7 +166,40 @@ def _check_strategy_mount(name: str, mounts: tuple[Mount, ...], source: Path) ->
         )
 
 
-def _compose_mounts(image: str, strategies_dir: str) -> tuple[Mount, ...]:
+def _strategy_source(strategies_dir: str) -> Path:
+    """Require a directory the deployment can read and traverse, even if it is empty."""
+    source = (Path(strategies_dir) / "src").resolve()
+    if not source.is_dir() or not os.access(source, os.R_OK | os.X_OK):
+        raise PreflightError(
+            "The strategy src directory must exist and be readable and searchable."
+        )
+    return source
+
+
+def _data_volume(key: str | None, config: dict[str, object]) -> DataVolume:
+    """Resolve a named Compose volume without deriving the name to probe."""
+    failure = "A Compose runtime data mount has no verifiable Docker volume name."
+    if not key:
+        raise PreflightError(failure)
+    definitions = _object(config.get("volumes"), failure)
+    definition = _object(definitions.get(key), failure)
+    name = definition.get("name")
+    if not isinstance(name, str) or not _VOLUME_NAME.fullmatch(name):
+        raise PreflightError(failure)
+    project = config.get("name")
+    allow_missing = (
+        isinstance(project, str)
+        and name == f"{project}_{key}"
+        and definition.get("external", False) is False
+        and definition.get("driver") in (None, "local")
+        and definition.get("driver_opts") in (None, {})
+    )
+    return DataVolume(name, allow_missing)
+
+
+def _compose_mounts(
+    image: str, strategies_dir: str
+) -> tuple[tuple[Mount, ...], tuple[DataVolume, ...]]:
     """Check all services that share the release image and the strategy source binds."""
     env = os.environ | {"SNAPPER_IMAGE": image, "SNAPPER_STRATEGIES_DIR": strategies_dir}
     command = ["docker", "compose", "--profile", "delegate", "config"]
@@ -157,7 +212,7 @@ def _compose_mounts(image: str, strategies_dir: str) -> tuple[Mount, ...]:
     config = _object(_parse_json(output, malformed), malformed)
     services = _object(config.get("services"), malformed)
     mounts: list[Mount] = []
-    strategy_source = Path(strategies_dir).resolve() / "src"
+    strategy_source = _strategy_source(strategies_dir)
     for name in _IMAGE_SERVICES:
         service = _object(services.get(name), f"Compose is missing service {name}.")
         if service.get("image") != image:
@@ -168,7 +223,53 @@ def _compose_mounts(image: str, strategies_dir: str) -> tuple[Mount, ...]:
         if name in _STRATEGY_TARGETS:
             _check_strategy_mount(name, service_mounts, strategy_source)
         mounts.extend(service_mounts)
-    return tuple(mounts)
+    data_volumes = tuple(
+        _data_volume(mount.volume_key, config)
+        for mount in mounts
+        if mount.target == _DATA_TARGET and mount.source is None
+    )
+    return tuple(mounts), data_volumes
+
+
+def _existing_volume_names() -> set[str]:
+    """Read exact Docker volume names without creating any volume."""
+    failure = "Docker could not provide a verifiable list of existing volumes."
+    output = _read_command(["docker", "volume", "ls", "--format", "{{.Name}}"], failure)
+    names = set(output.splitlines())
+    if not all(_VOLUME_NAME.fullmatch(name) for name in names):
+        raise PreflightError(failure)
+    return names
+
+
+def _check_data_volumes(image: str, volumes: tuple[DataVolume, ...]) -> None:
+    """Verify seed absence in existing named data volumes using a read-only mount."""
+    if not volumes:
+        return
+    existing = _existing_volume_names()
+    if any(volume.name not in existing and not volume.allow_missing for volume in volumes):
+        raise PreflightError("An external or custom runtime data volume does not exist.")
+    for name in sorted(existing.intersection(volume.name for volume in volumes)):
+        mount = f"type=volume,source={name},target=/release-data,readonly,volume-nocopy"
+        _read_command(
+            [
+                "docker",
+                "run",
+                "--network=none",
+                "--read-only",
+                "--pull=never",
+                "--rm",
+                "--mount",
+                mount,
+                "--entrypoint",
+                "python",
+                image,
+                "-I",
+                "-B",
+                "-c",
+                _VOLUME_SEED_PROBE,
+            ],
+            "A runtime data volume contains a seed entry or could not be checked.",
+        )
 
 
 def _check_no_shared_seed(data_dir: Path) -> None:
@@ -240,8 +341,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--expected-revision must specify the OCI revision")
     try:
         metadata = _inspect_image(args.image, args.expected_revision)
-        mounts = _compose_mounts(args.image, args.strategies_dir)
+        mounts, data_volumes = _compose_mounts(args.image, args.strategies_dir)
         _check_seed_boundary(mounts, args.seed_dir)
+        _check_data_volumes(args.image, data_volumes)
         _check_cli(args.image, "db-init")
         if args.seed_dir is not None:
             _check_cli(args.image, args.seed_command, _SEED_OPTIONS[args.seed_command])

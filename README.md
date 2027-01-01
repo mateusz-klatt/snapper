@@ -811,7 +811,10 @@ and `/app/proprietary/src` for `snapper-strategies` (execution). Custom Compose
 files need those mount targets and `STRATEGY_EXTRA_PACKAGES=strategies`. If an override
 mounts a separate strategies checkout at either parent path, export
 `SNAPPER_STRATEGIES_DIR` with the path to that checkout and remove the parent
-binds from the override. Keep the other override settings.
+binds from the override. Keep the other override settings. Production preflight
+requires a readable, traversable `src` directory. For a deployment with only
+bundled strategies, point `SNAPPER_STRATEGIES_DIR` at a directory with an
+intentionally empty `src`.
 
 For an initialized database, run the schema-only upgrade with the selected
 image. Replace the digest placeholder with the release digest.
@@ -826,8 +829,8 @@ docker compose up -d --no-build --pull never
 
 Preflight checks the resolved image, CLI and source-only mounts without writing
 to the database or deployment data. It rejects leftover parent strategy binds
-and seed profiles under shared `./data/seed`, where they could shadow the
-intended profile.
+and seed profiles under the shared runtime data mount, where they could shadow
+the intended profile. Preflight inspects existing named data volumes read-only.
 The migration targets inherit the `snapper` service's database environment and
 data mounts, including Compose overrides.
 After startup, compare the Snapper service image IDs with the pulled image,
