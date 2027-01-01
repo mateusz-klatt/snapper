@@ -499,7 +499,12 @@ async def _scan_for_late_cancel(
 async def test_slow_positive_probe_leaves_the_full_released_stop_reserve(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Give a known confirmation the full one-second reserve even after a slow probe."""
+    """Give a known confirmation the full one-second reserve after a slow probe.
+
+    Given: A released STOP with a summary and one second set aside for details.
+    When: Detecting a confirmation uses nearly half of that reserve.
+    Then: The later full read gets the entire reserve on its own turn.
+    """
     now = datetime.now(UTC)
     episode = LatchedEpisode(str(uuid7()), "Reviewed", "operator", "owner", now, False)
     scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())

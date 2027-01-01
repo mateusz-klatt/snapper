@@ -787,7 +787,15 @@ def _confirmed_venue_cancels(
 
 
 async def read_confirmed_halt_cancel_keys(session: AsyncSession, episode_id: str) -> set[_OrderKey]:
-    """Read just confirmations for paging a released stop with a delivered summary."""
+    """Read just confirmations for paging a released stop with a delivered summary.
+
+    Args:
+        session: Caller-owned session for the venue receipts and sweep commands.
+        episode_id: Released halt episode that owns the cancel attempts.
+
+    Returns:
+        Wallet, exchange and native order identities of confirmed protective cancels.
+    """
     latest, _ = await _latest_venue_orders(session, episode_id)
     cancels = await latch_cancel_commands(session, episode_id)
     targets = await _cancel_command_targets(session, cancels)
