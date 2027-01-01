@@ -330,6 +330,7 @@ from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_c
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.margin_cash_opening_store import verified_margin_cash_checkpoint_sources
+from snapper.data.margin_cash_refusal import load_margin_cash_capture_refusals
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
 from snapper.data.margin_cash_verdict_store import append_margin_cash_opening_evidence
@@ -40268,7 +40269,7 @@ class SQLAlchemyRepository(Repository):
     async def get_portfolio_reconciliation_read_contexts(
         self, wallet_public_ids: list[str] | None = None
     ) -> list[PortfolioReconciliationReadContextRow]:
-        """Load complete account reconciliation contexts in one set query.
+        """Load complete account reconciliation contexts with batched account selection.
 
         The account-state table anchors the result so every rendered account
         receives exactly one context, including accounts without reconciliation
@@ -40435,6 +40436,15 @@ class SQLAlchemyRepository(Repository):
                 context["duplicate_active_rows"] = any(
                     len(ids) > 1 for ids in active_row_ids[identity]
                 )
+            margin_contexts = {
+                context["account_state"]["wallet_public_id"]: context
+                for context in contexts
+                if context.get("margin_authority") is not None
+                and not context["duplicate_active_rows"]
+            }
+            refusals = await load_margin_cash_capture_refusals(s, margin_contexts.keys())
+            for wallet_public_id, refusal in refusals.items():
+                margin_contexts[wallet_public_id]["margin_capture_refusal"] = refusal
             return contexts
 
     async def get_fill_shard_keys_by_client_order_ids(

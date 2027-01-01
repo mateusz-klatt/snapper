@@ -658,6 +658,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "paired_execution_halts",
         "paired_execution_legs",
         "portfolio_drift_episodes",
+        "portfolio_margin_cash_capture_refusals",
         "portfolio_margin_cash_cuts",
         "portfolio_margin_cash_loan_baselines",
         "portfolio_margin_cash_opening_transitions",
@@ -713,6 +714,9 @@ margin-ledger reads made by the executor. The demo seed never writes them.
 Kraken cash reconciliation captures, loan witnesses and opening transitions.
 The demo seed excludes them and their source receipts so screenshot data never
 fabricates live margin-cash reconciliation evidence.
+
+``portfolio_margin_cash_capture_refusals`` (migration 0101) records diagnostics
+from live Kraken polls and is likewise outside the demo seed's scope.
 
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
