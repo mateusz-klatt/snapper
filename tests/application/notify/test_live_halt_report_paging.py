@@ -463,13 +463,40 @@ def _assert_late_cancel_payloads(
     assert all(row.thread_key and len(row.thread_key.encode()) <= 64 for row in late)
 
 
+async def _scan_for_late_cancel(
+    scanner: live_halt_paging.LiveHaltPagingScanner,
+    read: AsyncMock,
+    probe_error: type[Exception] | None,
+) -> None:
+    """Exercise the full-budget retry even when the probe would time out again."""
+    probe = (
+        patch.object(live_halt_paging, "read_confirmed_halt_cancel_keys", side_effect=probe_error)
+        if probe_error is not None
+        else nullcontext()
+    )
+    with probe:
+        await scanner.run_once()
+        if probe_error is TimeoutError:
+            read.assert_not_awaited()
+            await scanner.run_once()
+            assert read.await_args is not None
+            assert read.await_args.kwargs["detail_timeout_seconds"] == (
+                live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
+            )
+    await scanner.run_once()
+    assert read.await_count == 1
+
+
 @pytest.mark.parametrize(
-    ("source", "probe_fails"),
-    [("venue", False), ("command", False), ("venue", True)],
-    ids=["venue", "command", "probe-error"],
+    ("source", "probe_error"),
+    [("venue", None), ("command", None), ("venue", RuntimeError), ("venue", TimeoutError)],
+    ids=["venue", "command", "probe-error", "probe-timeout"],
 )
 async def test_a_late_protective_cancel_after_a_persisted_final_page(
-    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, source: str, probe_fails: bool
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    probe_error: type[Exception] | None,
 ) -> None:
     """Send the newly confirmed native cancel without repeating earlier details.
 
@@ -527,16 +554,8 @@ async def test_a_late_protective_cancel_after_a_persisted_final_page(
     )
     await _store_cancel_confirmation(halt_repo, episode, cancel_b, source)
     boundary = len(attempted)
-    probe = (
-        patch.object(live_halt_paging, "read_confirmed_halt_cancel_keys", side_effect=RuntimeError)
-        if probe_fails
-        else nullcontext()
-    )
     restarted = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist)
-    with probe:
-        await restarted.run_once()
-    await restarted.run_once()
-    assert read.await_count == 1
+    await _scan_for_late_cancel(restarted, read, probe_error)
 
     prefix = f"live_halt.{episode}.late_cancel."
     async with halt_repo.session() as session:
@@ -549,7 +568,9 @@ async def test_a_late_protective_cancel_after_a_persisted_final_page(
 
     owners_by_wallet[wallet_b][owner_a] = operator_a
     await restarted.run_once()
+    await restarted.run_once()
     assert [row["user_public_id"] for row in attempted[boundary + len(late) :]] == [owner_a]
+    assert read.await_count == 2
 
 
 def test_stored_protection_ignores_rows_without_native_identity() -> None:

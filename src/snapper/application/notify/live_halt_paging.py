@@ -641,6 +641,7 @@ class LiveHaltPagingScanner:
         self._loop_task: asyncio.Task[None] | None = None
         self._unreadable_since: dict[str, datetime] = {}
         self._last_detail_read_seq: dict[str, int] = {}
+        self._full_read_after_timeout: set[str] = set()
         self._detail_read_seq = 0
 
     async def start(self) -> None:
@@ -702,6 +703,7 @@ class LiveHaltPagingScanner:
         look at the pages of one recipient must not keep the details from the others.
         """
         live_ids = {ep.episode_id for ep in episodes}
+        self._full_read_after_timeout.intersection_update(live_ids)
         self._last_detail_read_seq = {
             ep_id: seq for ep_id, seq in self._last_detail_read_seq.items() if ep_id in live_ids
         }
@@ -817,13 +819,21 @@ class LiveHaltPagingScanner:
         now: datetime,
         timeout_seconds: float,
     ) -> tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None] | None:
-        """Reserve full reads of settled released stops for eligible new confirmations."""
-        if episode.active or needs_summary:
+        """Read settled stops for eligible new confirmations or after a probe timeout.
+
+        A slow probe gets the entire detail budget on the next pass. Retrying it
+        within this pass's remaining budget could starve the same confirmation forever.
+        """
+        if episode.active or needs_summary or episode.episode_id in self._full_read_after_timeout:
+            self._full_read_after_timeout.discard(episode.episode_id)
             return await self._read_details(episode, timeout_seconds)
         started = time.monotonic()
         try:
             async with asyncio.timeout(timeout_seconds / 2):
                 needed = await self._released_cancel_page_needed(episode, sent, now)
+        except TimeoutError:
+            self._full_read_after_timeout.add(episode.episode_id)
+            return None
         except Exception as exc:
             logger.warning(
                 "live_halt_paging: could not check for new confirmations: {}", type(exc).__name__
@@ -853,18 +863,15 @@ class LiveHaltPagingScanner:
                 key: f"live_halt.{episode.episode_id}.late_cancel.{_late_cancel_token(episode, key)}"
                 for key in keys
             }
-            existing = set(
-                (
-                    await session.execute(
-                        select(AlertEvent.user_public_id, AlertEvent.dedup_key).where(
-                            AlertEvent.user_public_id.in_(tuple(sent)),
-                            AlertEvent.dedup_key.in_(tuple(late_keys.values())),
-                            AlertEvent.timestamp >= episode.latched_at,
-                            where_current_revision(AlertEvent.known_to),
-                        )
-                    )
-                ).tuples()
+            rows = await session.execute(
+                select(AlertEvent.user_public_id, AlertEvent.dedup_key).where(
+                    AlertEvent.user_public_id.in_(tuple(sent)),
+                    AlertEvent.dedup_key.in_(tuple(late_keys.values())),
+                    AlertEvent.timestamp >= episode.latched_at,
+                    where_current_revision(AlertEvent.known_to),
+                )
             )
+            existing = {(user, dedup_key) for user, dedup_key in rows}
         waiting = {
             (user, key)
             for user, earlier in sent.items()
