@@ -19,6 +19,7 @@ from snapper.application.portfolio.margin_native_window import CutTimingInput
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_native_window import check_cut_timing
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
@@ -104,6 +105,14 @@ def prepare_pending_margin_cash_capture(
         capture.scope, _native_scope(scope)
     ):
         raise ValueError("Margin cash capture does not match the stored account scope")
+    raw_evidence: JsonObject = {
+        "balances_json": capture.balances_json,
+        "trade_balance_json": trade_balance_text(capture.trade_balance),
+        "position_ids": list(capture.position_ids),
+        "order_ids": list(capture.order_ids),
+    }
+    if capture.open_inventory_json is not None:
+        raw_evidence["open_inventory_v1"] = capture.open_inventory_json
     return MarginCashPendingCapture(
         public_id=attempt.capture_public_id,
         scope=scope,
@@ -115,13 +124,7 @@ def prepare_pending_margin_cash_capture(
         authoritative_until=attempt.authoritative_until,
         watermark_before=capture.watermark_before,
         watermark_after=capture.watermark_after,
-        raw_evidence={
-            "balances_json": capture.balances_json,
-            "trade_balance_json": trade_balance_text(capture.trade_balance),
-            "position_ids": list(capture.position_ids),
-            "order_ids": list(capture.order_ids),
-            "open_inventory_v1": capture.open_inventory_json,
-        },
+        raw_evidence=raw_evidence,
     )
 
 

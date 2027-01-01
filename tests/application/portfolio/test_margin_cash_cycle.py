@@ -1,5 +1,6 @@
 """Exercise the actual wallet fence and pending store without contacting Kraken."""
 
+import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import timedelta
@@ -203,6 +204,35 @@ async def test_open_inventory_is_already_refused_when_the_row_commits(
         recovered = restore_pending_margin_cash_capture(legacy)
         assert recovered.open_inventory_json is None
         assert recovered.position_ids == ("T1",)
+
+
+async def test_refused_capture_limits_the_whole_serialized_record(
+    cycle: MarginCashCycle,
+) -> None:
+    """Bound the stored row even when the inventory projection itself is small.
+
+    Given: One open lot and a large balance envelope.
+    When: The observer tries to append the refused evidence.
+    Then: Neither capture nor disposition is written.
+    """
+    base = await _reading(cycle)
+    balances = json.dumps(
+        {"ZEUR": {"balance": "20", "hold_trade": "0", "extra": "0" * (130 * 1024)}}
+    )
+    pending = replace(
+        base,
+        capture=replace(
+            base.capture,
+            balances_json=balances,
+            position_ids=("T1",),
+            open_inventory_json='{"orders":{},"positions":{"T1":{"vol":"1.0"}}}',
+        ),
+    )
+    async with cycle.repository.live_wallet_writer(WALLET) as session:
+        assert not await cycle.append(session, pending)
+        assert await load_margin_cash_pending(session, pending.public_id) is None
+        await session.commit()
+    assert await _decision(cycle, pending) is None
 
 
 async def test_candidate_cannot_cross_method_poll_or_clock(cycle: MarginCashCycle) -> None:

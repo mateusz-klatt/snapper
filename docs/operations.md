@@ -730,8 +730,9 @@ passes the capture's credit check, the observer stores a bounded set of
 native inventory fields with an immutable `refused` disposition. The
 private evidence includes opening trade and order identities, original
 quantity and closed quantity, and the terms and executed quantity of
-waiting orders. If all fields exceed the 64 KiB archive limit, the capture
-still reports the refusal and the inventory is omitted. Cash settlement
+waiting orders. The inventory projection is limited to 64 KiB and the
+entire serialized evidence for a refused capture to 128 KiB. An oversized
+attempt still reports the refusal. Cash settlement
 selects only undisposed captures.
 
 Kraken's staking rewards are part of the comparison. A reward is a ledger entry of
