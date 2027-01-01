@@ -721,7 +721,7 @@ make ui-format   # Prettier
 ### Start with a published image
 
 Save [docker-compose.public.yml](docker-compose.public.yml) in a new directory.
-Use the versioned image reference or digest from the release notes. With Docker
+Use the versioned image reference or digest provided for that version. With Docker
 Compose and OpenSSL installed, open a terminal in that directory and run:
 
 ```bash
@@ -752,9 +752,9 @@ run `docker compose --env-file snapper.env -f docker-compose.public.yml stop`.
 
 Maintainers run **Publish public Docker image** manually from `master` with a
 version and full source commit. Leave **Push to GHCR after validation** cleared
-to rehearse. Before an approved publication, point the Git tag `v<version>` at
-that commit and set the repository variable `SNAPPER_PUBLIC_RELEASE` to
-`<version>@<commit>`. The workflow refuses an existing version and verifies the
+to rehearse. Before an approved publication, the repository owner sets
+`SNAPPER_PUBLIC_RELEASE` to `<version>@<commit>` for the current `master` commit.
+The workflow refuses an existing version and verifies the
 same digest anonymously on `amd64` and `arm64` after the push. GitHub initially
 creates new packages as private. After making the new package public, re-run
 only the failed public smoke jobs and wait for both before announcing the
