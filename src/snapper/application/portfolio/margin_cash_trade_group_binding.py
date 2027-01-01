@@ -6,12 +6,14 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
 from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
 from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.infrastructure.exchanges.adapters.kraken_timestamps import normalize_kraken_timestamp
 from snapper.infrastructure.exchanges.kraken_ledger import _unix_decimal_to_utc
 from snapper.infrastructure.exchanges.kraken_spot_consolidation import KrakenSpotTradeGroup
 
@@ -87,6 +89,17 @@ def _raw_decimal(value: str | None) -> Decimal:
     return Decimal(value)
 
 
+def _execution_time_agrees(executed_at: datetime | None, native_time: Decimal) -> bool:
+    """Accept only exact REST time or the canonical millisecond used by Kraken WS fills."""
+    if executed_at is None:
+        return True
+    native = _unix_decimal_to_utc(native_time)
+    return native is not None and executed_at in (
+        native,
+        normalize_kraken_timestamp(native.isoformat()),
+    )
+
+
 def bind_spot_trade_groups(
     proofs: tuple[KrakenSpotTradeGroup, ...],
     executions: tuple[LocalCashExecutionRow, ...],
@@ -123,10 +136,7 @@ def bind_spot_trade_groups(
                 or (fill.leverage if fill.leverage is not None else 0) != proof.leverage
                 or fill.numeric_provenance != "venue_raw"
                 or fill.trade_id not in {None, part.trade_id, str(part.trade_number)}
-                or (
-                    fill.executed_at is not None
-                    and fill.executed_at != _unix_decimal_to_utc(part.time)
-                )
+                or not _execution_time_agrees(fill.executed_at, part.time)
                 or _raw_decimal(fill.size_decimal) != part.volume
                 or _raw_decimal(fill.counter_amount_decimal) != part.cost
                 or _raw_decimal(fill.fee_decimal) != part.fee

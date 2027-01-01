@@ -108,6 +108,29 @@ def test_stored_native_proof_binds_exact_local_parts() -> None:
     assert bind_spot_trade_groups((), (), {}) == BoundSpotTradeGroups((), None)
 
 
+def test_native_trade_time_accepts_rest_and_canonical_websocket_precision() -> None:
+    """Bind the two stored Kraken timestamp forms to the same exact native trade.
+
+    Given: REST preserves fractional milliseconds while the WebSocket floors them.
+    When: Both fills are bound to their respective forms, and one is then shifted.
+    Then: The exact forms bind, but a neighboring noncanonical instant is rejected.
+    """
+    precise = Decimal("2.125456789")
+    proof = replace(
+        _GROUP, time=precise, members=tuple(replace(part, time=precise) for part in _GROUP.members)
+    )
+    first, second = _FILLS
+    second = replace(second, executed_at=_EXECUTED_AT.replace(microsecond=125456))
+    assert bind_spot_trade_groups((proof,), (first, second), _PAIR).source_digest is not None
+    shifted = replace(first, executed_at=_EXECUTED_AT.replace(microsecond=125001))
+    with pytest.raises(ValueError, match="invalid_consolidated_trade_evidence"):
+        bind_spot_trade_groups((proof,), (shifted, second), _PAIR)
+    beyond_datetime = replace(proof.members[0], time=Decimal("1e30"))
+    out_of_range = replace(proof, members=(beyond_datetime, proof.members[1]))
+    with pytest.raises(ValueError, match="invalid_consolidated_trade_evidence"):
+        bind_spot_trade_groups((out_of_range,), (first, second), _PAIR)
+
+
 @pytest.mark.parametrize(
     "first",
     [
