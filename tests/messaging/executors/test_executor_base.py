@@ -1253,6 +1253,33 @@ async def test_order_handler_error_when_not_running(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_order_handler_reports_a_failed_command_only_while_running(
+    stopped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the error of the command in hand out of the log after a stop.
+
+    Given: A command that fails, once while the executor runs and once because the
+        executor was stopped during the command,
+    When: The order handler gets the error,
+    Then: It logs the error only for the running executor, and no command counts as
+        being handled any more.
+    """
+    executor = MergedDummyExecutor()
+    log = MagicMock()
+
+    async def fail(*_command: str) -> None:
+        executor.running = not stopped
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(executor, "_route_message", fail)
+    monkeypatch.setattr("snapper.messaging.executors.base.logger", log)
+    await handle_commands(executor, CommandSocket(("system.settings", b"{}")))
+    assert log.error.call_count == (0 if stopped else 1)
+    assert executor._order_inflight_started is None
+
+
+@pytest.mark.asyncio
 async def test_execution_handler_exchange_client_none() -> None:
     """Test execution handler returns when client is None.
 
