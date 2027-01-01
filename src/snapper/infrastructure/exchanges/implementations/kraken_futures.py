@@ -1249,6 +1249,9 @@ _MALFORMED_WALLETS_MSG = "Kraken Futures get_wallets returned a malformed accoun
 _MALFORMED_POSITIONS_MSG = (
     "Kraken Futures get_open_positions returned a malformed openPositions envelope"
 )
+_MALFORMED_OPEN_ORDERS_MSG = (
+    "Kraken Futures get_open_orders returned a malformed openOrders envelope"
+)
 _NON_FINITE_BALANCE_MSG = "Kraken Futures balance amount is not finite"
 _MISSING_POSITION_FIELD_MSG = "Kraken Futures position is missing a required numeric field"
 _NON_FINITE_POSITION_MSG = "Kraken Futures position field is not finite"
@@ -3232,6 +3235,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
         Raises:
             RuntimeError: If API credentials are missing.
+            ValueError: If the venue does not return a successful open-orders inventory.
             Exception: If orders fetch fails.
         """
         self._require_authenticated()
@@ -3243,7 +3247,11 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             target=futures_sdk_proxy_target(user_client),
             sync_call=user_client.get_open_orders,
         )
-        raw_orders: list[dict[str, Any]] = result.get("openOrders", [])
+        if not isinstance(result, dict) or result.get("result") != "success":
+            raise ValueError(_MALFORMED_OPEN_ORDERS_MSG)
+        raw_orders = result.get("openOrders")
+        if not isinstance(raw_orders, list):
+            raise ValueError(_MALFORMED_OPEN_ORDERS_MSG)
         snapshots = [self._convert_sdk_order(o, quantity_role="status") for o in raw_orders]
         if symbol:
             snapshots = [s for s in snapshots if s.symbol == symbol]

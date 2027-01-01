@@ -55,6 +55,7 @@ from snapper.application.portfolio.account_view import build_portfolio_account_s
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
 from snapper.application.portfolio.fill_booking import CORRECTIVE_EXEC_ID_PREFIX
 from snapper.application.portfolio.fill_booking import EXECUTED_BY_KEY
+from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import recorded_fee_entries
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
@@ -257,6 +258,8 @@ from snapper.infrastructure.network.egress_pool import initialize_executor_egres
 from snapper.infrastructure.symbols.functions import is_tradeable
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
+from snapper.messaging.executors.waiting_commands import WaitingCommand
+from snapper.messaging.executors.waiting_commands import WaitingCommands
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -297,6 +300,14 @@ _AMBIGUOUS_VERIFY_TIMEOUT_S = 15.0
 The lookup runs while the engine's in-flight guard is held; an
 unbounded venue call here would silently extend the UNKNOWN window. A
 timed-out attempt counts as could-not-verify, never as absence.
+"""
+
+_CANCEL_READ_BACK_TIMEOUT_S = 8.0
+"""Bound on reading an order back after an unclear cancel.
+
+The command loop is serial, so an exit can wait behind this read, and it
+has only the dispatch limit to leave. Without an answer the cancel stays
+unresolved, and reconciliation settles it.
 """
 
 _MISSING_ORDER_RECOVERY_MAX = 10
@@ -1672,10 +1683,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         LATE_ACCEPTANCE_S: How long after a submit without an answer the venue
             may still accept the order. Its not knowing the order proves
             nothing before that. Zero means that it proves it at once.
+        CANCEL_REFUSAL_IS_PROVEN: Whether a cancel that fails with an ordinary
+            error provably canceled nothing. Otherwise only the order's state
+            can tell.
     """
 
     PRIVATE_TERMINAL_STREAM: ClassVar[bool] = True
     LATE_ACCEPTANCE_S: ClassVar[float] = 0.0
+    CANCEL_REFUSAL_IS_PROVEN: ClassVar[bool] = False
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -1776,9 +1791,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._requested_cancel_terminal_held_cids: set[str] = set()
 
     def _initialize_account_reconciliation_state(self) -> None:
-        """Initialize owned account observation, precision and reconciliation task state."""
+        """Initialize waiting commands and the state of the tasks that watch the account."""
         self._spot_account_reread = SpotAccountReread()
         self._order_generation = 0
+        self._waiting_commands = WaitingCommands()
         self._portfolio_reconciliation_tasks: dict[
             _PortfolioReconciliationKey, asyncio.Task[None]
         ] = {}
@@ -3644,6 +3660,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for notice in self._portfolio_drift_notification_tasks:
             notice.cancel()
         self._unmatched_fills.clear()
+        self._waiting_commands.clear()
         if self.subscriber is not None:
             self.subscriber.setsockopt(zmq.LINGER, 0)
             self.subscriber.close()
@@ -3844,6 +3861,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         - .replace -> _process_replace (OrderReplaceData)
 
         Topic invariant enforced: topic parts must match payload fields.
+
+        Commands run one after another. An exit goes before cancels in other
+        assets, see :class:`WaitingCommands`. The command that is being
+        handled is never interrupted.
         """
         exchange_name = self._get_exchange_name()
         commands_prefix = order_commands_prefix(exchange_name)
@@ -3851,33 +3872,107 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if not self.subscriber:
                 await asyncio.sleep(0.1)
                 continue
-            try:
-                topic_str, payload_bytes = await self.subscriber.recv_multipart()
-                payload_str = payload_bytes.decode("utf-8")
-            except ValueError as e:
-                logger.error(f"Poison order frame dropped (already consumed): {e}")
+            await self._receive_waiting_commands(self.subscriber)
+            if not self.running or not self._waiting_commands:
+                await asyncio.sleep(0)
                 continue
+            command = self._waiting_commands.take_next()
             self._order_inflight_started = time.monotonic()
             try:
-                if topic_str.startswith(commands_prefix):
+                if command.topic.startswith(commands_prefix):
                     self._order_generation += 1
-                try:
-                    parsed_msg = parse_message(payload_str)
-                    parsed_wallet = getattr(parsed_msg, "wallet_public_id", "") or ""
+                if command.message is not None:
                     self._gap_detector.check(
-                        topic_str,
-                        parsed_msg.session_id,
-                        parsed_msg.sequence_id,
-                        wallet_public_id=parsed_wallet,
+                        command.topic,
+                        command.message.session_id,
+                        command.message.sequence_id,
+                        wallet_public_id=getattr(command.message, "wallet_public_id", "") or "",
                     )
-                except MessageParseError:
-                    pass
-                await self._route_message(topic_str, payload_str, exchange_name, commands_prefix)
+                await self._route_message(
+                    command.topic, command.payload, exchange_name, commands_prefix
+                )
             except Exception as e:
                 if self.running:
                     logger.error(f"Error handling order: {e}")
             finally:
                 self._order_inflight_started = None
+
+    async def _receive_waiting_commands(self, subscriber: ValidatedSubscriber) -> None:
+        """Take over the frames that have arrived, and wait for one only if there is none.
+
+        The frames stay with the executor, so a respawn of the handler doesn't lose them.
+        Nothing is taken over after a stop, not even a frame that arrives at that moment.
+
+        It ends when there is no more room, even if the socket holds more frames. Frames
+        that can't be read use up room too. So a socket that always has another frame can't
+        keep the handler from its work. The other frames wait in the socket, and the handler
+        sees an exit among them only when enough commands before it are done.
+
+        Args:
+            subscriber: Socket of the order commands.
+        """
+        for _ in range(self._waiting_commands.room):
+            if self._waiting_commands and not subscriber.has_pending():
+                return
+            command = await self._receive_command(subscriber)
+            if not self.running:
+                return
+            if command is not None:
+                self._waiting_commands.add(command)
+
+    async def _receive_command(self, subscriber: ValidatedSubscriber) -> WaitingCommand | None:
+        """Receive one frame, and drop it if it can't be read.
+
+        Args:
+            subscriber: Socket of the order commands.
+
+        Returns:
+            The frame and what may go before it, or None for a dropped one.
+        """
+        try:
+            topic_str, payload_bytes = await subscriber.recv_multipart()
+            payload_str = payload_bytes.decode("utf-8")
+        except ValueError as e:
+            logger.error(f"Poison order frame dropped (already consumed): {e}")
+            return None
+        return self._waiting_command(topic_str, payload_str)
+
+    def _waiting_command(self, topic: str, payload: str) -> WaitingCommand:
+        """Describe a received frame as far as the order of work depends on it.
+
+        Anything unclear keeps its place, and the handler reports what is wrong with it.
+        A command for another wallet does nothing here, so an exit may pass it.
+
+        Args:
+            topic: Topic on which the frame arrived.
+            payload: Decoded content of the frame.
+
+        Returns:
+            The frame and what may go before it.
+        """
+        try:
+            message = parse_message(payload)
+        except Exception:
+            return WaitingCommand(topic, payload)
+        if not isinstance(message, OrderRequestData | OrderCancelData | OrderReplaceData):
+            return WaitingCommand(topic, payload, message)
+        if not self._is_for_my_wallet(message):
+            return WaitingCommand(topic, payload, message, passable=True)
+        if isinstance(message, OrderCancelData):
+            return WaitingCommand(
+                topic,
+                payload,
+                message,
+                passable=True,
+                canceled_assets=frozenset(message.instrument.split("-")),
+            )
+        if isinstance(message, OrderRequestData) and may_only_reduce(
+            self._live_halt_order(message, self._get_exchange_name())
+        ):
+            return WaitingCommand(
+                topic, payload, message, exit_asset=native_base_asset(message.instrument)
+            )
+        return WaitingCommand(topic, payload, message)
 
     @staticmethod
     def _validate_command_invariants(
@@ -6073,7 +6168,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         A venue also refuses a cancel for an order that already ended, so the
         order is read back first. An order that is cancelled completes the
         cancel. One that still works marks this attempt ``failed``, which
-        lets the live halt sweep retry it. Any other answer leaves the
+        lets the live halt sweep retry it. So does an order that can't be read
+        in time, if the venue's client reports only proven refusals as such,
+        see :attr:`CANCEL_REFUSAL_IS_PROVEN`. Any other answer leaves the
         command as sent, and reconciliation settles it from the order's end.
         """
         snapshot = await self._read_back_cancel_target(cancel, exchange_name)
@@ -6081,7 +6178,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._handle_cancel_result(cancel, snapshot, exchange_name)
             return
         await self._publish_cancel_event(cancel, OrderEventEnum.REJECTED)
-        if snapshot is not None:
+        if snapshot is not None or self.CANCEL_REFUSAL_IS_PROVEN:
             await self._record_refused_cancel(cancel, snapshot, error)
 
     async def _read_back_cancel_target(
@@ -6091,27 +6188,43 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if cancel.command_public_id is None:
             return None
         try:
-            return await self._get_order_for_expected_amount(
-                cancel.exchange_order_id,
-                cancel.instrument,
-                self._expected_amount_for_exchange_order(cancel.exchange_order_id),
-            )
+            return await self._read_order_after_cancel(cancel)
         except Exception as exc:
             logger.warning(
                 "[{}] Cancel outcome unknown for {}: read-back failed: {}",
                 exchange_name,
                 cancel.exchange_order_id,
-                exc,
+                str(exc) or type(exc).__name__,
             )
             return None
 
+    async def _read_order_after_cancel(self, cancel: OrderCancelData) -> ExchangeOrderSnapshot:
+        """Read the order behind an unclear cancel, but don't wait long for the answer.
+
+        Args:
+            cancel: Cancel that the venue refused, or whose outcome is unknown.
+
+        Returns:
+            The venue's view of the order.
+
+        Raises:
+            TimeoutError: If the venue gives no answer in time.
+            Exception: If the read fails.
+        """
+        async with asyncio.timeout(_CANCEL_READ_BACK_TIMEOUT_S):
+            return await self._get_order_for_expected_amount(
+                cancel.exchange_order_id,
+                cancel.instrument,
+                self._expected_amount_for_exchange_order(cancel.exchange_order_id),
+            )
+
     async def _record_refused_cancel(
-        self, cancel: OrderCancelData, snapshot: ExchangeOrderSnapshot, error: str
+        self, cancel: OrderCancelData, snapshot: ExchangeOrderSnapshot | None, error: str
     ) -> None:
-        """Mark one cancel attempt failed while the venue still works its order."""
+        """Mark one cancel attempt failed unless the venue shows that its order has ended."""
         if (
             cancel.command_public_id is None
-            or snapshot.status not in _WORKING_VENUE_STATUSES
+            or (snapshot is not None and snapshot.status not in _WORKING_VENUE_STATUSES)
             or not isinstance(self.repository, SQLAlchemyRepository)
         ):
             return
@@ -6139,19 +6252,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         reason = str(error) or "ambiguous cancel outcome"
         try:
-            result = await self._get_order_for_expected_amount(
-                cancel.exchange_order_id,
-                cancel.instrument,
-                self._expected_amount_for_exchange_order(cancel.exchange_order_id),
-            )
+            result = await self._read_order_after_cancel(cancel)
         except Exception as exc:
+            failure = str(exc) or type(exc).__name__
             logger.warning(
                 "[{}] Cancel read-back failed for {}: {}",
                 exchange_name,
                 cancel.exchange_order_id,
-                exc,
+                failure,
             )
-            reason = f"{reason}; read-back failed: {exc}"
+            reason = f"{reason}; read-back failed: {failure}"
         else:
             if result.status == ExchangeOrderStatusEnum.CANCELED:
                 await self._handle_cancel_result(cancel, result, exchange_name)

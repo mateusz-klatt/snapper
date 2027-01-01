@@ -221,6 +221,16 @@ _ALLOWED_FINDINGS: tuple[AllowedFinding, ...] = (
             "backend",
             "src/snapper/data/repository.py",
             "role-query-membership",
+            "User.role.in_(preview_permission_roles)",
+        ),
+        "current Android preview permission from READ_NOTIFICATIONS role grants, read in the "
+        "same query as the exact registration and charged delivery attempt",
+    ),
+    AllowedFinding(
+        FindingSignature(
+            "backend",
+            "src/snapper/data/repository.py",
+            "role-query-membership",
             "User.role.in_(_HUMAN_DESK_MEMBER_ROLE_VALUES)",
         ),
         "exact human desk-member domain classification, not a capability grant",

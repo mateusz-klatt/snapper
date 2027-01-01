@@ -1219,8 +1219,10 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         setting_key = self._get_setting_key()
         exchange = setting_key.split("_")[0]
         set_log_context(f"sym:{exchange}")
+        repository: DatabaseRepository | None = None
         try:
-            self.repository = DatabaseRepository(self.settings.db_url)
+            repository = DatabaseRepository(self.settings.db_url)
+            self.repository = repository
             logger.info("Repository initialized")
             settings_service = await get_settings_service(
                 self.settings.db_url,
@@ -1247,5 +1249,9 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.error(f"Symbol mapping update failed: {e}")
             raise
         finally:
-            self._cleanup_zmq()
-            self.repository = None
+            try:
+                self._cleanup_zmq()
+            finally:
+                if repository is not None:
+                    repository.dispose()
+                self.repository = None
