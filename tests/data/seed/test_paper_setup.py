@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
 from shutil import copy2
@@ -17,15 +18,20 @@ from alembic.config import Config
 from loguru import logger
 from sqlalchemy import Connection
 from sqlalchemy import create_engine
+from sqlalchemy import insert
+from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 
 from snapper.data.models import Base
+from snapper.data.models import Instrument
+from snapper.data.models import Symbol
 from snapper.data.seed.loader import _package_dir
 from snapper.data.seed.loader import _require_fresh_database
 from snapper.data.seed.loader import load_seed_profile
 from snapper.data.seed.loader import run_paper_setup
+from snapper.data.seed.loader import run_seed
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
 
 _TABLES = (
@@ -36,6 +42,10 @@ _TABLES = (
     "wallet_credentials",
     "portfolio_reconciliation_method_configs",
     "settings",
+    "symbols",
+    "symbol_aliases",
+    "symbol_exchange_capabilities",
+    "instruments",
 )
 
 
@@ -154,6 +164,112 @@ def test_paper_setup_uses_only_bundled_defaults(
     }
     assert settings["live_trading_mode"] == "halted"
     assert {item.key: item.value for item in bundled.settings}.items() <= settings.items()
+
+
+def test_paper_setup_resolves_only_seeded_kraken_spot_sources(paper_db: Connection) -> None:
+    """Make the bundled spot symbols selectable without inventing trading evidence.
+
+    Given the symbol catalog installed by migrations.
+    When the first paper account is initialized.
+    Then only Kraken cash identities appear, with no simulator mirrors, prices or grants.
+    """
+    before = _snapshot(paper_db)
+    assert not before["instruments"]
+    run_paper_setup("new-paper-account")
+
+    after = _snapshot(paper_db)
+    for table in ("symbols", "symbol_aliases", "symbol_exchange_capabilities"):
+        assert after[table] == before[table]
+    symbols = paper_db.execute(
+        select(Symbol.native_symbol, Instrument.exchange, Instrument.source_exchange)
+        .join(Instrument, Instrument.symbol_public_id == Symbol.public_id)
+        .order_by(Symbol.native_symbol)
+    ).all()
+    expected = ["BTC-EUR", "BTC-USD", "ETH-BTC", "ETH-EUR", "ETH-USD", "EUR-USD"]
+    assert symbols == [(name, "kraken", None) for name in expected]
+    assert len(after["instruments"]) == len(expected)
+    for table in (
+        "instrument_specs",
+        "candles",
+        "ticks",
+        "market_quote_funding_samples",
+        "wallet_operator_scope_grants",
+        "wallet_user_read_grants",
+    ):
+        assert paper_db.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one() == 0
+
+
+def test_paper_setup_requires_current_seed_catalog(paper_db: Connection) -> None:
+    """Exclude inactive, untradeable and externally curated identities.
+
+    Given six seed products whose capability, alias or symbol disqualifies them.
+    When setup reads the catalog.
+    Then other aliases, other venues and historical evidence cannot qualify a product.
+    """
+    paper_db.execute(text("UPDATE symbols SET known_to=timestamp WHERE native_symbol='ETH-USD'"))
+    paper_db.execute(text("UPDATE symbols SET asset_type='equity' WHERE native_symbol='ETH-EUR'"))
+    paper_db.execute(
+        text(
+            "UPDATE symbol_aliases SET known_to=timestamp "
+            "WHERE exchange='kraken' AND channel='rest' AND exchange_symbol='XXBTZUSD'"
+        )
+    )
+    for name, change in (
+        ("BTC-EUR", "source='updater'"),
+        ("ETH-BTC", "can_trade=false"),
+        ("EUR-USD", "known_to=timestamp"),
+    ):
+        paper_db.execute(
+            text(
+                f"UPDATE symbol_exchange_capabilities SET {change} WHERE exchange='kraken' "
+                "AND symbol_public_id=(SELECT public_id FROM symbols WHERE native_symbol=:name)"
+            ),
+            {"name": name},
+        )
+    paper_db.commit()
+    run_paper_setup("changed-paper-catalog")
+    assert not _snapshot(paper_db)["instruments"]
+
+
+def test_paper_setup_keeps_existing_and_retired_source_identities(paper_db: Connection) -> None:
+    """Preserve both current curation and closed versions of an instrument.
+
+    Given an active BTC-USD identity with mandatory review and a retired BTC-EUR identity.
+    When the paper account is initialized.
+    Then both records remain intact and neither key gets a new identity.
+    """
+    now = datetime.now(UTC)
+    for name in ("BTC-USD", "BTC-EUR"):
+        symbol = paper_db.scalar(select(Symbol.public_id).where(Symbol.native_symbol == name))
+        existing = insert(Instrument).values(
+            symbol_public_id=symbol,
+            exchange="kraken",
+            requires_ai_review=True,
+            timestamp=now - timedelta(seconds=1),
+            session_id=str(uuid7()),
+            sequence_id=1,
+        )
+        if name == "BTC-EUR":
+            existing = existing.values(known_to=now)
+        paper_db.execute(existing)
+    paper_db.commit()
+    before = _snapshot(paper_db)["instruments"]
+    run_paper_setup("preexisting-paper-catalog")
+    after = _snapshot(paper_db)["instruments"]
+    assert after[:2] == before
+    assert len(after) == len(before) + 4
+    assert len(set(paper_db.scalars(select(Instrument.symbol_public_id)))) == len(after)
+
+
+def test_normal_seed_skips_source_instruments(paper_db: Connection) -> None:
+    """Keep the one-time setup behavior out of ordinary profile seeding.
+
+    Given the untouched migration catalog.
+    When db-seed loads the packaged development profile.
+    Then it leaves instrument creation to the regular catalog updater.
+    """
+    run_seed("dev")
+    assert not _snapshot(paper_db)["instruments"]
 
 
 @pytest.mark.parametrize("mode", ["enabled", "reduce_only"])
@@ -299,22 +415,23 @@ def test_retry_cannot_reset_admin(paper_db: Connection) -> None:
     assert _snapshot(paper_db) == before
 
 
-def test_setup_rolls_back_after_insert_failure(paper_db: Connection) -> None:
-    """Rollback includes the admin if its primary operator membership cannot be stored.
+@pytest.mark.parametrize("table", ["user_operator_memberships", "instruments"])
+def test_setup_rolls_back_after_insert_failure(paper_db: Connection, table: str) -> None:
+    """Roll back every prior insert when a membership or instrument fails.
 
-    Given: a trigger rejecting the membership insert,
+    Given: a trigger rejecting an insert into the selected table,
     When: setup fails after inserting the admin,
-    Then: all tenant and setting tables retain their original contents.
+    Then: all tenant, catalog and setting tables retain their original contents.
     """
     paper_db.execute(
         text(
-            "CREATE TRIGGER reject_membership BEFORE INSERT ON user_operator_memberships "
-            "BEGIN SELECT RAISE(ABORT, 'membership failure'); END"
+            f"CREATE TRIGGER reject_insert AFTER INSERT ON {table} "
+            "BEGIN SELECT RAISE(ABORT, 'insert failure'); END"
         )
     )
     paper_db.commit()
     before = _snapshot(paper_db)
-    with pytest.raises(IntegrityError, match="membership failure") as error:
+    with pytest.raises(IntegrityError, match="insert failure") as error:
         run_paper_setup("rollback-password")
     assert "rollback-password" not in str(error.value)
     assert _snapshot(paper_db) == before
