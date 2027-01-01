@@ -1834,9 +1834,10 @@ revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
 Kraken Spot accounts using `margin_ledger_replay` can report a certified
-comparison of their balances. The interval can contain trades with leverage if
-one fill opened the position and one fill closed all of it. The first accepted reading
-establishes the opening and reports `incomplete` with
+comparison of their balances. The interval can contain staking rewards, and it can
+contain trades with leverage if one fill opened the position and one fill closed
+all of it. The first accepted reading establishes the opening and reports
+`incomplete` with
 `awaiting_closing_capture` until a later reading can be compared.
 After a matched interval of at least six hours, the closing cut can become
 the next opening. The published result keeps its original `anchor_public_id`

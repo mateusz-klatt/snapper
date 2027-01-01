@@ -147,6 +147,8 @@ def test_same_instant_totals_agree_or_fail_closed(last_balance: str, reason: str
         replace(_POSTING, ledger_type="unknown", subtype=""),
         replace(_POSTING, subtype="other"),
         replace(_POSTING, aclass="tokenized_asset"),
+        replace(_POSTING, ledger_type="staking", subtype="stakingfromspot"),
+        replace(_POSTING, ledger_type="staking", subtype="", amount_text="-1.0000"),
     ],
 )
 def test_later_unsupported_posting_cannot_reuse_an_earlier_comparable_balance(
@@ -165,6 +167,36 @@ def test_later_unsupported_posting_cannot_reuse_an_earlier_comparable_balance(
             check_margin_cash_opening_ledger_balances(_CAPTURE, proof)
             == "cash_opening_ledger_posting_unsupported"
         )
+
+
+@pytest.mark.parametrize(
+    ("stamp", "before", "after", "reason"),
+    [
+        ("21", "9.0000", "10.0000", None),
+        ("21", "10.0000", "11.0000", "cash_opening_ledger_balance_mismatch"),
+        ("20", "9.0000", "10.0000", "cash_opening_ledger_balance_conflict"),
+    ],
+)
+def test_final_staking_reward_names_the_opening_balance(
+    stamp: str, before: str, after: str, reason: str | None
+) -> None:
+    """Compare a final staking reward with BalanceEx like a final trade.
+
+    Given: A trade at second 20 and a reward of 1 EUR in the same second or after it.
+    When: BalanceEx shows 10 EUR, the balance after the reward or the one before it.
+    Then: Only the balance after a later reward agrees, and a tie with two balances is refused.
+    """
+    trade = replace(_POSTING, balance_text=before)
+    reward = replace(
+        _POSTING,
+        venue_ledger_id="reward",
+        ledger_time_text=stamp,
+        ledger_type="staking",
+        subtype="",
+        balance_text=after,
+    )
+    proof = replace(_HISTORY, postings=(trade, reward))
+    assert check_margin_cash_opening_ledger_balances(_CAPTURE, proof) == reason
 
 
 def test_zero_can_be_omitted_but_an_alias_cannot_satisfy_a_nonzero_raw_asset() -> None:

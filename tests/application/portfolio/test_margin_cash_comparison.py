@@ -34,6 +34,9 @@ _FLAT = KrakenTradeBalance("0", "0", "0", "0", "0", "0", None)
 _ASSETS: JsonObject = {
     "ZEUR": {"aclass": "currency", "altname": "EUR", "decimals": 4, "status": "enabled"},
     "XXRP": {"aclass": "currency", "altname": "XRP", "decimals": 8, "status": "enabled"},
+    "XXBT": {"aclass": "currency", "altname": "XBT", "decimals": 10, "status": "enabled"},
+    "XETH": {"aclass": "currency", "altname": "ETH", "decimals": 10, "status": "enabled"},
+    "USDC": {"aclass": "currency", "altname": "USDC", "decimals": 8, "status": "enabled"},
 }
 _PAIRS: JsonObject = {
     "XRP-EUR": {
@@ -45,13 +48,11 @@ _PAIRS: JsonObject = {
 }
 
 
-def _balances(euros: str, xrp: str) -> str:
+def _balances(euros: str, xrp: str, **others: str) -> str:
     """Provide BalanceEx totals and explicit absence of any trading hold."""
+    totals = {"ZEUR": euros, "XXRP": xrp, **others}
     return json.dumps(
-        {
-            "ZEUR": {"balance": euros, "hold_trade": "0"},
-            "XXRP": {"balance": xrp, "hold_trade": "0"},
-        }
+        {asset: {"balance": total, "hold_trade": "0"} for asset, total in totals.items()}
     )
 
 
@@ -101,6 +102,13 @@ def _posting(asset: str, amount: str, fee: str, balance: str) -> VenueLedgerEntr
         balance_text=balance,
         observed_at=_EPOCH + timedelta(seconds=130),
         observation_id=_CLOSING_RECEIPT,
+    )
+
+
+def _reward(asset: str, amount: str, fee: str, balance: str) -> VenueLedgerEntryRecord:
+    """Provide one weekly staking reward, which belongs to no trade."""
+    return replace(
+        _posting(asset, amount, fee, balance), refid="reward", ledger_type="staking", subtype=""
     )
 
 
@@ -250,6 +258,22 @@ def test_unchanged_execution_prefix_matches_with_no_movements() -> None:
             "unsupported_posting",
         ),
         (
+            replace(_NATIVE, postings=(_reward("XXRP", "1e-8", "0.00000000", "0.00000001"),)),
+            "unsupported_posting",
+        ),
+        (
+            replace(
+                _NATIVE,
+                postings=(
+                    replace(
+                        _reward("XXRP", "1.00000000", "0.00000000", "1.00000000"),
+                        aclass="tokenized_asset",
+                    ),
+                ),
+            ),
+            "unsupported_posting",
+        ),
+        (
             replace(_NATIVE, postings=(replace(_EUR, ledger_type="margin"), _XRP)),
             "unattributed_trade_legs",
         ),
@@ -366,6 +390,39 @@ def test_execution_prefix_and_decimal_evidence_are_required(
     Then: The result names the unsupported execution evidence and carries no comparisons.
     """
     _assert_incomplete(replace(_REQUEST, executions=executions), reason)
+
+
+@pytest.mark.parametrize(
+    ("asset", "held", "values"),
+    [
+        ("XXBT", {"XXBT": "0.0013870000"}, ("0.0000000002", "0.0000000000", "0.0013870002")),
+        ("XETH", {"XETH": "0.0209130000"}, ("0.0000000102", "0.0000000020", "0.0209130082")),
+        ("USDC", {}, ("0.00000156", "0.00000000", "0.00000156")),
+    ],
+    ids=["bitcoin", "ether with a fee", "asset that the account did not have"],
+)
+def test_a_reward_without_any_trade_matches(
+    asset: str, held: dict[str, str], values: tuple[str, str, str]
+) -> None:
+    """Credit a weekly reward in an interval without executions.
+
+    Given: One reward with Kraken's decimals, in an asset that the opening reply names or omits.
+    When: The interval is compared with the closing account total.
+    Then: It matches, and the manifest names the reward.
+    """
+    reward = _reward(asset, *values)
+    coins = {asset: reward.balance_text}
+    certificate = compare_margin_cash(
+        replace(
+            _REQUEST,
+            opening=_cut(100, 4, _OPENING_RECEIPT, _balances("100.0000", "0.00000000", **held)),
+            closing=_cut(120, 4, _CLOSING_RECEIPT, _balances("100.0000", "0.00000000", **coins)),
+            executions=(),
+            native_window=replace(_NATIVE, postings=(reward,)),
+        )
+    )
+    assert (certificate.status, certificate.reason) == ("matched", None)
+    assert certificate.venue_ledger_ids == (reward.venue_ledger_id,)
 
 
 def _levered(closing: str = "95.5000") -> MarginCashComparisonRequest:

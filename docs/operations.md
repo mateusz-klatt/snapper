@@ -720,6 +720,15 @@ an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
 
+Kraken's staking rewards are part of the comparison. A reward is a ledger entry of
+type `staking` with an empty subtype and the asset class `currency`, whose fee is
+smaller than its amount. It has to fit the running balance of its asset. Then its
+amount minus the fee is added to the expected balance. It never counts as a fill,
+so a missing or wrong fill still shows. Every other `staking` entry, a deposit, a
+withdrawal and a transfer give `unsupported_posting`. The live loss guard has its
+own rules for rewards, see
+[automatic live loss halt](#automatic-live-loss-halt).
+
 A trade with leverage is part of the comparison if its position starts flat and
 ends flat between the two readings (whether opened or closed in one fill or in
 several fills). Other leverage conditions give `incomplete`. An open position
@@ -2792,7 +2801,7 @@ sample and explicitly re-anchor while halted
 before requesting a separate reset. Record the transfer references and the
 reason for the new budget.
 
-Deposits, withdrawals, rewards, other transfers and unfamiliar types require
+Deposits, withdrawals, most rewards, other transfers and unfamiliar types require
 review. A trade or collateral conversion credit without a reference also
 requires review because its payment cannot be traced. Other trades, fees,
 margin, rollover and settled entries are trading results. New funding
@@ -2800,6 +2809,25 @@ alerts the owner and blocks increased exposure. Pending inflows are subtracted
 and outflows receive no credit. The executor prices newly detected funding
 even if the asset has already been sold. Stale marks cannot value funding
 or authorize a withdrawal adjustment, even below the dust allowance.
+
+Small Kraken Spot staking rewards can stay unconfirmed without blocking
+orders. The native ledger must confirm the wallet, account and posting
+details for every pending `staking` credit with an empty subtype. Each
+currency credit must be positive and its fee must be nonnegative and
+smaller than the credit. First acceptance needs fresh EUR marks.
+The sum of the highest known gross values of accepted rewards must be at
+most 0.50 EUR for the whole budget.
+Snapper still subtracts the credits from equity, so fees remain losses.
+
+The gate, watch, status review list and alerts apply this check to existing
+entries too. The executor records accepted credits on valid samples.
+During a restart or price gap the normal outage rules apply. Previously
+accepted credits retain their allowance while native proof and stored
+valuations still support it. Snapper considers proven credits oldest first.
+A new credit without a receipt or above the remaining allowance needs
+review on its own. Each entry keeps its original detection time. A
+latched stop still requires an owner reset, and starting a new budget
+still requires confirmation of all pending entries.
 
 If a pending credit has never had a fresh price since detection, the
 executor still subtracts every priced inflow. It applies

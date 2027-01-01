@@ -835,3 +835,35 @@ def test_certificate_ignores_futures_results_inside_the_selected_window() -> Non
         )
     )
     assert result == certify_cash_cut(_REQUEST)
+
+
+@pytest.mark.parametrize("step", [1, -1], ids=["oldest first", "newest first"])
+@pytest.mark.parametrize(
+    ("when", "bought", "rewarded"),
+    [("115", "1", "1.04"), ("110.001", "1", "1.04"), ("110.001", "1.04", "0.04")],
+    ids=["after the purchase", "same time, booked after it", "same time, booked before it"],
+)
+def test_a_reward_between_two_trades_matches_in_every_order(
+    when: str, bought: str, rewarded: str, step: int
+) -> None:
+    """Credit a reward beside a purchase and a sale of the same asset.
+
+    Given: A reward after the purchase, or at the same time with a balance before or after it.
+    When: certify_cash_cut gets the ledger from oldest to newest or the other way round.
+    Then: The interval matches, and the account keeps the reward without its fee.
+    """
+    reward = replace(
+        _posting("reward", "reward-ref", when, _BASE, ("0.05", "0.01", rewarded)),
+        ledger_type="staking",
+        subtype="",
+    )
+    rows = (
+        replace(_BUY_BASE, balance_text=bought),
+        _BUY_QUOTE,
+        reward,
+        replace(_SELL_BASE, balance_text="0.04"),
+        _SELL_QUOTE,
+    )
+    current = replace(_CURRENT, balances=(CashBalance(_BASE, "0.04"), *_CURRENT.balances[1:]))
+    result = certify_cash_cut(replace(_REQUEST, current=current, ledger_rows=rows[::step]))
+    assert (result.status, result.reason) == ("matched", None)

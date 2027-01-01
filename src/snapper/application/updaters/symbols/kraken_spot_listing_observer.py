@@ -38,6 +38,7 @@ from snapper.application.updaters.symbols.kraken_spot_listing_study import Marke
 from snapper.application.updaters.symbols.kraken_spot_listing_study import classify_study_cohort
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.kraken_spot_assets import normalize_kraken_spot_asset
 from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentAssetRecord
 from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentFrame
 from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentPairRecord
@@ -67,22 +68,6 @@ _FIAT_ASSET_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 """Kraken fiat currency codes excluded as crypto bases (``ZCHF`` is Frankencoin crypto)."""
-
-_KRAKEN_LEGACY_BASE_ALIASES: Final[dict[str, str]] = {
-    "XBT": "BTC",
-    "XXBT": "BTC",
-    "XDG": "DOGE",
-    "XXDG": "DOGE",
-    "XETH": "ETH",
-    "XXRP": "XRP",
-    "XLTC": "LTC",
-    "XXLM": "XLM",
-    "XETC": "ETC",
-    "XREP": "REP",
-    "XMLN": "MLN",
-    "XZEC": "ZEC",
-    "XXMR": "XMR",
-}
 
 
 class ListingEventKind(Enum):
@@ -203,19 +188,6 @@ class ListingObserverState:
 
 AlertPublisher = Callable[[str, KrakenSpotNewListingPage], Awaitable[None]]
 MarketCapLookup = Callable[[str, datetime], Awaitable[Sequence[MarketCapQuote]]]
-
-
-def normalize_kraken_spot_asset(code: str) -> str:
-    """Normalize a Kraken Spot asset identifier into its canonical uppercase ticker.
-
-    Args:
-        code: Venue or canonical asset identifier.
-
-    Returns:
-        Canonical uppercase ticker with Kraken legacy prefixes resolved.
-    """
-    cleaned = code.strip().upper()
-    return _KRAKEN_LEGACY_BASE_ALIASES.get(cleaned, cleaned)
 
 
 def is_crypto_spot_pair(

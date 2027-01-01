@@ -97,7 +97,7 @@ def exposure_block(position: LossPosition, now: datetime) -> str | None:
     Returns:
         The refusal code, or None.
     """
-    if position.pending:
+    if position.funding_for_review(now):
         return LIVE_LOSS_FUNDING_UNCONFIRMED
     if position.recent_breach(now):
         return LIVE_LOSS_LIMIT_REACHED
