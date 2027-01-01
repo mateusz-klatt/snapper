@@ -98,6 +98,30 @@ async def test_closed_keeper_prices_preserve_short_sign(monkeypatch: pytest.Monk
     assert Decimal(str(result["realized_price"])) == Decimal("-0.03")
 
 
+@pytest.mark.parametrize("sent_exists", [False, True])
+async def test_closed_keeper_prices_refuse_same_side_close(
+    monkeypatch: pytest.MonkeyPatch, sent_exists: bool
+) -> None:
+    """The asserted closing size does not prove a close if its native side is the same.
+
+    Given: Buy fills for both orders of a claimed closed long.
+    When: Reading with and without a closing SENT record carrying the wrong side.
+    Then: The sources cannot be combined into closed-round prices.
+    """
+    records = closed_strategy_round()
+    records[3] = replace(records[3], side=TradeSideEnum.BUY)
+    records[4] = replace(records[4], side=TradeSideEnum.BUY)
+    if not sent_exists:
+        del records[3]
+    monkeypatch.setattr(
+        closed_pnl, "load_wallet_records", AsyncMock(return_value=_by_scope(*records))
+    )
+    assert (
+        await closed_pnl.read_closed_keeper_pnl(Mock(), KEEPER_WALLET, KEEPER_START, _NOW, _NOW)
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "gap",
     [

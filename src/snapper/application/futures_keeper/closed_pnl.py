@@ -18,6 +18,7 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.json_types import JsonObject
+from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import KeeperRepository
 from snapper.data.futures_target_keeper_store import load_wallet_records
@@ -39,6 +40,7 @@ def _native_fills(
     states: tuple[KeeperOrderState, ...],
     events: Mapping[KeeperOrder, Mapping[str, KeeperRecord]],
     counts: Mapping[str, int],
+    expected_side: TradeSide,
 ) -> list[KeeperRecord] | None:
     """Require exact native coverage of all executions attributed to these orders."""
     native: list[KeeperRecord] = []
@@ -46,7 +48,10 @@ def _native_fills(
         fills = [
             record for event, record in events[state.order].items() if event.startswith(FILL_PREFIX)
         ]
-        if any(counts[record.event] != 1 or record.side != state.side for record in fills):
+        if any(
+            counts[record.event] != 1 or record.side != state.side or record.side != expected_side
+            for record in fills
+        ):
             return None
         if sum((record.size for record in fills), _ZERO) != state.executed:
             return None
@@ -64,9 +69,19 @@ def _closed_prices(
     """Project a closed round wholly inside the requested activation period."""
     if round_.finished_at is None or round_.has_unknown_result:
         return None
-    openings = _native_fills(round_.openings, events, counts)
-    closings = _native_fills(round_.closings, events, counts)
+    closing_side = TradeSideEnum.SELL if round_.side == TradeSideEnum.BUY else TradeSideEnum.BUY
+    openings = _native_fills(round_.openings, events, counts, round_.side)
+    closings = _native_fills(round_.closings, events, counts, closing_side)
     if not openings or not closings:
+        return None
+    signed_size = sum(
+        (
+            record.size if record.side == TradeSideEnum.BUY else -record.size
+            for record in (*openings, *closings)
+        ),
+        _ZERO,
+    )
+    if signed_size != _ZERO:
         return None
     if min(record.happened_at for record in openings) < since:
         return None
