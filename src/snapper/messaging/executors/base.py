@@ -6,6 +6,7 @@ that handle order placement and fill reporting.
 
 import asyncio
 import base64
+import contextlib
 import json
 import math
 import random
@@ -17,6 +18,7 @@ from abc import abstractmethod
 from collections import Counter
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
+from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -137,11 +139,15 @@ from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.candle_price import STALENESS_THRESHOLD_SECONDS
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_START_UNFINISHED
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.execution_route_authority import ExecutionRouteSelection
 from snapper.core.execution_route_authority import client_selection_from_authority
 from snapper.core.futures_inventory_read import FuturesInventoryReadSource
 from snapper.core.futures_inventory_read import InventoryReadPurpose
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
@@ -163,6 +169,7 @@ from snapper.core.types import ExecutionMode
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatus
 from snapper.core.types import FillStatusEnum
+from snapper.core.types import HealthStatus
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.core.types import OrderEventEnum
@@ -258,6 +265,7 @@ from snapper.infrastructure.network.egress_pool import initialize_executor_egres
 from snapper.infrastructure.symbols.functions import is_tradeable
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
+from snapper.messaging.executors.patient_start import PatientStart
 from snapper.messaging.executors.waiting_commands import WaitingCommand
 from snapper.messaging.executors.waiting_commands import WaitingCommands
 from snapper.messaging.infrastructure.gap_detector import GapDetector
@@ -1686,11 +1694,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         CANCEL_REFUSAL_IS_PROVEN: Whether a cancel that fails with an ordinary
             error provably canceled nothing. Otherwise only the order's state
             can tell.
+        UNFINISHED_START_RISK: What a report about an unfinished start adds,
+            because this executor does more than carry out commands.
     """
 
     PRIVATE_TERMINAL_STREAM: ClassVar[bool] = True
     LATE_ACCEPTANCE_S: ClassVar[float] = 0.0
     CANCEL_REFUSAL_IS_PROVEN: ClassVar[bool] = False
+    UNFINISHED_START_RISK: ClassVar[str] = ""
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -1791,7 +1802,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._requested_cancel_terminal_held_cids: set[str] = set()
 
     def _initialize_account_reconciliation_state(self) -> None:
-        """Initialize waiting commands and the state of the tasks that watch the account."""
+        """Initialize the start, waiting commands and the tasks that watch the account."""
+        self._patient_start = PatientStart()
         self._spot_account_reread = SpotAccountReread()
         self._order_generation = 0
         self._waiting_commands = WaitingCommands()
@@ -3635,6 +3647,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             tasks.append(account_observer_task)
         return tasks
 
+    async def _run_supervised_tasks(self, supports_ws: bool) -> None:
+        """Run the supervised loops until one of them ends the executor.
+
+        Args:
+            supports_ws: Whether the connected exchange client supports WebSocket executions.
+        """
+        try:
+            tasks = self._create_supervised_tasks(supports_ws)
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                logger.info(f"ExchangeExecutorService[{self._get_exchange_name()}] tasks cancelled")
+                raise
+            finally:
+                self._portfolio_reconciliation_dispatch_open = False
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            await self.stop()
+            raise
+
     def _release_zmq_resources(self) -> None:
         """Close ZMQ sockets with LINGER 0, terminate context, and clear references.
 
@@ -3687,6 +3723,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         context allocated during setup are released before re-raising so
         retry loops cannot leak ZMQ resources even when a caller omits
         ``stop()``.
+
+        A venue that is away or busy doesn't end the start. It waits and
+        tries again, see :mod:`snapper.messaging.executors.patient_start`.
+        A stop during that wait ends the start without an error.
         """
         exchange_name = self._get_exchange_name()
         set_log_context(f"exec:{exchange_name}")
@@ -3694,6 +3734,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.warning(f"{exchange_name} execution service already running")
             return
         self._portfolio_reconciliation_dispatch_open = False
+        self._patient_start.begin()
         try:
             supports_ws = await self._initialize_execution_client(exchange_name)
             prefer_vpn = await initialize_executor_egress(self._settings_service)
@@ -3703,31 +3744,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 with executor_egress_scope(
                     exchange=exchange_name, operation="client_lifecycle", prefer_vpn=prefer_vpn
                 ):
-                    async with exchange_client:
-                        await self._prepare_connected_execution_source(exchange_name)
+                    async with self._overdue_start_reports(), exchange_client:
+                        if not await self._patient_start.repeat_while_away(
+                            partial(self._prepare_connected_execution_source, exchange_name),
+                            exchange_name,
+                        ):
+                            self._release_zmq_resources()
+                            return
                         self.running = True
+                        self._patient_start.end()
                         self._task_last_pass["reconciliation"] = time.monotonic()
                         await self._recover_pending_orders(exchange_name)
                         await self._refresh_kraken_wallet_exposure()
-                        try:
-                            tasks = self._create_supervised_tasks(supports_ws)
-                            try:
-                                await asyncio.gather(*tasks)
-                            except asyncio.CancelledError:
-                                logger.info(
-                                    f"ExchangeExecutorService[{exchange_name}] tasks cancelled"
-                                )
-                                raise
-                            finally:
-                                self._portfolio_reconciliation_dispatch_open = False
-                                for task in tasks:
-                                    task.cancel()
-                                await asyncio.gather(*tasks, return_exceptions=True)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            await self.stop()
-                            raise
+                        await self._run_supervised_tasks(supports_ws)
             finally:
                 try:
                     await self._close_and_drain_portfolio_reconciliation()
@@ -3737,6 +3766,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if not self.running:
                 self._release_zmq_resources()
             raise
+        finally:
+            self._patient_start.end()
 
     async def stop(self) -> None:
         """Stop the execution service and close ZMQ connections.
@@ -3768,7 +3799,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ``disconnect()`` is idempotent on both venues. Accepted
         residual: a wedged unwind that never reaches ``__aexit__`` is
         not healed here — loop supervision and bounded cycles own that.
+
+        A start that waits for its venue ends at once.
         """
+        self._patient_start.stop()
         for retry in tuple(self._live_halt_retry_tasks):
             retry.cancel()
         await self._cancel_and_drain_account_observer()
@@ -15515,6 +15549,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _heartbeat_loop(self) -> None:
         """Periodically publish heartbeat messages and cleanup orphans.
 
+        Status, lag and forensics come from
+        :meth:`_compute_heartbeat_status`, wrapped so a crashing
+        computation can NEVER kill the loop (that would be heartbeat
+        absence) and never reports false HEALTHY — it degrades to WARNING
+        with the failure in ``status_reasons``.
+        """
+        exchange_name = self._get_exchange_name()
+        while self.running:
+            await asyncio.sleep(self.settings.zmq_heartbeat_interval_ms / 1000.0)
+            if not self.running:
+                break
+            self._cleanup_expired_orphans()
+            try:
+                status, lag_ms, reasons = self._compute_heartbeat_status()
+            except Exception as exc:
+                status = HealthStatusEnum.WARNING
+                lag_ms = 0
+                reasons = [f"status_computation_failed: {exc!r}"]
+                logger.error(f"[{exchange_name}] Heartbeat status computation failed: {exc!r}")
+            await self._send_heartbeat(status, lag_ms, reasons)
+
+    async def _send_heartbeat(
+        self,
+        status: HealthStatusEnum,
+        lag_ms: int,
+        reasons: list[str],
+        start_report: JsonObject | None = None,
+    ) -> None:
+        """Build one heartbeat of this executor and publish it.
+
         When ``self.wallet_public_id`` is
         populated, the heartbeat topic gains a 5th ``{wallet_short}``
         segment so per-wallet executor instances publish on distinct
@@ -15523,11 +15587,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         executors with empty ``wallet_public_id`` (test fixtures that
         have not migrated to the per-wallet path).
 
-        Status, lag and forensics come from
-        :meth:`_compute_heartbeat_status`, wrapped so a crashing
-        computation can NEVER kill the loop (that would be heartbeat
-        absence) and never reports false HEALTHY — it degrades to WARNING
-        with the failure in ``status_reasons``.
+        Args:
+            status: Status to report.
+            lag_ms: Age of the last progress in milliseconds.
+            reasons: Human-readable reasons for the status.
+            start_report: Fields that an unfinished start adds or replaces.
         """
         exchange_name = self._get_exchange_name()
         wallet_short = compute_wallet_short(self.wallet_public_id) if self.wallet_public_id else ""
@@ -15536,70 +15600,93 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if wallet_short
             else f"executor.{exchange_name}"
         )
-        while self.running:
-            await asyncio.sleep(self.settings.zmq_heartbeat_interval_ms / 1000.0)
-            if not self.running:
-                break
-            self._cleanup_expired_orphans()
-            self.heartbeat_seq += 1
-            try:
-                status, lag_ms, reasons = self._compute_heartbeat_status()
-            except Exception as exc:
-                status = HealthStatusEnum.WARNING
-                lag_ms = 0
-                reasons = [f"status_computation_failed: {exc!r}"]
-                logger.error(f"[{exchange_name}] Heartbeat status computation failed: {exc!r}")
-            hb_topic = heartbeat_topic("executor", exchange_name, wallet_short=wallet_short)
-            hb_msg = HeartbeatData(
-                public_id=str(uuid7()),
-                timestamp=datetime.now(UTC),
-                session_id=self._tracker.session_id,
-                sequence_id=self._tracker.next_sequence(hb_topic),
-                component=component,
-                sequence=self.heartbeat_seq,
-                status=status,
-                lag_ms=lag_ms,
-                meta={
-                    "running": self.running,
-                    "exchange": exchange_name,
-                    "wallet_public_id": self.wallet_public_id,
-                    "broker_xsub": self.settings.zmq_broker_xsub,
-                    "broker_xpub": self.settings.zmq_broker_xpub,
-                    "status_reasons": cast("list[JsonValue]", list(reasons)),
-                    "venue_recon_failure_count": self._venue_recon_failure_count,
-                    "venue_rest_reachable": self._venue_recon_failure_count == 0,
-                    "venue_health_halt_recommended": (
-                        self._venue_recon_failure_count >= _VENUE_RECON_FAILURE_HALT_THRESHOLD
-                    ),
-                    "venue_health_recovered": (
-                        self._venue_recon_success_streak >= _VENUE_RECON_RECOVERY_THRESHOLD
-                    ),
-                    "last_venue_recon_error": self._last_venue_recon_error,
-                    "task_restarts": cast("dict[str, JsonValue]", dict(self._task_restarts)),
-                    "exec_stream_restarts": self._exec_stream_restarts,
-                    "unhealed_accept_events": len(self._unhealed_accept_events),
-                    "unrecorded_order_terminals": len(self._unrecorded_order_terminals),
-                    "unrecorded_order_terminal_drop_count": self.unrecorded_order_terminal_drop_count,
-                    "requested_cancel_terminal_held_count": self.requested_cancel_terminal_held_count,
-                    "parked_unknown": sum(
-                        1
-                        for entry in self.pending_orders.values()
-                        if not entry.exchange_order_id and entry.submit_ambiguous
-                    ),
-                    "pending_orders": len(self.pending_orders),
-                    "orphaned_executions": len(self.orphaned_executions),
-                },
-            )
-            await self._publish_heartbeat(hb_topic, hb_msg)
+        self.heartbeat_seq += 1
+        hb_topic = heartbeat_topic("executor", exchange_name, wallet_short=wallet_short)
+        meta: JsonObject = {
+            "running": self.running,
+            "exchange": exchange_name,
+            "wallet_public_id": self.wallet_public_id,
+            "broker_xsub": self.settings.zmq_broker_xsub,
+            "broker_xpub": self.settings.zmq_broker_xpub,
+            "status_reasons": cast("list[JsonValue]", list(reasons)),
+            "venue_recon_failure_count": self._venue_recon_failure_count,
+            "venue_rest_reachable": self._venue_recon_failure_count == 0,
+            "venue_health_halt_recommended": (
+                self._venue_recon_failure_count >= _VENUE_RECON_FAILURE_HALT_THRESHOLD
+            ),
+            "venue_health_recovered": (
+                self._venue_recon_success_streak >= _VENUE_RECON_RECOVERY_THRESHOLD
+            ),
+            "last_venue_recon_error": self._last_venue_recon_error,
+            "task_restarts": cast("dict[str, JsonValue]", dict(self._task_restarts)),
+            "exec_stream_restarts": self._exec_stream_restarts,
+            "unhealed_accept_events": len(self._unhealed_accept_events),
+            "unrecorded_order_terminals": len(self._unrecorded_order_terminals),
+            "unrecorded_order_terminal_drop_count": self.unrecorded_order_terminal_drop_count,
+            "requested_cancel_terminal_held_count": self.requested_cancel_terminal_held_count,
+            "parked_unknown": self._parked_ambiguous_order_count(),
+            "pending_orders": len(self.pending_orders),
+            "orphaned_executions": len(self.orphaned_executions),
+        }
+        hb_msg = HeartbeatData(
+            public_id=str(uuid7()),
+            timestamp=datetime.now(UTC),
+            session_id=self._tracker.session_id,
+            sequence_id=self._tracker.next_sequence(hb_topic),
+            component=component,
+            sequence=self.heartbeat_seq,
+            status=status,
+            lag_ms=lag_ms,
+            meta=meta | (start_report or {}),
+        )
+        await self._publish_heartbeat(hb_topic, hb_msg)
+
+    @contextlib.asynccontextmanager
+    async def _overdue_start_reports(self) -> AsyncIterator[None]:
+        """Report a start that takes too long, from its connection to its end."""
+        reports = asyncio.create_task(
+            self._patient_start.report_when_overdue(self._report_overdue_start)
+        )
+        try:
+            yield
+        finally:
+            reports.cancel()
+            await asyncio.gather(reports, return_exceptions=True)
+
+    async def _report_overdue_start(self) -> float:
+        """Send a heartbeat with an error, because the start isn't finished.
+
+        The trader holds back new orders of this wallet from now on. It lets them through
+        again only when the running executor has reconciled with the venue more than once.
+
+        Returns:
+            Seconds until the next heartbeat.
+        """
+        reason = f"{self._patient_start.describe()}{self.UNFINISHED_START_RISK}"
+        await self._send_heartbeat(
+            HealthStatusEnum.ERROR,
+            int(self._patient_start.age_s * 1000),
+            [reason],
+            {
+                DEGRADED_CODE_META_KEY: DEGRADED_START_UNFINISHED,
+                DEGRADED_REASON_META_KEY: reason,
+                "venue_rest_reachable": False,
+                "venue_health_halt_recommended": True,
+                "venue_health_recovered": False,
+            },
+        )
+        return self.settings.zmq_heartbeat_interval_ms / 1000.0
 
     async def _publish_heartbeat(self, topic: str, message: HeartbeatData) -> None:
         """Send a complete heartbeat message to ZMQ.
+
+        An executor that doesn't run sends one only if its start is overdue.
 
         Args:
             topic: Heartbeat ZMQ topic string.
             message: Complete HeartbeatData with provenance set.
         """
-        if not self.msg_publisher or not self.running:
+        if not self.msg_publisher or not (self.running or self._patient_start.is_overdue):
             return
         try:
             await self.msg_publisher.send(topic, message)
@@ -15636,6 +15723,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 logger.info(f"[{exchange_name}] Setting {envelope.key} refreshed via ZMQ event")
         except Exception as e:
             logger.error(f"[{exchange_name}] Error handling settings update: {e}")
+
+    def get_health(self) -> HealthStatus:
+        """Report an error while the start takes longer than a minute.
+
+        Returns:
+            HealthStatus string. What goes wrong in a running executor is in its heartbeat.
+        """
+        if self._patient_start.is_overdue:
+            return HealthStatusEnum.ERROR
+        return HealthStatusEnum.HEALTHY
 
     def get_status(self) -> dict[str, Any]:
         """Return the current status of the executor service.

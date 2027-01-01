@@ -11,6 +11,9 @@ from functools import partial
 from typing import Literal
 from typing import Never
 
+from snapper.infrastructure.exchanges.errors import UNEXPLAINED_READ_FAILURE
+from snapper.infrastructure.exchanges.errors import PrivateReadError
+from snapper.infrastructure.exchanges.errors import PrivateReadFailure
 from snapper.infrastructure.exchanges.execution_wire_receipts import _AUTHENTICATION_FIELDS
 from snapper.infrastructure.exchanges.execution_wire_receipts import _CONTROL_EVENTS
 
@@ -33,12 +36,16 @@ _AUTH_FIELDS = frozenset(value.casefold() for value in _AUTHENTICATION_FIELDS) |
 )
 
 
-class NativeAccountsBodyPrivacyError(ValueError):
+class NativeAccountsBodyPrivacyError(PrivateReadError):
     """Refuse unclassified state bodies without retaining their content, digest or exception text."""
 
-    def __init__(self, reason: Literal["http_error", "source_invalid"]) -> None:
+    def __init__(
+        self,
+        reason: Literal["http_error", "source_invalid"],
+        failure: PrivateReadFailure = UNEXPLAINED_READ_FAILURE,
+    ) -> None:
         """Expose only an enumerated source disposition, never provider-controlled failure details."""
-        super().__init__("native_accounts_body_not_classified")
+        super().__init__("native_accounts_body_not_classified", failure)
         self.privacy_reason = reason
 
 

@@ -22,6 +22,7 @@ from kraken.base_api import FuturesClient
 from kraken.base_api import SpotClient
 from urllib3.connectionpool import HTTPSConnectionPool
 
+from snapper.infrastructure.exchanges.errors import PrivateReadError
 from snapper.infrastructure.network.egress_context import TrafficClass
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import egress_identity
@@ -338,7 +339,12 @@ def _run_executor_vpn_rest[ResultT](
 
 
 def _is_executor_vpn_presend_error(error: BaseException) -> bool:
-    """Require connection setup evidence and reject failures reached via redirects."""
+    """Require connection setup evidence and reject failures reached via redirects.
+
+    A guarded private read keeps the evidence, but not the chain of causes.
+    """
+    if isinstance(error, PrivateReadError) and error.failure.vpn_setup_failed:
+        return True
     current: BaseException | None = error
     seen: set[int] = set()
     setup_failed = False
@@ -375,10 +381,13 @@ def is_provable_presend_connect_error(error: BaseException) -> bool:
 
     Returns:
         True only for connect-timeout, DNS, connection-refused, and related
-        setup failures found in the exception cause chain. Generic connection
-        errors, read timeouts, and SDK network wrappers without a specific
-        pre-send cause return False.
+        setup failures found in the exception cause chain, or kept by a guarded
+        private read that drops the chain. Generic connection errors, read
+        timeouts, and SDK network wrappers without a specific pre-send cause
+        return False.
     """
+    if isinstance(error, PrivateReadError) and error.failure.never_sent:
+        return True
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:

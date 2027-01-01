@@ -140,6 +140,7 @@ async def read_linked_native_futures_accounts(
         The caller must close the entire owner after its last owned read or durable association step.
         A constructed value, successful native read or IIBAN alone grants no Spot relationship.
     """
-    return await _read_native_accounts_with_preparation(
+    read = await _read_native_accounts_with_preparation(
         repository, client, tracker, _prove_native_account_link_owner
     )
+    return read.outcome, read.owner

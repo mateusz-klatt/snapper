@@ -517,6 +517,7 @@ class FuturesTargetKeeper:
             for mode, venue in venues.items()
         }
         self._end = asyncio.Event()
+        self._first_pass = asyncio.Event()
         self._database_answer = _DatabaseAnswer()
         self._guard_deadline = 0.0
         self.statuses: tuple[KeeperStatus, ...] = ()
@@ -551,6 +552,7 @@ class FuturesTargetKeeper:
         """Make one pass after the other until the task is cancelled or :meth:`stop` is called."""
         while not self._end.is_set():
             is_busy = await self.make_pass()
+            self._first_pass.set()
             await self._rest(BUSY_PAUSE if is_busy else IDLE_PAUSE)
 
     def stop(self) -> None:
@@ -559,6 +561,20 @@ class FuturesTargetKeeper:
         A successor for the same wallet may start right away, and it takes over the position.
         """
         self._end.set()
+        self._first_pass.set()
+
+    async def wait_for_first_pass(self, patience: float) -> None:
+        """Wait until the first pass is over, or the loop has to end.
+
+        A pass begins with the closes that are due. So whoever waits here doesn't go before
+        a close that became overdue while the executor was away.
+
+        Args:
+            patience: Most seconds to wait.
+        """
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(patience):
+                await self._first_pass.wait()
 
     async def _rest(self, seconds: float) -> None:
         """Wait for the next pass, but not longer than until the loop has to end."""

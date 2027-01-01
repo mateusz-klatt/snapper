@@ -27,6 +27,7 @@ from requests import Session
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_account_link import KrakenInternalAccountId
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
+from snapper.infrastructure.exchanges.errors import PrivateReadError
 from snapper.infrastructure.exchanges.execution_wire_receipts import (
     decode_private_execution_receipt,
 )
@@ -47,12 +48,15 @@ from snapper.infrastructure.exchanges.prepared_futures_account_link import (
 )
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyToken
 from snapper.infrastructure.exchanges.prepared_private_key import _mint_prepared_private_key
+from snapper.infrastructure.exchanges.private_read_failure import describe_read_error
+from snapper.infrastructure.exchanges.private_read_failure import describe_refused_body
+from snapper.infrastructure.exchanges.private_read_failure import describe_refused_response
 
 _KEY_CHECK_PATH = "/api/auth/v1/api-keys/v3/check"
 _INTERNAL_ACCOUNT: TypeAdapter[str] = TypeAdapter(KrakenInternalAccountId)
 
 
-class NativeKeyIdentityTransportError(ValueError):
+class NativeKeyIdentityTransportError(PrivateReadError):
     """The selected-key response cannot establish safe public identity without exposing its body."""
 
 
@@ -76,7 +80,9 @@ def _public_identity(
     except UnicodeError:
         matched = False
     if not matched:
-        raise NativeKeyIdentityTransportError("native_key_check_selected_key_mismatch")
+        raise NativeKeyIdentityTransportError(
+            "native_key_check_selected_key_mismatch", describe_refused_body(body)
+        )
     permissions = document.get("permissions")
     if not isinstance(permissions, dict):
         raise NativeKeyIdentityTransportError("native_key_check_permissions_missing")
@@ -117,8 +123,10 @@ def _request_key_check_response(
     """Normalize only final-request failures while retaining typed safe source-body limit errors."""
     try:
         return _request_guarded_original_response(session, url, headers, guard)
-    except NativeAccountsTransportError:
-        raise NativeKeyIdentityTransportError("native_key_check_transport_failed") from None
+    except NativeAccountsTransportError as error:
+        raise NativeKeyIdentityTransportError(
+            "native_key_check_transport_failed", error.failure
+        ) from None
 
 
 def _read_key_identity_operation[ResultT](
@@ -184,7 +192,9 @@ def _read_key_identity_operation[ResultT](
             if response.url != expected_url or response.history:
                 raise NativeKeyIdentityTransportError("native_key_check_response_route_mismatch")
             if response.status_code != 200:
-                raise NativeKeyIdentityTransportError("native_key_check_http_refused")
+                raise NativeKeyIdentityTransportError(
+                    "native_key_check_http_refused", describe_refused_response(response)
+                )
             body = _entity_bytes(response, deadline)
             observed_at = datetime.now(UTC)
             if _routed_session(client, selected) is not session:
@@ -195,8 +205,10 @@ def _read_key_identity_operation[ResultT](
             response.close()
     except (NativeKeyIdentityTransportError, NativeAccountsTransportError):
         raise
-    except Exception:
-        raise NativeKeyIdentityTransportError("native_key_check_transport_failed") from None
+    except Exception as error:
+        raise NativeKeyIdentityTransportError(
+            "native_key_check_transport_failed", describe_read_error(error)
+        ) from None
     return project(public, final_key, internal_account)
 
 
@@ -207,16 +219,20 @@ def _read_key_identity[ResultT](
     *,
     include_internal_account: bool = False,
 ) -> ResultT:
-    """Keep original private decoder, request and cleanup exceptions inside the closed operation."""
+    """Keep original private decoder, request and cleanup exceptions inside the closed operation.
+
+    Their safe facts go along with the new error. The route selection and the start of an
+    executor need them.
+    """
     error: NativeKeyIdentityTransportError | NativeAccountsTransportError
     try:
         return _read_key_identity_operation(
             client, selection, project, include_internal_account=include_internal_account
         )
     except NativeKeyIdentityTransportError as failure:
-        error = NativeKeyIdentityTransportError(str(failure))
+        error = NativeKeyIdentityTransportError(str(failure), failure.failure)
     except NativeAccountsTransportError as failure:
-        error = NativeAccountsTransportError(str(failure))
+        error = NativeAccountsTransportError(str(failure), failure.failure)
     except Exception:
         error = NativeKeyIdentityTransportError("native_key_check_transport_failed")
     raise error from None

@@ -54,12 +54,18 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
+from snapper.infrastructure.exchanges.errors import VenueUnavailableError
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
+
+_FIRST_PASS_PATIENCE_S: Final = 10.0
+"""Longest time that commands wait for the first pass of the futures loop.
+
+A command may leave only within seconds of its signal, so this can't be much longer."""
 
 _KEEPER_PASS_LIMIT: Final[timedelta] = timedelta(minutes=5)
 """Age of the futures loop's last pass from which the heartbeat warns.
@@ -116,11 +122,14 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         Inherits all attributes from ExchangeExecutorService.
         LATE_ACCEPTANCE_S: Kraken accepts an order until the deadline sent with it.
             The rest covers a difference between Kraken's clock and ours, as on spot.
+        UNFINISHED_START_RISK: Without this executor the futures loop can't close a
+            position at its time.
     """
 
     LATE_ACCEPTANCE_S: ClassVar[float] = (
         ORDER_DEADLINE + timedelta(seconds=MIN_SETTLEMENT_DELAY_SECONDS)
     ).total_seconds()
+    UNFINISHED_START_RISK: ClassVar[str] = ". A timed close can be overdue"
 
     def _late_acceptance_s(self, order: OrderRequestData) -> float:
         """Return how long Kraken may still accept an order whose answer got lost.
@@ -164,9 +173,14 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         return tasks
 
     async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
-        """Page for a changed account even when the existing native startup guard refuses it."""
+        """Page for a changed account even when the existing native startup guard refuses it.
+
+        A venue that is away says nothing about the account, so the start only waits for it.
+        """
         try:
             await super()._prepare_connected_execution_source(exchange_name)
+        except VenueUnavailableError:
+            raise
         except Exception:
             repository, settings, client = (
                 self.repository,
@@ -184,6 +198,17 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
                     )
                     await tables.note_startup_account_mismatch(_our_clock())
             raise
+
+    async def _order_handler(self) -> None:
+        """Let the futures loop make its first pass before any command.
+
+        While the executor was away, the loop couldn't close a position at its time. That
+        close goes before new orders. A loop that gets no answer doesn't hold up the
+        commands for long, because one of them can be an exit.
+        """
+        if self._futures_keeper is not None:
+            await self._futures_keeper.wait_for_first_pass(_FIRST_PASS_PATIENCE_S)
+        await super()._order_handler()
 
     async def stop(self) -> None:
         """End the futures loop first, then the executor.
