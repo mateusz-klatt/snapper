@@ -2018,7 +2018,7 @@ verified zero charge or rebate. Funding isn't part of it.
 
 | Status | Meaning |
 | --- | --- |
-| `verified` | The log confirms every execution, and the change of the balance agrees with each fee. |
+| `verified` | Both histories name the same fee for every execution, apart from rounding, and the balance agrees with it. |
 | `unknown` | The keeper itself doesn't know how the round ended. |
 | `missing_account_binding` | The round has no saved Kraken account. |
 | `wallet_credential_unavailable` | The wallet has no usable Kraken Futures key. |
@@ -2052,12 +2052,15 @@ key that may read the account history, like `round-fee`.
     and nobody else may trade the contract in between.
 - **When it is complete:** every execution has its entry in money and its entry for
     the position. Profit, fee and funding explain each change of the balance, and
-    profit and fee are the ones of the execution. Each entry in USD begins with the
-    balance that the one before left, so no booking is missing. Otherwise the
-    amount stays `partial` or `unassigned`.
+    profit and fee are the ones of the execution. All of it is in one margin
+    account, and each entry there in USD begins with the balance that the one
+    before left. So no booking is missing. Otherwise the amount stays `partial` or
+    `unassigned`.
 - **Small positions:** Kraken rounds every amount to 0.0001 USD and books nothing
     if that gives zero. So a small position can be open over a full hour and have
-    no funding at all. Its reading is complete with zero.
+    no funding at all. Its reading is complete with zero. The profit and the fee of
+    a trade are rounded one by one, so the checks can't see less than 0.0002 USD in
+    one trade.
 - **Where:** `futures_keeper_round_funding` holds one row per round with Kraken's
     ID and time of every booking, the executions with their prices and booked
     fees, and the part of the log that was read. A complete reading is final. A
@@ -2077,12 +2080,12 @@ an amount:
 | --- | --- | --- |
 | `partial` | `round_open` | The round still holds its position. |
 | `partial` | `hour_open` | The first full hour after the end isn't over yet. |
-| `partial` | `balance_gap` | The balance in USD changed between two entries, so the log lacks one. |
+| `partial` | `balance_gap` | The balance in USD changed between two entries, so the log lacks one. Or the round's entries don't name one margin account, so a missing one wouldn't show. |
 | `partial` | `execution_missing` | Kraken's history lacks an execution of our orders. |
 | `partial` | `entry_missing` | The log lacks an entry of a trade. |
-| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking without its balance, or a profit or a fee that the execution doesn't give. |
-| `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution. |
-| `unassigned` | `other_currency` | An amount isn't in USD. |
+| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking without its balance, or a profit that the prices don't give. |
+| `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution, for example its fee. |
+| `unassigned` | `other_currency` | An amount isn't in USD, or its entry doesn't say so. |
 | `unassigned` | `contract_missing` | Funding names no contract. |
 | `unassigned` | `position_before` | There was a position before the round. |
 | `unassigned` | `foreign_trade` | Somebody else traded the contract during the round. |

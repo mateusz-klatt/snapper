@@ -144,6 +144,7 @@ def _reading(real: Decimal | None, problem: str) -> RoundFunding | None:
         ("verified", Decimal("0.00"), "demo"),
         ("verified", Decimal("-0.017"), "default"),
         ("entry_missing", None, "demo"),
+        ("trade_unclear", None, "demo"),
         ("history_unreadable", None, "demo"),
         ("missing_account_binding", None, "demo"),
         ("wallet_credential_unavailable", None, "no-key"),

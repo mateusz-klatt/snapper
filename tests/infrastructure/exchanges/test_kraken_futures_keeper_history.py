@@ -482,6 +482,8 @@ def _bad_pages(
     [
         {"collateral": "FEE"},
         {"asset": "eur"},
+        {"asset": None, "collateral": "usd"},
+        {"fee": "0.0741", "new_balance": "12.4259"},
         {"fee": "0.075"},
         {"fee": True},
         {"execution": "fill-foreign"},
@@ -495,8 +497,9 @@ async def test_history_requires_complete_usd_bookings(
 ) -> None:
     """Check that execution amounts alone cannot prove a USD fee.
 
-    Given: Complete executions, and a log whose first entry in money has another currency, a
-        fee that its balance doesn't show, a damaged fee, or another execution.
+    Given: Complete executions, and a log whose first entry in money has another currency or
+        none of its own, a fee that only its balance or only its execution has, a damaged fee,
+        or another execution.
     When: Kraken's reported fees are compared with the trade bookings.
     Then: The real USD fee stays unknown.
 
@@ -662,7 +665,8 @@ async def test_funding_of_an_open_short_round_is_read_until_now(
 
     Given: A short round that is still open half an hour after a full hour.
     When: The funding is read.
-    Then: The sizes are negative, the log is read until now, and the reading is partial.
+    Then: The sizes are negative, the log is read until now, and the reading is partial. The
+        fee of the opening is confirmed already.
 
     Args:
         monkeypatch: Installs the offline HTTP session.
@@ -685,9 +689,14 @@ async def test_funding_of_an_open_short_round_is_read_until_now(
         "orderData": {"fee": "0.03"},
     }
     log = [
-        *_traded(5, 0, "fill-short", ("0", "-0.021")),
+        *_traded(5, 0, "fill-short", ("0", "-0.021"), fee="0.03", new_balance="12.47"),
         _booking(
-            7, 60.01, info="funding rate change", realized_funding="0.002", new_balance="12.502"
+            7,
+            60.01,
+            info="funding rate change",
+            realized_funding="0.002",
+            old_balance="12.47",
+            new_balance="12.472",
         ),
     ]
     session = _Session([_events([fill]), _Page(json.dumps(_logs(log)))])
@@ -698,6 +707,8 @@ async def test_funding_of_an_open_short_round_is_read_until_now(
     assert reading is not None
     assert (reading.verdict.status, reading.verdict.reason) == ("partial", "round_open")
     assert reading.verdict.funding_usd == Decimal("0.002")
+    assert reading.verdict.executions is not None
+    assert [item.fee_usd for item in reading.verdict.executions] == [Decimal("0.03")]
     assert reading.covered_until == reading.observed_at == now
 
 
