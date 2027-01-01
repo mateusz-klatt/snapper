@@ -1,5 +1,6 @@
 """Verify release preflight without a Docker daemon or production configuration."""
 
+import csv
 import json
 import os
 import runpy
@@ -59,6 +60,7 @@ class Docker:
     project: str | None = "release"
     volume_listing: str = ""
     volume_probe_status: int = 0
+    volume_mount_statuses: dict[str, int] = field(default_factory=dict)
 
     def run(self, arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         """Simulate inspection, Compose configuration, and isolated probes."""
@@ -76,10 +78,10 @@ class Docker:
             output = self.volume_listing
         elif "--mount" in arguments:
             assert operation == "run" and arguments[-2] == "-c"
-            if self.volume_probe_status:
-                raise subprocess.CalledProcessError(
-                    self.volume_probe_status, arguments, _PRIVATE, _PRIVATE
-                )
+            mount = arguments[arguments.index("--mount") + 1]
+            status = self.volume_mount_statuses.get(mount, self.volume_probe_status)
+            if status:
+                raise subprocess.CalledProcessError(status, arguments, _PRIVATE, _PRIVATE)
             output = ""
         else:
             assert operation == "run" and arguments[-1] == "--help"
@@ -126,9 +128,21 @@ def docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Docker:
     return instance
 
 
-def _named_data(key: str = "database") -> dict[str, object]:
+def _named_data(key: str = "database", *, subpath: str | None = None) -> dict[str, object]:
     """Mount a named Compose volume at the runtime data root."""
-    return {"type": "volume", "source": key, "target": "/app/data"}
+    mount: dict[str, object] = {"type": "volume", "source": key, "target": "/app/data"}
+    if subpath is not None:
+        mount["volume"] = {"subpath": subpath}
+    return mount
+
+
+def _volume_mount_arguments(docker: Docker) -> list[str]:
+    """Read the single CSV argument supplied to each named volume probe."""
+    return [
+        arguments[arguments.index("--mount") + 1]
+        for arguments, _ in docker.calls
+        if "--mount" in arguments
+    ]
 
 
 def _arguments(*extra: str) -> list[str]:
@@ -269,6 +283,104 @@ def test_named_data_probe_uses_resolved_existing_volume_name(docker: Docker) -> 
         None,
     )
     assert help_probe[0][-2:] == ["db-init", "--help"]
+
+
+def test_effective_named_volume_subpaths_are_preserved_and_deduplicated(docker: Docker) -> None:
+    """Probe each effective data location with the original Docker volume subpath.
+
+    Given: Two Compose keys resolve to one volume, with root and nested mounts.
+    When: Release preflight checks the data locations for a seed entry.
+    Then: Each location is probed once and CSV characters remain inside the subpath field.
+    """
+    subpath = 'staging/archive, "mirror"'
+    docker.services["snapper"]["volumes"][0] = _named_data(subpath=subpath)
+    docker.services["snapper-feed"]["volumes"].append(
+        _named_data("database_alias", subpath=subpath)
+    )
+    docker.services["snapper-strategies"]["volumes"].append(_named_data())
+    docker.services["snapper-notify"]["volumes"].append(_named_data(subpath="staging/other"))
+    docker.volume_metadata = {
+        "database": {"name": "external_runtime_data"},
+        "database_alias": {"name": "external_runtime_data"},
+    }
+    docker.volume_listing = "external_runtime_data\n"
+    assert check_release_image.main(_arguments()) == 0
+    probes = list(csv.reader(_volume_mount_arguments(docker), strict=True))
+    mount = [
+        "type=volume",
+        "source=external_runtime_data",
+        "target=/release-data",
+        "readonly",
+        "volume-nocopy",
+    ]
+    assert probes == [
+        mount,
+        [*mount, f"volume-subpath={subpath}"],
+        [*mount, "volume-subpath=staging/other"],
+    ]
+
+
+@pytest.mark.parametrize("status", (1, 125), ids=("seed-present", "subpath-does-not-exist"))
+def test_subpath_must_pass_even_when_volume_root_is_clean(
+    docker: Docker, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    """Fail closed when the effective subpath has a seed entry or cannot be mounted.
+
+    Given: The daemon has a clean volume root, but the subpath's probe will fail.
+    When: Release preflight sees both mounts in the Compose configuration.
+    Then: It refuses the release without falling back to the clean root or printing Docker output.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data()
+    docker.services["snapper-feed"]["volumes"].append(_named_data(subpath="nested"))
+    docker.volume_metadata = {"database": {"name": "release_database"}}
+    docker.volume_listing = "release_database\n"
+    root_mount = "type=volume,source=release_database,target=/release-data,readonly,volume-nocopy"
+    subpath_mount = root_mount + ",volume-subpath=nested"
+    docker.volume_mount_statuses[subpath_mount] = status
+    assert check_release_image.main(_arguments()) == 1
+    assert _volume_mount_arguments(docker) == [root_mount, subpath_mount]
+    assert all(arguments[-1] != "--help" for arguments, _ in docker.calls)
+    assert _PRIVATE not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "options",
+    (
+        [],
+        {"subpath": 123},
+        {"subpath": "/absolute"},
+        {"subpath": "a/../b"},
+        {"subpath": "trailing "},
+        {"subpath": f"{_PRIVATE}\nother"},
+    ),
+    ids=("not-an-object", "not-a-string", "absolute", "traversal", "whitespace", "control"),
+)
+def test_unverifiable_runtime_data_subpath_is_rejected(
+    docker: Docker, capsys: pytest.CaptureFixture[str], options: object
+) -> None:
+    """Reject unverifiable subpaths before consulting the daemon's volumes.
+
+    Given: The runtime data mount declares malformed subpath metadata.
+    When: Release preflight loads the Compose mounts.
+    Then: It refuses the release without exposing the malformed data or starting a volume probe.
+    """
+    docker.services["snapper"]["volumes"][0] = {**_named_data(), "volume": options}
+    assert check_release_image.main(_arguments()) == 1
+    assert len(docker.calls) == 2
+    assert _PRIVATE not in capsys.readouterr().err
+
+
+def test_missing_default_volume_with_subpath_is_rejected(docker: Docker) -> None:
+    """Do not permit first-start creation when the data volume needs a subdirectory.
+
+    Given: A Compose-owned volume is missing and a data mount selects a subpath in it.
+    When: Release preflight confirms the volume is absent.
+    Then: It refuses the release without starting a volume or migration probe.
+    """
+    docker.services["snapper"]["volumes"][0] = _named_data(subpath="nested")
+    docker.volume_metadata = {"database": {"name": "release_database"}}
+    assert check_release_image.main(_arguments()) == 1
+    assert [arguments[1] for arguments, _ in docker.calls] == ["image", "compose", "volume"]
 
 
 @pytest.mark.parametrize("status", (1, 2), ids=("seed-present", "seed-inaccessible"))

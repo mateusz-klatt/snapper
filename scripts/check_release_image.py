@@ -1,6 +1,7 @@
 """Check the local release image and Compose mount boundaries before deployment."""
 
 import argparse
+import csv
 import json
 import os
 import posixpath
@@ -8,6 +9,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import Final
@@ -68,6 +70,7 @@ class Mount:
     source: Path | None
     read_only: bool
     volume_key: str | None = None
+    volume_subpath: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,7 @@ class DataVolume:
 
     name: str
     allow_missing: bool
+    subpath: str
 
 
 def _read_command(arguments: list[str], failure: str, *, env: dict[str, str] | None = None) -> str:
@@ -127,6 +131,23 @@ def _inspect_image(image: str, expected_revision: str) -> ImageMetadata:
     return ImageMetadata(image_id, tuple(digests), revision)
 
 
+def _data_mount_subpath(entry: dict[str, object]) -> str:
+    """Preserve a relative Compose volume subpath that Docker CLI can represent."""
+    failure = "A Compose runtime data mount has no verifiable Docker volume subpath."
+    options = _object(entry.get("volume", {}), failure)
+    subpath = options.get("subpath", "")
+    if not isinstance(subpath, str):
+        raise PreflightError(failure)
+    if not subpath:
+        return ""
+    if not subpath.isprintable() or subpath.strip() != subpath:
+        raise PreflightError(failure)
+    path = PurePosixPath(subpath)
+    if path.is_absolute() or ".." in path.parts:
+        raise PreflightError(failure)
+    return subpath
+
+
 def _service_mounts(service: dict[str, object], name: str) -> tuple[Mount, ...]:
     """Read the canonical mount entries from a resolved Compose service."""
     failure = f"Compose service {name} has invalid mount metadata."
@@ -148,7 +169,10 @@ def _service_mounts(service: dict[str, object], name: str) -> tuple[Mount, ...]:
             bind_source = Path(source).resolve()
         target_path = PurePosixPath(posixpath.normpath("/" + target.lstrip("/")))
         volume_key = source if mount_type == "volume" and isinstance(source, str) else None
-        mounts.append(Mount(target_path, bind_source, entry.get("read_only") is True, volume_key))
+        subpath = _data_mount_subpath(entry) if target_path == _DATA_TARGET and volume_key else ""
+        mounts.append(
+            Mount(target_path, bind_source, entry.get("read_only") is True, volume_key, subpath)
+        )
     return tuple(mounts)
 
 
@@ -176,25 +200,26 @@ def _strategy_source(strategies_dir: str) -> Path:
     return source
 
 
-def _data_volume(key: str | None, config: dict[str, object]) -> DataVolume:
+def _data_volume(mount: Mount, config: dict[str, object]) -> DataVolume:
     """Resolve a named Compose volume without deriving the name to probe."""
     failure = "A Compose runtime data mount has no verifiable Docker volume name."
-    if not key:
+    if not mount.volume_key:
         raise PreflightError(failure)
     definitions = _object(config.get("volumes"), failure)
-    definition = _object(definitions.get(key), failure)
+    definition = _object(definitions.get(mount.volume_key), failure)
     name = definition.get("name")
     if not isinstance(name, str) or not _VOLUME_NAME.fullmatch(name):
         raise PreflightError(failure)
     project = config.get("name")
     allow_missing = (
-        isinstance(project, str)
-        and name == f"{project}_{key}"
+        not mount.volume_subpath
+        and isinstance(project, str)
+        and name == f"{project}_{mount.volume_key}"
         and definition.get("external", False) is False
         and definition.get("driver") in (None, "local")
         and definition.get("driver_opts") in (None, {})
     )
-    return DataVolume(name, allow_missing)
+    return DataVolume(name, allow_missing, mount.volume_subpath)
 
 
 def _compose_mounts(
@@ -224,7 +249,7 @@ def _compose_mounts(
             _check_strategy_mount(name, service_mounts, strategy_source)
         mounts.extend(service_mounts)
     data_volumes = tuple(
-        _data_volume(mount.volume_key, config)
+        _data_volume(mount, config)
         for mount in mounts
         if mount.target == _DATA_TARGET and mount.source is None
     )
@@ -241,15 +266,25 @@ def _existing_volume_names() -> set[str]:
     return names
 
 
+def _volume_mount_option(name: str, subpath: str) -> str:
+    """Build a single Docker CSV mount argument without injecting extra fields."""
+    fields = ["type=volume", f"source={name}", "target=/release-data", "readonly", "volume-nocopy"]
+    if subpath:
+        fields.append(f"volume-subpath={subpath}")
+    output = StringIO()
+    csv.writer(output, lineterminator="\n").writerow(fields)
+    return output.getvalue().removesuffix("\n")
+
+
 def _check_data_volumes(image: str, volumes: tuple[DataVolume, ...]) -> None:
     """Verify seed absence in existing named data volumes using a read-only mount."""
     if not volumes:
         return
     existing = _existing_volume_names()
     if any(volume.name not in existing and not volume.allow_missing for volume in volumes):
-        raise PreflightError("An external or custom runtime data volume does not exist.")
-    for name in sorted(existing.intersection(volume.name for volume in volumes)):
-        mount = f"type=volume,source={name},target=/release-data,readonly,volume-nocopy"
+        raise PreflightError("A required runtime data volume does not exist.")
+    targets = {(volume.name, volume.subpath) for volume in volumes if volume.name in existing}
+    for name, subpath in sorted(targets):
         _read_command(
             [
                 "docker",
@@ -259,7 +294,7 @@ def _check_data_volumes(image: str, volumes: tuple[DataVolume, ...]) -> None:
                 "--pull=never",
                 "--rm",
                 "--mount",
-                mount,
+                _volume_mount_option(name, subpath),
                 "--entrypoint",
                 "python",
                 image,
