@@ -47,16 +47,51 @@ Kraken's [current xStocks availability rules](https://support.kraken.com/article
 separate EEA buy/sell/convert access from Pro/API order-book access. Account
 eligibility requires independent venue evidence.
 
+## Order of waiting commands
+
+A live executor handles one order command after another. A stop can queue many
+cancels, and each can take seconds while the venue answers slowly. An exit that
+waits longer than the dispatch limit is refused, so it doesn't wait behind cancels
+that it doesn't need:
+
+- An exit goes before waiting cancels in other assets. An exit is an order whose
+    terms only allow a reduction: a reduce-only order, or an unlevered sale where
+    the venue has no such flag. Selling the EUR settlement balance on Kraken Spot
+    isn't an exit.
+- Waiting cancels on any pair with the exit's base asset go first. Such an order
+    can hold the quantity that the exit sells, or it can match the exit.
+- An exit never goes before another submit or a change of an order's price. Exits
+    keep their order, and so do the cancels of one pair.
+- After four commands in a row that went before an older one, the oldest one goes. So
+    a series of exits can't hold up a cancel for good.
+
+The executor reads at most 100 commands ahead. Later ones wait in its socket, and it
+doesn't see an exit among them until enough commands before it are done. It finishes
+the command that it is working on and sends none twice. While it runs, it never drops
+a waiting cancel, however long that waits.
+
 ## Kraken Spot cancel outcomes
 
 For a dispatched Kraken Spot cancel command, the executor publishes an unknown
 outcome when the reply is missing or unusable, or when the subsequent order
 lookup fails. The executor leaves the command dispatched for reconciliation.
 A confirmed Kraken refusal, including a rate limit, invalid nonce or temporary
-lockout, follows the normal refusal path.
-If the target still works, the STOP sweep can retry the failed attempt. The
-cancel request and its CCXT lookup use five-second socket timeouts. Queueing,
-read retries and the native order lookup can add to the elapsed time.
+lockout, follows the normal refusal path. The executor then looks the order up. If
+the target still works, or if the lookup fails, the attempt counts as failed, and the
+STOP sweep can retry it. The same applies to a cancel that the client didn't send
+because its circuit breaker is open.
+
+The cancel request and the lookup after it have a five-second socket timeout each,
+on CCXT and on the native API. The lookup follows the cancel without a pause and is
+never repeated. The executor waits eight seconds for it at most, because an exit can
+wait behind it.
+
+- **The lookup can have no turn in that time**, when Kraken's call counter is full or
+    other requests are under way. It is then never sent, and the outcome of the cancel
+    is unknown until the reconciliation.
+- **A lookup that is under way keeps the connection** until its socket timeouts end. So
+    the next order can reach Kraken up to 13 seconds after the lookup began, and later
+    if other requests wait in front of it. Queueing adds to the time of the cancel too.
 
 ## Walutomat request validation
 
