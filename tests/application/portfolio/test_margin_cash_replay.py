@@ -464,6 +464,7 @@ def test_manifest_cannot_omit_or_duplicate_ledger_ids() -> None:
         replace(_LEGS[0].entry, ledger_time_text="120.01"),
         replace(_LEGS[0].entry, subtype="unknown"),
         replace(_LEGS[0].entry, subtype=""),
+        replace(_LEGS[0].entry, ledger_type="staking", subtype=""),
         replace(_LEGS[0].entry, ledger_time_text="110.124"),
         replace(_LEGS[0].entry, refid="unknown"),
         replace(_LEGS[0].entry, balance_text="1.0000000001"),
@@ -1344,3 +1345,208 @@ def test_round5_fill_conv_grid_known_neg_fee_shifted_conv_and_fill_only_sign() -
     assert evaluate_cash_replay(replace(_ROUND_TRIP, postings=negative_time_postings)).reason == (
         "native_ordering_unproven"
     )
+
+
+def _typed(posting: CashPosting, ledger_type: str) -> CashPosting:
+    """Book a posting under a type that has no subtype."""
+    return replace(posting, entry=replace(posting.entry, ledger_type=ledger_type, subtype=""))
+
+
+def _booked(
+    replay: CashReplay, postings: tuple[CashPosting, ...], totals: tuple[str, str]
+) -> CashReplay:
+    """Give an interval another ledger and the closing totals in bitcoin and euros."""
+    return replace(
+        replay,
+        current=replace(
+            replay.current,
+            time_text=postings[-1].entry.ledger_time_text,
+            balances=(CashBalance(_BTC, totals[0]), CashBalance(_EUR, totals[1])),
+        ),
+        interval=replace(
+            replay.interval, venue_ledger_ids=tuple(row.entry.venue_ledger_id for row in postings)
+        ),
+        postings=postings,
+    )
+
+
+_REWARD = _typed(
+    _posting("r1", "reward", "120", _BTC, ("1.0000000001", "0.0000000001", "1.0000000000")),
+    "staking",
+)
+_HELD_TRIP = _booked(
+    _MARGIN_TRIP,
+    (
+        _MARGIN_TRIP.postings[0],
+        _typed(_posting("c1", "buy", "14510.125", _EUR, ("0", "0.0200", "99.9600")), "rollover"),
+        _typed(_posting("m2", "sell", "14511", _EUR, ("1", "0.0300", "100.9300")), "margin"),
+    ),
+    ("0", "100.9300"),
+)
+
+
+def _rewarded(replay: CashReplay, refid: str = "reward") -> CashReplay:
+    """End an interval with a reward of as many coins as the purchase, for the same fee."""
+    when = replay.current.time_text
+    reward = replace(_REWARD, entry=replace(_REWARD.entry, refid=refid, ledger_time_text=when))
+    return _booked(replay, (*replay.postings, reward), ("1", replay.current.balances[1].total_text))
+
+
+@pytest.mark.parametrize("refid", ["reward", "another"])
+@pytest.mark.parametrize(
+    ("asset", "values", "totals"),
+    [
+        (_BTC, ("0.0000000102", "0.0000000020", "1.0000000082"), ("1.0000000082", "100")),
+        (_EUR, ("0.0003", "0.0000", "100.0003"), ("1", "100.0003")),
+    ],
+)
+def test_every_reward_of_an_interval_is_credited(
+    refid: str, asset: CashAsset, values: tuple[str, str, str], totals: tuple[str, str]
+) -> None:
+    """Count each reward once, whatever its asset and its refid are.
+
+    Given an account without bitcoin that gets a reward in bitcoin,
+    When a later reward in the same or another asset has the same or another refid,
+    Then the closing balances contain both of them.
+    """
+    second = _typed(_posting("r2", refid, "120.5", asset, values), "staking")
+    result = evaluate_cash_replay(_booked(_EMPTY, (_REWARD, second), totals))
+    assert (result.status, result.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize("balance", ["0.0000000000", "1.0000000001"])
+def test_a_reward_needs_a_fitting_running_balance(balance: str) -> None:
+    """Check the balance of a reward like that of any other posting.
+
+    Given a reward whose running balance leaves out the credit or only its fee,
+    When the closing balance has the right total,
+    Then the chain of native balances is still broken.
+    """
+    wrong = replace(_REWARD, entry=replace(_REWARD.entry, balance_text=balance))
+    _assert_incomplete(_booked(_EMPTY, (wrong,), ("1", "100")), "native_balance_chain_break")
+
+
+@pytest.mark.parametrize("actual", ["0.0000000000", "1.0000000001"])
+def test_a_closing_balance_without_the_reward_or_its_fee_mismatches(actual: str) -> None:
+    """Compare the credit after its fee with the venue's own total.
+
+    Given a reward with a fee and a fitting running balance,
+    When the closing balance leaves out the credit or only the fee,
+    Then the difference is reported with all three totals.
+    """
+    result = evaluate_cash_replay(_booked(_EMPTY, (_REWARD,), (actual, "100")))
+    assert (result.status, result.reason) == ("mismatched", "closing_balance_mismatch")
+    assert result.comparisons[0] == CashComparison(_BTC, Decimal(1), Decimal(1), Decimal(actual))
+
+
+@pytest.mark.parametrize(
+    ("refid", "fills", "reason"),
+    [
+        ("reward", (_SELL,), "missing_executions"),
+        ("reward", (replace(_SELL, scope_sequence=8),), "unattributed_trade_legs"),
+        ("buy", (replace(_SELL, scope_sequence=8),), "unattributed_trade_legs"),
+        ("reward", (_BUY, _SELL, replace(_BUY, scope_sequence=10)), "duplicate_execution"),
+        (
+            "reward",
+            (_BUY, _SELL, replace(_BUY, scope_sequence=10, refid="again")),
+            "unattributed_trade_legs",
+        ),
+        (
+            "reward",
+            (replace(_BUY, size_text="2.0000000001"), _SELL),
+            "execution_ledger_mismatch",
+        ),
+        (
+            "reward",
+            (replace(_BUY, counter_amount_text="10.31"), _SELL),
+            "execution_ledger_mismatch",
+        ),
+        ("reward", (replace(_BUY, fee_text="0.0000000002"), _SELL), "execution_ledger_mismatch"),
+    ],
+    ids=[
+        "not supplied",
+        "never recorded",
+        "never recorded, and the reward has its refid",
+        "doubled",
+        "doubled under another refid",
+        "amount off by the reward",
+        "other cost",
+        "other fee",
+    ],
+)
+def test_a_reward_never_makes_up_for_a_wrong_fill(
+    refid: str, fills: tuple[CashFill, ...], reason: str
+) -> None:
+    """Keep the result that the local fills have without the reward.
+
+    Given a purchase that is missing, doubled or changed in the local fills,
+    When a reward brings as many coins for the same fee, even under the missing purchase's refid,
+    Then the refusal or the difference stays exactly the same.
+    """
+    current = replace(_CURRENT, source_watermark=fills[-1].scope_sequence)
+    wrong = replace(_ROUND_TRIP, current=current, fills=fills)
+    without, beside = (evaluate_cash_replay(x) for x in (wrong, _rewarded(wrong, refid)))
+    assert without.reason == beside.reason == reason
+    assert without.status == beside.status != "matched"
+    assert [row.expected - row.actual for row in without.comparisons] == [
+        row.expected - row.actual for row in beside.comparisons
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "total"),
+    [
+        ({"amount_text": "-0.5000"}, "99.5000"),
+        ({"amount_text": "0.0000"}, "100.0000"),
+        ({"fee_text": "-0.5000"}, "101.0000"),
+        ({"fee_text": "0.5000"}, "100.0000"),
+        ({"amount_text": "5e-1"}, "100.5000"),
+        ({"subtype": "stakingfromspot"}, "100.5000"),
+        ({"ledger_type": "transfer"}, "100.5000"),
+        ({"aclass": "tokenized_asset"}, "100.5000"),
+    ],
+)
+def test_what_only_looks_like_a_reward_stays_unsupported(
+    changes: dict[str, str], total: str
+) -> None:
+    """Credit nothing but the exact shape of a reward.
+
+    Given a posting that differs from a reward in a single field,
+    When its running balance and the closing balance fit,
+    Then it is refused like any other unexplained posting.
+    """
+    reward = _typed(_posting("r1", "reward", "120", _EUR, ("0.5000", "0.0000", total)), "staking")
+    changed = replace(reward, entry=replace(reward.entry, **changes))
+    _assert_incomplete(_booked(_EMPTY, (changed,), ("0", total)), "unsupported_posting")
+
+
+@pytest.mark.parametrize("trip", [_MARGIN_TRIP, _HELD_TRIP], ids=["leverage", "rollover"])
+def test_a_reward_is_credited_beside_a_trade_with_leverage(trip: CashReplay) -> None:
+    """Keep a reward out of the evaluation of trades with leverage.
+
+    Given a closed trade with leverage, with or without a charge for holding it,
+    When the account also gets a reward,
+    Then the fees, the result and the reward explain the closing balances.
+    """
+    result = evaluate_cash_replay(_rewarded(trip))
+    assert (result.status, result.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize(
+    "trip",
+    [
+        _ROUND_TRIP,
+        replace(_ROUND_TRIP, fills=(replace(_BUY, size_text="2.0000000001"), _SELL)),
+        _MARGIN_TRIP,
+        _HELD_TRIP,
+    ],
+    ids=["cash", "changed amount", "leverage", "rollover"],
+)
+def test_a_reward_cannot_carry_the_refid_of_a_local_fill(trip: CashReplay) -> None:
+    """Refuse an entry that looks like a reward but belongs to a trade.
+
+    Given a purchase and a sale that are both among the local fills,
+    When a reward with fitting balances has the refid of the purchase,
+    Then it is refused as an unsupported posting.
+    """
+    _assert_incomplete(_rewarded(trip, "buy"), "unsupported_posting")

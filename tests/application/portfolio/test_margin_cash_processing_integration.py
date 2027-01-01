@@ -591,6 +591,26 @@ async def test_two_cycles_publish_an_authoritative_match_for_the_exact_pending_i
     assert view.actual == {"assets": {"ZEUR": {"total": "10.0000", "ledger_total": "10.0000"}}}
 
 
+async def test_reward_between_two_cuts_matches_on_the_original_loan_looks(run: _Run) -> None:
+    """Count a staking reward as a credit that needs no local fill.
+
+    Given: An opening, then a reward of 1.0000 with a fee of 0.0100 before the next quiet band.
+    When: The next account poll is compared with that opening.
+    Then: It matches exactly and still rests on the two original looks at the loan pages.
+    """
+    first = await _record_cycle(run, _Cycle(1, 90, 0, 105))
+    assert await _process(
+        run, first.receipt, first.pending.public_id, 1
+    ) == MarginCashProcessingResult("opening_recorded")
+    reward = _Posting(110, "10.9900", "staking", "")
+    last = await _record_cycle(
+        run, _Cycle(2, 180, 105, 195, "10.9900", "10.9900", posting=reward), first
+    )
+    result = await _process(run, last.receipt, last.pending.public_id, 2)
+    assert result.status == "matched", result.reason
+    await _assert_closing_evidence(run, first, last)
+
+
 @pytest.mark.parametrize(
     ("observed_total", "opens_position", "agrees"),
     [(_BALANCE_TOTAL, False, True), ("20.0000", False, False), (_BALANCE_TOTAL, True, False)],

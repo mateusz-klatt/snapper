@@ -164,7 +164,7 @@ def _require_window(request: MarginCashComparisonRequest, start: Decimal, end: D
 def _interval_postings(
     request: MarginCashComparisonRequest, leading: int, start: Decimal, end: Decimal
 ) -> tuple[VenueLedgerEntryRecord, ...]:
-    """Retain the proven input order and reject anything except movements of Spot trades."""
+    """Keep the proven input order and refuse all but Spot trades and staking rewards."""
     postings: list[VenueLedgerEntryRecord] = []
     seen: set[str] = set()
     wallet = request.opening.capture.wallet_public_id
@@ -195,6 +195,7 @@ def _interval_postings(
             _require(
                 (row.ledger_type, row.subtype) == ("trade", "tradespot")
                 or row.ledger_type in LEVERAGE_TYPES
+                or row.is_staking_reward
                 or (bool(rollover_refs) and row.refid in leveraged_refs),
                 "unsupported_posting",
             )

@@ -1410,6 +1410,10 @@ closed margin lot, a fill-derived residual or a concurrent close cannot create
 another authoritative internal charge. No quantity threshold applies. Financing
 cost in the position model requires native rollover accrual ingestion.
 
+Live `margin_ledger_replay` adds a staking reward to the expected balance as a
+credit of its own, once its running balance fits. It never becomes a leg of a
+fill, so it cannot stand in for a missing one.
+
 Live `margin_ledger_replay` accepts proven four-hour charges in ZEUR or in EURC
 with a conversion that allows up to 10% deviation from the opening price for
 the traded coin. Earlier closes consume openings in FIFO order. Each charge

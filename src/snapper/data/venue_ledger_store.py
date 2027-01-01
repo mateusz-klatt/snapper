@@ -25,6 +25,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.live_loss_risk import is_staking_reward
 from snapper.data.models import VenueLedgerCursor
 from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
@@ -229,6 +230,17 @@ class VenueLedgerEntryRecord:
     balance_text: str
     observed_at: datetime
     observation_id: str
+
+    @property
+    def is_staking_reward(self) -> bool:
+        """Tell whether the posting credits a staking reward to Spot cash.
+
+        Returns:
+            The answer of :func:`snapper.core.live_loss_risk.is_staking_reward`.
+        """
+        return is_staking_reward(
+            self.ledger_type, self.subtype, self.aclass, self.amount_text, self.fee_text
+        )
 
 
 def _canonical_entry(row: VenueLedgerInsertRow) -> VenueLedgerInsertRow:

@@ -21,6 +21,7 @@ from snapper.data.models import VenueLedgerCursor
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerCursorWrite
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
 from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
 from snapper.data.venue_ledger_store import VenueLedgerNativeResume
@@ -670,6 +671,24 @@ def test_postgresql_and_sqlite_inserts_ignore_identity_conflicts() -> None:
     assert "DO NOTHING" in postgres
     assert "ON CONFLICT" in sqlite_sql
     assert "DO NOTHING" in sqlite_sql
+
+
+@pytest.mark.parametrize(
+    ("ledger_type", "subtype", "reward"), [("staking", "", True), ("trade", "tradespot", False)]
+)
+def test_record_tells_a_staking_reward_from_a_trade(
+    ledger_type: str, subtype: str, reward: bool
+) -> None:
+    """Recognize a staking reward from the fields of one record.
+
+    Given: A currency posting of 1.25 with a fee of 0.01.
+    When: Its record is a staking entry without a subtype or a Spot trade.
+    Then: Only the staking entry is a reward.
+    """
+    row = _entry("L1", "1.2500")
+    row["ledger_type"] = ledger_type
+    row["subtype"] = subtype
+    assert VenueLedgerEntryRecord(**row).is_staking_reward is reward
 
 
 def test_malformed_cursor_ids_are_rejected() -> None:
