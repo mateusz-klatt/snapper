@@ -752,13 +752,24 @@ run `docker compose --env-file snapper.env -f docker-compose.public.yml stop`.
 
 Maintainers run **Publish public Docker image** manually from `master` with a
 version and full source commit. Leave **Push to GHCR after validation** cleared
-to rehearse. Before an approved publication, the repository owner sets
+to rehearse. For the one-time setup, configure the separate GHCR package with
+granular access, disable repository inheritance, and leave the source repository
+without an Actions write grant. Grant package write access to the release
+credential's identity. Set `SNAPPER_PUBLIC_GHCR_USER` and the secret
+`SNAPPER_PUBLIC_GHCR_TOKEN` in the `public-image-publish` environment and restrict
+that environment to deployments from `master`. Keep those credentials scoped to
+the environment so branch workflows cannot use them.
+[GitHub package access documentation](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+[GitHub deployment environment documentation](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+
+Before each approved publication, the repository owner sets
 `SNAPPER_PUBLIC_RELEASE` to `<version>@<commit>` for the current `master` commit.
-The workflow refuses an existing version and verifies the
-same digest anonymously on `amd64` and `arm64` after the push. GitHub initially
-creates new packages as private. After making the new package public, re-run
-only the failed public smoke jobs and wait for both before announcing the
-release. [GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+Route version writes through this workflow. It refuses an existing version and
+verifies the same digest anonymously on `amd64` and `arm64` after the push.
+GitHub initially creates new packages as private. After making the new package
+public, re-run only the failed public smoke jobs and wait for both before
+announcing the release.
+[GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 ### Start a local paper account
 

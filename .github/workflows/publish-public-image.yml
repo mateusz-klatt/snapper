@@ -115,9 +115,7 @@ jobs:
     name: Push the audited OCI index
     needs: [authorize, verify-layout]
     if: ${{ inputs.publish }}
-    permissions:
-      contents: read
-      packages: write
+    environment: public-image-publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -150,16 +148,21 @@ jobs:
           REVISION: ${{ inputs.revision }}
           VERSION: ${{ needs.authorize.outputs.version }}
           AUTHORIZED_RELEASE: ${{ vars.SNAPPER_PUBLIC_RELEASE }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ vars.SNAPPER_PUBLIC_GHCR_USER }}
+          GHCR_TOKEN: ${{ secrets.SNAPPER_PUBLIC_GHCR_TOKEN }}
         run: |
           [[ $GITHUB_REF == refs/heads/master && $REVISION == "$GITHUB_SHA" ]]
           [[ $AUTHORIZED_RELEASE == "$VERSION@$REVISION" ]]
+          if [[ -z $GHCR_USER || -z $GHCR_TOKEN ]]; then
+            echo 'The protected public-image-publish environment must supply the registry credential.' >&2
+            exit 1
+          fi
           layout=$RUNNER_TEMP/public-layout
           credentials=$(mktemp -d "$RUNNER_TEMP/registry-auth.XXXXXXXX")
           auth=$credentials/auth.json
           trap 'rm -f -- "$auth" && rmdir -- "$credentials"' EXIT
           printf '%s' "$GHCR_TOKEN" | skopeo login --authfile "$auth" \
-            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+            --username "$GHCR_USER" --password-stdin ghcr.io
           unset GHCR_TOKEN
           remote=docker://$IMAGE:$VERSION
           if skopeo inspect --authfile "$auth" --raw "$remote" > /dev/null 2> "$RUNNER_TEMP/tag-check.log"; then
