@@ -45,8 +45,38 @@ RUN python -m venv /opt/poetry \
     --only-binary :all: \
     --no-deps \
     --no-compile \
-    snapper==0.1.0 \
- && /opt/appenv/bin/python -m compileall -q -j 0 --invalidation-mode unchecked-hash /opt/appenv
+    snapper==0.1.0
+
+# orjson 3.13.0 has open security advisories and no fixed release (issue #906).
+# The image does not need it: python-kraken-sdk uses it only in its own command
+# line tool, and ccxt falls back to the standard json module. Remove it and
+# fail the build unless pip check then ends with status 1 and reports that one
+# requirement of the SDK and nothing else, on stdout and stderr together.
+# The exception holds for the one SDK version that was read for its use of
+# orjson. Another version stops the build until somebody has read it too.
+# -I keeps the environment from switching the asserts off, and -B keeps the
+# check from writing bytecode ahead of compileall.
+# Delete this step with the first fixed orjson release.
+RUN /opt/appenv/bin/pip check \
+ && /opt/appenv/bin/pip uninstall --yes orjson \
+ && /opt/appenv/bin/python -I -B -c "import importlib.metadata, importlib.util, subprocess; \
+    assert importlib.util.find_spec('orjson') is None, 'orjson is still in /opt/appenv'; \
+    import kraken.spot, kraken.futures, ccxt, ccxt.async_support, snapper.cli.app; \
+    reviewed = '3.5.1'; \
+    installed = importlib.metadata.version('python-kraken-sdk'); \
+    assert installed == reviewed, 'python-kraken-sdk ' + installed + ' is installed, but the build' \
+    + ' without orjson was reviewed for ' + reviewed + '. Read how the new version uses orjson,' \
+    + ' then change the version in this step (#906)'; \
+    expected = 'python-kraken-sdk ' + reviewed + ' requires orjson, which is not installed.'; \
+    check = subprocess.run(['/opt/appenv/bin/pip', 'check'], \
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); \
+    assert check.returncode == 1, 'pip check must end with status 1, it ended with ' \
+    + str(check.returncode) + '. A clean check means that python-kraken-sdk no longer requires' \
+    + ' orjson, so delete this step (#906). It reported: ' + check.stdout; \
+    assert check.stdout.splitlines() == [expected], \
+    'pip check may report only: ' + expected + ' It reported: ' + check.stdout"
+
+RUN /opt/appenv/bin/python -m compileall -q -j 0 --invalidation-mode unchecked-hash /opt/appenv
 
 FROM python:3.14-slim AS runtime
 LABEL org.opencontainers.image.title="snapper"
