@@ -238,6 +238,17 @@ class TestProcessAutostartProfile:
         loader = BootstrapSettingsLoader()
         assert loader.process_autostart_profile is ProcessAutostartProfileEnum.API
 
+    def test_local_is_explicit_opt_in(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Select local startup through the environment.
+
+        Given: an explicit LOCAL profile in the environment,
+        When: bootstrap settings are loaded,
+        Then: the launcher receives the LOCAL enum member.
+        """
+        monkeypatch.setenv("PROCESS_AUTOSTART_PROFILE", "local")
+        loader = BootstrapSettingsLoader()
+        assert loader.process_autostart_profile is ProcessAutostartProfileEnum.LOCAL
+
     def test_env_overrides_to_feed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """``feed`` selects the publishers-only feed-container profile."""
         monkeypatch.setenv("PROCESS_AUTOSTART_PROFILE", "feed")

@@ -814,7 +814,11 @@ def load_seed_profile(profile: str) -> SeedProfile:
             consistent profile at a supported format version, or when its
             identity block declares a different profile name.
     """
-    path = resolve_seed_path(profile)
+    return _load_profile_at(resolve_seed_path(profile), profile)
+
+
+def _load_profile_at(path: Path, profile: str) -> SeedProfile:
+    """Parse a specific file and verify its declared profile name."""
     document: JsonObject = tomllib.loads(path.read_text(encoding="utf-8"))
     parsed = _parse_seed_profile(document, str(path))
     _validate_profile_identity(parsed, profile, str(path))
@@ -1235,6 +1239,24 @@ def _seed_declared_memberships(
     return inserted
 
 
+def _paper_wallet(label: str) -> SeedWallet:
+    """Build the single-user paper wallet without any exchange keys."""
+    return SeedWallet(
+        label=label,
+        is_paper=True,
+        description="Default paper-mode wallet seeded for single-user deployment",
+        credentials=[
+            SeedWalletCredential(
+                exchange="paper",
+                credential_type="paper",
+                reconciliation_method="unclassified",
+                initial_balance="10000.0",
+                label=f"{label} paper bootstrap",
+            )
+        ],
+    )
+
+
 def seed_default_multi_tenant(
     conn: Connection,
     tracker: SequenceTracker,
@@ -1300,24 +1322,7 @@ def seed_default_multi_tenant(
     operator_public_ids = _seed_declared_operators(conn, operators or [], tracker, now)
     inserted += len(operator_public_ids)
 
-    wallet_list: list[SeedWallet] = wallets or []
-    if not wallet_list:
-        wallet_list = [
-            SeedWallet(
-                label="default",
-                is_paper=True,
-                description="Default paper-mode wallet seeded for single-user deployment",
-                credentials=[
-                    SeedWalletCredential(
-                        exchange="paper",
-                        credential_type="paper",
-                        reconciliation_method="unclassified",
-                        initial_balance="10000.0",
-                        label="default paper bootstrap",
-                    )
-                ],
-            )
-        ]
+    wallet_list = wallets or [_paper_wallet("default")]
 
     wallet_count = 0
     credential_count = 0
@@ -1376,6 +1381,86 @@ def _sync_db_url(db_url: str) -> str:
     return db_url
 
 
+def _bootstrap_counts(conn: Connection) -> dict[str, int]:
+    """Count all tenant rows, including historical versions."""
+    return {
+        "users": conn.execute(text("SELECT COUNT(*) FROM users")).scalar_one(),
+        "operators": conn.execute(text("SELECT COUNT(*) FROM operators")).scalar_one(),
+        "wallets": conn.execute(text("SELECT COUNT(*) FROM wallets")).scalar_one(),
+        "memberships": conn.execute(
+            text("SELECT COUNT(*) FROM user_operator_memberships")
+        ).scalar_one(),
+        "credentials": conn.execute(text("SELECT COUNT(*) FROM wallet_credentials")).scalar_one(),
+        "method_configs": conn.execute(
+            text("SELECT COUNT(*) FROM portfolio_reconciliation_method_configs")
+        ).scalar_one(),
+    }
+
+
+def _paper_admin(password: str, defaults: SeedProfile) -> SeedUser:
+    """Check password limits before creating the only user of the paper installation."""
+    if len(password) < 8 or not password.strip() or len(password.encode()) > 72:
+        raise ValueError(
+            "Choose a nonblank password of at least 8 characters and at most 72 UTF-8 bytes."
+        )
+    if any(password == user.password for user in defaults.users):
+        raise ValueError("Choose a personal password different from the demo password.")
+    return SeedUser(
+        username="admin",
+        email="admin@snapper.local",
+        password=password,
+        role="admin",
+        operators=["default"],
+        primary_operator="default",
+    )
+
+
+def _require_fresh_database(conn: Connection) -> None:
+    """Serialize first use and allow settings installed by schema migrations."""
+    if conn.dialect.name == "sqlite":
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    else:
+        conn.exec_driver_sql(
+            "LOCK TABLE users, operators, wallets, user_operator_memberships, wallet_credentials, "
+            "portfolio_reconciliation_method_configs, settings IN SHARE ROW EXCLUSIVE MODE"
+        )
+    mode = conn.execute(text("SELECT 1 FROM settings WHERE key = :key"), {"key": LIVE_TRADING_MODE})
+    if mode.first() or any(_bootstrap_counts(conn).values()):
+        raise ValueError("Paper setup requires a fresh database. Existing data was left unchanged.")
+
+
+def run_paper_setup(password: str) -> None:
+    """Initialize a fresh, migrated database with a private login and paper trading only.
+
+    Args:
+        password: Operator-chosen password for the single administrator.
+
+    Raises:
+        ValueError: If the password, bundled defaults or database state are unsuitable.
+    """
+    defaults = _load_profile_at(_package_dir() / "dev.toml", "dev")
+    if [item.value for item in defaults.settings if item.key == LIVE_TRADING_MODE] != ["halted"]:
+        raise ValueError("Paper setup requires live trading to be halted in the bundled settings.")
+    admin = _paper_admin(password, defaults)
+    db_url = _sync_db_url(BootstrapSettingsLoader().db_url)
+    engine = create_engine(db_url, poolclass=NullPool, hide_parameters=True)
+    tracker = SequenceTracker()
+    try:
+        with engine.begin() as conn:
+            _require_fresh_database(conn)
+            seed_users(conn, [admin], tracker)
+            seed_settings(conn, defaults.settings, tracker)
+            seed_default_multi_tenant(
+                conn,
+                tracker,
+                wallets=[_paper_wallet("paper")],
+                operators=[SeedOperator(label="default", description="Paper trading operator")],
+                users=[admin],
+            )
+    finally:
+        engine.dispose()
+
+
 def run_seed(profile: str) -> tuple[int, int]:
     """Load a seed profile and apply it to the database.
 
@@ -1396,20 +1481,7 @@ def run_seed(profile: str) -> tuple[int, int]:
     engine = create_engine(db_url, poolclass=NullPool, hide_parameters=True)
     tracker = SequenceTracker()
     with engine.connect() as conn:
-        existing_bootstrap_rows: dict[str, int] = {
-            "users": conn.execute(text("SELECT COUNT(*) FROM users")).scalar_one(),
-            "operators": conn.execute(text("SELECT COUNT(*) FROM operators")).scalar_one(),
-            "wallets": conn.execute(text("SELECT COUNT(*) FROM wallets")).scalar_one(),
-            "memberships": conn.execute(
-                text("SELECT COUNT(*) FROM user_operator_memberships")
-            ).scalar_one(),
-            "credentials": conn.execute(
-                text("SELECT COUNT(*) FROM wallet_credentials")
-            ).scalar_one(),
-            "method_configs": conn.execute(
-                text("SELECT COUNT(*) FROM portfolio_reconciliation_method_configs")
-            ).scalar_one(),
-        }
+        existing_bootstrap_rows = _bootstrap_counts(conn)
         bootstrap_is_fresh = not any(existing_bootstrap_rows.values())
         if bootstrap_is_fresh:
             users_count = seed_users(conn, seed_data.users, tracker)
