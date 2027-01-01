@@ -8,7 +8,7 @@ from alembic.runtime.migration import MigrationContext
 
 from snapper.data.models import FuturesKeeperRoundFunding
 
-_MIGRATION = import_module("snapper.data.migrations.versions.0102_futures_keeper_round_funding")
+_MIGRATION = import_module("snapper.data.migrations.versions.0103_futures_keeper_round_funding")
 _TABLE = FuturesKeeperRoundFunding.__tablename__
 
 

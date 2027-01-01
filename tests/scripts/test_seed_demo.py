@@ -734,7 +734,7 @@ never fabricate an owner manual open or close request for the futures target kee
 ``futures_keeper_loss_unknown`` (migration 0098)
 record safety incidents observed by the keeper. The demo seed leaves both tables empty.
 
-``futures_keeper_round_funding`` (migration 0102) holds what Kraken booked for a live round.
+``futures_keeper_round_funding`` (migration 0103) holds what Kraken booked for a live round.
 Seeded demo data must not invent such a booking.
 
 ``order_proposals`` (migration 0089) stays out as well. A seeded one would ask the owner to

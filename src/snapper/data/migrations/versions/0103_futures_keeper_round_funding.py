@@ -1,6 +1,6 @@
 """Store the funding that Kraken booked for the rounds of the futures keeper.
 
-Revises 0101.
+Revises 0102.
 """
 
 from collections.abc import Sequence
@@ -11,8 +11,8 @@ from alembic import op
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
-revision: str = "0102"
-down_revision: str | None = "0101"
+revision: str = "0103"
+down_revision: str | None = "0102"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
