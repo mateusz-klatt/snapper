@@ -641,7 +641,7 @@ class LiveHaltPagingScanner:
         self._loop_task: asyncio.Task[None] | None = None
         self._unreadable_since: dict[str, datetime] = {}
         self._last_detail_read_seq: dict[str, int] = {}
-        self._full_read_after_timeout: set[str] = set()
+        self._released_full_read_due: set[str] = set()
         self._detail_read_seq = 0
 
     async def start(self) -> None:
@@ -703,7 +703,7 @@ class LiveHaltPagingScanner:
         look at the pages of one recipient must not keep the details from the others.
         """
         live_ids = {ep.episode_id for ep in episodes}
-        self._full_read_after_timeout.intersection_update(live_ids)
+        self._released_full_read_due.intersection_update(live_ids)
         self._last_detail_read_seq = {
             ep_id: seq for ep_id, seq in self._last_detail_read_seq.items() if ep_id in live_ids
         }
@@ -819,31 +819,25 @@ class LiveHaltPagingScanner:
         now: datetime,
         timeout_seconds: float,
     ) -> tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None] | None:
-        """Read settled stops for eligible new confirmations or after a probe timeout.
+        """Read settled stops after a positive or failed confirmation probe.
 
-        A slow probe gets the entire detail budget on the next pass. Retrying it
-        within this pass's remaining budget could starve the same confirmation forever.
+        Give the full read its own turn, so a slow probe cannot repeatedly leave
+        too little of the shared budget to read the confirmed cancellation.
         """
-        if episode.active or needs_summary or episode.episode_id in self._full_read_after_timeout:
-            self._full_read_after_timeout.discard(episode.episode_id)
+        if episode.active or needs_summary or episode.episode_id in self._released_full_read_due:
+            self._released_full_read_due.discard(episode.episode_id)
             return await self._read_details(episode, timeout_seconds)
-        started = time.monotonic()
         try:
-            async with asyncio.timeout(timeout_seconds / 2):
+            async with asyncio.timeout(timeout_seconds):
                 needed = await self._released_cancel_page_needed(episode, sent, now)
-        except TimeoutError:
-            self._full_read_after_timeout.add(episode.episode_id)
-            return None
         except Exception as exc:
             logger.warning(
                 "live_halt_paging: could not check for new confirmations: {}", type(exc).__name__
             )
             needed = True
-        if not needed:
-            return None
-        return await self._read_details(
-            episode, max(0.0, timeout_seconds - (time.monotonic() - started))
-        )
+        if needed:
+            self._released_full_read_due.add(episode.episode_id)
+        return None
 
     async def _released_cancel_page_needed(
         self, episode: LatchedEpisode, sent: dict[str, _SentProtection], now: datetime

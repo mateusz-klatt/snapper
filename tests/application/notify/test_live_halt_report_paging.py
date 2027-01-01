@@ -1,5 +1,6 @@
 """Exercise which details of a stop are worth a page to the owner."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import nullcontext
 from datetime import UTC
@@ -27,6 +28,7 @@ from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
+from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.live_halt_store import latched_episodes
 from snapper.data.models import AlertEvent
 from snapper.data.repository import Repository
@@ -468,7 +470,7 @@ async def _scan_for_late_cancel(
     read: AsyncMock,
     probe_error: type[Exception] | None,
 ) -> None:
-    """Exercise the full-budget retry even when the probe would time out again."""
+    """Give full details their own scan even when a probe succeeds or would fail again."""
     probe = (
         patch.object(live_halt_paging, "read_confirmed_halt_cancel_keys", side_effect=probe_error)
         if probe_error is not None
@@ -476,15 +478,40 @@ async def _scan_for_late_cancel(
     )
     with probe:
         await scanner.run_once()
-        if probe_error is TimeoutError:
-            read.assert_not_awaited()
-            await scanner.run_once()
-            assert read.await_args is not None
-            assert read.await_args.kwargs["detail_timeout_seconds"] == (
-                live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
-            )
+        read.assert_not_awaited()
+        await scanner.run_once()
+        assert read.await_args is not None
+        assert read.await_args.kwargs["detail_timeout_seconds"] == (
+            live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
+        )
     await scanner.run_once()
     assert read.await_count == 1
+
+
+async def test_slow_positive_probe_leaves_the_full_released_stop_reserve(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give a known confirmation the full one-second reserve even after a slow probe."""
+    now = datetime.now(UTC)
+    episode = LatchedEpisode(str(uuid7()), "Reviewed", "operator", "owner", now, False)
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
+    clock = [live_halt_paging.time.monotonic()]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+
+    async def slow_positive_probe(*_args: object) -> bool:
+        """Spend enough of the reserve to make an immediate detail read too short."""
+        await asyncio.sleep(0)
+        clock[0] += 0.45
+        return True
+
+    monkeypatch.setattr(scanner, "_released_cancel_page_needed", slow_positive_probe)
+    read = AsyncMock(return_value=(_POSITION, ()))
+    monkeypatch.setattr(scanner, "_read_details", read)
+    reserve = live_halt_paging._RELEASED_RESERVE_TIMEOUT_SECONDS
+    assert await scanner._read_follow_up(episode, {}, False, now, reserve) is None
+    read.assert_not_awaited()
+    assert await scanner._read_follow_up(episode, {}, False, now, reserve) == (_POSITION, ())
+    read.assert_awaited_once_with(episode, reserve)
 
 
 @pytest.mark.parametrize(
@@ -567,6 +594,7 @@ async def test_a_late_protective_cancel_after_a_persisted_final_page(
     _assert_late_cancel_payloads(late, final, wallet_b)
 
     owners_by_wallet[wallet_b][owner_a] = operator_a
+    await restarted.run_once()
     await restarted.run_once()
     await restarted.run_once()
     assert [row["user_public_id"] for row in attempted[boundary + len(late) :]] == [owner_a]
