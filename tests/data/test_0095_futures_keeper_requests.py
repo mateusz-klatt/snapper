@@ -36,7 +36,7 @@ from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUEST_CH
 from snapper.data.models import FuturesKeeperRequest
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0095_futures_keeper_requests")
-_BROWSER = import_module("snapper.data.migrations.versions.0101_futures_keeper_browser_open")
+_BROWSER = import_module("snapper.data.migrations.versions.0103_futures_keeper_browser_open")
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _POSTGRESQL = pytest.param(
     "postgresql", marks=pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")
@@ -241,29 +241,35 @@ def test_upgrade_matches_the_model(dialect: str) -> None:
         assert _MIGRATION.down_revision == "0094"
 
 
-def test_browser_columns_default_and_rollback_preserve_existing_receipts() -> None:
-    """Verify that the additive browser fields can be removed after resolving browser requests.
+@pytest.mark.parametrize("dialect", ["sqlite", _POSTGRESQL])
+def test_browser_columns_serve_an_older_writer_and_can_be_removed(dialect: str) -> None:
+    """Let an image that doesn't know the browser columns work on them, and take them away again.
 
-    Given: A durable request written using revision 0095.
-    When: The browser revision is applied and rolled back.
-    Then: The receipt remains and the new flags initially default to false.
+    Given: A durable request stored before the browser revision.
+    When: The revision is applied, a request is stored without naming its columns, and the
+        revision is rolled back.
+    Then: Both requests have false flags, and both receipts outlive the rollback.
     """
-    with _connection("sqlite") as connection:
+    stored = text(
+        "SELECT public_id, browser_open, close_blocked FROM futures_keeper_requests "
+        "ORDER BY public_id"
+    )
+    with _connection(dialect) as connection:
         _MIGRATION.upgrade()
-        receipt = _open_row()
-        connection.execute(insert(_table()).values(**receipt))
+        receipts = [_open_row(), _open_row()]
+        connection.execute(insert(_table()).values(**receipts[0]))
         _BROWSER.upgrade()
-        row = connection.execute(
-            text("SELECT public_id, browser_open, close_blocked FROM futures_keeper_requests")
-        ).one()
-        assert tuple(row) == (receipt["public_id"], 0, 0)
+        connection.execute(insert(_table()).values(**receipts[1]))
+        expected = sorted(str(receipt["public_id"]) for receipt in receipts)
+        rows = connection.execute(stored).all()
+        assert [(str(row[0]), bool(row[1]), bool(row[2])) for row in rows] == [
+            (public_id, False, False) for public_id in expected
+        ]
         _BROWSER.downgrade()
         names = {column["name"] for column in inspect(connection).get_columns(_table().name)}
         assert "browser_open" not in names and "close_blocked" not in names
-        assert (
-            connection.scalar(text("SELECT public_id FROM futures_keeper_requests"))
-            == receipt["public_id"]
-        )
+        kept = connection.scalars(text("SELECT public_id FROM futures_keeper_requests"))
+        assert sorted(str(public_id) for public_id in kept) == expected
 
 
 @pytest.mark.parametrize("source", ["migration", "model"])
