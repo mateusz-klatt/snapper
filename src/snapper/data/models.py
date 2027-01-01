@@ -6226,6 +6226,7 @@ class NotificationDevice(TemporalMixin, Base):
     binding_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     installation_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     firebase_installation_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    android_preview_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     package_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     device_id: Mapped[str] = mapped_column(String(64), nullable=False)
     platform: Mapped[str] = mapped_column(String(10), nullable=False, server_default="ios")

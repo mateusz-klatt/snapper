@@ -549,6 +549,7 @@ async def test_margin_guard_remembers_orders_completed_between_reads() -> None:
 
     subscriber = MagicMock()
     subscriber.recv_multipart = AsyncMock(side_effect=receive)
+    subscriber.has_pending.return_value = False
     executor.subscriber = subscriber
     with (
         patch.object(executor, "_route_message", side_effect=dispatch),

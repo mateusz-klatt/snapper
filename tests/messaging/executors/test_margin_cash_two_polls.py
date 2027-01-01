@@ -320,15 +320,15 @@ async def _contradict_cash_evidence(
 ) -> None:
     """Keep the ordinary total fixed while changing a later private observation."""
     posted = int(start.timestamp()) + 280
-    if fault in ("raw", "scale", "new_asset"):
+    if fault in ("raw", "scale", "new_asset", "position", "order"):
         totals = {"raw": "20.0000", "scale": "10.00001", "new_asset": "10.0000"}
-        assets = {"ZEUR": {"balance": totals[fault], "hold_trade": "0.0000"}}
+        assets = {"ZEUR": {"balance": totals.get(fault, "10.0000"), "hold_trade": "0.0000"}}
         if fault == "new_asset":
             assets["NEW"] = {"balance": "1.0", "hold_trade": "0.0"}
         client.read_account_reply.side_effect = {
             "BalanceEx": assets,
-            "OpenPositions": {},
-            "OpenOrders": {"open": {}},
+            "OpenPositions": {"T1": {"vol": "1.0"}} if fault == "position" else {},
+            "OpenOrders": {"open": {"O1": {"vol": "1.0"}} if fault == "order" else {}},
         }.__getitem__
     elif fault == "held":
         client.read_native_balance_observation.return_value = NativeBalanceObservation(
@@ -365,7 +365,9 @@ async def _contradict_cash_evidence(
         ("new_asset", "unknown_asset"),
         ("missing", "stored_posting_missing"),
         ("held", "cash_account_holds_disagree"),
-        ("credit", "account_capture_checks_failed"),
+        ("credit", "account_capture_credit_not_excluded"),
+        ("position", "account_capture_position_not_flat"),
+        ("order", "account_capture_open_orders_not_excluded"),
         ("flexlinetransfer", "flexline_posting_unsupported"),
         ("flexlineinterest", "flexline_posting_unsupported"),
     ],

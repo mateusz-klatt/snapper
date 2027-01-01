@@ -4964,9 +4964,9 @@ request/response semantics remain unchanged.
 
 | Method | Route | Contract |
 | ------ | ----- | -------- |
-| GET | `/api/devices/android/config` | `android_push_config_response`; configured public Firebase options or `availability: "unavailable"` with null configuration |
+| GET | `/api/devices/android/config` | `android_push_config_response`; configured public Firebase options or `availability: "unavailable"` with null configuration. With a configuration, the response header `X-Snapper-Android-Preview: 2` announces encrypted previews |
 | GET | `/api/devices/android/registration-state` | Requires `configuration_id` and `installation_id`; returns opaque `revision` and `current_binding_id`, disclosed only to its owner |
-| POST | `/api/devices/android` | `register_android_device_command` with explicit `fcm_fid`, configuration/package, installation/binding IDs, FID, `expected_user_public_id`, `expected_revision` and optional app version |
+| POST | `/api/devices/android` | `register_android_device_command` with explicit `fcm_fid`, configuration/package, installation/binding IDs, FID, `expected_user_public_id`, `expected_revision` and optional app version; the optional request header `X-Snapper-Android-Preview-Key` opts the binding into encrypted previews |
 | GET | `/api/devices/android` | `android_device_list_response` with owned active registrations and `count`; never returns FIDs |
 
 Successful registration returns `android_device_response`; its payload public ID
@@ -4978,8 +4978,15 @@ use HTTP status plus FastAPI `detail`; transport loss remains uncertain and does
 authorize automatic POST replay. See [Android push](android-push.md) for lifecycle,
 configuration and delivery rules.
 
+A registration with a preview key also requires `read:notifications`. A malformed
+or repeated key header is refused with `422 android_push_preview_key_invalid`. A
+retry of the same binding has to repeat the key or its absence, otherwise it
+receives `409 android_push_binding_conflict`.
+
 The following owned delete and preference routes support both providers and preserve
-all seven alert types. No preferences transfer to a replacement registration.
+all seven alert types. No preferences transfer to a replacement registration, with
+one exception: a replacement that changes the preview key or choice of an active
+registration keeps them if account, configuration, installation and FID stay the same.
 
 ### DELETE /api/devices/{device_public_id}
 

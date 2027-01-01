@@ -84,6 +84,9 @@ Rotating `MASTER_PASSWORD` (change the `.env` value, rebuild/restart):
   recreate wallet credentials separately (they share the Fernet key
   but are not rewritten by that command) — see `.env.example` for the
   step-by-step order.
+- Android preview keys share the Fernet key too and are not rewritten. Affected
+  devices receive the generic hint until **Alert previews** is turned off and on
+  again in the app.
 
 `SNAPPER_COORDINATOR_INSTANCE_COUNT >= 2` requires a PostgreSQL
 `DB_URL`. On a SQLite backend the coordinator refuses to start with a
@@ -654,6 +657,10 @@ The Kraken Spot executor estimates this counter and waits before Kraken would
 refuse:
 
 - **Orders and cancels** never wait for the counter.
+- **The lookup after a cancel** follows it without a pause. It waits only while the
+    counter has no room. After eight seconds without a turn it is dropped, because an
+    exit can wait behind it, see
+    [Kraken Spot cancel outcomes](order-execution.md#kraken-spot-cancel-outcomes).
 - **The account reading before an order** is three reads. They follow each other
     without a pause. All other reads leave room for one such reading.
 - **All other reads** keep a pause of three seconds, and six before a page of the
@@ -721,6 +728,19 @@ An omitted field stays unknown. A reported zero alone cannot establish
 an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
+
+A cash capture reports `account_capture_position_not_flat`,
+`account_capture_open_orders_not_excluded`, or
+`account_capture_credit_not_excluded` when the corresponding quiet-account
+check fails. For a stable read that lists open positions or orders and
+passes the capture's credit check, the observer stores a bounded set of
+native inventory fields with an immutable `refused` disposition. The
+private evidence includes opening trade and order identities, original
+quantity and closed quantity, and the terms and executed quantity of
+waiting orders. The inventory projection is limited to 64 KiB and the
+entire serialized evidence for a refused capture to 128 KiB. An oversized
+attempt still reports the refusal. Cash settlement
+selects only undisposed captures.
 
 Kraken's staking rewards are part of the comparison. A reward is a ledger entry of
 type `staking` with an empty subtype and the asset class `currency`, whose fee is
@@ -2985,7 +3005,8 @@ configured database.
     latch stays.
 3. The trader repeats the sweep every five seconds while the latch is set. It
     retries a refused cancel after 30 seconds. Repeating the stop retries at
-    once.
+    once. An exit doesn't wait for all these cancels, see
+    [Order of waiting commands](order-execution.md#order-of-waiting-commands).
 4. Each live executor compares the venue's open orders with the latch in every
     reconciliation cycle (60 seconds). It cancels an open order that no working
     Snapper command explains. **This includes orders placed by hand at the

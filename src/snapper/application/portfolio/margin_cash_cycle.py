@@ -6,6 +6,7 @@ for audit and can only be expired by a subsequent cycle.
 """
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field
@@ -33,6 +34,8 @@ from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+
+_MAX_REFUSED_CAPTURE_BYTES = 128 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,9 +169,22 @@ class MarginCashCycle:
             authoritative_until=binding.authoritative_until,
         )
         capture = prepare_pending_margin_cash_capture(pending.capture, scope, attempt)
+        refusal = pending.capture.quiet_refusal()
+        if refusal is not None and (
+            len(json.dumps(capture.raw_evidence, separators=(",", ":")))
+            > _MAX_REFUSED_CAPTURE_BYTES
+        ):
+            return False
         if not await append_margin_cash_pending(session, capture):
             return False
-        self._candidate = pending.public_id
+        if refusal is None:
+            self._candidate = pending.public_id
+        else:
+            await record_margin_cash_pending_disposition(
+                session,
+                self.identity.wallet_public_id,
+                MarginCashPendingDisposition(pending.public_id, "refused", refusal, self.clock()),
+            )
         return True
 
     def owns(self, pending: PendingMarginRead) -> bool:
