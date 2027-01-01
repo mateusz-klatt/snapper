@@ -36,6 +36,9 @@ from tests.application.trade.test_live_halt import _latch
 from tests.application.trade.test_live_halt import _reset
 from tests.application.trade.test_live_halt import _state
 from tests.application.trade.test_live_wallet_admission import _add_wallet
+from tests.application.trade.test_live_wallet_admission import _postgresql_case
+from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
+from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
 from tests.data.test_venue_ledger_repository import _cursor
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
@@ -335,3 +338,43 @@ async def test_invalid_receipt_preserves_other_stops(
         assert await _record(halt_repo, _seen("50.0005"), credential) == "breach"
         assert await _record(halt_repo, _seen("50.0005"), credential) == "latched"
     assert (await _state(halt_repo)).latched
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_unrepresentable_receipt_preserves_outage_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the outage watch running if PostgreSQL cannot extract a JSON field.
+
+    Given a valid native posting and a wallet with exposure,
+    When the receipt contains a JSON escape that cannot become PostgreSQL text,
+    Then only the reward loses its allowance and the independent outage still latches.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        repo, credential = case.primary, case.credential
+        reward = loss_funding(credential.wallet_public_id, "0.001")
+        reward.entry_type = "staking"
+        async with repo.session() as session:
+            session.add(reward)
+            await session.commit()
+        await _receipt(repo, credential, reward)
+        seen = _seen("100.001")
+        assert seen.reading is not None
+        exposed = replace(seen, reading=replace(seen.reading, margin_open=True))
+        assert await _record(repo, exposed, credential) == "valid"
+        await _assert_review(repo, reward, [], None, "0")
+        for invalid in (r'{"format":"\u0000"}', r'{"format":"\ud800"}'):
+            async with repo.session() as session:
+                await session.execute(
+                    update(VenueLedgerWindowObservation).values(pages_json=invalid)
+                )
+                await session.commit()
+            await _assert_review(
+                repo, reward, [reward.ledger_id], LIVE_LOSS_FUNDING_UNCONFIRMED, "0"
+            )
+        clock = MagicMock()
+        clock.now.return_value = datetime.now(UTC) + timedelta(minutes=16)
+        monkeypatch.setattr(live_loss_watch, "datetime", clock)
+        await watch_live_loss(repo)
+        stopped = await _state(repo)
+        assert stopped.latched and "No valid equity sample" in stopped.reason

@@ -12,6 +12,7 @@ from sqlalchemy import cast
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import type_coerce
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.kraken_spot_assets import normalize_kraken_spot_asset
@@ -29,7 +30,7 @@ def _postings(wallet_id: str, ids: list[str], dialect: str) -> Select[VenueLedge
     entry, receipt = VenueLedgerEntry, VenueLedgerWindowObservation
     raw = receipt.pages_json
     document = (
-        cast(case((func.pg_input_is_valid(raw, "json"), raw)), JSON)
+        cast(case((func.pg_input_is_valid(raw, "jsonb"), raw)), JSONB)
         if dialect == "postgresql"
         else type_coerce(case((func.json_valid(raw), raw)), JSON)
     )

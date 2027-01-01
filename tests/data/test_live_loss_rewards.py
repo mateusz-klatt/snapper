@@ -172,7 +172,8 @@ def test_native_postgres_projection() -> None:
     """
     query = _postings(str(uuid7()), ["L1"], "postgresql")
     sql = str(query.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
-    assert "pg_input_is_valid" in sql and "-> 'scope'" in sql
+    assert "pg_input_is_valid" in sql and "'jsonb'" in sql
+    assert " AS JSONB" in sql and "'scope'" in sql
     assert "kraken_native_cursor_v1" in sql and "IN ('L1')" in sql
     assert (
         "venue_ledger_window_observations.wallet_public_id = venue_ledger_entries.wallet_public_id"
