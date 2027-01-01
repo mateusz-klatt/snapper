@@ -9,10 +9,9 @@ from math import isfinite
 from snapper.application.backtest.calendar import parse_timeframe
 from snapper.application.backtest.calendar import periods_per_year
 from snapper.application.backtest.config import BacktestConfig
-from snapper.application.backtest.config import effective_backtest_options
 from snapper.application.backtest.metrics import MetricWarning
 from snapper.application.backtest.options import BacktestOptions
-from snapper.application.backtest.options import native_futures_feed
+from snapper.application.backtest.options import backtest_options
 from snapper.application.portfolio.models import PortfolioTracker
 from snapper.application.updaters.symbols.polygon_cash_profile import POLYGON_CASH_PROFILE_SOURCE
 from snapper.core.types import AssetTypeEnum
@@ -33,6 +32,9 @@ class FundingAccruals:
     marks: dict[MarketKey, float] = field(default_factory=dict)
     open_costs: dict[str, float] = field(default_factory=dict)
     net_cost: float = 0.0
+    priced_events: int = 0
+    carried_marks: int = 0
+    unpriced_events: int = 0
 
     def advance(
         self,
@@ -50,23 +52,33 @@ class FundingAccruals:
         for market, rates in self.rates.items():
             while rates and rates[0]["effective_from"] <= boundary:
                 rate = rates.popleft()
-                mark = self.marks.get(market)
-                if rate["effective_from"] == boundary:
-                    mark = boundary_marks.get(market, mark)
-                self._settle(market[1], rate["rate"], mark, portfolio)
+                exact = boundary_marks.get(market) if rate["effective_from"] == boundary else None
+                self._settle(market[1], rate["rate"], exact, self.marks.get(market), portfolio)
         self.marks.update(boundary_marks)
 
     def _settle(
-        self, instrument: str, rate: float, mark: float | None, portfolio: PortfolioTracker
+        self,
+        instrument: str,
+        rate: float,
+        exact_mark: float | None,
+        carried_mark: float | None,
+        portfolio: PortfolioTracker,
     ) -> None:
         """Apply one charge to the holder immediately before the boundary."""
         quantity = portfolio.position_qty(instrument)
-        if quantity == 0 or mark is None:
+        if quantity == 0:
             return
+        mark = exact_mark if exact_mark is not None else carried_mark
+        if mark is None or not isfinite(mark) or mark <= 0:
+            self.unpriced_events += 1
+            return
+        if exact_mark is None:
+            self.carried_marks += 1
         charge = quantity * mark * rate
         portfolio.accrue_funding(instrument, charge)
         self.open_costs[instrument] = self.open_costs.get(instrument, 0.0) + charge
         self.net_cost += charge
+        self.priced_events += 1
 
 
 @dataclass
@@ -93,15 +105,17 @@ async def load_market(
     Returns:
         Market calendar and optional funding for this simulation.
     """
-    options = effective_backtest_options(config)
+    options = backtest_options(config.strategy_params)
     funding = FundingAccruals()
     has_equity_session = False
     warnings: list[MetricWarning] = []
     for exchange, instruments in config.instruments.items():
         for instrument in instruments:
             market = (exchange, instrument)
-            needs_funding = options.accrue_funding and native_futures_feed(
-                exchange, config.target_execution_exchange
+            needs_funding = (
+                options.accrue_funding
+                and exchange == ExchangeEnum.KRAKEN_FUTURES
+                and config.target_execution_exchange in (None, exchange)
             )
             instrument_id = await _resolve_market(repository, market, snapshot_as_of, needs_funding)
             if exchange == ExchangeEnum.POLYGON:
@@ -221,12 +235,16 @@ def _kraken_futures_coverage(
             FUNDING_METRIC,
             f"No usable funding rates for {instrument}. {end_hour - start_hour} expected hours.",
         )
-    covered_hours = {int(row["effective_from"].timestamp() // 3600) for row in rows}
+    timestamps = [row["effective_from"].timestamp() for row in rows]
+    covered_hours = {int(stamp // 3600) for stamp in timestamps if stamp % 3600 == 0}
     missing_hours = (
         end_hour - start_hour - sum(start_hour < hour <= end_hour for hour in covered_hours)
     )
-    if not missing_hours:
+    off_boundary_or_duplicate = len(rows) - len(covered_hours)
+    if not (missing_hours or off_boundary_or_duplicate):
         return None
     return MetricWarning(
-        FUNDING_METRIC, f"{instrument} is missing {missing_hours} hourly historical funding rates."
+        FUNDING_METRIC,
+        f"{instrument}: {missing_hours} missing hourly rates, "
+        f"{off_boundary_or_duplicate} off-boundary or duplicate events.",
     )

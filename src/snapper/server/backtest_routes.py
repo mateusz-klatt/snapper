@@ -61,7 +61,6 @@ from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
 from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.metrics import PROMOTED_METRIC_NAMES
-from snapper.application.backtest.options import pin_funding_policy
 from snapper.application.process_manager.launcher import BacktestWorkerBusyError
 from snapper.application.process_manager.launcher import BacktestWorkerSpawnError
 from snapper.application.process_manager.launcher import ProcessLauncherService
@@ -482,9 +481,6 @@ async def create_backtest(
         repo, body.instrument_public_id, body.exchange, now
     )
     commission_bps = _commission_of_new_run(body)
-    strategy_params = pin_funding_policy(
-        body.strategy_params, body.exchange, body.target_execution_exchange, default=True
-    )
     try:
         pairing_config = BacktestConfig(
             strategy_class=body.strategy_class,
@@ -495,7 +491,7 @@ async def create_backtest(
             operator_public_id=principal.primary_operator_public_id or None,
             execution_mode=BacktestExecutionMode(body.execution_mode),
             initial_balance=body.initial_cash,
-            strategy_params=strategy_params,
+            strategy_params=dict(body.strategy_params),
             timeframe=body.timeframe,
             fill_model=BacktestFillModel(body.fill_model),
             slippage_bps=body.slippage_bps,
@@ -511,7 +507,7 @@ async def create_backtest(
             "wallet_public_id": wallet_id,
             "operator_public_id": principal.primary_operator_public_id or None,
             "strategy_name": body.strategy_class,
-            "strategy_params": strategy_params,
+            "strategy_params": dict(body.strategy_params),
             "instrument_public_id": instrument_public_id,
             "exchange": body.exchange,
             "timeframe": body.timeframe,
@@ -1202,12 +1198,7 @@ async def rerun_backtest(
         start_date=original["start_date"],
         end_date=original["end_date"],
         initial_cash=original["initial_cash"],
-        strategy_params=pin_funding_policy(
-            original["strategy_params"],
-            original["exchange"],
-            original.get("target_execution_exchange"),
-            default=False,
-        ),
+        strategy_params=original["strategy_params"],
         execution_mode=original["execution_mode"],
         fill_model=original["fill_model"],
         slippage_bps=original["slippage_bps"],

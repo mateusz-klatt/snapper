@@ -79,9 +79,19 @@ class ResultCollector:
         metrics: JsonObject = {key: count for key, count in counters.items() if count > 0}
         if self.trades:
             metrics["trading_fees"] = sum(trade["fee"] for trade in self.trades)
-        if self.market is not None and self.market.funding.rates:
-            metrics["futures_funding_cost"] = self.market.funding.net_cost
-            metrics["futures_funding_model"] = "hourly_events"
+        if self.market is not None and (
+            self.market.funding.rates or counters["futures_funding_warnings"]
+        ):
+            funding = self.market.funding
+            metrics["futures_funding_model"] = "historical_events"
+            if funding.carried_marks:
+                metrics["futures_funding_carried_marks"] = funding.carried_marks
+            if funding.unpriced_events:
+                metrics["futures_funding_unpriced_events"] = funding.unpriced_events
+            if not (counters["futures_funding_warnings"] or funding.unpriced_events):
+                metrics["futures_funding_cost"] = funding.net_cost
+            elif funding.priced_events:
+                metrics["futures_funding_partial_cost"] = funding.net_cost
         return metrics
 
     def finish(self, run_public_id: str, end_date: datetime, portfolio: PortfolioTracker) -> None:

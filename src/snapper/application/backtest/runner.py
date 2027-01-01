@@ -29,7 +29,6 @@ from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.metrics import compute_metrics
-from snapper.application.backtest.options import pin_funding_policy
 from snapper.application.backtest.progress import BacktestProgressEmitter
 from snapper.application.backtest.progress import PublishFn
 from snapper.application.backtest.progress import noop_publish
@@ -153,12 +152,7 @@ def run_to_config_dict(run: BacktestRunRow) -> dict[str, Any]:
         "wallet_public_id": run["wallet_public_id"],
         "operator_public_id": run["operator_public_id"],
         "initial_balance": run["initial_cash"],
-        "strategy_params": pin_funding_policy(
-            run["strategy_params"],
-            run["exchange"],
-            run.get("target_execution_exchange"),
-            default=False,
-        ),
+        "strategy_params": run["strategy_params"],
         "timeframe": run["timeframe"],
         "execution_mode": BacktestExecutionMode(run["execution_mode"]),
         "fill_model": BacktestFillModel(run["fill_model"]),

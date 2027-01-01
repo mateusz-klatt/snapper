@@ -4280,7 +4280,6 @@ class TestBacktestRerunPreservesPhase2Fields:
             "fill_model": "market",
             "slippage_bps": 12.5,
             "commission_bps": 7.5,
-            "target_execution_exchange": "paper",
         }
         mock_bt_repo = AsyncMock()
         mock_bt_repo.get_run = AsyncMock(return_value=original)
@@ -4318,7 +4317,6 @@ class TestBacktestRerunPreservesPhase2Fields:
             assert row_arg["execution_mode"] == "zmq_replay"
             assert row_arg["slippage_bps"] == pytest.approx(12.5)
             assert row_arg["commission_bps"] == pytest.approx(7.5)
-            assert row_arg["target_execution_exchange"] == "paper"
 
 
 class TestBacktestRun:

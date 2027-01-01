@@ -245,23 +245,25 @@ own parameters.
   with queued orders, it logs a warning and stores their count in
   `extra_metrics.unfilled_orders_at_end`. Set `0` to opt into the
   legacy same-bar-close price.
-- `accrue_funding` defaults to `true` for new runs using a native Kraken
-  Futures feed with the same execution venue. Set it to `false` to omit
-  funding on purpose. Earlier saved runs with no funding option retain
-  their previous `false` policy on rerun. The engine loads signed historical
-  `perpetual_funding` rows for mapped perpetual contracts at the candle
-  snapshot. Missing hours produce a `metric_warning` event and increment
-  `extra_metrics.futures_funding_warnings`. The result lists trading fees
-  in `extra_metrics.trading_fees` and the signed cost of applied funding
-  in `extra_metrics.futures_funding_cost`, with the model named in
-  `extra_metrics.futures_funding_model`. The `hourly_events` model settles
-  observed funding events and does not prorate partial holding hours. At a
-  funding boundary a long position pays a positive rate and receives a
-  negative rate. The
-  simulator uses the candle open for a print at the opening boundary.
+- `accrue_funding` defaults to `false`. Enable it for backtests of native
+  Kraken Futures perpetuals. The engine loads signed historical
+  `perpetual_funding` rows at the candle snapshot. Missing hourly rates,
+  off-boundary rates and duplicate events produce a `metric_warning` and
+  increment `extra_metrics.futures_funding_warnings`. The result lists
+  trading fees in `extra_metrics.trading_fees`. The `historical_events`
+  model settles observed funding events without prorating partial hours.
+  At a funding boundary a long position pays a positive rate and receives
+  a negative rate. The simulator uses the candle open for a print at the
+  opening boundary.
   With same-close execution it uses the candle close for a print at the
   closing boundary, before executing closing orders. Between those
-  boundaries it uses the most recent known mark. The final equity sample
+  boundaries it uses the most recent known mark, counted in
+  `extra_metrics.futures_funding_carried_marks`. It counts held events
+  without a usable mark in `extra_metrics.futures_funding_unpriced_events`.
+  `extra_metrics.futures_funding_cost` reports the signed estimate when all
+  expected rates and usable marks are present. With gaps, the result puts
+  the priced portion in `extra_metrics.futures_funding_partial_cost` if
+  any held events could be priced. The final equity sample
   settles funding through the last observed bar, bounded by the run end.
   The closed trade's PnL includes the funding accrued while it was held.
 - `allow_short` defaults to `false`. When `true`, a SELL signal from flat

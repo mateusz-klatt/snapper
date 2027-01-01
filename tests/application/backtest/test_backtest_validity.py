@@ -383,7 +383,7 @@ def test_native_futures_funding_default_participates_in_pairing() -> None:
 
     Given: The same native Futures run with an omitted, enabled, or disabled option.
     When: Computing the pairing fingerprint.
-    Then: The default pairs with explicit funding enabled, while disabled differs.
+    Then: The default pairs with explicit funding disabled, while enabled differs.
     """
     instruments = {"kraken_futures": ["BTC-USD-PERP"]}
     default = _config(instruments=instruments)
@@ -392,8 +392,8 @@ def test_native_futures_funding_default_participates_in_pairing() -> None:
 
     fingerprint = compute_fingerprint(default, for_pairing=True)
 
-    assert fingerprint == compute_fingerprint(enabled, for_pairing=True)
-    assert fingerprint != compute_fingerprint(disabled, for_pairing=True)
+    assert fingerprint == compute_fingerprint(disabled, for_pairing=True)
+    assert fingerprint != compute_fingerprint(enabled, for_pairing=True)
 
 
 @pytest.mark.asyncio
@@ -436,8 +436,8 @@ def _rate(hour: float, rate: float) -> FundingRateRow:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("enabled", "expected"), [(False, 0.0), (True, -18.36), (None, -18.36)])
-async def test_funding_defaults_on_and_only_charges_held_positions(
+@pytest.mark.parametrize(("enabled", "expected"), [(False, 0.0), (True, -18.36), (None, 0.0)])
+async def test_funding_is_opt_in_and_only_charges_held_positions(
     enabled: bool | None, expected: float
 ) -> None:
     """Feed effective-time funding through the engine and include it in exit PnL.
@@ -469,20 +469,24 @@ async def test_funding_defaults_on_and_only_charges_held_positions(
     ):
         portfolio, _ = await DirectDbEngine(repository, SNAPSHOT).run("run", config, collector)
 
-    assert repository.get_funding_rates.await_count == int(enabled is not False)
+    assert repository.get_funding_rates.await_count == int(enabled is True)
     assert collector.trades[-1]["pnl"] == pytest.approx(-204 + expected)
     assert portfolio.cash == pytest.approx(816 + expected, abs=2e-6)
     assert collector.equity_points[-1]["equity"] == pytest.approx(816 + expected, abs=2e-6)
     assert collector.periods_per_year == 8760.0
     result_metrics = collector.result_extra_metrics()
     assert result_metrics["trading_fees"] == 0.0
-    if enabled is False:
-        assert "futures_funding_cost" not in result_metrics
+    assert "futures_funding_cost" not in result_metrics
+    if enabled is not True:
         assert "futures_funding_warnings" not in result_metrics
     else:
-        assert result_metrics["futures_funding_cost"] == pytest.approx(-expected)
-        assert result_metrics["futures_funding_model"] == "hourly_events"
+        assert result_metrics["futures_funding_partial_cost"] == pytest.approx(-expected)
+        assert result_metrics["futures_funding_model"] == "historical_events"
         assert result_metrics["futures_funding_warnings"] == 1
+        assert result_metrics["futures_funding_carried_marks"] == 1
+        assert collector.market_warnings[0].reason.endswith(
+            "8 missing hourly rates, 1 off-boundary or duplicate events."
+        )
         assert "annualization_calendar_warnings" not in result_metrics
 
 
@@ -630,11 +634,11 @@ async def test_native_futures_funding_distinguishes_complete_rates_from_no_cost(
     """Treat a fully observed sequence of zero rates as complete.
 
     Given: A native perpetual with a zero funding rate for each expected hour.
-    When: Market inputs are loaded under the default policy.
+    When: Market inputs are loaded with funding enabled.
     Then: Coverage produces no warning and the zero rates remain scheduled.
     """
     instrument = "BTC-USD-PERP"
-    config = _config(instruments={"kraken_futures": [instrument]})
+    config = _config({"_backtest": {"accrue_funding": True}}, {"kraken_futures": [instrument]})
     repository = AsyncMock(spec=Repository)
     repository.get_instrument_public_id_by_symbol.return_value = "perp-id"
     repository.get_instrument_spec.return_value = {"instrument_kind": "perpetual"}
@@ -644,6 +648,39 @@ async def test_native_futures_funding_distinguishes_complete_rates_from_no_cost(
 
     assert len(market.funding.rates[("kraken_futures", instrument)]) == 10
     assert not market.warnings
+    collector = ResultCollector()
+    collector.market = market
+    assert collector.result_extra_metrics()["futures_funding_cost"] == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mark", [None, float("nan"), 0.0])
+async def test_missing_usable_mark_is_not_reported_as_zero_funding(mark: float | None) -> None:
+    """Keep the funding amount unknown when a held event cannot be priced.
+
+    Given: A held perpetual with complete rates and no usable price for an event.
+    When: The event is processed and the run result is collected.
+    Then: The result counts an unpriced event and omits the funding cost.
+    """
+    instrument = "BTC-USD-PERP"
+    feed = ("kraken_futures", instrument)
+    config = _config({"_backtest": {"accrue_funding": True}}, {feed[0]: [instrument]})
+    repository = AsyncMock(spec=Repository)
+    repository.get_instrument_public_id_by_symbol.return_value = "perp-id"
+    repository.get_instrument_spec.return_value = {"instrument_kind": "perpetual"}
+    repository.get_funding_rates.return_value = [_rate(hour, 0.01) for hour in range(1, 11)]
+    market = await load_market(config, repository, SNAPSHOT)
+    portfolio = PortfolioTracker()
+    portfolio.update_fill(instrument, "buy", 1.0, 100.0, 0.0)
+    collector = ResultCollector()
+    collector.market = market
+
+    market.funding.advance(START + HOUR, {} if mark is None else {feed: mark}, portfolio)
+
+    metrics = collector.result_extra_metrics()
+    assert metrics["futures_funding_unpriced_events"] == 1
+    assert "futures_funding_cost" not in metrics
+    assert "futures_funding_partial_cost" not in metrics
 
 
 @pytest.mark.asyncio
@@ -655,7 +692,10 @@ async def test_funding_does_not_charge_a_position_with_an_ambiguous_venue() -> N
     Then: A warning explains why no funding is scheduled for that symbol.
     """
     instrument = "BTC-USD"
-    config = _config(instruments={"kraken": [instrument], "kraken_futures": [instrument]})
+    config = _config(
+        {"_backtest": {"accrue_funding": True}},
+        {"kraken": [instrument], "kraken_futures": [instrument]},
+    )
     repository = AsyncMock(spec=Repository)
     repository.get_instrument_public_id_by_symbol.return_value = "perp-id"
 
