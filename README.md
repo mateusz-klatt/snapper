@@ -18,9 +18,10 @@ linked instruments, historical navigation, and configuration.
 
 ## Quick Steps
 
-For a local paper account with your own login, follow the
-[Docker first start](#start-a-local-paper-account). The developer setup below
-uses shared demonstration passwords and belongs on an isolated development machine.
+For a local paper account with your own login, use a
+[published Docker image](#start-with-a-published-image) or
+[build the image locally](#start-a-local-paper-account). The developer setup
+below uses shared demonstration passwords and belongs on an isolated development machine.
 
 From a fresh checkout, initialize the public submodules first. The private
 `proprietary` strategies/seed profiles and `data/polygon` historical cache are
@@ -716,6 +717,48 @@ make ui-format   # Prettier
 ```
 
 ## Docker
+
+### Start with a published image
+
+Save [docker-compose.public.yml](docker-compose.public.yml) in a new directory.
+Use the versioned image reference or digest from the release notes. With Docker
+Compose and OpenSSL installed, open a terminal in that directory and run:
+
+```bash
+read -r -p 'Published Snapper image reference: ' image
+umask 077
+(set -C && test -n "$image" && key=$(openssl rand -hex 32) && \
+  printf 'SNAPPER_IMAGE=%s\nMASTER_PASSWORD=%s\n' "$image" "$key" > snapper.env)
+```
+
+Keep `snapper.env` private and back it up separately from the database. Once
+the file is ready, pull the image and set up the paper account:
+
+```bash
+docker compose --env-file snapper.env -f docker-compose.public.yml pull
+docker compose --env-file snapper.env -f docker-compose.public.yml run --rm snapper db-init
+docker compose --env-file snapper.env -f docker-compose.public.yml run --rm snapper init-paper
+docker compose --env-file snapper.env -f docker-compose.public.yml up -d
+```
+
+At the hidden prompts, choose and confirm a unique password for `admin`.
+`init-paper` creates one simulated wallet and leaves live trading halted.
+Open <http://localhost:8000/> and sign in as `admin`. Then
+[try a simulated order](#try-a-simulated-order).
+
+Keep the same installation directory, Compose volume and `MASTER_PASSWORD`
+when restarting or upgrading. To stop the service while retaining the database,
+run `docker compose --env-file snapper.env -f docker-compose.public.yml stop`.
+
+Maintainers run **Publish public Docker image** manually from `master` with a
+version and full source commit. Leave **Push to GHCR after validation** cleared
+to rehearse. Before an approved publication, point the Git tag `v<version>` at
+that commit and set the repository variable `SNAPPER_PUBLIC_RELEASE` to
+`<version>@<commit>`. The workflow refuses an existing version and verifies the
+same digest anonymously on `amd64` and `arm64` after the push. GitHub initially
+creates new packages as private. After making the new package public, re-run
+only the failed public smoke jobs and wait for both before announcing the
+release. [GitHub Container registry documentation](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 ### Start a local paper account
 
