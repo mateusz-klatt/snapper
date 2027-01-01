@@ -1,6 +1,8 @@
 """Exercise which details of a stop are worth a page to the owner."""
 
+import asyncio
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -9,8 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
+from uuid import uuid7
 
 import pytest
+from sqlalchemy import event
+from sqlalchemy import select
 
 from snapper.application.notify import live_halt_paging
 from snapper.application.trade import live_halt_protection
@@ -21,12 +26,21 @@ from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
+from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
+from snapper.data.live_halt_store import LatchedEpisode
+from snapper.data.live_halt_store import latched_episodes
+from snapper.data.models import AlertEvent
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import AlertEventInsertRow
 from tests.application.notify.test_live_halt_paging import _latch
 from tests.application.notify.test_live_halt_paging import _scanner
+from tests.application.trade.test_live_halt_protection import _inventory_audit
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
+from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import set_live_mode
 
 _NOTHING = HaltProtection("known", (), ())
@@ -61,6 +75,14 @@ def _follow_ups(emit: AsyncMock, kind: str = "protection") -> list[str]:
     """List the texts of one kind of follow-up page sent so far."""
     rows = [call.args[0] for call in emit.await_args_list]
     return [row["body"] for row in rows if str(row["dedup_key"]).endswith(f".{kind}")]
+
+
+async def _store_page(
+    repository: SQLAlchemyRepository, row: AlertEventInsertRow, now: datetime
+) -> None:
+    """Store a page through the real repository dedup path."""
+    stored = AlertEventInsertRow(**row, session_id=str(uuid7()), sequence_id=1, timestamp=now)
+    await repository.insert_alert_event_if_dedup_absent(stored)
 
 
 async def _release(repository: SQLAlchemyRepository, episode: str) -> None:
@@ -134,7 +156,8 @@ async def test_a_failed_read_after_the_release_pages_nobody(
     venue.side_effect = None
     venue.return_value = live_halt_protection._CancelEvidence({}, set(), True, False)
     await scanner.run_once(now + timedelta(minutes=67))
-    assert len(_follow_ups(emit)) == 2
+    assert len(_follow_ups(emit, "protection_gap")) == 2
+    assert _follow_ups(emit) == []
 
 
 @pytest.mark.parametrize(
@@ -327,6 +350,352 @@ async def test_a_late_page_about_a_gap_cannot_replace_the_details_on_a_phone(
     assert first["thread_key"] == details["thread_key"] != gap["thread_key"]
 
 
+@pytest.mark.parametrize(
+    "initial", [HaltProtection("pending", None, ()), _NOTHING], ids=["pending", "known-empty"]
+)
+async def test_the_deadline_page_leaves_room_for_a_late_venue_cancel(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, initial: HaltProtection
+) -> None:
+    """Send the final protective cancel even if a pending report already went out.
+
+    Given: Protection is initially pending or known with no cancellations to report.
+    When: A venue-only protective order is pending at the deadline and then confirmed cancelled.
+    Then: Each recipient gets one pending page and one final page in separate threads.
+    """
+    await _latch(halt_repo)
+    pending = HaltProtection("pending", None, ())
+    await scans.run(-6, initial, ())
+    assert scans.gaps() == scans.details() == []
+
+    await scans.run(-4, pending, ())
+    await scans.run(-3, pending, ())
+    assert len(scans.gaps()) == 2
+    assert all("Cancelled protective orders: pending" in page for page in scans.gaps())
+    assert scans.details() == []
+
+    cancel = HaltProtectiveCancel(
+        HALT_WALLET, "kraken_futures", "BTC-USD-PERP", None, "late-stop", "stop-loss", True
+    )
+    known = HaltProtection("known", (cancel,), ())
+    await scans.run(-2, known, ())
+    await scans.run(-1, pending, ())
+    await scans.run(0, known, ())
+
+    assert (
+        scans.recipients("protection_gap")
+        == scans.recipients("protection")
+        == [
+            "user-a",
+            "user-b",
+        ]
+    )
+    assert all("(late-stop)" in page for page in scans.details())
+    first, provisional, final = (
+        call.args[0]
+        for call in scans.emit.await_args_list
+        if call.args[0]["user_public_id"] == "user-a"
+    )
+    assert first["thread_key"] == final["thread_key"] != provisional["thread_key"]
+
+
+async def _store_cancel_confirmation(
+    halt_repo: SQLAlchemyRepository, episode: str, order: HaltProtectiveCancel, source: str
+) -> None:
+    """Persist a native venue receipt or the reconciled target of a sweep command."""
+    assert order.wallet_public_id is not None
+    if source == "venue":
+        await _inventory_audit(
+            halt_repo,
+            episode,
+            "live-halt-venue-cancel",
+            {
+                "exchange": order.exchange,
+                "instrument": order.instrument,
+                "client_order_id": order.client_order_id,
+                "exchange_order_id": order.exchange_order_id,
+                "order_type": order.order_type,
+                "reduce_only": order.reduce_only,
+                "venue_status": "canceled",
+            },
+            wallet=order.wallet_public_id,
+        )
+        return
+    target = halt_order("outside", exchange=order.exchange, status="cancelled")
+    target.wallet_public_id = order.wallet_public_id
+    target.instrument = order.instrument
+    target.order_type = order.order_type
+    target.reduce_only = order.reduce_only
+    sweep = halt_order("sweep", exchange=order.exchange)
+    sweep.command_type = "cancel"
+    sweep.supersedes_command_id = target.public_id
+    sweep.idempotency_key = f"{LIVE_HALT_CANCEL_KEY_PREFIX}:{episode}:{target.public_id}"
+    sweep.exchange_order_id = order.exchange_order_id
+    await add_rows(halt_repo, target, sweep)
+
+
+async def _assert_idle_cancel_scan(
+    halt_repo: SQLAlchemyRepository,
+    scanner: live_halt_paging.LiveHaltPagingScanner,
+    read: AsyncMock,
+) -> None:
+    """Count the command queries and verify that the full read is skipped."""
+    statements: list[str] = []
+
+    def remember(_connection: object, _cursor: object, statement: str, *_: object) -> None:
+        """Record the SQL used by an idle scan of an already summarized STOP."""
+        statements.append(statement)
+
+    engine = halt_repo.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", remember)
+    try:
+        await scanner.run_once()
+    finally:
+        event.remove(engine, "before_cursor_execute", remember)
+    read.assert_not_awaited()
+    assert sum("FROM trade_commands" in statement for statement in statements) == 1
+
+
+def _assert_late_cancel_payloads(
+    late: list[AlertEvent], final: list[AlertEvent], wallet_public_id: str, source: str
+) -> None:
+    """Check that only the new wallet's confirmation appears in a distinct thread."""
+    assert all(row.wallet_public_id == wallet_public_id for row in late)
+    display_id = "(outside)" if source == "command" else "(outside-stop)"
+    assert all(display_id in row.body and "old-stop" not in row.body for row in late)
+    assert all(
+        live_halt_paging._reported_cancels(row.payload)
+        == {(wallet_public_id, "kraken_futures", "outside-stop")}
+        for row in late
+    )
+    assert len({row.dedup_key for row in late}) == 1
+    final_threads = {page.thread_key for page in final}
+    assert all(row.thread_key and row.thread_key not in final_threads for row in late)
+    assert all(row.thread_key and len(row.thread_key.encode()) <= 64 for row in late)
+
+
+async def _scan_for_late_cancel(
+    scanner: live_halt_paging.LiveHaltPagingScanner,
+    read: AsyncMock,
+    probe_error: type[Exception] | None,
+) -> None:
+    """Give full details their own scan even when a probe succeeds or would fail again."""
+    probe = (
+        patch.object(live_halt_paging, "read_confirmed_halt_cancel_keys", side_effect=probe_error)
+        if probe_error is not None
+        else nullcontext()
+    )
+    with probe:
+        await scanner.run_once()
+        read.assert_not_awaited()
+        await scanner.run_once()
+        assert read.await_args is not None
+        assert read.await_args.kwargs["detail_timeout_seconds"] == (
+            live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
+        )
+    await scanner.run_once()
+    assert read.await_count == 1
+
+
+async def test_slow_positive_probe_leaves_the_full_released_stop_reserve(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give a known confirmation the full one-second reserve after a slow probe.
+
+    Given: A released STOP with a summary and one second set aside for details.
+    When: Detecting a confirmation uses nearly half of that reserve.
+    Then: The later full read gets the entire reserve on its own turn.
+    """
+    now = datetime.now(UTC)
+    episode = LatchedEpisode(str(uuid7()), "Reviewed", "operator", "owner", now, False)
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
+    clock = [live_halt_paging.time.monotonic()]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+
+    async def slow_positive_probe(*_args: object) -> bool:
+        """Spend enough of the reserve to make an immediate detail read too short."""
+        await asyncio.sleep(0)
+        clock[0] += 0.45
+        return True
+
+    monkeypatch.setattr(scanner, "_released_cancel_page_needed", slow_positive_probe)
+    read = AsyncMock(return_value=(_POSITION, ()))
+    monkeypatch.setattr(scanner, "_read_details", read)
+    reserve = live_halt_paging._RELEASED_RESERVE_TIMEOUT_SECONDS
+    assert await scanner._read_follow_up(episode, {}, False, now, reserve) is None
+    read.assert_not_awaited()
+    assert await scanner._read_follow_up(episode, {}, False, now, reserve) == (_POSITION, ())
+    read.assert_awaited_once_with(episode, reserve)
+
+
+@pytest.mark.parametrize(
+    ("source", "probe_error"),
+    [("venue", None), ("command", None), ("venue", RuntimeError), ("venue", TimeoutError)],
+    ids=["venue", "command", "probe-error", "probe-timeout"],
+)
+async def test_a_late_protective_cancel_after_a_persisted_final_page(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    probe_error: type[Exception] | None,
+) -> None:
+    """Send the newly confirmed native cancel without repeating earlier details.
+
+    Given: Every recipient has a final page reporting wallet A's exposure and cancel.
+    When: STOP is released, wallet B's late cancellation is stored and the scanner restarts.
+    Then: B's owner and the resetter each get one page. A new owner gets it after access changes.
+    """
+    episode = await _latch(halt_repo)
+    wallet_b, owner_a, owner_b, resetter, operator_a, operator_b = (str(uuid7()) for _ in range(6))
+    owners_a = {owner_a: operator_a, owner_b: operator_b}
+    recipients = {**owners_a, resetter: None}
+    owners_by_wallet = {HALT_WALLET: owners_a, wallet_b: {owner_b: operator_b}}
+    monkeypatch.setattr(
+        live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=recipients)
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(
+            side_effect=lambda *, repo, wallet_public_id, now: owners_by_wallet[wallet_public_id]
+        ),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=[resetter]))
+    monkeypatch.setattr(live_halt_paging, "read_kept_halt_orders", AsyncMock(return_value=()))
+    cancel_a = HaltProtectiveCancel(
+        HALT_WALLET, "kraken", "BTC-USD", None, "old-stop", "stop", True
+    )
+    read = AsyncMock(return_value=HaltProtection("known", (cancel_a,), _POSITION.open_positions))
+    monkeypatch.setattr(live_halt_paging, "read_halt_protection", read)
+    attempted: list[AlertEventInsertRow] = []
+
+    async def persist(row: AlertEventInsertRow, now: datetime) -> None:
+        """Store each submitted page through the real repository dedup path."""
+        attempted.append(row)
+        await _store_page(halt_repo, row, now)
+
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist)
+    await _store_cancel_confirmation(halt_repo, episode, cancel_a, "venue")
+    await scanner.run_once()
+    final_key = f"live_halt.{episode}.protection"
+    async with halt_repo.session() as session:
+        final = list(
+            await session.scalars(select(AlertEvent).where(AlertEvent.dedup_key == final_key))
+        )
+    assert {row.user_public_id for row in final} == set(recipients)
+    assert all("old-stop" in row.body and "long 1.5" in row.body for row in final)
+
+    await _release(halt_repo, episode)
+    read = AsyncMock(wraps=live_halt_protection.read_halt_protection)
+    monkeypatch.setattr(live_halt_paging, "read_halt_protection", read)
+    await _assert_idle_cancel_scan(halt_repo, scanner, read)
+
+    cancel_b = HaltProtectiveCancel(
+        wallet_b, "kraken_futures", "ETH-USD-PERP", None, "outside-stop", "stop-loss", True
+    )
+    await _store_cancel_confirmation(halt_repo, episode, cancel_b, source)
+    boundary = len(attempted)
+    restarted = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist)
+    await _scan_for_late_cancel(restarted, read, probe_error)
+
+    prefix = f"live_halt.{episode}.late_cancel."
+    async with halt_repo.session() as session:
+        late = list(
+            await session.scalars(select(AlertEvent).where(AlertEvent.dedup_key.startswith(prefix)))
+        )
+    assert {row.user_public_id for row in late} == {owner_b, resetter}
+    assert len(late) == len(attempted[boundary:]) == 2
+    _assert_late_cancel_payloads(late, final, wallet_b, source)
+
+    owners_by_wallet[wallet_b][owner_a] = operator_a
+    await restarted.run_once()
+    await restarted.run_once()
+    await restarted.run_once()
+    assert [row["user_public_id"] for row in attempted[boundary + len(late) :]] == [owner_a]
+    assert read.await_count == 2
+
+
+def test_stored_protection_ignores_rows_without_native_identity() -> None:
+    """Only usable identities in a legacy payload can suppress a repeat cancel page.
+
+    Given: The stored page contains a complete native identity and legacy entries.
+    When: The scanner reads the order identities already reported to the recipient.
+    Then: Only the entry with the full wallet, exchange and native order ID counts.
+    """
+    native: JsonObject = {"wallet_public_id": HALT_WALLET, "exchange": "kraken"}
+    payload: JsonObject = {
+        "cancelled_protective_orders": [
+            "legacy-order",
+            native,
+            {**native, "exchange_order_id": ""},
+            {**native, "exchange_order_id": "venue-stop"},
+        ],
+    }
+    assert live_halt_paging._reported_cancels(payload) == {(HALT_WALLET, "kraken", "venue-stop")}
+
+
+async def test_previous_protection_read_failure_supplies_no_repeat_evidence(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Return no previous report evidence when its history cannot be read.
+
+    Given: A persisted STOP episode whose alert history query times out.
+    When: The scanner reads the recipient's previous protection reports.
+    Then: It returns no previous confirmations for that scan.
+    """
+    since = datetime.now(UTC)
+    await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        [episode] = await latched_episodes(session, since)
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
+    with patch.object(halt_repo, "session", side_effect=TimeoutError):
+        assert await scanner._sent_protection(episode, {str(uuid7()): None}) == {}
+
+
+@pytest.mark.parametrize("native_id", [None, "venue-stop"], ids=["no-native-id", "native-id"])
+async def test_the_first_final_page_after_a_persisted_provisional_page_is_aggregate(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, native_id: str | None
+) -> None:
+    """Send the regular final page without an additional per-order notification.
+
+    Given: The recipient has only a persisted provisional page from the deadline.
+    When: Protection becomes known with a cancelled order.
+    Then: The final summary includes that order once, even without a native ID.
+    """
+    episode = await _latch(halt_repo)
+    user = str(uuid7())
+    recipients: dict[str, str | None] = {user: None}
+    monkeypatch.setattr(
+        live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=recipients)
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value=recipients),
+    )
+    monkeypatch.setattr(live_halt_paging, "read_kept_halt_orders", AsyncMock(return_value=()))
+    read = AsyncMock(return_value=HaltProtection("pending", None, ()))
+    monkeypatch.setattr(live_halt_paging, "read_halt_protection", read)
+    emit = AsyncMock(side_effect=partial(_store_page, halt_repo))
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit)
+    after_deadline = datetime.now(UTC) + timedelta(minutes=6)
+    await scanner.run_once(after_deadline)
+    assert len(_follow_ups(emit, "protection_gap")) == 1
+    assert _follow_ups(emit) == []
+
+    cancel = HaltProtectiveCancel(
+        HALT_WALLET, "kraken", "BTC-USD", "client-stop", native_id, "stop-loss", True
+    )
+    read.return_value = HaltProtection("known", (cancel,), ())
+    await scanner.run_once(after_deadline + timedelta(seconds=1))
+    [body] = _follow_ups(emit)
+    assert "(client-stop)" in body
+    assert [call.args[0]["dedup_key"] for call in emit.await_args_list] == [
+        f"live_halt.{episode}",
+        f"live_halt.{episode}.protection_gap",
+        f"live_halt.{episode}.protection",
+    ]
+
+
 @pytest.mark.parametrize("lookup_fails", [False, True])
 async def test_a_gap_is_no_news_for_who_already_has_the_details(
     halt_repo: SQLAlchemyRepository,
@@ -383,7 +752,7 @@ async def test_a_slow_look_at_sent_pages_keeps_the_details_from_nobody(
     Given: An open cancel that is overdue, and user-b, who has no page with details yet.
         To look up the pages of one user takes longer than all reads of a scan may take.
     When: One scan runs.
-    Then: Both users have the details.
+    Then: Every user without the final details gets the pending update.
     """
     names = AsyncMock(return_value={"user-a": "operator-a"})
     monkeypatch.setattr(live_halt_paging, "resolve_portfolio_drift_recipient_operators", names)
@@ -408,7 +777,10 @@ async def test_a_slow_look_at_sent_pages_keeps_the_details_from_nobody(
     monkeypatch.setattr(live_halt_paging, "time", SimpleNamespace(monotonic=lambda: clock.now))
     await scans.run(1, HaltProtection("pending"), ())
 
-    assert scans.recipients("protection") == ["user-a", "user-b"]
+    assert scans.recipients("protection") == (["user-a"] if user_a_has_the_details else [])
+    assert scans.recipients("protection_gap") == (
+        ["user-b"] if user_a_has_the_details else ["user-a", "user-b"]
+    )
 
 
 async def test_a_complete_read_without_findings_ends_a_gap_silently(
