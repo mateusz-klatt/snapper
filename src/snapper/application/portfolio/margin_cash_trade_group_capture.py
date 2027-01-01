@@ -35,7 +35,7 @@ from snapper.infrastructure.exchanges.kraken_spot_consolidation import (
     read_kraken_spot_trade_order_id,
 )
 
-_CAPTURE_TIMEOUT_S: Final = 4.0
+_CAPTURE_TIMEOUT_S: Final = 28.0
 _MAX_REQUESTS: Final = 6
 
 
@@ -77,9 +77,9 @@ async def _read_gap(
     async def read(
         operation: KrakenPrivateLookupOperation, params: dict[str, object]
     ) -> dict[str, object]:
-        """Veto before dispatch so contention or a large order cannot add more calls."""
+        """Keep the attempt bounded and let the existing observer yield for priority reads."""
         nonlocal calls
-        if calls >= _MAX_REQUESTS or not can_continue() or client.private_rest_busy():
+        if calls >= _MAX_REQUESTS or not can_continue():
             raise PrivateRestBusyError("Kraken Spot trade group capture cannot continue")
         calls += 1
         return await client.read_spot_trade_group_lookup(operation, params)
@@ -157,7 +157,10 @@ async def capture_spot_trade_group_evidence(
     gap: SpotTradeGroupGap,
     can_continue: Callable[[], bool],
 ) -> bool:
-    """Try one low-priority acquisition under a single deadline for reads and persistence.
+    """Try one low-priority acquisition at normal private REST pacing.
+
+    The deadline covers six requests, including their usual three-second
+    spacing, time for priority reads, and the short evidence write.
 
     Args:
         repository: Database used only after the external lookup is complete.

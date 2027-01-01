@@ -254,9 +254,19 @@ async def test_oversized_proof_is_rejected_before_it_is_written(
         _PROOF.dump_json(_group("b")).decode(),
         _PROOF.dump_json(_group("a", "other-order")).decode(),
         _PROOF.dump_json(replace(_group("a"), position_id="é" * 33000)).decode(),
+        _PROOF.dump_json(replace(_group("a"), cost=Decimal("4"))).decode(),
+        _PROOF.dump_json(
+            replace(
+                _group("a"),
+                members=(
+                    replace(_group("a").members[0], time=_TRADE_TIME + 1),
+                    _group("a").members[1],
+                ),
+            )
+        ).decode(),
         "{",
     ],
-    ids=("aggregate", "order", "utf8-bytes", "malformed-json"),
+    ids=("aggregate", "order", "utf8-bytes", "total", "time", "malformed-json"),
 )
 async def test_inconsistent_persisted_proof_cannot_be_read(
     session: AsyncSession, scope: MarginCashPendingScope, payload: str

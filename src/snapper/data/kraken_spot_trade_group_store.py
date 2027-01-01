@@ -13,9 +13,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.models import KrakenSpotTradeGroupEvidence
 from snapper.infrastructure.exchanges.kraken_spot_consolidation import KrakenSpotTradeGroup
+from snapper.infrastructure.exchanges.kraken_spot_consolidation import validate_spot_trade_group
 
 _GROUP = TypeAdapter(KrakenSpotTradeGroup)
 _MAX_PROOF_BYTES = 64 * 1024
+
+
+def _validate(group: KrakenSpotTradeGroup) -> None:
+    """Keep the persistent rejection reason stable across native invariant failures."""
+    try:
+        validate_spot_trade_group(group)
+    except ValueError as exc:
+        raise ValueError("invalid_consolidated_trade_evidence") from exc
 
 
 def _scope(scope: MarginCashPendingScope) -> dict[str, str | datetime]:
@@ -35,6 +44,7 @@ def _restore(row: KrakenSpotTradeGroupEvidence) -> KrakenSpotTradeGroup:
     group = _GROUP.validate_json(row.proof_json)
     if (group.order_id, group.aggregate_trade_id) != (row.order_id, row.aggregate_refid):
         raise ValueError("invalid_consolidated_trade_evidence")
+    _validate(group)
     return group
 
 
@@ -48,7 +58,7 @@ async def load_spot_trade_group_evidence(
     if not refids:
         return ()
     model = KrakenSpotTradeGroupEvidence
-    groups = []
+    groups: list[KrakenSpotTradeGroup] = []
     for batch in batched(sorted(refids), 500, strict=False):
         query = (
             select(model)
@@ -71,6 +81,7 @@ async def store_spot_trade_group_evidence(
 
     An identical retry is a no-op. Conflicting membership rolls back the entire
     batch. The caller verifies the active credential and observation before writing.
+    Select possible overlaps by encoded identity, then compare the parsed proofs.
     """
     if not groups:
         return
@@ -82,8 +93,6 @@ async def store_spot_trade_group_evidence(
         for group in groups
         for identity in (*group.ledger_ids, *(part.trade_id for part in group.members))
     }
-    # Preselect potential conflicts across different orders without loading all proofs.
-    # Compare parsed member and ledger identities below, since other fields may contain a token.
     overlaps = [
         model.proof_json.contains(json.dumps(identity, ensure_ascii=False), autoescape=True)
         for identity in sorted(identities)
@@ -127,6 +136,7 @@ async def store_spot_trade_group_evidence(
         payload = _GROUP.dump_json(group)
         if len(payload) > _MAX_PROOF_BYTES:
             raise ValueError("invalid_consolidated_trade_evidence")
+        _validate(group)
         session.add(
             model(
                 **keys,

@@ -45,6 +45,7 @@ from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 from snapper.data.repository_types import VenueAccountAttemptRow
 
 _SETTLE_SLEEP_MARGIN_S = 0.05
+_SETTLE_TIMEOUT_S = 20
 _TRANSIENT_REASONS = frozenset(
     {
         "account_identity_unavailable",
@@ -205,22 +206,23 @@ async def _settle(
     pending = result.pending
     if pending is None or result.receipt is None or not cycle.owns(pending):
         return MarginCashProcessingResult("incomplete", "capture_superseded")
-    catalog = await asyncio.to_thread(margin_cash_asset_catalog, watch.client)
-    if watch.order_changed():
-        return MarginCashProcessingResult("incomplete", "order_interrupted_capture")
-    session, sequence = watch.next_evaluation()
-    process = partial(
-        process_margin_cash_receipt,
-        cycle.repository,
-        cycle.identity.wallet_public_id,
-        result.receipt,
-        pending_capture_public_id=pending.public_id,
-        evaluation_session_id=session,
-        evaluation_sequence_id=sequence,
-        asset_catalog=catalog,
-        order_interrupted=watch.order_changed,
-    )
-    outcome = await process(evaluated_at=cycle.clock())
+    async with asyncio.timeout(_SETTLE_TIMEOUT_S):
+        catalog = await asyncio.to_thread(margin_cash_asset_catalog, watch.client)
+        if watch.order_changed():
+            return MarginCashProcessingResult("incomplete", "order_interrupted_capture")
+        session, sequence = watch.next_evaluation()
+        process = partial(
+            process_margin_cash_receipt,
+            cycle.repository,
+            cycle.identity.wallet_public_id,
+            result.receipt,
+            pending_capture_public_id=pending.public_id,
+            evaluation_session_id=session,
+            evaluation_sequence_id=sequence,
+            asset_catalog=catalog,
+            order_interrupted=watch.order_changed,
+        )
+        outcome = await process(evaluated_at=cycle.clock())
     gap = outcome.trade_group_gap
     if gap is None:
         return outcome
@@ -238,7 +240,8 @@ async def _settle(
     )
     if not captured or not can_continue():
         return outcome
-    return await process(evaluated_at=cycle.clock())
+    async with asyncio.timeout(_SETTLE_TIMEOUT_S):
+        return await process(evaluated_at=cycle.clock())
 
 
 async def _run_cycle(
@@ -248,8 +251,7 @@ async def _run_cycle(
     reason = "capture_superseded"
     try:
         observation = await _observe(cycle, watch, boundary)
-        async with asyncio.timeout(20):
-            outcome = await _settle(cycle, watch, observation)
+        outcome = await _settle(cycle, watch, observation)
         reason = outcome.reason or reason
         return outcome
     finally:

@@ -4,6 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 from typing import cast
@@ -50,6 +51,8 @@ class LocalCashExecutionRow:
     numeric_provenance: str | None
     leverage: int | None = None
     venue_order_id: str | None = None
+    trade_id: str | None = None
+    executed_at: datetime | None = None
 
 
 @dataclass(frozen=True)

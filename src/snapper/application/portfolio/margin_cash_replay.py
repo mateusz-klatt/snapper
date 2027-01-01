@@ -335,15 +335,37 @@ def _add_cash_fill(
         legs[refid, asset] = _Leg(previous.amount + sign * amount, previous.fee + charge)
 
 
+def _require_group_postings(rows: list[VenueLedgerEntryRecord], ledger_ids: set[str]) -> None:
+    """Keep the original settlement bound while separately replaying later margin charges."""
+    settlement = [row for row in rows if row.ledger_type in {"trade", "margin"}]
+    _require(
+        bool(settlement) and ledger_ids <= {row.venue_ledger_id for row in rows},
+        "unproven_trade_group",
+    )
+    later = [row for row in rows if row.venue_ledger_id not in ledger_ids]
+    if not later:
+        return
+    _require(any(row.ledger_type == "margin" for row in settlement), "unproven_trade_group")
+    settled_at = max(_number(row.ledger_time_text) for row in settlement)
+    _require(
+        all(
+            row.ledger_type in {"rollover", "collateralconversion"}
+            and _number(row.ledger_time_text) > settled_at
+            for row in later
+        ),
+        "unproven_trade_group",
+    )
+
+
 def _group_references(replay: CashReplay) -> dict[str, str]:
     """Bind only distinct, complete groups to the native rows named by their proof."""
     if not replay.trade_groups:
         return {}
     local_refs = {fill.refid for fill in replay.fills}
-    native_ids: dict[str, set[str]] = {}
+    native_rows: dict[str, list[VenueLedgerEntryRecord]] = {}
     for posting in replay.postings:
         row = posting.entry
-        native_ids.setdefault(row.refid, set()).add(row.venue_ledger_id)
+        native_rows.setdefault(row.refid, []).append(row)
     aggregate_refs: set[str] = set()
     refs: dict[str, str] = {}
     for group in replay.trade_groups:
@@ -358,15 +380,14 @@ def _group_references(replay: CashReplay) -> dict[str, str]:
             len(members) == len(group.member_refids) >= 2
             and members <= local_refs
             and members.isdisjoint(refs)
-            and members.isdisjoint(native_ids),
+            and members.isdisjoint(native_rows),
             "unproven_trade_group",
         )
         _require(
-            bool(ledger_ids)
-            and len(ledger_ids) == len(group.ledger_ids)
-            and ledger_ids == native_ids.get(aggregate),
+            bool(ledger_ids) and len(ledger_ids) == len(group.ledger_ids),
             "unproven_trade_group",
         )
+        _require_group_postings(native_rows.get(aggregate, []), ledger_ids)
         aggregate_refs.add(aggregate)
         refs.update(dict.fromkeys(members, aggregate))
     return refs
@@ -400,7 +421,7 @@ def _add_leveraged_fill(
 
 def _local_legs(
     anchor: CashCut, replay: CashReplay, rules: dict[CashAsset, CashHalfUpPolicy]
-) -> tuple[_Legs, list[LeveragedTrade]]:
+) -> tuple[_Legs, list[LeveragedTrade], dict[str, list[Decimal]]]:
     """Cover every local sequence exactly once with distinct venue trade identities.
 
     Trades with leverage come back on their own, because they have no legs.
@@ -411,6 +432,7 @@ def _local_legs(
     trades: dict[str, LeveragedTrade] = {}
     group_refs = _group_references(replay)
     first_members: dict[str, CashFill] = {}
+    group_fees: dict[str, list[Decimal]] = {}
     for sequence, fill in enumerate(replay.fills, start=anchor.source_watermark + 1):
         _require(fill.wallet_public_id == anchor.wallet_public_id, "foreign_fill")
         _require(
@@ -426,8 +448,31 @@ def _local_legs(
             _add_cash_fill(legs, fill, rules, amounts, refid)
         else:
             _add_leveraged_fill(trades, refid, fill, amounts)
+            if refid != fill.refid:
+                group_fees.setdefault(refid, []).append(amounts[2])
     _require(all(leg.amount != 0 for leg in legs.values()), "zero_posted_amount")
-    return legs, list(trades.values())
+    return legs, list(trades.values()), group_fees
+
+
+def _require_margin_group_rounding(
+    group_fees: dict[str, list[Decimal]],
+    postings: list[CashPosting],
+    rules: dict[CashAsset, CashHalfUpPolicy],
+) -> None:
+    """Refuse a margin group when the two observed fee rounding methods disagree."""
+    if not group_fees:
+        return
+    for posting in postings:
+        row = posting.entry
+        fees = group_fees.get(row.refid)
+        if row.ledger_type != "margin" or fees is None:
+            continue
+        asset = CashAsset(posting.stream, row.aclass, row.asset)
+        _require(asset in rules, "missing_posting_rule")
+        scale = rules[asset].fee_decimals
+        total = sum(fees, Decimal(0))
+        per_fill = sum(_posted(fee, scale) for fee in fees)
+        _require(per_fill == _posted(total, scale), "rounding_unproven")
 
 
 def _native_key(
@@ -649,7 +694,7 @@ def _compare(replay: CashReplay) -> CashResult:
     count = replay.current.source_watermark - anchor.source_watermark
     _require(count == len(replay.fills), "missing_executions")
     rules = _posting_rules(replay.interval)
-    local, trades = _local_legs(anchor, replay, rules)
+    local, trades, group_fees = _local_legs(anchor, replay, rules)
     native, leveraged = _native_legs(
         replay,
         anchor,
@@ -658,6 +703,7 @@ def _compare(replay: CashReplay) -> CashResult:
         frozenset(local.keys()),
     )
     _require(local.keys() == native.keys(), "unattributed_trade_legs")
+    _require_margin_group_rounding(group_fees, leveraged, rules)
     for (_, asset), leg in local.items():
         expected[asset] += leg.amount - leg.fee
     _credit_rewards(expected, replay)

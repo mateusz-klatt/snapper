@@ -20,6 +20,7 @@ CONTRADICTORY_MARGIN_CASH_REASONS = frozenset(
         "duplicate_balance",
         "flexline_posting_unsupported",
         "inventory_coverage",
+        "invalid_consolidated_trade_evidence",
         "margin_conversion_rate_unproven",
         "margin_conversion_unproven",
         "margin_execution",

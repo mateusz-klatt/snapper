@@ -19,6 +19,7 @@ from snapper.infrastructure.exchanges.kraken_spot_consolidation import KrakenSpo
 
 _PAIR: JsonObject = {"ETH-EUR": {"rest_id": "XETHZEUR"}}
 _AT = Decimal("2.125")
+_EXECUTED_AT = datetime(1970, 1, 1, 0, 0, 2, 125000, tzinfo=UTC)
 _WHEN = datetime(2026, 12, 31, tzinfo=UTC)
 _FIRST = LocalCashExecutionRow(
     "wallet",
@@ -36,7 +37,10 @@ _FIRST = LocalCashExecutionRow(
     None,
     "order",
 )
-_FILLS = (_FIRST, replace(_FIRST, scope_sequence=2, refid="part-2"))
+_FILLS = (
+    replace(_FIRST, trade_id="1", executed_at=_EXECUTED_AT),
+    replace(_FIRST, scope_sequence=2, refid="part-2", trade_id="part-2"),
+)
 _GROUP = KrakenSpotTradeGroup(
     "order",
     "aggregate",
@@ -117,6 +121,8 @@ def test_stored_native_proof_binds_exact_local_parts() -> None:
         replace(_FIRST, size_decimal="2"),
         replace(_FIRST, counter_amount_decimal="3"),
         replace(_FIRST, fee_decimal="0.6"),
+        replace(_FIRST, trade_id="11"),
+        replace(_FIRST, executed_at=_WHEN),
     ],
 )
 def test_local_conflicting_fill_cannot_use_native_group(first: LocalCashExecutionRow) -> None:

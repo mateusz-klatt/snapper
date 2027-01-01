@@ -40,7 +40,6 @@ from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import Symbol
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
@@ -183,7 +182,8 @@ async def _store_fills(run: _Run, *, split: bool = False) -> None:
                         mode="live",
                         scope_sequence=sequence,
                         exec_id=fill_id,
-                        trade_id=str(sequence),
+                        trade_id=str(10 + sequence if fill_id in _PARTS else sequence),
+                        executed_at=filled_at.replace(microsecond=250000),
                         side=side,
                         status="filled",
                         price=float(cost) * 100,
@@ -380,15 +380,15 @@ async def test_a_trade_with_leverage_reaches_the_accounts_page(
     }
 
 
-@pytest.mark.parametrize("source_stable", [True, False])
+@pytest.mark.parametrize("evidence", ["stable", "changed", "out_of_window"])
 async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
-    run: _Run, source_stable: bool
+    run: _Run, evidence: str
 ) -> None:
     """Repair a failed comparison when Kraken proves the aggregate membership.
 
     Given: Two raw opening fills and one ledger group, followed by a regular leveraged close.
-    When: The same interval is compared after proof, with either stable or changing evidence.
-    Then: Only stable evidence permits a match against the original opening cut.
+    When: The same interval is compared with stable, changing or future evidence.
+    Then: Only stable evidence for the original interval permits a match.
     """
     async with run.repository.session() as session, session.begin():
         opening = await _capture(session, run, 1, 90, _BEFORE)
@@ -409,6 +409,8 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
     assert before.trade_group_gap.candidate_order_ids == frozenset({_OPEN_ORDER})
 
     trade_time = Decimal(int(run.origin.timestamp()) + 108) + Decimal("0.25")
+    if evidence == "out_of_window":
+        trade_time += Decimal(200)
     proof = KrakenSpotTradeGroup(
         _OPEN_ORDER,
         _OPEN,
@@ -462,13 +464,13 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
         request: processing._Processing,
         scope: MarginCashPendingScope,
         executions: tuple[LocalCashExecutionRow, ...],
-        postings: tuple[VenueLedgerEntryRecord, ...],
+        window: processing._TradeGroupWindow,
     ) -> BoundSpotTradeGroups:
         """Simulate a different retained proof when the pinned writer rereads it."""
         nonlocal reads
         reads += 1
-        bound = await read_groups(session, request, scope, executions, postings)
-        if reads > 1 and not source_stable:
+        bound = await read_groups(session, request, scope, executions, window)
+        if reads > 1 and evidence == "changed":
             return replace(bound, source_digest="changed")
         return bound
 
@@ -480,7 +482,7 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
                 PortfolioMarginCashCertificate.closing_cut_public_id == closing
             )
         )
-    if source_stable:
+    if evidence == "stable":
         assert after.status == "matched", after.reason
         assert after.evaluation is not None
         assert certificate is not None and certificate.opening_cut_public_id == opening

@@ -108,6 +108,10 @@ _REASON = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _SETTLEMENT_DELAY = Decimal(60)
 _MAX_VERDICT_WRITES = 3
 _POSTING_REFUSALS = frozenset({"unsupported_posting", "flexline_posting_unsupported"})
+_INVALID_GROUP = "invalid_consolidated_trade_evidence"
+_GROUP_REFUSALS = frozenset(
+    {"ambiguous_trade_group", "inconsistent_trade_group", "unproven_trade_group"}
+)
 _REOPEN_WITH_WINDOW = MARGIN_CASH_REOPEN_WITH_WINDOW
 _REOPEN_WITHOUT_WINDOW = MARGIN_CASH_REOPEN_WITHOUT_WINDOW
 _PROCESSING_ERRORS = (
@@ -421,24 +425,47 @@ def _manifest(history: NativeWindowProof, trade_group_digest: str | None = None)
     return hashlib.sha256(payload).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class _TradeGroupWindow:
+    """The precise execution interval and its independently booked postings."""
+
+    postings: tuple[VenueLedgerEntryRecord, ...]
+    opening_time: Decimal
+    closing_time: Decimal
+
+
+def _trade_group_window(
+    postings: tuple[VenueLedgerEntryRecord, ...], start: str, end: str
+) -> _TradeGroupWindow:
+    """Keep the half-open native window together with its scoped postings."""
+    return _TradeGroupWindow(
+        spot_trade_postings(postings, start, end), Decimal(start), Decimal(end)
+    )
+
+
 async def _trade_groups(
     session: AsyncSession,
     request: _Processing,
     scope: MarginCashPendingScope,
     executions: tuple[LocalCashExecutionRow, ...],
-    postings: tuple[VenueLedgerEntryRecord, ...],
+    window: _TradeGroupWindow,
 ) -> BoundSpotTradeGroups:
     """Read immutable membership for unresolved native trade references in this prefix."""
     local_refs = {fill.refid for fill in executions}
     refs = frozenset(
         row.refid
-        for row in postings
+        for row in window.postings
         if row.ledger_type in {"trade", "margin"} and row.refid not in local_refs
     )
-    proofs = await load_spot_trade_group_evidence(
-        session, scope, refs, request.options["evaluated_at"]
-    )
-    return bind_spot_trade_groups(proofs, executions, request.catalog.native_pairs)
+    try:
+        proofs = await load_spot_trade_group_evidence(
+            session, scope, refs, request.options["evaluated_at"]
+        )
+        if any(not window.opening_time < proof.time <= window.closing_time for proof in proofs):
+            raise ValueError(_INVALID_GROUP)
+        return bind_spot_trade_groups(proofs, executions, request.catalog.native_pairs)
+    except (ValueError, DecimalException) as exc:
+        raise _IncompleteProcessingError(_INVALID_GROUP) from exc
 
 
 def _require_account_balance_agreement(
@@ -830,13 +857,13 @@ def _verifier(
                 closing_scope_sequence=verified.settled.source_watermark,
                 as_of=request.options["evaluated_at"],
             )
-            postings = spot_trade_postings(
+            window = _trade_group_window(
                 history.postings, anchor.cutoff_text, verified.settled.cutoff_text
             )
-            bound = await _trade_groups(session, request, pending.scope, executions, postings)
+            bound = await _trade_groups(session, request, pending.scope, executions, window)
             current_digest = bound.source_digest
             if current_digest != trade_group_digest:
-                raise _IncompleteProcessingError("invalid_consolidated_trade_evidence")
+                raise _IncompleteProcessingError(_INVALID_GROUP)
         evidence = MarginCashVerdictVerification(
             settled=verified.settled,
             loan_evidence=verified.loan_evidence,
@@ -1013,10 +1040,10 @@ async def _prepare_verdict(
         closing_scope_sequence=verified.settled.source_watermark,
         as_of=request.options["evaluated_at"],
     )
-    postings = spot_trade_postings(
+    window = _trade_group_window(
         history.postings, anchor.settled.cutoff_text, verified.settled.cutoff_text
     )
-    bound = await _trade_groups(session, request, pending.scope, executions, postings)
+    bound = await _trade_groups(session, request, pending.scope, executions, window)
     comparison = compare_margin_cash(
         MarginCashComparisonRequest(
             opening=anchor,
@@ -1035,11 +1062,12 @@ async def _prepare_verdict(
         )
     )
     if comparison.status == "incomplete":
-        if comparison.reason == "unattributed_trade_legs":
-            gap = spot_trade_group_gap(executions, postings, bound)
+        if comparison.reason in {"unattributed_trade_legs", "zero_posted_amount"}:
+            gap = spot_trade_group_gap(executions, window.postings, bound)
             if gap is not None:
                 raise _SpotTradeGroupLookupError(SpotTradeGroupGap(pending.scope, *gap))
-        raise _IncompleteProcessingError(comparison.reason or "cash_comparison_unproven")
+        reason = _INVALID_GROUP if comparison.reason in _GROUP_REFUSALS else comparison.reason
+        raise _IncompleteProcessingError(reason or "cash_comparison_unproven")
     tip = await request.repository.get_spot_execution_chain_tip(
         request.wallet,
         "kraken",

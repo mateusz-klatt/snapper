@@ -136,6 +136,30 @@ async def test_exact_lookup_skips_an_occupied_private_nonce(
     assert transport.calls == []
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"error":[],"result":{"row":{},"row":{"time":1.25}}}',
+        b'{"error":[],"result":{"row":{"time":NaN}}}',
+    ],
+    ids=["duplicate-result-key", "nonfinite-number"],
+)
+async def test_exact_lookup_rejects_ambiguous_wire_json(
+    private_client: tuple[KrakenExchangeClient, _PrivateTransport], payload: bytes
+) -> None:
+    """Reject ambiguous native evidence before interpreting a trade identity or amount.
+
+    Given: An authenticated HTTP reply with duplicate keys or a nonfinite numeric value.
+    When: The exact trade-group path decodes the native text.
+    Then: The shared strict JSON parser refuses it after one private request.
+    """
+    client, transport = private_client
+    transport.entity = payload
+    with pytest.raises(ValueError, match="Kraken private lookup envelope is malformed"):
+        await client.read_spot_trade_group_lookup("QueryTrades", _PARAMS)
+    assert transport.calls == [("QueryTrades", 1.0)]
+
+
 async def test_exact_lookup_restores_socket_timeout_and_redacts_a_ccxt_error(
     private_client: tuple[KrakenExchangeClient, _PrivateTransport],
 ) -> None:

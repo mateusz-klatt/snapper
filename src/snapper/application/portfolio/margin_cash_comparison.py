@@ -263,6 +263,7 @@ def _certificate_request(request: MarginCashComparisonRequest) -> CashCertificat
             closing_balances=closing_balances.balances,
             executions=request.executions,
             postings=postings,
+            trade_groups=request.trade_groups,
         )
     )
     evidence = assets.evidence

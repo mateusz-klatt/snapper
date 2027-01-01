@@ -139,6 +139,9 @@ from snapper.infrastructure.exchanges.execution_observation_capture import (
     build_private_execution_observation,
 )
 from snapper.infrastructure.exchanges.execution_wire_receipts import (
+    decode_private_execution_receipt,
+)
+from snapper.infrastructure.exchanges.execution_wire_receipts import (
     install_private_execution_wire_capture,
 )
 from snapper.infrastructure.exchanges.execution_wire_receipts import is_execution_control_message
@@ -1408,7 +1411,7 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _decode_ledger_json(payload: str) -> object:
         """Preserve native fractional timestamps for the scoped trade-group proof."""
         if _EXACT_TRADE_GROUP_READ.get():
-            return json.loads(payload, parse_float=Decimal)
+            return decode_private_execution_receipt(payload)
         return json.loads(payload)
 
     def _close_ledger_ccxt_session(self) -> None:
@@ -3941,9 +3944,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if operation not in {"QueryOrders", "QueryTrades"}:
             raise ValueError("Unsupported Kraken Spot trade group history lookup")
+        wire_params = {
+            key: str(value).lower() if isinstance(value, bool) else value
+            for key, value in params.items()
+        }
         token = _EXACT_TRADE_GROUP_READ.set(True)
         try:
-            return await self._read_oneshot_private_result(operation, params, queue=False)
+            return await self._read_oneshot_private_result(operation, wire_params, queue=False)
         finally:
             _EXACT_TRADE_GROUP_READ.reset(token)
 

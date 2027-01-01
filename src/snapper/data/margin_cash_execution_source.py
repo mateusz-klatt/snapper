@@ -67,6 +67,8 @@ def _cash_row(
         numeric_provenance=execution.numeric_provenance,
         leverage=leverage,
         venue_order_id=order_id,
+        trade_id=execution.trade_id,
+        executed_at=execution.executed_at,
     )
 
 

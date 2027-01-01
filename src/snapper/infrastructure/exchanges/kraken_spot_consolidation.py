@@ -213,6 +213,62 @@ def _sum_matches(values: Iterable[Decimal], total: Decimal) -> bool:
         return sum(values, Decimal(0)) == total
 
 
+def _validate_retained_member(member: KrakenSpotTradeMember, time: Decimal) -> None:
+    """Check independent execution fields that remain available after capture."""
+    _identifier(member.trade_id)
+    for amount in (member.time, member.volume, member.cost, member.fee, member.margin):
+        _decimal(amount)
+    if member.price is not None and _decimal(member.price) <= 0:
+        raise ValueError("Invalid Kraken member price")
+    if (
+        member.trade_number <= 0
+        or member.time != time
+        or member.volume <= 0
+        or member.cost < 0
+        or member.margin < 0
+        or member.maker is True
+    ):
+        raise ValueError("Invalid Kraken constituent evidence")
+
+
+def validate_spot_trade_group(group: KrakenSpotTradeGroup) -> None:
+    """Validate intrinsic membership again before retaining or restoring a group.
+
+    Args:
+        group: Evidence from authenticated native reads or immutable storage.
+
+    Raises:
+        ValueError: If the retained identifiers, execution fields or totals disagree.
+    """
+    for identifier in (group.order_id, group.aggregate_trade_id, group.pair, group.position_id):
+        _identifier(identifier)
+    ledger_ids = _identifiers(list(group.ledger_ids))
+    members = group.members
+    identities = (group.aggregate_trade_id, *ledger_ids, *(part.trade_id for part in members))
+    if (
+        len(members) < 2
+        or len(set(identities)) != len(identities)
+        or len({part.trade_number for part in members}) != len(members)
+        or _decimal(group.time) <= 0
+        or group.leverage == 1
+        or group.leverage < 0
+    ):
+        raise ValueError("Invalid Kraken group identities or scope")
+    for part in members:
+        _validate_retained_member(part, group.time)
+    try:
+        exact = (
+            _sum_matches((part.volume for part in members), _decimal(group.volume))
+            and _sum_matches((part.cost for part in members), _decimal(group.cost))
+            and _sum_matches((part.fee for part in members), _decimal(group.fee))
+            and _sum_matches((part.margin for part in members), _decimal(group.margin))
+        )
+    except DecimalException as exc:
+        raise ValueError("Invalid Kraken group arithmetic") from exc
+    if not exact:
+        raise ValueError("Kraken aggregate totals do not match its constituents")
+
+
 def _constituents(
     individuals: _OrderView, shared: set[str], trades: dict[str, _Trade]
 ) -> dict[_TradeBucket, list[_Trade]]:
@@ -245,16 +301,7 @@ def _group(aggregate: _Trade, members: list[_Trade], order_id: str) -> KrakenSpo
         for item in members
     ):
         raise ValueError("Conflicting Kraken group attributes")
-    fills = tuple(item.member for item in members)
-    matched = (
-        _sum_matches((member.volume for member in fills), total.volume)
-        and _sum_matches((member.cost for member in fills), total.cost)
-        and _sum_matches((member.fee for member in fills), total.fee)
-        and _sum_matches((member.margin for member in fills), total.margin)
-    )
-    if not matched:
-        raise ValueError("Kraken aggregate totals do not match its constituents")
-    return KrakenSpotTradeGroup(
+    group = KrakenSpotTradeGroup(
         order_id=order_id,
         aggregate_trade_id=total.trade_id,
         pair=aggregate.bucket.pair,
@@ -267,8 +314,10 @@ def _group(aggregate: _Trade, members: list[_Trade], order_id: str) -> KrakenSpo
         fee=total.fee,
         margin=total.margin,
         ledger_ids=ledger_ids,
-        members=fills,
+        members=tuple(item.member for item in members),
     )
+    validate_spot_trade_group(group)
+    return group
 
 
 def _partition(

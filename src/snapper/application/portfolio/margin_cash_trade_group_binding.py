@@ -12,6 +12,7 @@ from snapper.application.portfolio.margin_cash_certificate import LocalCashExecu
 from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.infrastructure.exchanges.kraken_ledger import _unix_decimal_to_utc
 from snapper.infrastructure.exchanges.kraken_spot_consolidation import KrakenSpotTradeGroup
 
 
@@ -121,6 +122,11 @@ def bind_spot_trade_groups(
                 or fill.side != proof.side
                 or (fill.leverage if fill.leverage is not None else 0) != proof.leverage
                 or fill.numeric_provenance != "venue_raw"
+                or fill.trade_id not in {None, part.trade_id, str(part.trade_number)}
+                or (
+                    fill.executed_at is not None
+                    and fill.executed_at != _unix_decimal_to_utc(part.time)
+                )
                 or _raw_decimal(fill.size_decimal) != part.volume
                 or _raw_decimal(fill.counter_amount_decimal) != part.cost
                 or _raw_decimal(fill.fee_decimal) != part.fee

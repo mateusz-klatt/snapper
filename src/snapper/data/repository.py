@@ -763,6 +763,7 @@ MARGIN_CASH_REOPEN_WITH_WINDOW: Final[frozenset[str]] = frozenset(
         "unsupported_posting",
         "flexline_posting_unsupported",
         "unattributed_trade_legs",
+        "invalid_consolidated_trade_evidence",
         "margin_conversion_rate_unproven",
         "margin_conversion_unproven",
         "margin_fill_order_unproven",

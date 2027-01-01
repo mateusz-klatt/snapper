@@ -1,21 +1,28 @@
 """Exercise bounded Kraken trade-group capture with synthetic reads and a real wallet fence."""
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs
 
 import ccxt
 import pytest
+import requests
+from requests.adapters import HTTPAdapter
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio import margin_cash_poll
 from snapper.application.portfolio import margin_cash_trade_group_capture as capture
 from snapper.application.portfolio.margin_cash_trade_group_capture import SpotTradeGroupGap
+from snapper.config.credentials import CredentialVersion
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.data.kraken_spot_trade_group_store import load_spot_trade_group_evidence
 from snapper.data.margin_capture_binding import load_margin_capture_binding
@@ -30,6 +37,9 @@ from tests.data.test_margin_capture_binding import capture_database
 from tests.helpers.order_resolution import NOW
 from tests.helpers.order_resolution import SESSION
 from tests.helpers.order_resolution import WALLET
+from tests.infrastructure.exchanges.implementations.test_kraken_spot_trade_group_lookup import (
+    _PrivateTransport,
+)
 from tests.infrastructure.exchanges.test_kraken_spot_consolidation import _ORDER
 from tests.infrastructure.exchanges.test_kraken_spot_consolidation import _TIME
 from tests.infrastructure.exchanges.test_kraken_spot_consolidation import _Venue
@@ -54,7 +64,6 @@ class _Capture:
             credential_timestamp=scope.credential_timestamp,
             public_api_origin="https://api.kraken.com",
         )
-        self.client.private_rest_busy.return_value = False
         self.client.read_spot_trade_group_lookup.side_effect = self.venue.read
 
     async def run(self) -> bool:
@@ -133,18 +142,112 @@ async def test_exact_provider_group_is_read_before_any_wallet_fence(cycle: _Capt
     assert stored.ledger_ids == ("ledger-1",)
 
 
-@pytest.mark.parametrize("stop", ["guard", "busy", "key", "empty"])
+class _PacedTransport(_PrivateTransport):
+    """Record actual HTTP dispatch and serve exact synthetic Kraken envelopes."""
+
+    def __init__(self) -> None:
+        """Keep the ordinary native fixture and a chronological trace of signed calls."""
+        super().__init__()
+        self.venue = _Venue()
+        self.trace: list[tuple[str, str, str | None, float]] = []
+
+    def send(self, request: requests.PreparedRequest, **options: object) -> requests.Response:
+        """Mock the HTTP response while the installed adapter decodes native numbers."""
+        assert request.url is not None and "/0/private/" in request.url
+        body = request.body
+        assert isinstance(body, (str, bytes))
+        params = parse_qs(body.decode() if isinstance(body, bytes) else body)
+        assert params["nonce"][0].isdigit() and request.headers.get("API-Sign")
+        operation = request.url.rsplit("/", 1)[-1]
+        refid = params["txid"][0]
+        consolidation = params.get("consolidate_taker", [None])[0]
+        self.trace.append((operation, refid, consolidation, monotonic()))
+        result: dict[str, object]
+        if operation == "QueryOrders":
+            assert refid == _ORDER and consolidation in ("true", "false")
+            assert params["trades"] == ["true"]
+            result = {
+                _ORDER: {
+                    "status": "closed",
+                    "vol_exec": self.venue.executed,
+                    "cost": "3.05985",
+                    "fee": "0.02509",
+                    "trades": self.venue.true if consolidation == "true" else self.venue.false,
+                }
+            }
+        else:
+            assert operation == "QueryTrades"
+            assert params["ledgers"] == ["true"]
+            result = {key: self.venue.rows[key] for key in refid.split(",")}
+        payload = json.dumps({"error": [], "result": result}, default=str)
+        self.entity = payload.replace(f'"{_TIME}"', str(_TIME)).encode()
+        return super().send(request, **options)
+
+
+async def test_real_kraken_pacing_can_complete_the_spot_group_capture(
+    cycle: _Capture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retain production pacing and complete four real adapter calls inside the capture cap.
+
+    Given: The default Kraken client, an occupied private turn and synthetic group replies.
+    When: The background capture uses its production budget apart from cash settlement.
+    Then: The capture yields first, then four paced requests save the exact membership.
+    """
+    transport = _PacedTransport()
+    monkeypatch.setattr(HTTPAdapter, "send", transport.send)
+    client = KrakenExchangeClient(api_key="test-key", api_secret="c2VjcmV0")
+    scope = cycle.gap.scope
+    client.bind_execution_identity(
+        scope.wallet_public_id,
+        CredentialVersion(
+            scope.credential_public_id,
+            scope.wallet_public_id,
+            scope.exchange,
+            "api_key_secret",
+            scope.credential_timestamp,
+        ),
+    )
+    assert margin_cash_poll._SETTLE_TIMEOUT_S == 20
+    assert capture._CAPTURE_TIMEOUT_S == 28
+    try:
+        start = monotonic()
+        async with client._private_rest_lock:
+            task = asyncio.create_task(
+                capture.capture_spot_trade_group_evidence(
+                    cycle.repo, client, cycle.gap, lambda: cycle.usable
+                )
+            )
+            await asyncio.sleep(0)
+            yielded = not task.done() and not transport.trace
+        assert await task
+        assert yielded
+        assert monotonic() - start < capture._CAPTURE_TIMEOUT_S
+    finally:
+        await client.disconnect()
+
+    assert [(operation, refid, mode) for operation, refid, mode, _ in transport.trace] == [
+        ("QueryTrades", "group", None),
+        ("QueryOrders", _ORDER, "false"),
+        ("QueryOrders", _ORDER, "true"),
+        ("QueryTrades", "part-a,part-b,group", None),
+    ]
+    times = [stamp for _, _, _, stamp in transport.trace]
+    assert all(later - earlier >= 2.8 for earlier, later in zip(times[:-1], times[1:], strict=True))
+    assert [timeout for _, timeout in transport.calls] == [1.0] * 4
+    (stored,) = await cycle.saved()
+    assert stored.time == _TIME and stored.ledger_ids == ("ledger-1",)
+
+
+@pytest.mark.parametrize("stop", ["guard", "key", "empty"])
 async def test_initial_veto_skips_all_private_reads(cycle: _Capture, stop: str) -> None:
     """Leave the venue untouched when the initial budget or binding is not usable.
 
     Given: A known gap on a live wallet.
-    When: The client is busy, the key differs, the cycle is interrupted or no candidate exists.
+    When: The key differs, the cycle is interrupted or no candidate exists.
     Then: Nothing reaches Kraken and no proof is saved.
     """
     if stop == "guard":
         cycle.usable = False
-    elif stop == "busy":
-        cycle.client.private_rest_busy.return_value = True
     elif stop == "key":
         cycle.client.execution_client_selection.return_value = None
     else:

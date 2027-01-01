@@ -745,23 +745,35 @@ _MARGIN_TRIP = replace(
 )
 
 
-def test_consolidated_margin_replays_one_native_event_for_each_settlement() -> None:
-    """Settle a fully closed leveraged cycle from two multi-fill consolidated trades.
+@pytest.mark.parametrize(
+    ("buy_fees", "group_sell", "reason"),
+    [
+        (("0.01004", "0.00996"), True, None),
+        (("0.01004", "0.00996"), False, None),
+        (("0.01005", "0.00995"), True, "rounding_unproven"),
+    ],
+)
+def test_consolidated_margin_replays_one_native_event_for_each_settlement(
+    buy_fees: tuple[str, str], group_sell: bool, reason: str | None
+) -> None:
+    """Settle a leveraged cycle with a consolidated opening and either kind of close.
 
-    Given two parts per settlement with original execution IDs and exact unrounded fees,
-    When each group resolves to a single native margin row without constituent postings,
-    Then the existing settlement rounding yields the verified closing balance.
+    Given a split buy and a split or single sell with exact unrounded fees,
+    When the original executions reconcile against one native margin row per trade,
+    Then the closing balance is verified only if fee rounding gives the same total both ways.
     """
     buy, sell = _MARGIN_TRIP.fills
-    fills = (
-        replace(buy, refid="b1", size_text="0.4", counter_amount_text="39.995", fee_text="0.01005"),
+    fills: tuple[CashFill, ...] = (
+        replace(
+            buy, refid="b1", size_text="0.4", counter_amount_text="39.995", fee_text=buy_fees[0]
+        ),
         replace(
             buy,
             refid="b2",
             scope_sequence=9,
             size_text="0.6",
             counter_amount_text="60.005",
-            fee_text="0.00995",
+            fee_text=buy_fees[1],
         ),
         replace(
             sell,
@@ -769,7 +781,7 @@ def test_consolidated_margin_replays_one_native_event_for_each_settlement() -> N
             scope_sequence=10,
             size_text="0.4",
             counter_amount_text="40.005",
-            fee_text="0.01005",
+            fee_text="0.01004",
         ),
         replace(
             sell,
@@ -777,23 +789,108 @@ def test_consolidated_margin_replays_one_native_event_for_each_settlement() -> N
             scope_sequence=11,
             size_text="0.6",
             counter_amount_text="60.995",
-            fee_text="0.01995",
+            fee_text="0.01996",
         ),
     )
-    groups = (
+    groups: tuple[CashTradeGroup, ...] = (
         CashTradeGroup("buy", ("b1", "b2"), ("m1",)),
         CashTradeGroup("sell", ("s1", "s2"), ("m2",)),
     )
+    if not group_sell:
+        fills = (*fills[:2], replace(sell, scope_sequence=10))
+        groups = groups[:1]
     replay = replace(
         _MARGIN_TRIP,
-        current=replace(_MARGIN_TRIP.current, source_watermark=11),
+        current=replace(_MARGIN_TRIP.current, source_watermark=fills[-1].scope_sequence),
         fills=fills,
         trade_groups=groups,
     )
+    if reason is not None:
+        _assert_incomplete(replay, reason)
+        return
     result = evaluate_cash_replay(replay)
     assert (result.status, result.reason) == ("matched", None)
     total = Decimal("100.95")
     assert result.comparisons[1] == CashComparison(_EUR, total, total, total)
+
+
+@pytest.mark.parametrize(
+    ("cited_ledger_id", "charged_at", "reason"),
+    [
+        ("m1", "14510.125", None),
+        ("m1", "14510", "margin_rollover_unproven"),
+        ("m1", "110.125", "unproven_trade_group"),
+        ("rollover", "14510.125", "unproven_trade_group"),
+    ],
+)
+def test_consolidated_opening_keeps_later_rollover_conversion_independent(
+    cited_ledger_id: str, charged_at: str, reason: str | None
+) -> None:
+    """Keep the original margin settlement while replaying independently observed charges.
+
+    Given a consolidated buy with its initial margin row and an ordinary closing fill,
+    When the ledger includes a rollover fee paid through an EURC conversion,
+    Then only the cited settlement and a valid later charge support a match.
+    """
+    eurc = CashAsset("spot", "currency", "EURC")
+    buy, sell = _MARGIN_TRIP.fills
+    charge_rows = (
+        (
+            _posting("credit", "buy", charged_at, eurc, ("0.020000", "0", "0.020000")),
+            "collateralconversion",
+        ),
+        (
+            _posting("debit", "buy", charged_at, _EUR, ("-0.0200", "0", "99.9600")),
+            "collateralconversion",
+        ),
+        (_posting("rollover", "buy", charged_at, eurc, ("0", "0.020000", "0")), "rollover"),
+    )
+    opening, closing = _MARGIN_TRIP.postings
+    postings = (
+        opening,
+        *(
+            replace(row, entry=replace(row.entry, ledger_type=kind, subtype=""))
+            for row, kind in charge_rows
+        ),
+        replace(
+            closing, entry=replace(closing.entry, ledger_time_text="14511", balance_text="100.9300")
+        ),
+    )
+    replay = replace(
+        _MARGIN_TRIP,
+        anchor=replace(_ANCHOR, balances=(*_ANCHOR.balances, CashBalance(eurc, "0"))),
+        current=replace(
+            _CURRENT,
+            time_text="15000",
+            source_watermark=10,
+            balances=(
+                CashBalance(_BTC, "0"),
+                CashBalance(_EUR, "100.9300"),
+                CashBalance(eurc, "0"),
+            ),
+        ),
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=(*_INTERVAL.posting_rules, CashHalfUpPolicy(eurc, 6, 6)),
+            venue_ledger_ids=tuple(posting.entry.venue_ledger_id for posting in postings),
+        ),
+        postings=postings,
+        fills=(
+            replace(buy, refid="buy-a", size_text="0.5", counter_amount_text="50", fee_text="0.01"),
+            replace(
+                buy,
+                refid="buy-b",
+                scope_sequence=9,
+                size_text="0.5",
+                counter_amount_text="50",
+                fee_text="0.01",
+            ),
+            replace(sell, scope_sequence=10),
+        ),
+        trade_groups=(CashTradeGroup("buy", ("buy-a", "buy-b"), (cited_ledger_id,)),),
+    )
+    result = evaluate_cash_replay(replay)
+    assert (result.status, result.reason) == ("matched" if reason is None else "incomplete", reason)
 
 
 @pytest.mark.parametrize("cash_fills", [False, True])
