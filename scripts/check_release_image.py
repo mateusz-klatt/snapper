@@ -32,6 +32,7 @@ _SEED_OPTIONS: Final = {
     "android-push-apply": ("--profile", "--expected-setting-id"),
 }
 _DATA_TARGET: Final = PurePosixPath("/app/data")
+_PRIVATE_SEED_TARGET: Final = PurePosixPath("/app/proprietary/data/seed")
 _ANSI_ESCAPE: Final = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
@@ -190,6 +191,10 @@ def _check_seed_boundary(mounts: tuple[Mount, ...], seed_dir: Path | None) -> No
             raise PreflightError(
                 "A Compose service mounts a path under the runtime seed directory."
             )
+        if mount.target.is_relative_to(_PRIVATE_SEED_TARGET) or _PRIVATE_SEED_TARGET.is_relative_to(
+            mount.target
+        ):
+            raise PreflightError("A Compose service already mounts the one-shot private seed path.")
     for directory in data_dirs:
         _check_no_shared_seed(directory)
     if seed_dir is None:
@@ -197,6 +202,8 @@ def _check_seed_boundary(mounts: tuple[Mount, ...], seed_dir: Path | None) -> No
     resolved_seed = seed_dir.resolve()
     if any(resolved_seed.is_relative_to(directory) for directory in data_dirs | bind_sources):
         raise PreflightError("The one-shot seed directory is inside a shared runtime bind.")
+    if not resolved_seed.is_dir():
+        raise PreflightError("The one-shot seed directory does not exist or is inaccessible.")
 
 
 def _check_cli(image: str, command: str, options: tuple[str, ...] = ()) -> None:

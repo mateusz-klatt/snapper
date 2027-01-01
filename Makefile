@@ -235,8 +235,8 @@ DOCKER_SEED_ARG = $(if $(wildcard $(SEED_DIR)),$(DOCKER_SEED_MOUNT))
 DOCKER_SEED = $(DOCKER_BASE) $(DOCKER_SEED_ARG) --rm "$(SNAPPER_IMAGE)" db-seed
 SNAPPER_SEED_DIR ?= $(SEED_DIR)
 PROD_SEED_SOURCE = $(if $(filter /%,$(SNAPPER_SEED_DIR)),$(SNAPPER_SEED_DIR),$(CURDIR)/$(SNAPPER_SEED_DIR))
-DOCKER_RELEASE_RUN = $(DOCKER_BASE) --pull=never --rm "$(SNAPPER_IMAGE)"
-DOCKER_RELEASE_SEED = $(DOCKER_BASE) --pull=never --rm --mount "type=bind,source=$(PROD_SEED_SOURCE),target=/app/proprietary/data/seed,readonly" "$(SNAPPER_IMAGE)" db-seed
+DOCKER_RELEASE_RUN = docker compose run --rm --no-deps --pull never -T
+DOCKER_RELEASE_SEED = $(DOCKER_RELEASE_RUN) --volume "$(PROD_SEED_SOURCE):/app/proprietary/data/seed:ro" snapper db-seed
 DOCKER_RELEASE_PREFLIGHT = $(SNAPPER_RELEASE_PYTHON) scripts/check_release_image.py --image "$(SNAPPER_IMAGE)" --strategies-dir "$(SNAPPER_STRATEGIES_DIR)" --expected-revision "$(SNAPPER_EXPECTED_REVISION)"
 GENSCRIPT := @$(VENV_PY) scripts/generate_types.py
 PNPM := @cd $(UI_DIR) && pnpm
@@ -803,12 +803,12 @@ docker-release-preflight:
 	$(DOCKER_RELEASE_PREFLIGHT)
 
 docker-upgrade-prod: docker-release-preflight
-	$(DOCKER_RELEASE_RUN) db-init
+	$(DOCKER_RELEASE_RUN) snapper db-init
 
 docker-migrate-prod:
 	$(DOCKER_RELEASE_PREFLIGHT) --seed-dir "$(PROD_SEED_SOURCE)"
 	$(DOCKER_RELEASE_SEED) --profile prod --check
-	$(DOCKER_RELEASE_RUN) db-init
+	$(DOCKER_RELEASE_RUN) snapper db-init
 	$(DOCKER_RELEASE_SEED) --profile prod
 
 docker-push:

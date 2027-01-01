@@ -828,6 +828,8 @@ Preflight checks the resolved image, CLI and source-only mounts without writing
 to the database or deployment data. It rejects leftover parent strategy binds
 and seed profiles under shared `./data/seed`, where they could shadow the
 intended profile.
+The migration targets inherit the `snapper` service's database environment and
+data mounts, including Compose overrides.
 After startup, compare the Snapper service image IDs with the pulled image,
 check that the database reached the expected schema, and confirm strategy
 discovery in the API and strategy service logs. For rollback, select the prior

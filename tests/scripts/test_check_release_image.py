@@ -318,7 +318,7 @@ def test_any_shared_data_seed_entry_blocks_preflight(
 
 @pytest.mark.parametrize("directory", ("data", "release data", "private/src"))
 def test_seed_directory_cannot_be_inside_a_runtime_bind(
-    docker: Docker, tmp_path: Path, directory: str
+    docker: Docker, tmp_path: Path, directory: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Refuse a seed path whose contents would also be visible to a long-running service.
 
@@ -326,11 +326,11 @@ def test_seed_directory_cannot_be_inside_a_runtime_bind(
     When: Release preflight checks the mount boundaries.
     Then: It stops before validating a CLI inside the image.
     """
-    assert (
-        check_release_image.main(_arguments("--seed-dir", str(tmp_path / directory / "profiles")))
-        == 1
-    )
+    seed_dir = tmp_path / directory / "profiles"
+    seed_dir.mkdir(parents=True)
+    assert check_release_image.main(_arguments("--seed-dir", str(seed_dir))) == 1
     assert len(docker.calls) == 2
+    assert "inside a shared runtime bind" in capsys.readouterr().err
 
 
 def test_explicit_runtime_seed_target_is_rejected(docker: Docker, tmp_path: Path) -> None:
@@ -345,6 +345,51 @@ def test_explicit_runtime_seed_target_is_rejected(docker: Docker, tmp_path: Path
     )
     assert check_release_image.main(_arguments()) == 1
     assert len(docker.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("target", "mount_type"),
+    (
+        ("/app/proprietary/data/seed", "bind"),
+        ("/app/proprietary/data/seed/profiles", "bind"),
+        ("/app/proprietary/data", "volume"),
+    ),
+    ids=("exact", "descendant", "ancestor"),
+)
+def test_runtime_mount_cannot_expose_the_one_shot_seed_target(
+    docker: Docker, tmp_path: Path, target: str, mount_type: str
+) -> None:
+    """Keep the one-shot private seed target unavailable to runtime services.
+
+    Given: A runtime service mounts an external path over the seed target or a related path.
+    When: Release preflight runs without a seed directory.
+    Then: It refuses the release before any image CLI probe.
+    """
+    external = tmp_path / "external"
+    external.mkdir()
+    source = str(external) if mount_type == "bind" else "external-profiles"
+    docker.services["snapper-notify"]["volumes"].append(
+        {"type": mount_type, "source": source, "target": target, "read_only": True}
+    )
+    assert check_release_image.main(_arguments()) == 1
+    assert len(docker.calls) == 2
+
+
+@pytest.mark.parametrize("regular_file", (False, True), ids=("absent", "regular-file"))
+def test_seed_path_must_name_an_existing_directory_before_any_cli_probe(
+    docker: Docker, tmp_path: Path, regular_file: bool
+) -> None:
+    """Reject an unavailable host seed directory before starting any help probe.
+
+    Given: The selected seed path is missing or is a regular file outside runtime binds.
+    When: Release preflight validates the host configuration.
+    Then: It stops without starting the isolated CLI container.
+    """
+    seed_path = tmp_path / "standalone seed"
+    if regular_file:
+        seed_path.touch()
+    assert check_release_image.main(_arguments("--seed-dir", str(seed_path))) == 1
+    assert all(call[0][1] != "run" for call in docker.calls)
 
 
 @pytest.mark.parametrize(
@@ -365,7 +410,9 @@ def test_explicit_runtime_seed_target_is_rejected(docker: Docker, tmp_path: Path
         ("android-push-apply", "Usage: snapper android-push-apply [OPTIONS]\n  --profile"),
     ),
 )
-def test_missing_cli_surface_blocks_preflight(docker: Docker, command: str, output: str) -> None:
+def test_missing_cli_surface_blocks_preflight(
+    docker: Docker, tmp_path: Path, command: str, output: str
+) -> None:
     """Catch images that cannot support the chosen rollout command.
 
     Given: A help probe exits successfully but omits the command or a required flag.
@@ -374,10 +421,12 @@ def test_missing_cli_surface_blocks_preflight(docker: Docker, command: str, outp
     """
     docker.help_output[command] = output
     choice = "android-push-apply" if command == "android-push-apply" else "db-seed"
+    (tmp_path / "elsewhere").mkdir()
     assert (
         check_release_image.main(_arguments("--seed-dir", "elsewhere", "--seed-command", choice))
         == 1
     )
+    assert docker.calls[-1][0][-3:] == [_IMAGE, command, "--help"]
 
 
 def test_inaccessible_shared_data_is_rejected(
