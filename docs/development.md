@@ -820,6 +820,29 @@ private profiles, and key files. Docker tests check the context rules and every
 read-only mounts. Docker migration targets mount an existing private seed
 directory read-only for profile validation and seeding.
 
+The image is built without `orjson` on purpose. `orjson` 3.13.0 has open
+security advisories and no fixed release
+([#906](https://github.com/mateusz-klatt/snapper/issues/906)), and Snapper
+never imports it. `python-kraken-sdk` declares it as a requirement but uses it
+only in its own `kraken` command line tool, which therefore does not work in
+the image. `ccxt` uses Python's `json` module when `orjson` is missing, and
+Snapper's `ccxt` clients for Kraken Spot and Kraken Futures are set to use
+`json` in any case (`snapper.infrastructure.exchanges.ccxt_json`).
+
+After the install, the build stage requires a clean `pip check`, removes
+`orjson`, and fails unless `orjson` is gone, the Kraken SDK, `ccxt` and the
+Snapper command line still import, and `pip check` now reports one line and
+nothing else. Inside the image, `pip check` therefore prints this line, with
+the locked SDK version, and exits with status 1:
+
+```text
+python-kraken-sdk 3.5.1 requires orjson, which is not installed.
+```
+
+`poetry.lock` still lists `orjson`, because the lock records what the SDK
+declares. With the first fixed `orjson` release, update the lock and delete the
+build step, its test in `tests/docker/test_dockerfile_unified.py` and this note.
+
 ### Run
 
 ```bash

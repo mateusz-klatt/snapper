@@ -45,8 +45,29 @@ RUN python -m venv /opt/poetry \
     --only-binary :all: \
     --no-deps \
     --no-compile \
-    snapper==0.1.0 \
- && /opt/appenv/bin/python -m compileall -q -j 0 --invalidation-mode unchecked-hash /opt/appenv
+    snapper==0.1.0
+
+# orjson 3.13.0 has open security advisories and no fixed release (issue #906).
+# The image does not need it: python-kraken-sdk uses it only in its own command
+# line tool, and ccxt falls back to the standard json module. Remove it and
+# fail the build unless pip check then reports that one requirement of the SDK
+# and nothing else. -I keeps the environment from switching the asserts off,
+# and -B keeps the check from writing bytecode ahead of compileall.
+# Delete this step with the first fixed orjson release.
+RUN /opt/appenv/bin/pip check \
+ && /opt/appenv/bin/pip uninstall --yes orjson \
+ && /opt/appenv/bin/python -I -B -c "import importlib.metadata, importlib.util, subprocess; \
+    assert importlib.util.find_spec('orjson') is None, 'orjson is still in /opt/appenv'; \
+    import kraken.spot, kraken.futures, ccxt, ccxt.async_support, snapper.cli.app; \
+    expected = 'python-kraken-sdk ' + importlib.metadata.version('python-kraken-sdk') \
+    + ' requires orjson, which is not installed.'; \
+    check = subprocess.run(['/opt/appenv/bin/pip', 'check'], stdout=subprocess.PIPE, text=True); \
+    assert check.returncode != 0, \
+    'pip check is clean, so python-kraken-sdk no longer requires orjson: delete this step (#906)'; \
+    assert check.stdout.splitlines() == [expected], \
+    'pip check may report only: ' + expected + ' It reported: ' + check.stdout"
+
+RUN /opt/appenv/bin/python -m compileall -q -j 0 --invalidation-mode unchecked-hash /opt/appenv
 
 FROM python:3.14-slim AS runtime
 LABEL org.opencontainers.image.title="snapper"

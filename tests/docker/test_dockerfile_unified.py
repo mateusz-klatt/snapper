@@ -49,6 +49,26 @@ def _runtime_stage_lines() -> list[str]:
     return runtime_block.splitlines()
 
 
+def _py_build_stage_instructions() -> list[str]:
+    """Return each instruction of the ``py-build`` stage on one line.
+
+    The stage installs the locked dependencies and the project wheel into
+    ``/opt/appenv``. Comment lines are dropped, continuation lines are
+    joined and every run of whitespace becomes one space, so a test reads
+    what the build executes: prose that mentions a command cannot satisfy
+    it, and a different line break cannot fail it.
+    """
+    text = _DOCKERFILE.read_text(encoding="utf-8")
+    build_marker = "FROM python:3.14-slim AS py-build"
+    start = text.find(build_marker)
+    assert start != -1, f"Dockerfile must contain `{build_marker}` stage"
+    next_from = text.find("\nFROM ", start + len(build_marker))
+    build_block = text[start:next_from] if next_from != -1 else text[start:]
+    executed = [line for line in build_block.splitlines() if not line.lstrip().startswith("#")]
+    joined = "\n".join(executed).replace("\\\n", " ")
+    return [" ".join(line.split()) for line in joined.splitlines() if line.strip()]
+
+
 def test_dockerfile_exists() -> None:
     """Spec — single Dockerfile at repo root.
 
@@ -334,4 +354,60 @@ def test_dockerfile_transfers_only_reviewed_build_inputs() -> None:
         "COPY alembic.ini ./",
         "COPY src/snapper/data/migrations ./src/snapper/data/migrations",
         "COPY integrations/snapper-delegate/src ./integrations/snapper-delegate/src",
+    ]
+
+
+def test_py_build_stage_removes_orjson_and_proves_nothing_else_is_missing() -> None:
+    """Spec — the build stage removes ``orjson`` and proves that nothing else is missing.
+
+    ``orjson`` has open security advisories and no fixed release (issue #906),
+    and the image does not need it. Delete this test together with the build
+    step when the first fixed release is locked.
+
+    Given: The instructions of the ``py-build`` stage,
+    When: The one instruction that names ``orjson`` is inspected,
+    Then: It runs after the project install and before ``compileall``.
+        ``pip check`` has to pass before ``orjson`` is uninstalled, and one
+        interpreter then requires that ``orjson`` cannot be found, that the
+        exchange libraries and the Snapper command line still import, and
+        that a second ``pip check`` fails with exactly the one line about
+        ``python-kraken-sdk``. ``-I`` keeps ``PYTHONOPTIMIZE`` from switching
+        those asserts off. ``-B`` keeps the imports from leaving bytecode
+        that ``compileall`` would skip instead of compiling it itself.
+    """
+    instructions = _py_build_stage_instructions()
+    named = [item for item in instructions if "orjson" in item]
+    assert len(named) == 1, "exactly one instruction of the build stage may name orjson"
+    position = instructions.index(named[0])
+    before, after = instructions[:position], instructions[position + 1 :]
+    installed_before = any("/opt/appenv/bin/pip install " in item for item in before)
+    assert installed_before, "orjson must be removed after the project is installed"
+    assert not any("compileall" in item for item in before), "compileall must not run earlier"
+    assert any("compileall" in item for item in after), "compileall must run after the removal"
+    shell, _, program = named[0].partition(' -c "')
+    assert shell == (
+        "RUN /opt/appenv/bin/pip check"
+        " && /opt/appenv/bin/pip uninstall --yes orjson"
+        " && /opt/appenv/bin/python -I -B"
+    )
+    assert program.removesuffix('"').split("; ") == [
+        "import importlib.metadata, importlib.util, subprocess",
+        "assert importlib.util.find_spec('orjson') is None, 'orjson is still in /opt/appenv'",
+        "import kraken.spot, kraken.futures, ccxt, ccxt.async_support, snapper.cli.app",
+        (
+            "expected = 'python-kraken-sdk ' + importlib.metadata.version('python-kraken-sdk')"
+            " + ' requires orjson, which is not installed.'"
+        ),
+        (
+            "check = subprocess.run(['/opt/appenv/bin/pip', 'check'],"
+            " stdout=subprocess.PIPE, text=True)"
+        ),
+        (
+            "assert check.returncode != 0, 'pip check is clean, so python-kraken-sdk"
+            " no longer requires orjson: delete this step (#906)'"
+        ),
+        (
+            "assert check.stdout.splitlines() == [expected],"
+            " 'pip check may report only: ' + expected + ' It reported: ' + check.stdout"
+        ),
     ]
