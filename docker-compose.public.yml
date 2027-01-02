@@ -1,0 +1,14 @@
+services:
+  snapper:
+    image: ${SNAPPER_IMAGE:?Set SNAPPER_IMAGE to a released Snapper image reference}
+    env_file: snapper.env
+    environment:
+      PROCESS_AUTOSTART_PROFILE: local
+    command: ["server"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - snapper-data:/app/data
+
+volumes:
+  snapper-data:

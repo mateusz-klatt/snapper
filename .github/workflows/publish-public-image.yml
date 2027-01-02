@@ -1,0 +1,386 @@
+name: Publish public Docker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit SHA from master
+        required: true
+        type: string
+      version:
+        description: Container version, for example 0.1.0-rc.1
+        required: true
+        type: string
+      publish:
+        description: Push to GHCR after validation
+        type: boolean
+        default: false
+
+concurrency:
+  group: public-image-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Check release inputs
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the version and source
+        id: release
+        shell: bash
+        env:
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+          AUTHORIZED_RELEASE: ${{ vars.SNAPPER_PUBLIC_RELEASE }}
+        run: |
+          [[ $GITHUB_REF == refs/heads/master && $GITHUB_REPOSITORY == mateusz-klatt/snapper ]]
+          [[ $REVISION =~ ^[0-9a-f]{40}$ && $(git cat-file -t "$REVISION") == commit ]]
+          git merge-base --is-ancestor "$REVISION" "$GITHUB_SHA"
+          version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ ${#VERSION} -le 128 && $VERSION =~ $version_pattern ]]
+          if [[ $PUBLISH == true ]]; then
+            if [[ $REVISION != "$GITHUB_SHA" || $AUTHORIZED_RELEASE != "$VERSION@$REVISION" ]]; then
+              echo 'SNAPPER_PUBLIC_RELEASE must authorize this version and the dispatched master commit.' >&2
+              exit 1
+            fi
+            VERSION=${AUTHORIZED_RELEASE%@*}
+          fi
+          printf 'image=ghcr.io/%s\nversion=%s\n' "$GITHUB_REPOSITORY" "$VERSION" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: Build and audit the native archives
+    permissions:
+      contents: read
+    needs: authorize
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      IMAGE: snapper:public-image-check
+    steps:
+      - name: Check out validation scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare the public build inputs
+        id: source
+        shell: bash
+        env:
+          REQUESTED_REVISION: ${{ inputs.revision }}
+        run: |
+          CANDIDATE=$RUNNER_TEMP/snapper-public-checkout
+          ARTIFACTS=$RUNNER_TEMP/public-image-results
+          ARCHIVE=$RUNNER_TEMP/snapper-image.oci.tar
+          printf 'CANDIDATE=%s\nARTIFACTS=%s\nARCHIVE=%s\n' \
+            "$CANDIDATE" "$ARTIFACTS" "$ARCHIVE" >> "$GITHUB_ENV"
+          if [[ $GITHUB_REF != refs/heads/master || ! $REQUESTED_REVISION =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Select master and provide a full lowercase commit SHA.' >&2
+            exit 1
+          fi
+          revision=$REQUESTED_REVISION
+          test "$(git cat-file -t "$revision")" = commit
+          git merge-base --is-ancestor "$revision" "$GITHUB_SHA"
+          git clone --quiet --shared --no-checkout . "$CANDIDATE"
+          git -C "$CANDIDATE" checkout --quiet --detach "$revision"
+          GIT_TERMINAL_PROMPT=0 git -C "$CANDIDATE" \
+            -c submodule.frontend.url=https://github.com/mateusz-klatt/snapper-frontend.git \
+            -c submodule.integrations/snapper-delegate.url=https://github.com/mateusz-klatt/snapper-delegate.git \
+            submodule update --init --depth 1 -- frontend integrations/snapper-delegate
+          test ! -e "$CANDIDATE/proprietary/.git"
+          test -z "$(git -C "$CANDIDATE" status --porcelain)"
+          mkdir -p "$ARTIFACTS"
+          git -C "$CANDIDATE" submodule status -- frontend integrations/snapper-delegate \
+            > "$ARTIFACTS/public-submodules.txt"
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - name: Enable the containerd image store
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - name: Build from fresh bases
+        id: build
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.authorize.outputs.version }}
+        run: |
+          docker buildx build --platform "linux/$ARCH" --pull --progress plain \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label 'org.opencontainers.image.licenses=Apache-2.0' \
+            --label "org.opencontainers.image.version=$RELEASE_VERSION" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --build-arg BUILDKIT_SBOM_SCAN_STAGE=ui-build \
+            --attest type=sbom --attest type=provenance,mode=min,version=v0.2 \
+            --tag "$IMAGE" \
+            --output "type=oci,oci-artifact=false,compression=gzip,force-compression=true,dest=$ARCHIVE" \
+            "$CANDIDATE"
+          docker image load --input "$ARCHIVE"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
+      - name: Inspect all image layers and attestations
+        id: audit
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          loaded_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          python3 scripts/public_image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
+      - name: Check the runtime dependency exclusion
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        shell: bash
+        run: |
+          docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
+            -I - <<'PY' 2>&1 | tee "$ARTIFACTS/runtime-dependencies.txt"
+          from importlib.metadata import PackageNotFoundError, distribution
+          from importlib.util import find_spec
+
+          if find_spec("orjson") is not None:
+              raise SystemExit("orjson ships in the image")
+          try:
+              distribution("orjson")
+          except PackageNotFoundError:
+              print("orjson module and distribution are absent")
+          else:
+              raise SystemExit("orjson distribution metadata ships in the image")
+          PY
+      - name: Exercise Kraken REST and WebSocket codecs offline
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        shell: bash
+        run: |
+          docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
+            -I - < scripts/public_image/exchange_codecs.py 2>&1 | tee "$ARTIFACTS/exchange-codecs.txt"
+      - name: Exercise first start and a paper round trip
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        shell: bash
+        run: |
+          python3 -u scripts/public_image/first_start.py "$IMAGE" | tee "$ARTIFACTS/first-start.txt"
+      - name: Run the documented offline backtest
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        shell: bash
+        run: |
+          bash .github/public-image/offline-backtest.sh "$CANDIDATE/docs/cli.md" \
+            | tee "$ARTIFACTS/offline-backtest.txt"
+      - name: Save inspection and smoke-test results
+        if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-image-${{ matrix.arch }}-${{ steps.source.outputs.revision }}
+          path: ${{ runner.temp }}/public-image-results
+          overwrite: true
+          if-no-files-found: error
+      - name: Record the audited archive digest
+        if: ${{ success() }}
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          RELEASE_VERSION: ${{ needs.authorize.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          archive = Path(os.environ["ARCHIVE"])
+          report = Path(os.environ["ARTIFACTS"]) / "image-layers.json"
+          with archive.open("rb") as stream:
+              archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+          evidence = {
+              "archive_sha256": archive_sha256,
+              "revision": os.environ["REVISION"],
+              "architecture": os.environ["ARCH"],
+              "version": os.environ["RELEASE_VERSION"],
+              "manifest": json.loads(report.read_text(encoding="utf-8"))["manifest"],
+          }
+          archive.with_name("release-evidence.json").write_text(
+              json.dumps(evidence) + "\n", encoding="utf-8"
+          )
+          PY
+      - name: Save the exact audited release candidate
+        if: ${{ success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-oci-${{ matrix.arch }}-${{ steps.source.outputs.revision }}
+          path: |
+            ${{ runner.temp }}/snapper-image.oci.tar
+            ${{ runner.temp }}/release-evidence.json
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+  verify-layout:
+    name: Assemble and verify the OCI index
+    permissions:
+      contents: read
+    needs: [authorize, validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      index: ${{ steps.layout.outputs.index }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: public-oci-*-${{ inputs.revision }}
+          path: ${{ runner.temp }}/native-oci
+      - name: Check all descriptors and assemble the index
+        id: layout
+        shell: bash
+        env:
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ needs.authorize.outputs.version }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          layout=$RUNNER_TEMP/public-layout
+          archives=$RUNNER_TEMP/native-oci
+          python3 -m scripts.public_image.assemble --revision "$REVISION" --version "$VERSION" \
+            --output "$layout" \
+            --amd64 "$archives/public-oci-amd64-$REVISION/snapper-image.oci.tar" \
+            --arm64 "$archives/public-oci-arm64-$REVISION/snapper-image.oci.tar" > "$RUNNER_TEMP/layout.json"
+          index=$(jq -er '.index | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/layout.json")
+          raw_index=$(skopeo inspect --raw "oci:$layout:release" | sha256sum | cut -d ' ' -f 1)
+          [[ "sha256:$raw_index" == "$index" ]]
+          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/copied-index" \
+            "oci:$layout:release" "oci:$RUNNER_TEMP/copied-layout:release"
+          [[ $(< "$RUNNER_TEMP/copied-index") == "$index" ]]
+
+          compose=$RUNNER_TEMP/public-compose
+          mkdir "$compose"
+          cp docker-compose.public.yml "$compose/compose.yml"
+          umask 077
+          printf 'SNAPPER_IMAGE=ghcr.io/%s@%s\nMASTER_PASSWORD=%s\n' \
+            "$GITHUB_REPOSITORY" "$index" "$(openssl rand -hex 32)" > "$compose/snapper.env"
+          docker compose --env-file "$compose/snapper.env" -f "$compose/compose.yml" config --quiet
+          printf 'index=%s\n' "$index" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Push the audited OCI index
+    permissions:
+      contents: read
+    needs: [authorize, verify-layout]
+    if: ${{ inputs.publish }}
+    environment: public-image-publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: public-oci-*-${{ inputs.revision }}
+          path: ${{ runner.temp }}/native-oci
+      - name: Recheck the archives immediately before the push
+        shell: bash
+        env:
+          INDEX: ${{ needs.verify-layout.outputs.index }}
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ needs.authorize.outputs.version }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          layout=$RUNNER_TEMP/public-layout
+          archives=$RUNNER_TEMP/native-oci
+          python3 -m scripts.public_image.assemble --revision "$REVISION" --version "$VERSION" \
+            --output "$layout" \
+            --amd64 "$archives/public-oci-amd64-$REVISION/snapper-image.oci.tar" \
+            --arm64 "$archives/public-oci-arm64-$REVISION/snapper-image.oci.tar" > "$RUNNER_TEMP/layout.json"
+          [[ $(jq -er '.index' "$RUNNER_TEMP/layout.json") == "$INDEX" ]]
+      - name: Publish the approved version
+        shell: bash
+        env:
+          IMAGE: ${{ needs.authorize.outputs.image }}
+          INDEX: ${{ needs.verify-layout.outputs.index }}
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ needs.authorize.outputs.version }}
+          AUTHORIZED_RELEASE: ${{ vars.SNAPPER_PUBLIC_RELEASE }}
+          GHCR_USER: ${{ vars.SNAPPER_PUBLIC_GHCR_USER }}
+          GHCR_TOKEN: ${{ secrets.SNAPPER_PUBLIC_GHCR_TOKEN }}
+        run: |
+          [[ $GITHUB_REF == refs/heads/master && $REVISION == "$GITHUB_SHA" ]]
+          [[ $AUTHORIZED_RELEASE == "$VERSION@$REVISION" ]]
+          if [[ -z $GHCR_USER || -z $GHCR_TOKEN ]]; then
+            echo 'The protected public-image-publish environment must supply the registry credential.' >&2
+            exit 1
+          fi
+          layout=$RUNNER_TEMP/public-layout
+          credentials=$(mktemp -d "$RUNNER_TEMP/registry-auth.XXXXXXXX")
+          auth=$credentials/auth.json
+          trap 'rm -f -- "$auth" && rmdir -- "$credentials"' EXIT
+          printf '%s' "$GHCR_TOKEN" | skopeo login --authfile "$auth" \
+            --username "$GHCR_USER" --password-stdin ghcr.io
+          unset GHCR_TOKEN
+          remote=docker://$IMAGE:$VERSION
+          if skopeo inspect --authfile "$auth" --raw "$remote" > /dev/null 2> "$RUNNER_TEMP/tag-check.log"; then
+            echo 'This version already exists in GHCR.' >&2
+            exit 1
+          fi
+          refusal=$(< "$RUNNER_TEMP/tag-check.log")
+          if [[ ! ${refusal,,} =~ (manifest|name)[[:space:]_]unknown ]]; then
+            echo 'Unable to confirm the version is unused in GHCR.' >&2
+            exit 1
+          fi
+          skopeo copy --all --preserve-digests --dest-authfile "$auth" \
+            --digestfile "$RUNNER_TEMP/published-digest" "oci:$layout:release" "$remote"
+          [[ $(< "$RUNNER_TEMP/published-digest") == "$INDEX" ]]
+
+  public-smoke:
+    name: Run the public image
+    permissions:
+      contents: read
+    needs: [authorize, verify-layout, publish]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pull the version anonymously and run a paper round trip
+        shell: bash
+        env:
+          IMAGE: ${{ needs.authorize.outputs.image }}
+          INDEX: ${{ needs.verify-layout.outputs.index }}
+          VERSION: ${{ needs.authorize.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous-docker"
+          mkdir -p "$DOCKER_CONFIG"
+          printf '{"auths":{}}\n' > "$DOCKER_CONFIG/config.json"
+          if ! docker pull "$IMAGE:$VERSION"; then
+            echo 'Check package visibility and re-run only the failed public smoke jobs.' >&2
+            exit 1
+          fi
+          digests=$(docker image inspect --format '{{json .RepoDigests}}' "$IMAGE:$VERSION")
+          jq -e --arg digest "$IMAGE@$INDEX" 'index($digest) != null' <<< "$digests" > /dev/null
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE@$INDEX") == "linux/$ARCH" ]]
+          python3 -u scripts/public_image/first_start.py "$IMAGE@$INDEX"
