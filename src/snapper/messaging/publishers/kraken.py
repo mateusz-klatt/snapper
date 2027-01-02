@@ -273,6 +273,14 @@ class KrakenMarketDataPublisher(MarketDataPublisherService[KrakenExchangeClient]
             await publisher.start()  # Streams until stopped
     """
 
+    def _publishes_during_candle_seed(self) -> bool:
+        """Start the Spot minute stream before rebuilding higher windows.
+
+        Returns:
+            True for Spot's independently published and persisted minute candles.
+        """
+        return True
+
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
         """Get default parameters from settings.

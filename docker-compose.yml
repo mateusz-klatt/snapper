@@ -1,6 +1,8 @@
+x-snapper-image: &snapper-image "${SNAPPER_IMAGE:-klattm/snapper:latest}"
+
 services:
   snapper-broker:
-    image: klattm/snapper:latest
+    image: *snapper-image
     container_name: snapper-broker
     env_file: .env
     command: ["broker", "--xsub", "tcp://0.0.0.0:7500", "--xpub", "tcp://0.0.0.0:7501"]
@@ -19,7 +21,7 @@ services:
       start_period: 10s
       retries: 5
   snapper:
-    image: klattm/snapper:latest
+    image: *snapper-image
     build:
       context: .
       target: runtime
@@ -41,7 +43,12 @@ services:
     volumes:
       - ./data:/app/data
       - ./reports:/app/reports
-      - ./proprietary:/app/proprietary-strategies:ro
+      - type: bind
+        source: "${SNAPPER_STRATEGIES_DIR:-./proprietary}/src"
+        target: /app/proprietary-strategies/src
+        read_only: true
+        bind:
+          create_host_path: true
     command: ["server"]
     networks:
       - snapper-internal
@@ -52,7 +59,7 @@ services:
       snapper-egress:
         condition: service_healthy
   snapper-feed:
-    image: klattm/snapper:latest
+    image: *snapper-image
     container_name: snapper-feed
     cpu_shares: 3072
     env_file: .env
@@ -83,7 +90,7 @@ services:
       start_period: 30s
       retries: 3
   snapper-strategies:
-    image: klattm/snapper:latest
+    image: *snapper-image
     container_name: snapper-strategies
     env_file: .env
     environment:
@@ -97,7 +104,12 @@ services:
       - STRATEGY_EXTRA_PACKAGES=strategies
     volumes:
       - ./data:/app/data
-      - ./proprietary:/app/proprietary:ro
+      - type: bind
+        source: "${SNAPPER_STRATEGIES_DIR:-./proprietary}/src"
+        target: /app/proprietary/src
+        read_only: true
+        bind:
+          create_host_path: true
     tmpfs:
       - /run/snapper:rw,noexec,nosuid,nodev,size=4m,uid=888,gid=888,mode=0700
     command: ["strategies-engine"]
@@ -119,7 +131,7 @@ services:
       snapper-egress:
         condition: service_healthy
   snapper-egress:
-    image: klattm/snapper:latest
+    image: *snapper-image
     container_name: snapper-egress
     env_file: .env
     environment:
@@ -149,7 +161,7 @@ services:
       start_period: 15s
       retries: 5
   snapper-notify:
-    image: klattm/snapper:latest
+    image: *snapper-image
     container_name: snapper-notify
     env_file: .env
     environment:
@@ -171,7 +183,7 @@ services:
       snapper:
         condition: service_healthy
   snapper-delegate:
-    image: klattm/snapper:latest
+    image: *snapper-image
     build:
       context: .
       target: runtime
@@ -318,7 +330,7 @@ services:
     healthcheck:
       disable: true
   snapper-web:
-    image: klattm/snapper:latest
+    image: *snapper-image
     container_name: snapper-web
     entrypoint: ["/usr/bin/caddy"]
     command: ["run", "--config", "/etc/caddy/Caddyfile"]

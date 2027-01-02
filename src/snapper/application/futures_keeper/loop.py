@@ -1414,7 +1414,9 @@ class FuturesTargetKeeper:
         self._apply_loss_state(desk, state)
         return (
             None
-            if desk.bound_account_digest in (None, desk.account_digest)
+            if state is not None
+            and not state.blocks_openings
+            and desk.bound_account_digest in (None, desk.account_digest)
             and desk.loss_obstacle is None
             and not self._end.is_set()
             and _manual_open_is_current(manual, self._clock())

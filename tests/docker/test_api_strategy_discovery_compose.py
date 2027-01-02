@@ -21,8 +21,7 @@ from snapper.core.types import StartProcessStatusEnum
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent.parent
 _COMPOSE_FILE: Final[Path] = _REPO_ROOT / "docker-compose.yml"
-_API_PROPRIETARY_MOUNT: Final[str] = "./proprietary:/app/proprietary-strategies:ro"
-_STRATEGIES_PROPRIETARY_MOUNT: Final[str] = "./proprietary:/app/proprietary:ro"
+_STRATEGIES_SOURCE: Final[str] = "${SNAPPER_STRATEGIES_DIR:-./proprietary}/src"
 _API_PYTHONPATH_VALUE: Final[str] = "/app/proprietary-strategies/src"
 _STRATEGIES_PYTHONPATH_VALUE: Final[str] = "/app/proprietary/src"
 _EXTRA_PACKAGES_VALUE: Final[str] = "strategies"
@@ -59,11 +58,22 @@ def _service_env_map(service: dict[str, object]) -> dict[str, str]:
     return result
 
 
-def _service_volumes(service: dict[str, object]) -> list[str]:
-    """Return string volume mount declarations for a Compose service."""
+def _strategy_mounts(service: dict[str, object]) -> list[object]:
+    """Find every mount targeting either proprietary package directory."""
     raw_volumes = service.get("volumes")
     assert isinstance(raw_volumes, list)
-    return [entry for entry in raw_volumes if isinstance(entry, str)]
+    mounts: list[object] = []
+    for entry in raw_volumes:
+        if isinstance(entry, dict):
+            target = entry.get("target")
+        else:
+            assert isinstance(entry, str)
+            source, _, remainder = entry.partition(":")
+            target = remainder.partition(":")[0] or source
+        assert isinstance(target, str)
+        if target.startswith("/app/proprietary"):
+            mounts.append(entry)
+    return mounts
 
 
 def test_api_service_mirrors_read_only_strategy_package_discovery() -> None:
@@ -71,12 +81,9 @@ def test_api_service_mirrors_read_only_strategy_package_discovery() -> None:
 
     Given: The repository docker-compose.yml defining snapper and snapper-strategies,
     When: Both services' environment variables and volumes are inspected,
-    Then: The API container mounts ./proprietary read-only at
-        /app/proprietary-strategies (without shadowing /app/proprietary
-        migrations used by db-init), sets PYTHONPATH and
-        STRATEGY_EXTRA_PACKAGES matching snapper-strategies, and keeps
-        STRATEGIES_EMBEDDED=false and PROCESS_AUTOSTART_PROFILE=api so no
-        duplicate strategy runtime starts.
+    Then: Each service mounts the configured checkout's src directory read-only at
+        its own PYTHONPATH. This keeps the API's baked migrations available and
+        lets the API expose strategy schemas with embedded execution disabled.
     """
     services = _compose_services()
     api_service = services["snapper"]
@@ -92,11 +99,16 @@ def test_api_service_mirrors_read_only_strategy_package_discovery() -> None:
     assert strategies_env["PYTHONPATH"] == _STRATEGIES_PYTHONPATH_VALUE
     assert api_env["STRATEGY_EXTRA_PACKAGES"] == strategies_env["STRATEGY_EXTRA_PACKAGES"]
 
-    api_volumes = _service_volumes(api_service)
-    strategies_volumes = _service_volumes(strategies_service)
-    assert _API_PROPRIETARY_MOUNT in api_volumes
-    assert _STRATEGIES_PROPRIETARY_MOUNT not in api_volumes
-    assert _STRATEGIES_PROPRIETARY_MOUNT in strategies_volumes
+    for service, environment in ((api_service, api_env), (strategies_service, strategies_env)):
+        assert _strategy_mounts(service) == [
+            {
+                "type": "bind",
+                "source": _STRATEGIES_SOURCE,
+                "target": environment["PYTHONPATH"],
+                "read_only": True,
+                "bind": {"create_host_path": True},
+            }
+        ]
 
 
 def test_api_discovers_extra_strategy_schema_without_running_duplicate_instance(

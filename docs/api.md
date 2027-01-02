@@ -2025,6 +2025,15 @@ evidence always wins, even when it is missing or conflicting at that minute. If
 either step has no proven rate, the point stays `incomplete` with
 `fx_conversion_unproven`. Any other currency still needs a direct rate.
 
+**Holding costs of a live Kraken spot position.** `accrual_pnl` of a live
+leveraged Kraken spot position is minus the rollover fees Kraken posted to the
+account ledger, each from the first point at or after its ledger time and
+attributed to the instrument of the fill that opened the position. A posting
+counts from the moment Snapper stored it, so a read with an earlier `as_of` does
+not contain it. A posting that no stored fill explains is charged to no
+instrument and is not part of any total. Schedule estimates stored by earlier
+releases are not counted. Paper series keep their estimated rates.
+
 **Flow publication.** After both historical total/absorber passes fail, the
 engine may recover a faithfully rounded realized, fee or accrual split by
 changing multiple inexact buckets. Both instrument and attribution breakdowns

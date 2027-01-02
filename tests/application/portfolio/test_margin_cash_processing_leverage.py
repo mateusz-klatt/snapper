@@ -20,6 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.portfolio import margin_cash_processing as processing
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
 from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
+from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import PreservedMarginCashVerdict
+from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.margin_cash_processing import process_margin_cash_receipt
@@ -30,6 +33,7 @@ from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.data.kraken_spot_trade_group_store import store_spot_trade_group_evidence
+from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.margin_cash_pending import append_margin_cash_pending
 from snapper.data.models import KNOWN_TO_MAX
@@ -37,6 +41,8 @@ from snapper.data.models import Execution
 from snapper.data.models import Instrument
 from snapper.data.models import Order
 from snapper.data.models import PortfolioMarginCashCertificate
+from snapper.data.models import PortfolioMarginCashCut
+from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import Symbol
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
@@ -288,6 +294,7 @@ async def _ledger(
             "observed_at": done,
             "refid": str(refid),
             "ledger_type": str(kind),
+            "subtype": "tradespot" if kind == "trade" else "",
             "asset": str(asset),
             "fee_text": str(fee),
             "balance_text": str(balance),
@@ -499,3 +506,260 @@ async def test_consolidated_margin_fills_reconcile_from_the_original_cut(
         assert (after.status, after.reason) == ("incomplete", expected)
         assert after.trade_group_gap is None
         assert certificate is None
+
+
+_AMBIGUOUS_SPLIT_FEES = ("0.1200005", "0.0799995")
+_AFTER_SPOT_SINGLE = {"ZEUR": "7.5000", "XETH": "0.0020000000"}
+_SPOT_SINGLE_ROWS = (
+    (108, _OPEN, "trade", "ZEUR", "-2.5000", "0.0000", "7.5000"),
+    (108, _OPEN, "trade", "XETH", "0.0010000000", "0.0000000000", "0.0020000000"),
+)
+
+
+def _group_proof(origin_second: int, split_fees: tuple[str, str]) -> KrakenSpotTradeGroup:
+    """Build complete native membership proof for the split leveraged purchase."""
+    trade_time = Decimal(origin_second + 108) + Decimal("0.25")
+    members = tuple(
+        KrakenSpotTradeMember(
+            _PARTS[index],
+            11 + index,
+            trade_time,
+            Decimal(size),
+            Decimal(cost),
+            Decimal(fee),
+            Decimal(margin),
+            Decimal("2500"),
+            False,
+        )
+        for index, (size, cost, fee, margin) in enumerate(
+            (
+                ("0.006", "15", split_fees[0], "7.50"),
+                ("0.004", "10", split_fees[1], "5.00"),
+            )
+        )
+    )
+    return KrakenSpotTradeGroup(
+        _OPEN_ORDER,
+        _OPEN,
+        "XETHZEUR",
+        "buy",
+        trade_time,
+        "fixture-position",
+        2,
+        Decimal("0.010"),
+        Decimal("25.00000"),
+        Decimal("0.20000"),
+        Decimal("12.50"),
+        ("L108-1", "L108-2", "L108-3"),
+        members,
+    )
+
+
+async def _expire_state(run: _Run, attempt: int, second: int) -> None:
+    """Close an earlier account row before capturing a newer reading."""
+    async with run.repository.session() as session, session.begin():
+        state = await session.get(VenueAccountState, attempt)
+        assert state is not None
+        state.known_to = run.origin + timedelta(seconds=second)
+
+
+async def _record_rounding_fallback(run: _Run, attempt: int, evaluated_at: datetime) -> None:
+    """Persist the incomplete rounding_unproven verdict for the refused poll."""
+    async with run.repository.session() as session:
+        state = await session.get(VenueAccountState, attempt)
+        assert state is not None
+    stored = await record_margin_cash_fallback(
+        run.repository,
+        MarginCashFallback(
+            run.scope.wallet_public_id,
+            state.id,
+            state.session_id,
+            state.sequence_id,
+            run.scope.method_config_public_id,
+            run.scope.method_config_revision_id,
+            "rounding_unproven",
+        ),
+        evaluated_at,
+    )
+    assert stored is not None and not isinstance(stored, PreservedMarginCashVerdict)
+
+
+async def _store_single_spot_fill(run: _Run, cost: str) -> None:
+    """Store one unleveraged ETH-EUR purchase whose quote cost carries an extra digit."""
+    filled_at = run.origin + timedelta(seconds=108)
+    versioned = {"known_to": KNOWN_TO_MAX, "session_id": _SESSION, "sequence_id": 1}
+    symbol, instrument, order = str(uuid7()), str(uuid7()), str(uuid7())
+    async with run.repository.session() as session, session.begin():
+        session.add(
+            Symbol(
+                public_id=symbol,
+                native_symbol="ETH-EUR",
+                base="ETH",
+                quote="EUR",
+                created_at=run.origin,
+                timestamp=run.origin,
+                **versioned,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=instrument,
+                symbol_public_id=symbol,
+                exchange="kraken",
+                timestamp=run.origin,
+                **versioned,
+            )
+        )
+        session.add(
+            Order(
+                public_id=order,
+                instrument_public_id=instrument,
+                wallet_public_id=run.scope.wallet_public_id,
+                mode="live",
+                side="buy",
+                order_type="limit",
+                exchange_order_id=_OPEN_ORDER,
+                price=2500.05,
+                size=0.001,
+                status="filled",
+                leverage=None,
+                created_at=filled_at,
+                timestamp=filled_at,
+                **versioned,
+            )
+        )
+        session.add(
+            Execution(
+                public_id=str(uuid7()),
+                order_public_id=order,
+                wallet_public_id=run.scope.wallet_public_id,
+                exchange="kraken",
+                mode="live",
+                scope_sequence=1,
+                exec_id=_OPEN,
+                trade_id="1",
+                executed_at=filled_at.replace(microsecond=250000),
+                side="buy",
+                status="filled",
+                price=2500.05,
+                size=0.001,
+                fee=0.0,
+                size_decimal="0.0010000000",
+                counter_amount_decimal=cost,
+                fee_decimal="0.00000",
+                fee_asset="EUR",
+                numeric_provenance="venue_raw",
+                timestamp=filled_at,
+                **versioned,
+            )
+        )
+
+
+async def _assert_reopen_state(
+    run: _Run, refused_cut: str, expected_head: str, status: str
+) -> None:
+    """Confirm the refused interval stays recorded and the opening head updates only on reopen."""
+    async with run.repository.session() as session:
+        assert await session.get(PortfolioMarginCashCut, refused_cut) is None
+        observation = await session.scalar(
+            select(PortfolioReconciliationObservation).where(
+                PortfolioReconciliationObservation.error == "rounding_unproven"
+            )
+        )
+        assert observation is not None and observation.evaluation_status == "incomplete"
+        head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+        assert head is not None
+        assert head.opening_cut_public_id == expected_head
+        if status == "opening_recorded":
+            cut = await session.get(PortfolioMarginCashCut, expected_head)
+            assert cut is not None and cut.is_opening
+
+
+@pytest.mark.parametrize(("first_look", "status"), [(119, "opening_recorded"), (112, "incomplete")])
+async def test_ambiguous_margin_group_fee_rounding_reopens_after_last_trade(
+    run: _Run, first_look: int, status: str
+) -> None:
+    """Allow a new opening after a leveraged group's fee rounding cannot be proven.
+
+    Given: A split leveraged purchase whose per-part and summed fees round differently,
+        followed by a leveraged sale and the stored rounding_unproven refusal.
+    When: Two new loan-page looks start before or after the last trade in the refused window.
+    Then: Only looks starting after the last trade record a new opening while keeping the
+        refused interval recorded as refused.
+    """
+    async with run.repository.session() as session, session.begin():
+        opening = await _capture(session, run, 1, 90, _BEFORE)
+    first = await _ledger(run, 0, 105, None, ())
+    assert (await _process(run, first, opening, 1)).status == "opening_recorded"
+    await _store_fills(run, split=True, split_fees=_AMBIGUOUS_SPLIT_FEES)
+    await _expire_state(run, 1, 180)
+    async with run.repository.session() as session, session.begin():
+        closing = await _capture(session, run, 2, 180, _AFTER)
+    second = await _ledger(run, 105, 195, first.observation_id, _NEWEST_FIRST)
+    async with run.repository.session() as session, session.begin():
+        await store_spot_trade_group_evidence(
+            session,
+            run.scope,
+            _OPEN_ORDER,
+            (_group_proof(int(run.origin.timestamp()), _AMBIGUOUS_SPLIT_FEES),),
+            second.observed_at,
+        )
+    refused_at = second.observed_at + timedelta(milliseconds=100)
+    refused = await _process(run, second, closing, 2, evaluated_at=refused_at)
+    assert (refused.status, refused.reason) == ("incomplete", "rounding_unproven")
+    await _record_rounding_fallback(run, 2, refused_at)
+    async with run.repository.session() as session, session.begin():
+        await _baseline(session, run.scope, run.origin + timedelta(seconds=first_look - 10))
+    await _expire_state(run, 2, 196)
+    async with run.repository.session() as session, session.begin():
+        third = await _capture(session, run, 3, 196, _AFTER)
+    last = await _ledger(run, 130, 205, second.observation_id, ())
+    result = await _process(run, last, third, 3)
+    expected = (status, None) if status == "opening_recorded" else (status, "rounding_unproven")
+    assert (result.status, result.reason) == expected
+    await _assert_reopen_state(
+        run, closing, third if status == "opening_recorded" else opening, status
+    )
+
+
+@pytest.mark.parametrize(
+    ("first_look", "status"),
+    [(109, "opening_recorded"), (108, "opening_recorded"), (90, "incomplete")],
+)
+async def test_single_fill_rounding_unproven_reopens_after_fill(
+    run: _Run, first_look: int, status: str
+) -> None:
+    """Allow a new opening after a single plain Spot fill triggers rounding_unproven.
+
+    Given: One unleveraged Spot purchase whose ledger debit matches only a rounding rule other
+        than half-up, with that refusal stored durably.
+    When: Two new loan-page looks start after the fill, just before the matching plain Spot
+        fill (still after the previous cutoff), or on the previous opening cutoff.
+    Then: Both pairs after the previous cutoff record a new opening because the plain Spot
+        fill carries matching opposing legs, while looks on the previous cutoff stay refused.
+    """
+    async with run.repository.session() as session, session.begin():
+        opening = await _capture(session, run, 1, 90, _BEFORE)
+    first = await _ledger(run, 0, 105, None, ())
+    assert (await _process(run, first, opening, 1)).status == "opening_recorded"
+    await _store_single_spot_fill(run, "2.50005")
+    await _expire_state(run, 1, 180)
+    async with run.repository.session() as session, session.begin():
+        closing = await _capture(session, run, 2, 180, _AFTER_SPOT_SINGLE)
+    second = await _ledger(run, 105, 195, first.observation_id, _SPOT_SINGLE_ROWS)
+    refused_at = second.observed_at + timedelta(milliseconds=100)
+    refused = await _process(run, second, closing, 2, evaluated_at=refused_at)
+    assert (refused.status, refused.reason) == ("incomplete", "rounding_unproven")
+    await _record_rounding_fallback(run, 2, refused_at)
+    async with run.repository.session() as session, session.begin():
+        await _baseline(session, run.scope, run.origin + timedelta(seconds=first_look - 10))
+    await _expire_state(run, 2, 196)
+    async with run.repository.session() as session, session.begin():
+        third = await _capture(session, run, 3, 196, _AFTER_SPOT_SINGLE)
+    last = await _ledger(run, 130, 205, second.observation_id, ())
+    result = await _process(run, last, third, 3)
+    expected = (status, None) if status == "opening_recorded" else (status, "rounding_unproven")
+    assert (result.status, result.reason) == expected
+    await _assert_reopen_state(
+        run, closing, third if status == "opening_recorded" else opening, status
+    )
