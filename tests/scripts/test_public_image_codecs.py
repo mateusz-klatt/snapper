@@ -5,6 +5,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import kraken.futures.websocket as futures_websocket
+import kraken.spot.websocket.connectors as spot_websocket
 import pytest
 
 from scripts.public_image import exchange_codecs
@@ -58,6 +60,8 @@ def test_check_rest_and_main_pass_with_synthetic_transports(
             return fake_rest
         return real_import(name)
 
+    monkeypatch.setattr(spot_websocket, "json", json)
+    monkeypatch.setattr(futures_websocket, "json", json)
     monkeypatch.setattr(exchange_codecs.importlib, "import_module", _import_module)
     monkeypatch.setattr(exchange_codecs, "find_spec", lambda _name: None)
     assert exchange_codecs.main() == 0
