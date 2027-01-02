@@ -504,13 +504,16 @@ async def test_reward_does_not_hide_an_unattributed_fill(run: _Run) -> None:
 
 
 @pytest.mark.parametrize(("first_look", "opens"), [(110, False), (111, True)])
-async def test_unattributed_spot_trade_sets_the_reopening_boundary(
-    run: _Run, first_look: int, opens: bool
+@pytest.mark.parametrize(
+    "reason", ["unattributed_trade_legs", "invalid_consolidated_trade_evidence"]
+)
+async def test_unproven_spot_trade_sets_the_reopening_boundary(
+    run: _Run, first_look: int, opens: bool, reason: str
 ) -> None:
     """Include plain Spot postings without a matching execution in the timing check.
 
     Given:
-        The old comparison interval includes one Spot trade with no local execution.
+        The old interval contains a Spot trade with missing or inconsistent native evidence.
     When:
         The new pair of witnesses starts on the posting instant or one second later.
     Then:
@@ -523,10 +526,14 @@ async def test_unattributed_spot_trade_sets_the_reopening_boundary(
     blocked = await _record_cycle(
         run, _Cycle(2, 175, 111, 185, "10.9900", "10.9900"), _RecordedCycle(first.pending, window)
     )
-    assert await _process(run, blocked.receipt, blocked.pending.public_id, 2) == (
-        MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
-    )
-    assert await _fallback(run, blocked, "unattributed_trade_legs", blocked.receipt.observed_at)
+    refusal = RuntimeError(reason) if reason == "invalid_consolidated_trade_evidence" else None
+    with patch.object(
+        processing, "_prepare_comparison", wraps=processing._prepare_comparison, side_effect=refusal
+    ):
+        assert await _process(run, blocked.receipt, blocked.pending.public_id, 2) == (
+            MarginCashProcessingResult("incomplete", reason)
+        )
+    assert await _fallback(run, blocked, reason, blocked.receipt.observed_at)
     await _new_looks(run, first_look)
     closing = await _record_cycle(
         run,
@@ -541,11 +548,14 @@ async def test_unattributed_spot_trade_sets_the_reopening_boundary(
         ),
         blocked,
     )
-    result = await _process(run, closing.receipt, closing.pending.public_id, 3)
+    with patch.object(
+        processing, "_prepare_comparison", wraps=processing._prepare_comparison, side_effect=refusal
+    ):
+        result = await _process(run, closing.receipt, closing.pending.public_id, 3)
     expected = (
         MarginCashProcessingResult("opening_recorded")
         if opens
-        else MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
+        else MarginCashProcessingResult("incomplete", reason)
     )
     assert result == expected
 

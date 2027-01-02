@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.data import futures_keeper_loss_store
+from snapper.data.futures_keeper_loss_store import KeeperLossState
 from snapper.data.futures_keeper_loss_store import KeeperLossTrip
 from snapper.data.futures_keeper_loss_store import insert_keeper_loss_trip
 from snapper.data.futures_keeper_loss_store import keeper_account_digest
@@ -49,6 +50,27 @@ def test_trip_normalizes_wallet_and_preserves_exact_threshold() -> None:
     assert trip.tripped_at.tzinfo == UTC
     assert trip.result_usd == _RESULT
     assert trip.limit_usd == _LIMIT
+
+
+@pytest.mark.parametrize(
+    ("state", "blocks"),
+    [
+        (KeeperLossState(None, last_trip_at=_AT, reset_at=_AT, baseline_usd=_RESULT), False),
+        (KeeperLossState(_TRIP), True),
+        (KeeperLossState(None, unknown_since=_AT), True),
+        (KeeperLossState(None, account_mismatch=True), True),
+        (KeeperLossState(None, foreign_position_since=_AT), True),
+    ],
+    ids=["reset", "trip", "unknown", "account", "foreign"],
+)
+def test_each_stored_fact_blocks_openings_on_its_own(state: KeeperLossState, blocks: bool) -> None:
+    """Refuse openings for every single reason that the loss guard can store.
+
+    Given: A stored state with one fact, or with nothing but an earlier reset.
+    When: An opening asks whether that state allows it.
+    Then: Each fact is enough for a refusal, and a finished episode isn't one.
+    """
+    assert state.blocks_openings is blocks
 
 
 def test_trip_rejects_a_naive_timestamp() -> None:
