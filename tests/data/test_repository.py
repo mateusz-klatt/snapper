@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Generator
+from collections.abc import Iterator
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from contextlib import asynccontextmanager
@@ -1424,6 +1425,50 @@ async def test_dispose_repositories_awaits_and_clears_cache() -> None:
     assert repo_instance.called is True
     assert repo_instance.awaited is True
     assert repository._repository_cache == {}
+
+
+async def test_interrupted_opening_leaves_no_connection_to_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close a connection only once when its opening was interrupted (#1478).
+
+    SQLAlchemy closes it then. A second close at the same time would never return.
+
+    Given: A task that is cancelled while SQLite gets the settings of its new connection.
+    When: The task has ended, and all repositories are disposed.
+    Then: The connection isn't among those that still have to be closed.
+
+    Args:
+        tmp_path: Folder of the database file.
+        monkeypatch: Replaces the settings by ones that tell when they are sent.
+    """
+    opening = asyncio.Event()
+
+    class _Pragmas(tuple[str, ...]):
+        """The real settings of a connection."""
+
+        def __iter__(self) -> Iterator[str]:
+            """Report the moment, and go on as usual."""
+            opening.set()
+            return super().__iter__()
+
+    settings = _Pragmas(repository._SQLITE_CONNECT_PRAGMAS)
+    monkeypatch.setattr(repository, "_SQLITE_CONNECT_PRAGMAS", settings)
+    database = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'repo.db').as_posix()}")
+
+    async def read() -> None:
+        """Open the first connection."""
+        async with database.session() as session:
+            await session.execute(text("SELECT 1"))
+
+    reading = asyncio.create_task(read())
+    async with asyncio.timeout(20):
+        await opening.wait()
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
+        assert reading.cancelled()
+        assert repository._live_aiosqlite_connections == {}
+        await dispose_repositories()
 
 
 def test_database_repository_convert_to_sync_urls() -> None:

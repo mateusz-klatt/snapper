@@ -472,7 +472,9 @@ to `caps_enforcer_getter` at registration.
     side, size, average entry and exit price, fee (`fee_source` is
     `estimated` while an execution carries the assumed taker fee), result
     after fees without funding (`null` while `in_progress` or `unknown`),
-    times, and `initiator` (`strategy` for round 0 of a day, `operator` for
+    the funding that Kraken booked with its `funding_status`, the result
+    with funding (`null` until that status is `complete`), times, and
+    `initiator` (`strategy` for round 0 of a day, `operator` for
     a test started by hand). Requires `READ_ORDERS` (OAuth `snapper.read`)
     and covers the same wallets as `list_orders`, with the same
     `order_not_found` for inaccessible wallets.

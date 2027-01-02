@@ -26,13 +26,13 @@ on:
       - docs/cli.md
       - .github/workflows/public-image.yml
       - .github/public-image/**
-
-permissions:
-  contents: read
+      - scripts/public_image/**
 
 jobs:
   validate:
-    name: Validate linux/${{ matrix.arch }}
+    name: Validate the public image
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -118,9 +118,10 @@ jobs:
         shell: bash
         env:
           REVISION: ${{ steps.source.outputs.revision }}
+          TMPDIR: ${{ runner.temp }}
         run: |
           loaded_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-          python3 .github/public-image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
+          python3 scripts/public_image/audit.py "$ARCHIVE" "$ARTIFACTS" "$ARCH" "$REVISION" "$loaded_digest"
       - name: Check the runtime dependency exclusion
         if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash
@@ -144,12 +145,12 @@ jobs:
         shell: bash
         run: |
           docker run --pull=never --rm -i --network none --entrypoint /opt/appenv/bin/python "$IMAGE" \
-            -I - < .github/public-image/exchange_codecs.py 2>&1 | tee "$ARTIFACTS/exchange-codecs.txt"
+            -I - < scripts/public_image/exchange_codecs.py 2>&1 | tee "$ARTIFACTS/exchange-codecs.txt"
       - name: Exercise first start and a paper round trip
         if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash
         run: |
-          python3 -u .github/public-image/first_start.py "$IMAGE" | tee "$ARTIFACTS/first-start.txt"
+          python3 -u scripts/public_image/first_start.py "$IMAGE" | tee "$ARTIFACTS/first-start.txt"
       - name: Run the documented offline backtest
         if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
         shell: bash

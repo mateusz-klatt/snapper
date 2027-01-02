@@ -39,6 +39,8 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from snapper.core.futures_keeper_funding import CK_FUTURES_KEEPER_FUNDING_AMOUNT
+from snapper.core.futures_keeper_funding import CK_FUTURES_KEEPER_FUNDING_STATUS
 from snapper.core.futures_keeper_requests import MAX_AMOUNT_TEXT_LENGTH
 from snapper.core.futures_keeper_requests import MAX_REFUSAL_CODE_LENGTH
 from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
@@ -95,6 +97,8 @@ from snapper.data.futures_product_read_schema import futures_product_read_outcom
 from snapper.data.futures_product_read_triggers import install_futures_product_read_triggers
 from snapper.data.fx_conversion_carry import MAX_CARRIED_MINUTES
 from snapper.data.fx_conversion_triggers import install_fx_conversion_immutability_triggers
+from snapper.data.kraken_spot_trade_group_triggers import KRAKEN_SPOT_TRADE_GROUP_EVIDENCE_TABLE
+from snapper.data.kraken_spot_trade_group_triggers import install_kraken_spot_trade_group_triggers
 from snapper.data.ledger_triggers import install_execution_annulment_immutability_triggers
 from snapper.data.ledger_triggers import (
     install_execution_annulment_visibility_immutability_triggers,
@@ -4802,6 +4806,40 @@ class FuturesKeeperLossRound(Base):
     acceptance_reason: Mapped[str | None] = mapped_column(Text)
 
 
+class FuturesKeeperRoundFunding(Base):
+    """Last proven reading of the funding that Kraken booked for one live round.
+
+    ``postings`` holds every booking with Kraken's ID, Kraken's time and the exact amount,
+    and ``funding_usd`` is their sum. Both are empty while the log doesn't prove which
+    bookings belong to the round. ``executions`` holds every execution of the round's orders
+    with its time, price and booked fee, or nothing while the log doesn't confirm them all.
+    The keeper itself never reads this table.
+    """
+
+    __tablename__ = "futures_keeper_round_funding"
+    __table_args__ = (
+        CheckConstraint(
+            CK_FUTURES_KEEPER_FUNDING_STATUS, name="ck_futures_keeper_round_funding_status"
+        ),
+        CheckConstraint(
+            CK_FUTURES_KEEPER_FUNDING_AMOUNT, name="ck_futures_keeper_round_funding_amount"
+        ),
+    )
+
+    round_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    instrument: Mapped[str] = mapped_column(String(64))
+    account_digest: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(32))
+    funding_usd: Mapped[str | None] = mapped_column(Text)
+    postings: Mapped[list[JsonObject] | None] = mapped_column(JSON(none_as_null=True))
+    executions: Mapped[list[JsonObject] | None] = mapped_column(JSON(none_as_null=True))
+    covered_from: Mapped[datetime] = mapped_column(TZDateTime())
+    covered_until: Mapped[datetime] = mapped_column(TZDateTime())
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
 class FuturesKeeperRequest(Base):
     """One durable manual open or child close request for the futures target keeper.
 
@@ -8102,6 +8140,40 @@ class VenueLedgerEntry(Base):
     balance_text: Mapped[str] = mapped_column(String(64), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     observation_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+
+
+class KrakenSpotTradeGroupEvidence(Base):
+    """Immutable link between deconsolidated Kraken fills and one ledger trade.
+
+    The private reads belong to one wallet, native account and exact credential revision.
+    The proof keeps the provider IDs and decimal lexemes without modifying executions
+    or ledger entries.
+    """
+
+    __tablename__ = KRAKEN_SPOT_TRADE_GROUP_EVIDENCE_TABLE
+    __table_args__ = (
+        CheckConstraint(
+            "length(proof_json) BETWEEN 1 AND 65536",
+            name="ck_kraken_spot_trade_group_proof_size",
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    account_scope: Mapped[str] = mapped_column(String(160), primary_key=True)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    aggregate_refid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    proof_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+@event.listens_for(KrakenSpotTradeGroupEvidence.__table__, "after_create")
+def _install_kraken_spot_trade_group_evidence_guards(
+    _target: object, connection: Connection, **_: object
+) -> None:
+    """Protect proof records created from model metadata."""
+    install_kraken_spot_trade_group_triggers(connection)
 
 
 class VenueLedgerWindowObservation(Base):

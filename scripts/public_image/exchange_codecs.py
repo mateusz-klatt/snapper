@@ -17,22 +17,37 @@ from kraken.spot import SpotWSClient
 from kraken.spot import User as SpotUser
 
 _CREDENTIALS = {"key": "offline-fixture", "secret": base64.b64encode(b"offline-fixture").decode()}
-_SPOT_FILL = {
+_SPOT_FILL: dict[str, object] = {
     "channel": "executions",
     "type": "update",
     "data": [{"symbol": "BTC/USD", "last_qty": 0.001}],
 }
-_FUTURES_FILL = {"feed": "fills", "fills": [{"instrument": "PF_XBTUSD", "qty": 0.001}]}
+_FUTURES_FILL: dict[str, object] = {
+    "feed": "fills",
+    "fills": [{"instrument": "PF_XBTUSD", "qty": 0.001}],
+}
 
 
 def require(condition: bool, message: str) -> None:
-    """Keep the smoke assertions active even under Python optimization."""
+    """Keep the smoke assertions active even under Python optimization.
+
+    Args:
+        condition: Boolean invariant that must hold.
+        message: Error message raised when the invariant fails.
+    """
     if not condition:
         raise RuntimeError(message)
 
 
 def response(payload: dict[str, object]) -> requests.Response:
-    """Build a real Response with an in-memory JSON body."""
+    """Build a real Response with an in-memory JSON body.
+
+    Args:
+        payload: JSON-serializable response body dictionary.
+
+    Returns:
+        HTTP 200 response carrying the encoded payload.
+    """
     reply = requests.Response()
     reply.status_code = 200
     reply.encoding = "utf-8"
@@ -51,7 +66,8 @@ def check_rest() -> None:
     }
     with patch.object(requests.Session, "request", return_value=response(spot_payload)) as send:
         require(
-            SpotUser(**_CREDENTIALS).get_account_balance() == spot_payload["result"],
+            SpotUser(key=_CREDENTIALS["key"], secret=_CREDENTIALS["secret"]).get_account_balance()
+            == spot_payload["result"],
             "Spot SDK REST decode",
         )
         require(
@@ -60,7 +76,9 @@ def check_rest() -> None:
         require(send.call_count == 2, "Expected two mocked Spot REST transport calls")
     with patch.object(requests.Session, "request", return_value=response(futures_payload)) as send:
         require(
-            FuturesUser(**_CREDENTIALS).get_wallets() == futures_payload, "Futures SDK REST decode"
+            FuturesUser(key=_CREDENTIALS["key"], secret=_CREDENTIALS["secret"]).get_wallets()
+            == futures_payload,
+            "Futures SDK REST decode",
         )
         require(
             ccxt.krakenfutures(ccxt_keys).private_get_accounts() == futures_payload,
@@ -75,7 +93,13 @@ async def check_websocket(
     transport: str,
     frame: dict[str, object],
 ) -> None:
-    """Replace only the dial and socket I/O, then wait for the real SDK's decoded callback."""
+    """Replace only the dial and socket I/O, then wait for the real SDK's decoded callback.
+
+    Args:
+        client_type: Kraken Spot or Futures WebSocket client class to test.
+        transport: Dotted patch target for the WebSocket connector function.
+        frame: Synthetic JSON message frame offered to the client.
+    """
     received = asyncio.get_running_loop().create_future()
     closing = asyncio.Event()
     offered = False
@@ -134,6 +158,16 @@ async def check_websockets() -> None:
     print("PASS Spot and Futures native SDK and CCXT WebSocket codecs")
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Run all offline REST and WebSocket codec checks.
+
+    Returns:
+        Zero exit status once every codec check succeeds.
+    """
     check_rest()
     asyncio.run(check_websockets())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

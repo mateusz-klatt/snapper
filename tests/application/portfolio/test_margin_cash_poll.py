@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC
 from datetime import timedelta
@@ -21,9 +22,11 @@ from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_method
 from snapper.application.portfolio.margin_cash_observation import MarginCashObservationResult
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
+from snapper.application.portfolio.margin_cash_trade_group_capture import SpotTradeGroupGap
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.config.credentials import CredentialVersion
+from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.models import LiveWalletReservation
 from snapper.data.repository_types import VenueAccountAttemptRow
@@ -361,6 +364,67 @@ async def test_an_unbound_receipt_has_no_settlement_authority(item: _Cycle) -> N
         cycle, _watch(item), MarginCashObservationResult(None, item.receipt, None)
     )
     assert result.status == "incomplete" and result.reason == "capture_superseded"
+
+
+@pytest.mark.parametrize("capture_state", ["stored", "deferred", "interrupted", "expired"])
+async def test_poll_retries_the_original_cash_cut_only_while_authoritative(
+    item: _Cycle, capture_state: str
+) -> None:
+    """Keep the original cut and attempt one low-priority native proof lookup.
+
+    Given: The settlement processor finds one covered consolidated-trade gap.
+    When: The lookup stores evidence, defers, or loses the original guard.
+    Then: Only proof stored under an uninterrupted fresh cut re-enters processing.
+    """
+    method = await current_margin_cash_method(item.repo, WALLET)
+    assert method is not None
+    identity = item.request.identity
+    key = identity.credential
+    scope = MarginCashPendingScope(
+        WALLET, method.public_id, method.revision_id, "account", key.public_id, key.timestamp
+    )
+    gap = SpotTradeGroupGap(scope, "aggregate", frozenset({"order"}))
+    before = poll.MarginCashProcessingResult(
+        "incomplete", "unattributed_trade_legs", trade_group_gap=gap
+    )
+    matched = poll.MarginCashProcessingResult("matched")
+    watch = _watch(item)
+    cycle = MarginCashCycle(item.repo, identity, method, NOW, lambda: item.at)
+    observation = await poll._observe(cycle, watch, _BOUNDARY)
+    assert observation.pending is not None and observation.reason is None
+
+    async def capture(
+        _repo: object, _client: object, _gap: SpotTradeGroupGap, guard: Callable[[], bool]
+    ) -> bool:
+        """Simulate a post-lookup authority change without using the provider."""
+        assert guard()
+        item.at += timedelta(milliseconds=100)
+        if capture_state == "interrupted":
+            item.interrupted = True
+        if capture_state == "expired":
+            assert observation.pending is not None
+            item.at = observation.pending.binding.authoritative_until
+        return capture_state != "deferred"
+
+    with (
+        patch.object(poll, "margin_cash_asset_catalog", return_value=object()),
+        patch.object(poll, "process_margin_cash_receipt", side_effect=[before, matched]) as process,
+        patch.object(poll, "capture_spot_trade_group_evidence", side_effect=capture) as lookup,
+    ):
+        outcome = await poll._settle(cycle, watch, observation)
+    lookup.assert_awaited_once()
+    if capture_state != "stored":
+        assert outcome is before
+        process.assert_awaited_once()
+        return
+    assert outcome is matched
+    initial, retried = process.await_args_list
+    assert initial.args == retried.args
+    assert (
+        initial.kwargs["pending_capture_public_id"] == retried.kwargs["pending_capture_public_id"]
+    )
+    assert initial.kwargs["evaluation_sequence_id"] == retried.kwargs["evaluation_sequence_id"]
+    assert retried.kwargs["evaluated_at"] > initial.kwargs["evaluated_at"]
 
 
 @pytest.mark.parametrize("opening", [True, False])

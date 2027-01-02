@@ -6,6 +6,9 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 
+from snapper.core.futures_keeper_funding import FundingPosting
+from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import REFUSED
@@ -142,3 +145,31 @@ def refused_round() -> list[KeeperRecord]:
         keeper_record(opening, SENT, -1440, "0.0003", "93000"),
         keeper_record(opening, REFUSED, -1440),
     ]
+
+
+def keeper_funding(order: KeeperOrder, *, is_complete: bool = True) -> RoundFunding:
+    """Return a reading with one booking of ``-0.0004`` USD at the first full hour.
+
+    Args:
+        order: First opening order of the round.
+        is_complete: Whether nothing can follow any more.
+
+    Returns:
+        The reading.
+    """
+    booked_at = KEEPER_START.replace(hour=3, minute=0)
+    verdict = FundingVerdict(
+        "complete" if is_complete else "partial",
+        "" if is_complete else "round_open",
+        (FundingPosting(4711, booked_at, Decimal("-0.0004")),),
+    )
+    return RoundFunding(
+        round_public_id=order.client_order_id,
+        wallet_public_id=order.scope.wallet_public_id,
+        instrument=order.scope.instrument,
+        account_digest="d" * 64,
+        verdict=verdict,
+        covered_from=booked_at - timedelta(hours=2),
+        covered_until=booked_at + timedelta(minutes=2),
+        observed_at=booked_at + timedelta(minutes=2),
+    )

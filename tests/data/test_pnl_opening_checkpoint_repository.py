@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
@@ -50,6 +51,8 @@ from snapper.data.models import PortfolioPnlCorrectionFrontier
 from snapper.data.models import PortfolioPnlOpeningCheckpoint
 from snapper.data.models import PortfolioPnlPoint
 from snapper.data.models import Symbol
+from snapper.data.models import VenueLedgerEntry
+from snapper.data.native_rollover_accruals import holding_cost_fingerprint
 from snapper.data.pnl_correction_state import IdAggregate
 from snapper.data.pnl_correction_state import PnlCorrectionChunk
 from snapper.data.pnl_correction_state import PnlCorrectionEdit
@@ -102,6 +105,7 @@ async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     Instrument.__table__.create(engine)
     Candle.__table__.create(engine)
     Execution.__table__.create(engine)
+    VenueLedgerEntry.__table__.create(engine)
     engine.dispose()
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     async with repo.session() as session:
@@ -657,6 +661,66 @@ async def test_opening_checkpoint_canonical_serialization_and_round_trip(
     )
     zero_record = await repository.get_portfolio_pnl_opening_checkpoint(samples._scope())
     assert zero_record is not None and zero_record.certificate == zero_write.certificate
+
+
+async def test_opening_checkpoint_stores_a_folded_venue_cost_fingerprint_in_the_same_format(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A fingerprint that folds a venue holding cost needs no new certificate key.
+
+    Given: An accrual fingerprint combined from two ``accrual_ledger`` rows and
+        one rollover charge a venue posted, whose identity exceeds 64 bits.
+    When: A checkpoint certified with it is committed and read back.
+    Then: The stored JSON keeps exactly the four existing keys, holds the large
+        identity as a plain integer and the sum as a decimal string, and the
+        read reconstructs an identical aggregate.
+    """
+    venue_cost = holding_cost_fingerprint(
+        [
+            {
+                "wallet_public_id": samples._WALLET,
+                "exchange": "kraken",
+                "instrument_public_id": _INST_FX_A,
+                "accrual_type": "rollover",
+                "accrued_at": samples._M2,
+                "cost": Decimal("0.0020"),
+                "asset": "EUR",
+                "venue_posting_id": "L1247A",
+                "observed_at": samples._M4,
+            }
+        ]
+    )
+    folded = _combine_id_aggregates(IdAggregate(2, 15, 10, samples._M3), venue_cost)
+    started = await repository.invalidate_portfolio_pnl_correction(
+        samples._scope(),
+        _request(start=samples._M1, tip=samples._M3, as_of=samples._M5),
+        None,
+    )
+    chunk = _empty_chunk(started, samples._M3)
+    certificate = _certificate_for(
+        advance_correction_frontier(started, chunk), accrual_prefix_fingerprint=folded
+    )
+    await repository.commit_portfolio_pnl_correction_chunk(
+        samples._scope(),
+        started,
+        chunk,
+        checkpoint=PnlOpeningCheckpointWrite(certificate, '{"version":1,"pools":{}}'),
+    )
+
+    async with repository.session() as session:
+        raw = (await session.execute(select(PortfolioPnlOpeningCheckpoint))).scalar_one()
+    stored = json.loads(raw.accrual_prefix_fingerprint_json)
+    record = await repository.get_portfolio_pnl_opening_checkpoint(samples._scope())
+
+    assert venue_cost.max_id > 1 << 64
+    assert stored == {
+        "count": 3,
+        "id_sum": str(15 + venue_cost.id_sum),
+        "max_id": venue_cost.max_id,
+        "max_timestamp": samples._M4.astimezone(UTC).isoformat(),
+    }
+    assert record is not None
+    assert record.certificate.accrual_prefix_fingerprint == folded
 
 
 @pytest.mark.parametrize(

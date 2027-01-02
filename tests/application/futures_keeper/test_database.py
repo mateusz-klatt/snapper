@@ -1624,6 +1624,30 @@ async def test_last_open_loss_survives_stale_marks_and_finished_round_replays(
     assert await tables.record_loss_rounds(finished) == {round_id: Decimal(-3)}
 
 
+@pytest.mark.parametrize("account_mismatch", [False, True], ids=["unknown", "account"])
+@pytest.mark.parametrize("mode", ["live", "dry_run"])
+async def test_stored_loss_flag_fences_claims_until_it_clears(
+    tables: KeeperTables, mode: KeeperMode, account_mismatch: bool
+) -> None:
+    """Accept no opening while the store says that nobody knows the loss.
+
+    Given: A stored unknown loss or wrong account of one wallet and mode.
+    When: An opening is claimed before and after a later look clears that flag.
+    Then: The first claim is refused without a record, and the second one is accepted.
+    """
+    opening = _opening()
+    scope = replace(opening.order.scope, mode=mode)
+    record = replace(opening, order=replace(opening.order, scope=scope))
+    claim = tables.claim_live_opening if mode == "live" else tables.claim_rehearsal_opening
+    await tables.set_loss_unknown(
+        scope.wallet_public_id, mode, at("09:02"), account_mismatch=account_mismatch
+    )
+    assert not await claim(record)
+    assert await tables.load(mode) == {}
+    await tables.set_loss_unknown(scope.wallet_public_id, mode, None)
+    assert await claim(record)
+
+
 async def test_outside_position_episode_fences_live_claim_until_it_clears(
     tables: KeeperTables,
 ) -> None:

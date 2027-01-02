@@ -126,7 +126,10 @@ def _pair(
         or native != make_native_symbol(codes[base], codes[quote])
     ):
         return None
-    return {key: info[key] for key in ("aclass_base", "base", "aclass_quote", "quote")}
+    return {
+        "rest_id": rest,
+        **{key: info[key] for key in ("aclass_base", "base", "aclass_quote", "quote")},
+    }
 
 
 def _pairs(markets: Mapping[str, object], codes: Mapping[str, str]) -> JsonObject:

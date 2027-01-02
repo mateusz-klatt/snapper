@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -17,6 +18,9 @@ from snapper.application.futures_keeper import fees
 from snapper.cli import futures_keeper
 from snapper.cli.app import app
 from snapper.config import credentials
+from snapper.core.futures_keeper_funding import FundingVerdict
+from snapper.core.futures_keeper_funding import RoundExecution
+from snapper.core.futures_keeper_funding import RoundFunding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FINISHED
@@ -75,7 +79,7 @@ def repository(monkeypatch: pytest.MonkeyPatch) -> Iterator[SQLAlchemyRepository
     )
     monkeypatch.setattr(futures_keeper, "get_repository", lambda _url: repo)
     monkeypatch.setattr(futures_keeper, "dispose_repositories", AsyncMock())
-    monkeypatch.setattr(fees, "read_round_fee", AsyncMock(return_value=None))
+    monkeypatch.setattr(fees, "read_round_funding", AsyncMock(return_value=None))
     monkeypatch.setattr(fees.SettingsService, "initialize", AsyncMock())
     monkeypatch.setattr(fees.SettingsService, "shutdown", AsyncMock())
     monkeypatch.setattr(fees, "initialize_executor_egress", AsyncMock(return_value=True))
@@ -119,12 +123,29 @@ async def _bind_round(repository: SQLAlchemyRepository, opening: KeeperOrder) ->
         await session.commit()
 
 
+def _reading(real: Decimal | None, problem: str) -> RoundFunding | None:
+    """Build what the account log says, or nothing if Kraken didn't answer."""
+    if problem == "history_unreadable":
+        return None
+    verdict = FundingVerdict("partial", problem)
+    if real is not None:
+        fill = RoundExecution(
+            "fill-alpha", "order", TradeSideEnum.BUY, _AT, Decimal(1), Decimal(2000), real
+        )
+        charge = replace(fill, execution_id="fill-beta", fee_usd=Decimal("0.02"))
+        rebate = replace(fill, execution_id="fill-gamma", fee_usd=Decimal("-0.02"))
+        verdict = replace(verdict, executions=(fill, charge, rebate))
+    return RoundFunding("round", _WALLET, "ETH-USD-PERP", _BINDING, verdict, _AT, _AT, _AT)
+
+
 @pytest.mark.parametrize(
     ("status", "real", "scenario"),
     [
-        ("verified", Decimal("0"), "demo"),
+        ("verified", Decimal("0.00"), "demo"),
         ("verified", Decimal("-0.017"), "default"),
-        ("unknown", None, "demo"),
+        ("entry_missing", None, "demo"),
+        ("trade_unclear", None, "demo"),
+        ("history_unreadable", None, "demo"),
         ("missing_account_binding", None, "demo"),
         ("wallet_credential_unavailable", None, "no-key"),
         ("wallet_credential_unavailable", None, "no-secret"),
@@ -150,7 +171,7 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
         repository: Isolated wallet journal.
         monkeypatch: Supplies credentials and records any history lookup.
         status: Expected public verification status.
-        real: Fee returned by the mock history lookup if it runs.
+        real: Sum of the fees that the mock history lookup confirms if it runs.
         scenario: Stored credential or upstream refusal scenario.
     """
     bound = status != "missing_account_binding"
@@ -158,11 +179,12 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
     resolver_read = _install_wallet_credential(repository, monkeypatch, scenario)
 
     async def scoped_read(
-        round_: KeeperRound, digest: str, credential: KrakenHistoryCredential
-    ) -> Decimal | None:
+        round_: KeeperRound, digest: str, credential: KrakenHistoryCredential, now: datetime
+    ) -> RoundFunding | None:
         """Check that credential resolution is followed by a private executor route."""
         assert round_.first.round_number == 8
         assert digest == _BINDING
+        assert now.tzinfo is UTC
         identity = current_egress_identity()
         assert identity is not None
         assert (identity.exchange, identity.traffic_class) == ("kraken_futures", "private")
@@ -176,10 +198,10 @@ def test_round_fee_cli_reports_only_the_fee_comparison(
         assert _SECRET not in repr(credential) and _KEY not in repr(credential)
         if scenario == "denied":
             raise HistoryAccessDeniedError(_SECRET)
-        return real
+        return _reading(real, status)
 
     reader = AsyncMock(side_effect=scoped_read)
-    monkeypatch.setattr(fees, "read_round_fee", reader)
+    monkeypatch.setattr(fees, "read_round_funding", reader)
     result = CliRunner().invoke(
         app, [*_ARGS, "--instrument", "ETH-USD-PERP", "--round-number", "8"]
     )
@@ -233,8 +255,8 @@ def test_round_fee_cli_keeps_real_fee_unknown_after_a_lost_close(
     asyncio.run(store_records(repository, records))
     asyncio.run(_bind_round(repository, opening))
     resolver_read = _install_wallet_credential(repository, monkeypatch, "demo")
-    reader = AsyncMock(return_value=Decimal("0.04"))
-    monkeypatch.setattr(fees, "read_round_fee", reader)
+    reader = AsyncMock(return_value=_reading(Decimal("0.04"), ""))
+    monkeypatch.setattr(fees, "read_round_funding", reader)
 
     result = CliRunner().invoke(
         app, [*_ARGS, "--instrument", "ETH-USD-PERP", "--round-number", "8"]

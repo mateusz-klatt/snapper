@@ -51,6 +51,7 @@ from typing import Protocol
 from snapper.application.portfolio.margin_cash_replay import CashAsset
 from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
+from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.application.portfolio.margin_ledger_order import order_postings
 from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
@@ -158,6 +159,7 @@ class CashAssetRequest:
     closing_balances: tuple[CashBalance, ...]
     executions: Sequence[CashExecutionText]
     postings: Sequence[VenueLedgerEntryRecord]
+    trade_groups: tuple[CashTradeGroup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -364,17 +366,18 @@ def _names(pairs: _Pairs) -> dict[str, _Listed]:
     return names
 
 
-def _finding(leg: _Leg) -> _Finding:
-    """Tell whether half up, another way of rounding or nothing explains a posting."""
-    unit = Decimal(1).scaleb(-leg.listed.decimals)
-    if leg.posted == leg.reported.quantize(unit, rounding=ROUND_HALF_UP):
+def _finding(legs: Sequence[_Leg]) -> _Finding:
+    """Compare one posting with the sum of its fills' possible rounded amounts."""
+    first = legs[0]
+    unit = Decimal(1).scaleb(-first.listed.decimals)
+    if first.posted == sum(leg.reported.quantize(unit, rounding=ROUND_HALF_UP) for leg in legs):
         return "explained"
     down, up = ROUND_FLOOR, ROUND_CEILING
-    if leg.listed.asset.asset in _NEAREST:
+    if first.listed.asset.asset in _NEAREST:
         down, up = ROUND_HALF_DOWN, ROUND_HALF_UP
-    lowest = (leg.reported - leg.margin).quantize(unit, rounding=down)
-    highest = (leg.reported + leg.margin).quantize(unit, rounding=up)
-    return "open" if lowest <= leg.posted <= highest else "different"
+    lowest = sum((leg.reported - leg.margin).quantize(unit, rounding=down) for leg in legs)
+    highest = sum((leg.reported + leg.margin).quantize(unit, rounding=up) for leg in legs)
+    return "open" if lowest <= first.posted <= highest else "different"
 
 
 def _legs(
@@ -382,7 +385,8 @@ def _legs(
     pair: tuple[_Listed, _Listed],
     names: dict[str, _Listed],
     ledger: _Ledger,
-) -> Iterator[_Leg]:
+    aggregate: str | None,
+) -> Iterator[tuple[str, _Leg]]:
     """Put the quantity, the cost and both fees of a trade beside their postings.
 
     Amounts count in the direction in which the trade moves them, so a posting in the
@@ -403,13 +407,35 @@ def _legs(
         (pair[0], size, exact, direction),
         (pair[1], cost, _REPORT_UNIT, -direction),
     ):
-        moved = ledger.moved.get((row.refid, listed.asset.asset))
+        moved = ledger.moved.get((aggregate or row.refid, listed.asset.asset))
         if moved is not None:
-            yield _Leg(listed, reported, margin, sign * moved.amount)
+            yield "amount", _Leg(listed, reported, margin, sign * moved.amount)
             if listed == charged:
-                yield _Leg(listed, fee, _REPORT_UNIT, moved.fee)
+                yield "fee", _Leg(listed, fee, _REPORT_UNIT, moved.fee)
             else:
-                yield _Leg(listed, Decimal(0), exact, moved.fee)
+                yield "fee", _Leg(listed, Decimal(0), exact, moved.fee)
+
+
+def _rounding_findings(
+    request: CashAssetRequest, pairs: _Pairs, names: dict[str, _Listed], ledger: _Ledger
+) -> set[_Finding]:
+    """Check individual and consolidated cash postings using the same rounding bounds."""
+    aliases = {
+        member: group.aggregate_refid
+        for group in request.trade_groups
+        for member in group.member_refids
+    }
+    grouped: dict[tuple[str, CashAsset, str], list[_Leg]] = {}
+    findings: set[_Finding] = set()
+    for row in request.executions:
+        aggregate = aliases.get(row.refid) if row.refid is not None else None
+        for kind, leg in _legs(row, pairs[row.instrument], names, ledger, aggregate):
+            if aggregate is None:
+                findings.add(_finding((leg,)))
+            else:
+                grouped.setdefault((aggregate, leg.listed.asset, kind), []).append(leg)
+    findings.update(_finding(legs) for legs in grouped.values())
+    return findings
 
 
 def _read_ledger(request: CashAssetRequest) -> _Ledger:
@@ -473,11 +499,7 @@ def _prepare(request: CashAssetRequest) -> CashAssetEvidence:
     pairs = {instrument: _pair(instrument, request) for instrument in instruments}
     names = _names(pairs)
     ledger = _read_ledger(request)
-    findings = {
-        _finding(leg)
-        for row in request.executions
-        for leg in _legs(row, pairs[row.instrument], names, ledger)
-    }
+    findings = _rounding_findings(request, pairs, names, ledger)
     _require("open" not in findings or "different" in findings, "rounding_unproven")
     opening = _totals(request.opening_balances, request.native_assets)
     closing = _totals(request.closing_balances, request.native_assets)

@@ -118,6 +118,13 @@ def register_futures_keeper_round_tool(
         ``estimated`` while an execution carries the assumed taker fee, and then the result
         is estimated too.
 
+        ``funding_usd`` is the funding that Kraken itself has booked, above zero when it was
+        received. ``result_with_funding_usd`` is the result after fees and funding, ``null``
+        until ``funding_status`` is ``complete``. The status is ``partial`` while the round is
+        open or a booking can be missing, ``unassigned`` when somebody else traded the
+        contract, ``unknown`` before the first reading, and ``none`` for a rehearsal or a
+        round that never opened.
+
         Args:
             wallet_public_id: Only this wallet. A wallet out of scope answers
                 ``order_not_found``, like ``list_orders``.

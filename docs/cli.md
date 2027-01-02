@@ -420,8 +420,10 @@ receipt with the scope, the retired ids, that instant and the count. A second
 run with the same ids refuses at check 3, because those ids are no longer
 current.
 
-Closed accruals stop counting for recovery certification and for P&L read at or
-after the closure; a P&L read as known before the closure still returns them.
+Closed accruals stop counting for recovery certification from the closure on.
+The P&L timeline reads none of these estimates, current or closed and at any
+knowledge horizon: it charges a live Kraken spot position only the rollover fees
+Kraken posted to the account ledger.
 The coordinator certifies the shard at its next start, so recreate the API
 container after a retirement. Durable evidence that the wallet used margin is
 kept on purpose: retirement does not change the reconciliation method.
@@ -1213,8 +1215,18 @@ snapper db-seed [OPTIONS]
 | `--profile` | string | `dev` | Seed profile name (e.g. dev, prod) |
 | `--check` | flag | off | Only read and validate the profile, without the database |
 
-`make docker-migrate-dev` and `make docker-migrate-prod` run `--check` before `db-init`. A profile
-that is missing, unreadable or invalid then stops them before the database changes.
+`make docker-migrate-prod` runs `--check` before `db-init`, then applies the
+profile. A missing, unreadable or invalid profile stops it before the
+database changes. Use `make docker-migrate-prod` for
+intentional bootstrap. Keep the complete production profile outside the shared
+`./data` volume and use `SNAPPER_SEED_DIR` to select its directory. The profile
+directory is mounted read-only for the one-shot seed commands.
+
+For an initialized production database, export the same full `SNAPPER_IMAGE`
+reference for preflight, migration and Compose startup. Run
+`make docker-release-preflight` to verify the selected image, mounts and CLI
+without database writes, then use `make docker-upgrade-prod` to run `db-init`
+without seeding. See the [Docker upgrade procedure](../README.md#upgrading-a-docker-deployment).
 
 ## Users
 
@@ -2303,10 +2315,11 @@ snapper futures-keeper round-fee --wallet WALLET_ID --instrument ETH-USD-PERP --
 ```
 
 - **`round-fee`** compares the estimated fee of one finished live round with
-    its verified Kraken fee. Use the keeper plan's trading date and add
-    `--round-number N` for a manual round. It uses the wallet's stored Kraken
-    Futures credential and that credential's environment. The JSON reports
-    `history_access_denied` and a `null` real fee if Kraken refuses access.
+    the fee that Kraken's account log has booked. Use the keeper plan's trading
+    date and add `--round-number N` for a manual round. It uses the wallet's stored
+    Kraken Futures credential and that credential's environment. `real_fee_status`
+    says why the real fee is `null`, for example `history_access_denied` if Kraken
+    refuses access.
     If the keeper finished a round with an unknown result, the command skips
     credential and history lookups. It returns `unknown` and a `null` real fee.
     The estimate covers only the executions recorded in the journal.
@@ -2752,8 +2765,10 @@ snapper android-push-apply --profile prod --expected-setting-id 123
 
 The command accepts `prod` or `dev`, checks both versions and writes a new
 encrypted settings row. Restart the API and notification service together to
-apply the decision. For the initial insert use `db-seed`. See
-[configuration decisions](android-push.md#runtime-configuration).
+apply the decision. For the initial insert use `db-seed`. On Docker, use the
+same pinned `SNAPPER_IMAGE` as the deployment and mount the production seed
+directory read-only into the one-shot container. See the
+[Docker example](android-push.md#activation-and-replacement).
 
 ## AI Integration
 

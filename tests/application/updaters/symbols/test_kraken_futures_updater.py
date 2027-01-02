@@ -1570,6 +1570,61 @@ class TestRefreshKnownSpecs:
             [raw], {"PF_XBTUSD": ("id", "BTC-USD-PERP")}, _REFRESH_AT
         )
 
+    @pytest.mark.parametrize("missing_flag", ["isExpired", "suspended", "postOnly"])
+    def test_incomplete_market_flags_do_not_advance_observations(
+        self,
+        spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]],
+        missing_flag: str,
+    ) -> None:
+        """Keep the original expiry when a Futures spec lacks market status evidence.
+
+        Given: A complete stored contract and a new flexible Futures response with a missing flag.
+        When: The scheduled pass attempts to persist the response.
+        Then: The scheduler sees a failure and the prior specification keeps its evidence time.
+        """
+        repo, ids = spec_refresh_catalog
+        updater = KrakenFuturesSymbolUpdaterService()
+        updater.repository = repo
+        updater._last_fetch_observed_at = _REFRESH_AT
+        raw = _make_schema(type="flexible_futures", contractValueTradePrecision=4).model_dump(
+            by_alias=True
+        )
+        del raw[missing_flag]
+
+        with pytest.raises(ValueError, match="no usable requested specifications"):
+            updater._persist_known_specs([raw], frozenset({ids["BTC-USD-PERP"]}))
+
+        with repo.get_session() as session:
+            assert set(session.scalars(select(InstrumentSpecObservationSpan.last_observed_at))) == {
+                _SEED_AT
+            }
+
+    @pytest.mark.parametrize(
+        ("flags", "expected_status"),
+        [
+            ({"isExpired": True}, "inactive"),
+            ({"suspended": True}, "inactive"),
+            ({"postOnly": True}, "post_only"),
+        ],
+    )
+    def test_explicit_market_restrictions_remain_usable(
+        self, flags: dict[str, bool], expected_status: str
+    ) -> None:
+        """Accept explicit evidence that a known market is inactive or post-only.
+
+        Given: A known flexible Futures contract with a venue-reported restriction.
+        When: The scoped pass checks the product definition.
+        Then: The definition can still update the known contract with the restricted status.
+        """
+        updater = KrakenFuturesSymbolUpdaterService()
+        raw = _make_schema(
+            type="flexible_futures", contractValueTradePrecision=4, **flags
+        ).model_dump(by_alias=True)
+        witnessed = updater._witnessed_known_specs(
+            [raw], {"PF_XBTUSD": ("id", "BTC-USD-PERP")}, _REFRESH_AT
+        )
+        assert witnessed["id"].market_status == expected_status
+
     def test_late_metadata_reply_preserves_a_newer_observation(
         self, spec_refresh_catalog: tuple[DatabaseRepository, dict[str, str]]
     ) -> None:
