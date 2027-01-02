@@ -1754,8 +1754,9 @@ class PnlTimelineAccrualRow(TypedDict):
     by ``accrued_at`` ascending. ``amount`` is the NATIVE accrual amount in
     ``amount_asset`` (the notional asset); the API layer converts it into the
     valuation currency before feeding the pure builder's signed ``amount_usd``
-    input. Live spot data currently carries no funding, so this read is normally
-    empty.
+    input. A positive amount is a cost to the holder. Rows come from
+    ``accrual_ledger`` and, for a live Kraken Spot account, from the rollover
+    charges the venue posted (:class:`VenueHoldingCostRow`).
     """
 
     instrument_public_id: str
@@ -1765,6 +1766,30 @@ class PnlTimelineAccrualRow(TypedDict):
     accrued_at: datetime
     amount: float
     amount_asset: str
+
+
+class VenueHoldingCostRow(TypedDict):
+    """One holding cost a venue posted to a live account, projected for P&L.
+
+    A read-side view of a stored venue posting, such as a Kraken Spot margin
+    ``rollover`` ledger row. It is never stored. ``cost`` is signed in ``asset``:
+    positive is a charge to the holder, negative a credit. ``accrued_at`` is the
+    venue's own time of the posting. ``observed_at`` is the instant the collector
+    stored it, which bounds what an earlier knowledge horizon may see.
+    ``instrument_public_id`` is ``None`` when no local fill proves which
+    instrument the venue charged; such a row is unassigned and is charged to no
+    instrument.
+    """
+
+    wallet_public_id: str
+    exchange: str
+    instrument_public_id: str | None
+    accrual_type: str
+    accrued_at: datetime
+    cost: Decimal
+    asset: str
+    venue_posting_id: str
+    observed_at: datetime
 
 
 class InstrumentSymbolRefRow(TypedDict):

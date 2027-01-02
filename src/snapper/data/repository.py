@@ -426,6 +426,11 @@ from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.models import WalletUserReadGrant
 from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
+from snapper.data.native_rollover_accruals import NativeRolloverWindow
+from snapper.data.native_rollover_accruals import estimated_rollover_exclusion
+from snapper.data.native_rollover_accruals import holding_cost_fingerprint
+from snapper.data.native_rollover_accruals import load_native_rollover_accruals
+from snapper.data.native_rollover_accruals import merge_timeline_accruals
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
 from snapper.data.order_locks import begin_order_transaction
 from snapper.data.order_locks import begin_serialised
@@ -7806,7 +7811,13 @@ class Repository(ABC):
         bounded by ``after_exclusive < accrued_at <= through``. The native
         ``amount``/``amount_asset`` pass through unconverted — the caller
         resolves the valuation-currency amount before feeding the pure builder.
-        Live spot data carries no funding, so this read is normally empty.
+
+        A live Kraken Spot account is charged the rollover fees the venue
+        posted to its ledger: each at the posting's own ledger time, under the
+        same bounds, and only once the posting was observed by ``as_of``. A
+        schedule estimate stored for such a position is never returned beside
+        them. A posting that no local fill assigns to an instrument is not
+        returned.
 
         Args:
             wallet_public_id: Wallet scope to reconstruct.
@@ -8259,6 +8270,11 @@ class Repository(ABC):
         as_of: datetime,
     ) -> IdAggregate:
         """Return ``(count, id_sum, max_id, max_timestamp)`` for active prefix accruals.
+
+        With ``through`` at or before ``as_of`` this covers exactly the rows
+        :meth:`get_accruals_for_pnl` returns for the same bounds, including the
+        rollover charges a venue posted to a live account, so a charge that
+        becomes known late changes the result.
 
         Args:
             wallet_public_id: Wallet scope to fingerprint.
@@ -28039,7 +28055,10 @@ class SQLAlchemyRepository(Repository):
         """Retrieve a scope's funding accruals for the P&L timeline.
 
         See the abstract declaration for the ordering and conversion contract.
-        The native ``amount``/``amount_asset`` pass through unconverted.
+        The native ``amount``/``amount_asset`` pass through unconverted. The
+        rollover charges Kraken posted to a live Spot account are merged from
+        :mod:`snapper.data.native_rollover_accruals`, which also excludes the
+        stored schedule estimates they replace.
 
         Args:
             wallet_public_id: Wallet scope to reconstruct.
@@ -28061,10 +28080,12 @@ class SQLAlchemyRepository(Repository):
         if through is not None:
             filters.append(AccrualLedger.accrued_at <= through)
         filters.extend(where_active(AccrualLedger, as_of))
+        filters.extend(estimated_rollover_exclusion(mode))
+        window = NativeRolloverWindow(wallet_public_id, mode, as_of, after_exclusive, through)
         async with self.session() as s:
             stmt = select(AccrualLedger).where(*filters).order_by(AccrualLedger.accrued_at.asc())
             result = await s.execute(stmt)
-            return [
+            stored: list[PnlTimelineAccrualRow] = [
                 {
                     "instrument_public_id": al.instrument_public_id,
                     "exchange": al.exchange,
@@ -28076,6 +28097,8 @@ class SQLAlchemyRepository(Repository):
                 }
                 for al in result.scalars().all()
             ]
+            native = await load_native_rollover_accruals(s, window)
+        return merge_timeline_accruals(stored, native.assigned)
 
     @staticmethod
     def _id_aggregate_from_row(
@@ -28122,6 +28145,13 @@ class SQLAlchemyRepository(Repository):
         an integer-overflow ``OperationalError`` beyond ``2**63 - 1`` so overflows
         fail closed; PostgreSQL ``SUM(bigint)`` returns ``numeric`` and remains exact.
 
+        With ``through`` at or before ``as_of`` the rows are exactly those
+        :meth:`get_accruals_for_pnl` returns for the same bounds. The rollover
+        charges Kraken posted to a live Spot account have no ``accrual_ledger``
+        row, so their aggregate is derived from their content and folded into
+        the same four fields; a posting that arrives late for a minute at or
+        before ``through`` therefore changes the result.
+
         Args:
             wallet_public_id: Wallet scope to fingerprint.
             mode: Trading mode scope (``live`` or ``paper``).
@@ -28143,10 +28173,16 @@ class SQLAlchemyRepository(Repository):
             AccrualLedger.accrued_at > after_exclusive,
             AccrualLedger.accrued_at <= through,
             *where_active(AccrualLedger, as_of),
+            *estimated_rollover_exclusion(mode),
         )
+        window = NativeRolloverWindow(wallet_public_id, mode, as_of, after_exclusive, through)
         async with self.session() as s:
             count, id_sum, max_id, max_ts = (await s.execute(stmt)).one()
-        return self._id_aggregate_from_row(count, id_sum, max_id, max_ts)
+            native = await load_native_rollover_accruals(s, window)
+        return _combine_id_aggregates(
+            self._id_aggregate_from_row(count, id_sum, max_id, max_ts),
+            holding_cost_fingerprint(native.assigned),
+        )
 
     async def get_pnl_event_fx_candle_fingerprint(
         self,
