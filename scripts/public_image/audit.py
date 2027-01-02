@@ -270,7 +270,16 @@ def audit(image: Path, results: Path, arch: str, revision: str, loaded_digest: s
         print(f"Audited {len(layers)} layers and the configuration of {digest}")
 
 
-def main() -> None:
+def _safe_workspace_path(raw: Path, root: Path) -> Path:
+    """Resolve a CLI path and require it to stay inside the trusted work root."""
+    resolved_root = root.resolve()
+    candidate = (resolved_root / raw).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        raise ValueError("Path escapes the allowed workspace root")
+    return candidate
+
+
+def main(argv: list[str] | None = None) -> int:
     """Read workflow arguments and propagate any check failure."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -278,9 +287,17 @@ def main() -> None:
     parser.add_argument("arch", choices=("amd64", "arm64"))
     parser.add_argument("revision")
     parser.add_argument("loaded_digest")
-    args = parser.parse_args()
-    audit(args.archive, args.results, args.arch, args.revision, args.loaded_digest)
+    args = parser.parse_args(argv)
+    work_root = Path(tempfile.gettempdir()).resolve()
+    archive = _safe_workspace_path(args.archive, work_root)
+    results = _safe_workspace_path(args.results, work_root)
+    if not re.fullmatch(r"^[0-9a-f]{40}$", args.revision):
+        raise ValueError("Invalid commit revision")
+    if not re.fullmatch(r"^sha256:[0-9a-f]{64}$", args.loaded_digest):
+        raise ValueError("Invalid loaded image digest")
+    audit(archive, results, args.arch, args.revision, args.loaded_digest)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

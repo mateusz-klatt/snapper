@@ -17,12 +17,15 @@ from kraken.spot import SpotWSClient
 from kraken.spot import User as SpotUser
 
 _CREDENTIALS = {"key": "offline-fixture", "secret": base64.b64encode(b"offline-fixture").decode()}
-_SPOT_FILL = {
+_SPOT_FILL: dict[str, object] = {
     "channel": "executions",
     "type": "update",
     "data": [{"symbol": "BTC/USD", "last_qty": 0.001}],
 }
-_FUTURES_FILL = {"feed": "fills", "fills": [{"instrument": "PF_XBTUSD", "qty": 0.001}]}
+_FUTURES_FILL: dict[str, object] = {
+    "feed": "fills",
+    "fills": [{"instrument": "PF_XBTUSD", "qty": 0.001}],
+}
 
 
 def require(condition: bool, message: str) -> None:
@@ -51,7 +54,8 @@ def check_rest() -> None:
     }
     with patch.object(requests.Session, "request", return_value=response(spot_payload)) as send:
         require(
-            SpotUser(**_CREDENTIALS).get_account_balance() == spot_payload["result"],
+            SpotUser(key=_CREDENTIALS["key"], secret=_CREDENTIALS["secret"]).get_account_balance()
+            == spot_payload["result"],
             "Spot SDK REST decode",
         )
         require(
@@ -60,7 +64,9 @@ def check_rest() -> None:
         require(send.call_count == 2, "Expected two mocked Spot REST transport calls")
     with patch.object(requests.Session, "request", return_value=response(futures_payload)) as send:
         require(
-            FuturesUser(**_CREDENTIALS).get_wallets() == futures_payload, "Futures SDK REST decode"
+            FuturesUser(key=_CREDENTIALS["key"], secret=_CREDENTIALS["secret"]).get_wallets()
+            == futures_payload,
+            "Futures SDK REST decode",
         )
         require(
             ccxt.krakenfutures(ccxt_keys).private_get_accounts() == futures_payload,
@@ -134,6 +140,12 @@ async def check_websockets() -> None:
     print("PASS Spot and Futures native SDK and CCXT WebSocket codecs")
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Run all offline REST and WebSocket codec checks."""
     check_rest()
     asyncio.run(check_websockets())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

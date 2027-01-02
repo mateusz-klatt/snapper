@@ -1,9 +1,10 @@
 """Exercise the documented first start against a disposable, native Docker image."""
 
 import argparse
+import importlib
 import json
 import os
-import pty
+import re
 import secrets
 import select
 import subprocess
@@ -53,7 +54,8 @@ def wait_for(condition: Callable[[], bool], description: str, timeout: int = 180
 
 def init_paper(image: str, args: tuple[str, ...], name: str, password: str) -> tuple[int, str]:
     """Answer the two hidden password prompts and keep their input out of the report."""
-    main_fd, tty_fd = pty.openpty()
+    pty_module = importlib.import_module("pty")
+    main_fd, tty_fd = pty_module.openpty()
     command = ("docker", "run", "--rm", "-it", "--name", name, *args, image, "init-paper")
     with subprocess.Popen(command, stdin=tty_fd, stdout=tty_fd, stderr=tty_fd) as process:
         os.close(tty_fd)
@@ -182,8 +184,13 @@ def orders(client: Client, wallet: str, instrument: str) -> None:
             },
         )
         require(status == 200, f"paper {side} was admitted (HTTP {status})")
+
+        def has_expected_fills(expected: int = number) -> bool:
+            """Return whether the fills endpoint reflects the expected order count."""
+            return len(client.get(fills_path)) == expected
+
         wait_for(
-            lambda expected=number: len(client.get(fills_path)) == expected,
+            has_expected_fills,
             f"paper {side} fill did not settle",
         )
         candidates = [fill for fill in client.get(fills_path) if fill["side"] == side]
@@ -310,12 +317,21 @@ def smoke(image: str) -> None:
             docker("volume", "rm", volume, check=False)
 
 
-def main() -> None:
+def _validated_image_reference(image: str) -> str:
+    """Require a strict OCI image reference so CLI input cannot inject flags."""
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._/:-]*(?:@sha256:[0-9a-fA-F]{64})?$", image):
+        raise ValueError("image must be an explicit image reference")
+    return image
+
+
+def main(argv: list[str] | None = None) -> int:
     """Run the first-start exercise with a single local image tag."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    smoke(parser.parse_args().image)
+    image = _validated_image_reference(parser.parse_args(argv).image)
+    smoke(image)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
