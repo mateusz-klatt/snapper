@@ -644,6 +644,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "futures_keeper_requests",
         "futures_product_read_attempts",
         "futures_product_read_outcomes",
+        "kraken_spot_trade_group_evidence",
         "native_account_read_attempts",
         "native_account_read_outcomes",
         "native_account_identity_proofs",
@@ -717,6 +718,9 @@ fabricates live margin-cash reconciliation evidence.
 
 ``portfolio_margin_cash_capture_refusals`` (migration 0101) records diagnostics
 from live Kraken polls and is likewise outside the demo seed's scope.
+
+``kraken_spot_trade_group_evidence`` (migration 0103) retains proof from live Kraken
+trade and ledger reads. The demo seed leaves it empty.
 
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
@@ -2177,6 +2181,7 @@ class TestMain:
             "wallet-scoped seed coverage drifted — every declared seeded table "
             f"must actually be populated; populated: {sorted(populated)}"
         )
+        assert "kraken_spot_trade_group_evidence" not in populated
         for table, spellings in sorted(populated.items()):
             assert spellings == [CANONICAL_WALLET], f"{table} stored {spellings}"
         assert root_wallet_spellings == [

@@ -684,7 +684,7 @@ async def test_start_skips_update_when_not_needed(
 
     Given: Updater with recent timestamp,
     When: start called,
-    Then: No update performed.
+    Then: No update is performed and the unused engine is disposed.
     """
     updater = updater_factory(5, False)
 
@@ -707,9 +707,13 @@ async def test_start_skips_update_when_not_needed(
         "snapper.application.updaters.symbols.base.DatabaseRepository",
         lambda *args: updater.repository,
     )
+    assert updater.repository is not None
+    dispose = MagicMock(wraps=updater.repository.dispose)
+    monkeypatch.setattr(updater.repository, "dispose", dispose)
     await updater.set_last_update_timestamp_public(datetime.now(UTC))
     await updater.start()
     assert len(updater.updated_payloads) == 0
+    dispose.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -921,6 +925,7 @@ def managed_catalog_lifecycle(
     assert repository is not None
     owner_thread = get_ident()
     lifecycle: list[str] = []
+    dispose = repository.dispose
 
     async def publish() -> None:
         """Observe the committed timestamp from a new session on the owner loop."""
@@ -933,6 +938,11 @@ def managed_catalog_lifecycle(
         assert get_ident() == owner_thread
         lifecycle.append("disconnected")
 
+    def dispose_repository() -> None:
+        """Record disposal when the writer no longer uses the repository."""
+        lifecycle.append("disposed")
+        dispose()
+
     client = DummyExchangeClient([])
     base_path = "snapper.application.updaters.symbols.base"
     monkeypatch.setattr(f"{base_path}.DatabaseRepository", MagicMock(return_value=repository))
@@ -943,6 +953,7 @@ def managed_catalog_lifecycle(
     monkeypatch.setattr(updater, "_setup_zmq", MagicMock())
     monkeypatch.setattr(updater, "_cleanup_zmq", lambda: lifecycle.append("cleaned up"))
     monkeypatch.setattr(updater, "broadcast_cache_invalidation", publish)
+    monkeypatch.setattr(repository, "dispose", dispose_repository)
     return updater, repository, lifecycle
 
 
@@ -1036,7 +1047,7 @@ async def test_start_joins_catalog_write_after_repeated_cancellation(
 
     Given: A managed update with an active catalog worker that cannot finish yet,
     When: Two cancellation requests reach start while that worker is paused,
-    Then: Start waits for the worker and publishes only a successful commit.
+    Then: Start waits for the worker, publishes only a successful commit, and disposes its engine.
     """
     updater, repository, lifecycle = managed_catalog_lifecycle
     loop = asyncio.get_running_loop()
@@ -1084,7 +1095,7 @@ async def test_start_joins_catalog_write_after_repeated_cancellation(
     with pytest.raises(asyncio.CancelledError, match="first stop"):
         await run
     expected = ["published"] if outcome == "committed" else []
-    assert lifecycle == expected + ["disconnected", "cleaned up"]
+    assert lifecycle == expected + ["disconnected", "cleaned up", "disposed"]
     fallback.assert_not_awaited()
     with repository.get_session() as session:
         persisted = session.scalar(

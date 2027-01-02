@@ -139,6 +139,9 @@ from snapper.infrastructure.exchanges.execution_observation_capture import (
     build_private_execution_observation,
 )
 from snapper.infrastructure.exchanges.execution_wire_receipts import (
+    decode_private_execution_receipt,
+)
+from snapper.infrastructure.exchanges.execution_wire_receipts import (
     install_private_execution_wire_capture,
 )
 from snapper.infrastructure.exchanges.execution_wire_receipts import is_execution_control_message
@@ -146,7 +149,9 @@ from snapper.infrastructure.exchanges.kraken_call_counter import ACCOUNT_READING
 from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
 from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
+from snapper.infrastructure.exchanges.kraken_cancel_client import KRAKEN_CANCEL_READ_BACK_S
 from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_ccxt_cancel_method
+from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_spot_sdk_read_back
 from snapper.infrastructure.exchanges.kraken_cancel_client import interpret_spot_cancel_send
 from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
 from snapper.infrastructure.exchanges.kraken_cancel_client import verify_spot_cancel_reply
@@ -240,6 +245,9 @@ _NATIVE_BALANCE_AGGREGATE_KEYS: Final = frozenset(
 )
 _PRIVATE_REST_LOCK_WAIT_WARN_S: Final[float] = 5.0
 _IN_PRIVATE_REST: Final[ContextVar[bool]] = ContextVar("kraken_in_private_rest", default=False)
+_EXACT_TRADE_GROUP_READ: Final[ContextVar[bool]] = ContextVar(
+    "kraken_exact_trade_group_read", default=False
+)
 _BUDGETED_LEDGER_READ: Final[ContextVar[bool]] = ContextVar(
     "kraken_budgeted_ledger_read",
     default=False,
@@ -269,6 +277,7 @@ _LOSS_READING: Final[ContextVar[_LossReading | None]] = ContextVar(
     default=None,
 )
 """Mark the reads of the live loss guard. They skip CCXT pauses and yield only to orders."""
+_READ_AFTER_CANCEL: Final[str] = "fetch_order_after_cancel"
 _CCXT_READ_COST: Final[int] = 3
 _CCXT_LEDGERS_COST: Final[int] = 6
 _OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
@@ -480,6 +489,7 @@ _STOP_ORDER_TYPES = frozenset(
 )
 _retry_sleep = asyncio.sleep
 _turn_sleep = asyncio.sleep
+_turn_timeout = asyncio.timeout
 
 
 async def turn_sleep(seconds: float) -> None:
@@ -1391,10 +1401,18 @@ class KrakenExchangeClient(ExchangeClientBase):
         kwargs = dict(self._ccxt_kwargs)
         kwargs["timeout"] = _LEDGER_READ_TIMEOUT_MS
         kwargs["enableRateLimit"] = False
+        kwargs["on_json_response"] = self._decode_ledger_json
         client = ccxt.kraken(kwargs)
         client.nonce = _kraken_time_nonce
         self._ledger_ccxt_client = client
         return client
+
+    @staticmethod
+    def _decode_ledger_json(payload: str) -> object:
+        """Preserve native fractional timestamps for the scoped trade-group proof."""
+        if _EXACT_TRADE_GROUP_READ.get():
+            return decode_private_execution_receipt(payload)
+        return json.loads(payload)
 
     def _close_ledger_ccxt_session(self) -> None:
         """Close the dedicated ledger session when that lazy client exists."""
@@ -1552,7 +1570,8 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Orders and cancels wait for nothing but the lock. Reads for an order
         under :meth:`account_reading` and reads for the live loss guard under
-        :func:`loss_guard_reads` skip CCXT pauses too. Reads explicitly marked
+        :func:`loss_guard_reads` skip CCXT pauses too, and so does the read that
+        checks a cancel, because an exit can wait behind it. Reads explicitly marked
         as background use ``read_ceiling - ACCOUNT_READING`` so three points
         stay free for the loss guard; every unmarked read keeps ``read_ceiling``.
 
@@ -1579,7 +1598,11 @@ class KrakenExchangeClient(ExchangeClientBase):
         else:
             ceiling = limit.read_ceiling
         client = None if target is None else target.client
-        if not isinstance(client, CcxtExchange) or not self._ccxt_kwargs["enableRateLimit"]:
+        if (
+            operation == _READ_AFTER_CANCEL
+            or not isinstance(client, CcxtExchange)
+            or not self._ccxt_kwargs["enableRateLimit"]
+        ):
             return _PrivateTurn(operation, points, ceiling)
         cost = _CCXT_LEDGERS_COST if operation == "privatePostLedgers" else _CCXT_READ_COST
         pause_ms = client.rateLimit * cost
@@ -2745,16 +2768,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
         with verify_spot_cancel_reply():
-            order_data = await self._with_retry(
-                bounded_ccxt_cancel_method(self._ccxt_client, "fetch_order"),
-                order_id,
-                ccxt_symbol,
-                retry_network_errors=False,
-                egress_kind="private_idempotent_read",
-                egress_operation="fetch_order_after_cancel",
-                egress_target=ccxt_proxy_target(self._ccxt_client),
-            )
-            return self._convert_ccxt_order(order_data)
+            return await self.get_order_after_cancel(order_id, symbol)
 
     async def _cancel_order_native(self, order_id: str, symbol: str) -> ExchangeOrderSnapshot:
         """Cancel a native-only instrument and verify its order on the native API."""
@@ -2769,7 +2783,34 @@ class KrakenExchangeClient(ExchangeClientBase):
                 ),
             )
         with verify_spot_cancel_reply():
-            return await self._get_order_native(order_id, symbol)
+            return await self.get_order_after_cancel(order_id, symbol)
+
+    async def get_order_after_cancel(
+        self, order_id: str, symbol: str | None = None
+    ) -> ExchangeOrderSnapshot:
+        """Read an order right after its cancel without keeping other commands waiting.
+
+        The executor sends one command after another, so an exit can wait behind
+        this read. The read follows the cancel without a pause, has the cancel's
+        short socket limit and isn't repeated when Kraken refuses it. It ends
+        after :data:`KRAKEN_CANCEL_READ_BACK_S` at the latest. A read that still
+        waits for its turn is then never sent. One that is under way keeps the
+        connection until its socket limits end, so the next private request can
+        have to wait about five seconds more.
+
+        Args:
+            order_id: Exchange order ID.
+            symbol: Trading pair (optional).
+
+        Returns:
+            Order snapshot with current status.
+
+        Raises:
+            TimeoutError: If there is no answer in time, or no turn for the read.
+            Exception: If order fetch fails.
+        """
+        async with _turn_timeout(KRAKEN_CANCEL_READ_BACK_S):
+            return await self.get_order(order_id, symbol, after_cancel=True)
 
     async def get_order(
         self,
@@ -2777,6 +2818,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         symbol: str | None = None,
         *,
         retry_rate_limit_errors: bool = True,
+        after_cancel: bool = False,
     ) -> ExchangeOrderSnapshot:
         """Fetch details of a specific order.
 
@@ -2785,6 +2827,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             symbol: Trading pair (optional).
             retry_rate_limit_errors: Whether rate-limit errors should back off
                 and retry inside ``_with_retry``.
+            after_cancel: Whether the read checks a cancel. It is then sent once,
+                without a pause and with the cancel's socket limit.
 
         Returns:
             Order snapshot with current status.
@@ -2805,15 +2849,20 @@ class KrakenExchangeClient(ExchangeClientBase):
                         order_id,
                         symbol,
                         retry_rate_limit_errors=retry_rate_limit_errors,
+                        after_cancel=after_cancel,
                     )
             order_data = await self._with_retry(
-                self._ccxt_client.fetch_order,
+                (
+                    bounded_ccxt_cancel_method(self._ccxt_client, "fetch_order")
+                    if after_cancel
+                    else self._ccxt_client.fetch_order
+                ),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
-                retry_rate_limit_errors=retry_rate_limit_errors,
+                retry_rate_limit_errors=retry_rate_limit_errors and not after_cancel,
                 egress_kind="private_idempotent_read",
-                egress_operation="fetch_order",
+                egress_operation=_READ_AFTER_CANCEL if after_cancel else "fetch_order",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
             return self._convert_ccxt_order(order_data)
@@ -2827,6 +2876,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         symbol: str,
         *,
         retry_rate_limit_errors: bool = True,
+        after_cancel: bool = False,
     ) -> ExchangeOrderSnapshot:
         """Fetch one order via the native User REST API.
 
@@ -2841,6 +2891,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             symbol: Native symbol expected on the order.
             retry_rate_limit_errors: Whether rate-limit errors should back off
                 and retry inside ``_with_retry``.
+            after_cancel: Whether the read checks a cancel, see :meth:`get_order`.
 
         Returns:
             The converted order snapshot.
@@ -2851,10 +2902,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         user_client = self._get_user_client()
         response = await self._with_retry(
-            user_client.get_orders_info,
+            (
+                bounded_spot_sdk_read_back(user_client, user_client.get_orders_info)
+                if after_cancel
+                else user_client.get_orders_info
+            ),
             order_id,
             retry_network_errors=False,
-            retry_rate_limit_errors=retry_rate_limit_errors,
+            retry_rate_limit_errors=retry_rate_limit_errors and not after_cancel,
             egress_kind="private_idempotent_read",
             egress_operation="native_get_orders_info",
             egress_target=spot_sdk_proxy_target(user_client),
@@ -3840,9 +3895,21 @@ class KrakenExchangeClient(ExchangeClientBase):
         waits until there is room again.
         """
         method = f"privatePost{operation}"
+        client = self._get_ledger_ccxt_client()
+        call = getattr(client, method)
+
+        def exact_call(query: dict[str, object]) -> object:
+            """Set a short socket timeout only while the private turn owns the client."""
+            original_timeout = client.timeout
+            client.timeout = min(original_timeout, 1_000)
+            try:
+                return call(query)
+            finally:
+                client.timeout = original_timeout
+
         read = partial(
             self._read_private_ledger_payload,
-            getattr(self._get_ledger_ccxt_client(), method),
+            exact_call if _EXACT_TRADE_GROUP_READ.get() else call,
             params,
             method,
             parse_kraken_private_result,
@@ -3859,6 +3926,33 @@ class KrakenExchangeClient(ExchangeClientBase):
             return await read()
         finally:
             _QUEUED_LEDGER_READ.reset(token)
+
+    async def read_spot_trade_group_lookup(
+        self, operation: KrakenPrivateLookupOperation, params: dict[str, object]
+    ) -> dict[str, object]:
+        """Read exact decimals for a Spot trade group without delaying higher-priority reads.
+
+        Args:
+            operation: Native order or trade history endpoint.
+            params: Exact order or trade identifiers and their requested evidence.
+
+        Returns:
+            The native result map with JSON fractional numbers preserved as decimals.
+
+        Raises:
+            ValueError: If the operation is outside the trade-group history lookup.
+        """
+        if operation not in {"QueryOrders", "QueryTrades"}:
+            raise ValueError("Unsupported Kraken Spot trade group history lookup")
+        wire_params = {
+            key: str(value).lower() if isinstance(value, bool) else value
+            for key, value in params.items()
+        }
+        token = _EXACT_TRADE_GROUP_READ.set(True)
+        try:
+            return await self._read_oneshot_private_result(operation, wire_params, queue=False)
+        finally:
+            _EXACT_TRADE_GROUP_READ.reset(token)
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
         """Read Kraken TradeBalance through this client's private nonce.
@@ -6152,6 +6246,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         ahead. A caller-side wall-clock timeout is deliberately not added:
         queued and in-flight timeouts would be indistinguishable and could
         manufacture order-unknown states for orders that were never sent.
+        :meth:`get_order_after_cancel` is the one exception. It only reads, so
+        nothing depends on whether its request went out.
 
         Args:
             invoke: Factory for the coroutine or future performing one call.
@@ -6324,8 +6420,16 @@ class KrakenExchangeClient(ExchangeClientBase):
                     raise
                 attempt = await self._handle_network_error(e, attempt, max_retries, base_delay)
             except Exception as e:
-                logger.error(f"Unexpected error: {e}")
+                self._log_retry_failure(e)
                 raise
+
+    @staticmethod
+    def _log_retry_failure(error: Exception) -> None:
+        """Keep private order and trade proof details out of diagnostics."""
+        if _EXACT_TRADE_GROUP_READ.get():
+            logger.warning("Kraken trade group lookup failed ({})", type(error).__name__)
+        else:
+            logger.error(f"Unexpected error: {error}")
 
     async def _invoke_func(
         self,

@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from types import SimpleNamespace
@@ -9720,6 +9721,136 @@ class TestAutostartIncludes:
         assert factory.autostart_includes(_non_publisher_config()) is True
 
 
+def _local_manual_configs() -> list[ProcessConfigModel]:
+    """Return enabled configs that LOCAL reserves for manual starts."""
+    return [
+        _publisher_config(),
+        replace(
+            _publisher_config("paper_feed_publisher"), tags=("market-data", "publisher", "paper")
+        ),
+        replace(
+            _non_publisher_config("symbol_updater"),
+            role=ProcessRoleEnum.TASK,
+            tags=("maintenance", "symbols", "kraken"),
+        ),
+        replace(_non_publisher_config("delegate_runner"), tags=("delegate", "runner", "extra")),
+    ]
+
+
+class TestLocalAutostartProfile:
+    """The LOCAL startup policy leaves all single-container controls in place."""
+
+    @pytest.mark.asyncio
+    async def test_manual_processes_remain_locally_owned(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Expose manual processes as local even while stopped.
+
+        Given: enabled LOCAL publishers, a symbol updater and a delegate runner,
+        When: process ownership and summary rows are resolved,
+        Then: every row remains owned here with the configured enabled flag intact.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("local"))
+        configs = _local_manual_configs()
+        monkeypatch.setattr(factory, "get_process_configs", AsyncMock(return_value=configs))
+        assert all(factory.autostart_includes(config) for config in configs)
+        items = await factory.build_process_summary_items()
+        assert {item.name for item in items} == {config.name for config in configs}
+        assert all(item.owned and item.enabled and not item.running for item in items)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("embedded", [True, False])
+    @pytest.mark.parametrize("reconcile", [True, False])
+    async def test_profile_limits_automatic_starts(
+        self, monkeypatch: pytest.MonkeyPatch, embedded: bool, reconcile: bool
+    ) -> None:
+        """Apply the same profile to startup and periodic reconciliation.
+
+        Given: enabled trading, embedded options, unrelated maintenance and manual workloads,
+        When: boot or a reconciliation pass considers every config,
+        Then: only eligible processes start, with scope resolution for local strategies.
+        """
+        factory = ProcessLauncherService(
+            _settings_with_profile("local", broker_embedded=embedded, strategies_embedded=embedded)
+        )
+        broker = _non_publisher_config()
+        strategy = _strategy_config()
+        trader = replace(
+            _non_publisher_config("trader_coordinator"), tags=("trading", "signals", "risk")
+        )
+        maintenance = replace(_non_publisher_config("cleanup"), tags=("maintenance",))
+        symbols = replace(_non_publisher_config("catalogue"), tags=("symbols",))
+        disabled = replace(_non_publisher_config("disabled"), enabled=False, tags=())
+        configs = [
+            broker,
+            strategy,
+            trader,
+            maintenance,
+            symbols,
+            disabled,
+            *_local_manual_configs(),
+        ]
+        start = AsyncMock()
+        scope = AsyncMock(side_effect=lambda config: config)
+        monkeypatch.setattr(factory, "get_process_configs", AsyncMock(return_value=configs))
+        monkeypatch.setattr(factory, "_close_orphaned_runs", AsyncMock())
+        monkeypatch.setattr(factory, "_resolve_autostart_strategy_scope", scope)
+        monkeypatch.setattr(factory, "_start_native_process_monitoring", MagicMock())
+        monkeypatch.setattr(factory, "start_process", start)
+
+        if reconcile:
+            await factory.reconcile_desired_state()
+        else:
+            await factory.start_all_processes()
+
+        expected = {trader.name, maintenance.name, symbols.name}
+        if embedded:
+            expected.update({broker.name, strategy.name})
+        assert {call.args[0].name for call in start.await_args_list} == expected
+        assert {call.args[0].name for call in scope.await_args_list} == expected
+
+    @pytest.mark.asyncio
+    async def test_disabled_manual_workload_still_stops(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Honor a disable request for a manually started publisher.
+
+        Given: a locally running publisher that was disabled in the database,
+        When: the launcher reconciles desired state,
+        Then: the publisher receives a stop request.
+        """
+        factory = ProcessLauncherService(_settings_with_profile("local"))
+        publisher = replace(_publisher_config(), enabled=False)
+        factory.started_processes[publisher.name] = MagicMock()
+        monkeypatch.setattr(factory, "get_process_configs", AsyncMock(return_value=[publisher]))
+        stop = AsyncMock()
+        monkeypatch.setattr(factory, "stop_process_by_name", stop)
+        await factory.reconcile_desired_state()
+        stop.assert_awaited_once_with(publisher.name)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("profile", "broker_running", "expected"),
+        [("local", True, "healthy"), ("local", False, "error"), ("all", True, "error")],
+    )
+    async def test_health_requires_only_automatic_core_processes(
+        self, monkeypatch: pytest.MonkeyPatch, profile: str, broker_running: bool, expected: str
+    ) -> None:
+        """Keep the broker required while tolerating deliberately idle publishers.
+
+        Given: only the broker can be running and all publishers are stopped,
+        When: the launcher evaluates CORE health,
+        Then: LOCAL requires the broker and ALL also requires the publishers.
+        """
+        factory = ProcessLauncherService(_settings_with_profile(profile))
+        broker = _non_publisher_config()
+        if broker_running:
+            factory.started_processes[broker.name] = MagicMock()
+        configs = [broker, *_local_manual_configs()]
+        monkeypatch.setattr(factory, "get_process_configs", AsyncMock(return_value=configs))
+        assert await factory.get_core_health() == expected
+
+
 class TestStartAllProcessesProfileFilter:
     """``start_all_processes`` honours the autostart profile."""
 
@@ -11713,6 +11844,7 @@ class TestCoordinatorSelfMetrics:
         "profile",
         [
             ProcessAutostartProfileEnum.ALL,
+            ProcessAutostartProfileEnum.LOCAL,
             ProcessAutostartProfileEnum.FEED,
             ProcessAutostartProfileEnum.DELEGATE,
             None,
@@ -11726,7 +11858,7 @@ class TestCoordinatorSelfMetrics:
     ) -> None:
         """Profiles outside API and STRATEGY emit no synthetic coordinator row.
 
-        Given: A launcher with ALL, FEED, DELEGATE, None, or mock autostart profile.
+        Given: A launcher with ALL, LOCAL, FEED, DELEGATE, None, or mock autostart profile.
         When: _sample_coordinator_metrics and build_process_summary_items run.
         Then: psutil.Process is never constructed and no coordinator host row
             is appended.

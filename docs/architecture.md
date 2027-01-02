@@ -1209,6 +1209,15 @@ clocks under the wallet fence. Unavailable observations never become an empty
 book. Durable orders remain parked until their original selected submission
 context exists; this read path cannot authorize adoption or financial healing.
 
+The main API coordinator checks Kraken Futures contract observations on
+startup and hourly when a Futures wallet, feed, or open live position uses
+them. A failed check is retried after 15 minutes. The background refresh uses
+the public catalog to renew evidence for known contracts after six hours.
+It preserves aliases, capabilities and order state. Missing contracts keep
+their existing evidence, and reconciliation still refuses observations that
+have reached the twelve-hour limit. For a new installation, first populate
+the Futures catalog with `snapper update-kraken-futures-symbols`.
+
 Five order-safety layers sit on the dispatch path:
 
 - **Dispatch max-age TTL** (`TRADE_COMMAND_DISPATCH_TTL_S`, default
@@ -1408,7 +1417,9 @@ require native ledger postings. The coordinator skips schedule-based rollover
 both when scanning an engine and before applying an individual boundary, so a
 closed margin lot, a fill-derived residual or a concurrent close cannot create
 another authoritative internal charge. No quantity threshold applies. Financing
-cost in the position model requires native rollover accrual ingestion.
+cost in the position model requires native rollover accrual ingestion. Live
+Kraken Futures also skips model accruals at both entry points. Actual Futures
+funding comes from the exchange account ledger.
 
 Live `margin_ledger_replay` adds a staking reward to the expected balance as a
 credit of its own, once its running balance fits. It never becomes a leg of a
@@ -1430,6 +1441,13 @@ private `Ledgers` and `TradeBalance` evidence on the account observer's own
 cycle. The observer targets 200 seconds between starts for these accounts,
 including settlement time, with at least five seconds between attempts.
 Other methods retain the usual 240-second delay after each poll.
+
+If Kraken books several private taker fills under one ledger reference, the
+observer can compare both `QueryOrders` consolidation views and validate their
+members with `QueryTrades`. It stores the verified membership in
+`kraken_spot_trade_group_evidence` under the exact account and credential revision.
+The original balance cut and private execution records remain the source of the
+comparison. Later rollover charges still require their own ledger evidence.
 Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and
@@ -1571,8 +1589,8 @@ Paper and backtest schedule models retain their existing paths. The coordinator
 still requires consistent durable order or command leverage evidence for every
 fill in the current position cycle before modelling margin rollover. Default
 engine leverage does not establish financing for manual orders. Unknown or mixed
-financing does not authorize a model charge; perpetual funding follows its
-existing path. Historical accruals are preserved without correction or refund.
+financing does not authorize a model charge. Historical accruals are preserved
+without correction or refund.
 
 Startup retains historical internal spot rollover costs only under an exact,
 narrow proof: an untagged shard has one unique, durably proven spot buy, and its
@@ -1933,6 +1951,10 @@ publisher onto its own process/core removes the contention.
 autostarts (see `snapper.core.types.ProcessAutostartProfileEnum`):
 
 - `all` (default) — every enabled process (single-container / dev).
+- `local` keeps process ownership on one node but skips market data
+  publishers, symbol updaters and delegate runners during automatic
+  startup and desired-state reconciliation. CORE health checks apply
+  the same filter. An operator can still start these processes manually.
 - `api` — everything EXCEPT market-data publishers (the backend
   container: broker, executors, strategies, API).
 - `feed` — ONLY market-data publishers (the feed container). Set by the

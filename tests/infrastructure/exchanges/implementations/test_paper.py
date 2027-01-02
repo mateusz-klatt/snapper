@@ -1393,6 +1393,48 @@ async def test_create_order_logs_and_executes_with_db_updates() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start", "end", "accepted", "filled"),
+    [(None, None, 200.0, 210.0), (50.0, None, 100.0, 100.0), (None, 160.0, 100.0, 100.0)],
+)
+async def test_paper_execution_clock(
+    start: float | None, end: float | None, accepted: float, filled: float
+) -> None:
+    """Keep simulated venue events inside the instrument's lifetime.
+
+    Given: a signal at 100 and a newly created paper instrument at 150,
+    When: the exchange accepts at 200 and fills at 210,
+    Then: only historical replay uses the signal clock and recovery agrees with the fill.
+    """
+    client = PaperExchangeClient(fill_delay=0, start_time=start, end_time=end)
+    signal_time = datetime.fromtimestamp(100, UTC)
+    request = ExchangeOrderRequest(
+        symbol="BTC-USD",
+        side=OrderSideEnum.BUY,
+        type=ExchangeOrderTypeEnum.LIMIT,
+        amount=0.0001,
+        price=50000.0,
+        client_order_id="paper-first-fill-clock",
+        signaled_at=signal_time,
+    )
+    await client.connect()
+    try:
+        with patch("snapper.infrastructure.exchanges.implementations.paper.time") as clock:
+            clock.time.return_value = 200.0
+            order = await client.create_order(request)
+            assert order.timestamp == accepted
+            clock.time.return_value = 210.0
+            event = await asyncio.wait_for(client._execution_queue.get(), timeout=1)
+            snapshot = await client.get_order(order.id, order.symbol)
+        assert request.signaled_at == signal_time
+        assert event.timestamp == datetime.fromtimestamp(filled, UTC)
+        assert snapshot.status is ExchangeOrderStatusEnum.CLOSED
+        assert snapshot.timestamp == event.timestamp.timestamp()
+    finally:
+        await client.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_get_order_known_and_unknown() -> None:
     """Verify get_order returns the live order or a CANCELED placeholder.
 

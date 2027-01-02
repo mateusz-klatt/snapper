@@ -3435,7 +3435,9 @@ class TestKrakenCoverageImprovement:
             result = await kraken_client.cancel_order("ABC123", "AAPL-USD")
         ccxt_call.assert_not_awaited()
         trade_client.cancel_order.assert_called_once_with(txid="ABC123")
-        read_order.assert_awaited_once_with("ABC123", "AAPL-USD")
+        read_order.assert_awaited_once_with(
+            "ABC123", "AAPL-USD", retry_rate_limit_errors=True, after_cancel=True
+        )
         assert result is read_back
 
 
@@ -7448,7 +7450,9 @@ class TestKrakenFallbackToNativeAPI:
             with patch.object(kraken_client, "_get_order_native", read_order):
                 result = await kraken_client.cancel_order("ORDER123", symbol="AAPLx-USD")
             mock_trade_client.cancel_order.assert_called_once_with(txid="ORDER123")
-            read_order.assert_awaited_once_with("ORDER123", "AAPLx-USD")
+            read_order.assert_awaited_once_with(
+                "ORDER123", "AAPLx-USD", retry_rate_limit_errors=True, after_cancel=True
+            )
             assert result is read_back
 
     @pytest.mark.asyncio
@@ -8947,7 +8951,9 @@ class TestKrakenLiveFixtures:
             mock_trade_client.cancel_order.return_value = {"count": 1}
             snapshot = await client.cancel_order("OLKARR", symbol="BTC-EUR")
         assert snapshot is read_back
-        read_order.assert_awaited_once_with("OLKARR", "BTC-EUR")
+        read_order.assert_awaited_once_with(
+            "OLKARR", "BTC-EUR", retry_rate_limit_errors=True, after_cancel=True
+        )
         mock_trade_client.cancel_order.assert_called_once_with(txid="OLKARR")
 
     @pytest.mark.asyncio

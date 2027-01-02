@@ -1,7 +1,9 @@
 """Atomic Android registration bindings with immutable retirement history."""
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import datetime
 from typing import Literal
 
@@ -21,6 +23,23 @@ class RegistrationWrite:
     session_id: str
     sequence_id: int
     timestamp: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AndroidPreviewRegistration:
+    """An encrypted preview key and an opaque comparator for exact registration replay."""
+
+    ciphertext: str = field(repr=False)
+    matches_ciphertext: Callable[[str], bool] = field(repr=False)
+
+
+def matches_preview_registration(
+    encrypted: str | None, preview: AndroidPreviewRegistration | None
+) -> bool:
+    """Replay only the preview choice and key captured by the original binding."""
+    if encrypted is None:
+        return preview is None
+    return preview is not None and preview.matches_ciphertext(encrypted)
 
 
 def registration_revision(row: NotificationDevice | None) -> str:

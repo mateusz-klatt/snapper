@@ -2991,7 +2991,7 @@ async def test_funding_accrual_skips_quarantined_shard_while_healthy_sibling_acc
 ) -> None:
     """Quarantined shards write no funding accruals while healthy siblings accrue once.
 
-    Given: two perpetual engines with one due funding boundary each, where the
+    Given: three paper perpetual engines with one due funding boundary each, where the
         first shard is held before scanning and a second held shard fails during
         the awaited get_funding_rates lookup,
     When: _accrue_all_due_boundaries runs,
@@ -3001,23 +3001,21 @@ async def test_funding_accrual_skips_quarantined_shard_while_healthy_sibling_acc
     coord = coordinator(monkeypatch, repository)
     coord.msg_publisher = None
     held_entry = engine()
-    held_entry.exchange = ExchangeEnum.KRAKEN_FUTURES
+    held_entry.exchange = ExchangeEnum.PAPER
     held_entry.instrument = "BTC-USD-PERP"
-    held_entry._shard_key = f"kraken_futures.BTC-USD-PERP.live.w{WALLET[-12:]}"
+    held_entry._shard_key = f"paper.BTC-USD-PERP.paper.w{WALLET[-12:]}"
     held_lookup = engine()
-    held_lookup.exchange = ExchangeEnum.KRAKEN_FUTURES
+    held_lookup.exchange = ExchangeEnum.PAPER
     held_lookup.instrument = "ETH-USD-PERP"
-    held_lookup._shard_key = f"kraken_futures.ETH-USD-PERP.live.w{WALLET[-12:]}"
+    held_lookup._shard_key = f"paper.ETH-USD-PERP.paper.w{WALLET[-12:]}"
     healthy = engine()
-    healthy.exchange = ExchangeEnum.KRAKEN_FUTURES
+    healthy.exchange = ExchangeEnum.PAPER
     healthy.instrument = "XRP-USD-PERP"
-    healthy._shard_key = f"kraken_futures.XRP-USD-PERP.live.w{WALLET[-12:]}"
+    healthy._shard_key = f"paper.XRP-USD-PERP.paper.w{WALLET[-12:]}"
     coord.engines["held_entry"] = held_entry
     coord.engines["held_lookup"] = held_lookup
     coord.engines["healthy"] = healthy
-    coord._failed_recovery_shard_prefixes.add(
-        ("kraken_futures", "BTC-USD-PERP", "live", WALLET[-12:])
-    )
+    coord._failed_recovery_shard_prefixes.add(("paper", "BTC-USD-PERP", "paper", WALLET[-12:]))
     clock = Mock(wraps=datetime)
     clock.now.return_value = NOW + timedelta(hours=1)
     monkeypatch.setattr(trader_module, "datetime", clock)
@@ -3056,7 +3054,7 @@ async def test_funding_accrual_skips_quarantined_shard_while_healthy_sibling_acc
     async def delayed_rates(instrument_public_id: str, **_kw: object) -> list[dict[str, object]]:
         if instrument_public_id == ETH:
             coord._failed_recovery_shard_prefixes.add(
-                ("kraken_futures", "ETH-USD-PERP", "live", WALLET[-12:])
+                ("paper", "ETH-USD-PERP", "paper", WALLET[-12:])
             )
         return [{"rate": 0.01, "notional_asset": "USD"}]
 
@@ -3800,15 +3798,15 @@ async def test_accrue_one_boundary_and_pg_savepoint_respect_quarantine(
 ) -> None:
     """_accrue_one_boundary skips post-write state on rollback; PG uses SAVEPOINT.
 
-    Given: a due perpetual funding boundary paused during SQLite flush and a PostgreSQL mock,
+    Given: a due paper perpetual funding boundary paused during SQLite flush and a PostgreSQL mock,
     When: the shard is quarantined mid-flush and insert_accrual runs on the PostgreSQL session,
     Then: no SQLite row or checkpoint persists on rollback and PostgreSQL enters begin_nested().
     """
     coord = coordinator(monkeypatch, repository)
-    shard_key = f"kraken_futures.BTC-USD-PERP.live.w{WALLET[-12:]}"
+    shard_key = f"paper.BTC-USD-PERP.paper.w{WALLET[-12:]}"
     orig_insert = repository.insert_accrual
     accrue_eng = engine()
-    accrue_eng.exchange = ExchangeEnum.KRAKEN_FUTURES
+    accrue_eng.exchange = ExchangeEnum.PAPER
     accrue_eng.instrument = "BTC-USD-PERP"
     accrue_eng._shard_key = shard_key
     monkeypatch.setattr(
@@ -3853,9 +3851,7 @@ async def test_accrue_one_boundary_and_pg_savepoint_respect_quarantine(
         )
     )
     await entered_boundary.wait()
-    coord._failed_recovery_shard_prefixes.add(
-        ("kraken_futures", "BTC-USD-PERP", "live", WALLET[-12:])
-    )
+    coord._failed_recovery_shard_prefixes.add(("paper", "BTC-USD-PERP", "paper", WALLET[-12:]))
     release_boundary.set()
     await boundary_task
     persist_cp.assert_not_called()
@@ -3883,7 +3879,7 @@ async def test_accrue_one_boundary_and_pg_savepoint_respect_quarantine(
         AccrualLedgerInsertRow,
         {
             "instrument_public_id": ETH,
-            "mode": "live",
+            "mode": "paper",
             "accrual_type": "funding",
             "accrued_at": NOW,
             "amount": -1.5,
@@ -3891,7 +3887,7 @@ async def test_accrue_one_boundary_and_pg_savepoint_respect_quarantine(
             "rate": 0.001,
             "notional": 1500.0,
             "position_quantity_at_accrual": 1.0,
-            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "exchange": ExchangeEnum.PAPER,
             "session_id": SESSION,
             "sequence_id": 1,
             "timestamp": NOW,
