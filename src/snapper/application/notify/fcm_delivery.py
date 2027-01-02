@@ -6,8 +6,10 @@ from datetime import datetime
 from datetime import timedelta
 from uuid import uuid7
 
+from snapper.application.notify.fcm_client import FcmAdmission
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
+from snapper.application.notify.fcm_client import FcmPreview
 from snapper.application.notify.fcm_client import FcmSendResult
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.retry_schedule import RetryScheduleUpdate
@@ -17,12 +19,16 @@ from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.data.android_devices import AndroidDeliveryResult
 from snapper.data.android_devices import RegistrationWrite
 from snapper.data.database_outage import database_outage_boundary
+from snapper.data.models import NotificationDevice
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
 from snapper.data.repository import Repository
+from snapper.data.repository import read_snapshot
 from snapper.data.repository_types import AlertDeliveryInsertRow
 from snapper.data.repository_types import AlertDeliveryRow
 from snapper.data.repository_types import AlertEventRow
+from snapper.i18n import catalog
+from snapper.infrastructure.security.android_push_preview import decrypt_preview_key
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 
@@ -171,24 +177,62 @@ class FcmDeliveryService:
             expiry,
         )
 
-        async def admitted() -> bool:
-            """Reject a late OAuth completion after retirement or a terminal transition."""
+        async def admit() -> FcmAdmission | None:
+            """Repeat the admission once the provider authorization is available."""
             with database_outage_boundary():
-                current = await self.repo.get_delivery_by_public_id(row["public_id"])
-                fresh_event = await self.repo.get_alert_event_by_public_id(
-                    row["alert_event_public_id"]
-                )
-                return (
-                    current is not None
-                    and current["status"] == "queued"
-                    and current["attempt_count"] == count
-                    and fresh_event is not None
-                    and await self._admitted(current, fresh_event)
-                )
+                return await self._admit(row, target)
 
-        result = await self.sender.send(target.firebase_installation_id, hint, admitted)
+        result = await self.sender.send(target.firebase_installation_id, hint, admit)
         with database_outage_boundary():
             await self._apply(row, count, result, self.clock())
+
+    async def _admit(
+        self, row: AlertDeliveryRow, target: NotificationDevice
+    ) -> FcmAdmission | None:
+        """Decide one send on authority that is read after the preview is prepared.
+
+        A private preview needs the recipient's locale, which is read first. Then the
+        delivery and the alert are read again and have to pass every rule. At last one
+        database snapshot decides about the alert's operator and wallet scope together with
+        the recipient's role, the registration version and the charged attempt. The text
+        comes from the alert that passed, without another await.
+        """
+        preview_key = decrypt_preview_key(target.android_preview_key_encrypted)
+        language = None if preview_key is None else await self._recipient_language(row)
+        current = await self.repo.get_delivery_by_public_id(row["public_id"])
+        event = await self.repo.get_alert_event_by_public_id(row["alert_event_public_id"])
+        if (
+            current is None
+            or current["status"] != "queued"
+            or current["attempt_count"] != row["attempt_count"]
+            or event is None
+            or not await self._admitted(current, event)
+        ):
+            return None
+        if preview_key is None:
+            return FcmAdmission()
+        async with read_snapshot(self.repo) as snapshot:
+            allowed = await AndroidDeviceStore(snapshot).preview_allowed(row, target.id)
+            if allowed is None or await self._scope_ended(event, snapshot):
+                return None
+        return FcmAdmission(self._preview(preview_key, event, language) if allowed else None)
+
+    async def _recipient_language(self, row: AlertDeliveryRow) -> str | None:
+        """Read the locale that APNs would use for the same recipient."""
+        recipient = row["user_public_id"]
+        return (await self.repo.get_default_languages_for_users([recipient])).get(recipient)
+
+    @staticmethod
+    def _preview(key: bytes, event: AlertEventRow, language: str | None) -> FcmPreview:
+        """Fill in private text with the same strings as APNs."""
+        title, body = catalog.resolve_alert_strings(
+            payload=event.get("payload"),
+            fallback_title=event["title"],
+            fallback_body=event["body"],
+            user_language=language,
+            log_context=f"alert_event={event['public_id']}",
+        )
+        return FcmPreview(key, title, body)
 
     async def _admitted(self, row: AlertDeliveryRow, event: AlertEventRow) -> bool:
         """Use current server authority and exact persisted identities before each send."""
@@ -202,9 +246,13 @@ class FcmDeliveryService:
             return False
         if not await self._policy_admitted(row, event):
             return False
+        return not await self._scope_ended(event, self.repo)
+
+    async def _scope_ended(self, event: AlertEventRow, repo: Repository) -> bool:
+        """Check the alert's scope in the database, also for alerts that aren't critical."""
         authoritative = event.copy()
         authoritative["is_safety_critical"] = True
-        return not await self.scope.should_skip_send(authoritative, self.repo, self.clock())
+        return await self.scope.should_skip_send(authoritative, repo, self.clock())
 
     @staticmethod
     def _scope_matches(row: AlertDeliveryRow, event: AlertEventRow) -> bool:

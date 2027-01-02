@@ -23,6 +23,7 @@ from sqlalchemy.dialects import postgresql
 from snapper.application.notify import live_halt_paging
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_halt_paging import resolve_live_halt_recipients
+from snapper.application.notify.portfolio_drift_paging import build_open_portfolio_drift_alert_rows
 from snapper.application.trade import live_halt
 from snapper.application.trade import live_halt_protection
 from snapper.application.trade.live_halt import LiveHaltActor
@@ -46,6 +47,8 @@ from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
+from snapper.data.models import User
+from snapper.data.models import UserOperatorMembership
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -85,23 +88,18 @@ async def _latch(repository: SQLAlchemyRepository, actor: LiveHaltActor = SYSTEM
 def _scanner(
     repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, emit: AsyncMock
 ) -> LiveHaltPagingScanner:
-    """Bind a scanner to fixed recipients and a persistence double with real dedup memory."""
-    stored: set[tuple[str, str]] = set()
+    """Bind a scanner to fixed recipients and persist emitted pages in the fixture."""
 
-    async def persist(row: AlertEventInsertRow, _now: datetime) -> None:
-        stored.add((row["user_public_id"], str(row["dedup_key"])))
-
-    async def known(
-        *, user_public_id: str, dedup_key: str, since: datetime
-    ) -> list[dict[str, str]]:
-        return [{}] if (user_public_id, dedup_key) in stored else []
+    async def persist(row: AlertEventInsertRow, now: datetime) -> None:
+        """Write the same atomic dedup identity as the sidecar emitter."""
+        stored = AlertEventInsertRow(**row, session_id=str(uuid7()), sequence_id=1, timestamp=now)
+        await repository.insert_alert_event_if_dedup_absent(stored)
 
     if emit.side_effect is None:
         emit.side_effect = persist
     monkeypatch.setattr(
         live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=_USERS)
     )
-    monkeypatch.setattr(repository, "list_alert_events_with_dedup_key", known)
     return LiveHaltPagingScanner(repo=repository, emit_alert_row=emit, interval_seconds=0)
 
 
@@ -415,7 +413,7 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     ]
     seen_episodes: list[str] = []
 
-    async def hang_venue(_session: object, episode_id: str) -> object:
+    async def hang_venue(_session: object, episode_id: str, **_kwargs: object) -> object:
         seen_episodes.append(episode_id)
         await asyncio.Event().wait()
         return None
@@ -457,16 +455,15 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     assert revoked_reader.await_count == len(episodes)
 
 
-async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_error(
+async def test_protection_reads_check_for_new_cancels_after_the_final_page(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Skip protection detail reads once every recipient already received the page.
+    """Read late protection evidence without duplicating an existing final page.
 
     Given: One latched episode where every recipient already has the persisted
         ``.protection`` dedup row, and then a transient dedup-check error.
     When: ``LiveHaltPagingScanner.run_once`` executes.
-    Then: ``read_halt_protection`` is not called when all recipients already have
-        the page, and is called when ``check_dedup_since`` raises.
+    Then: Both scans check for new confirmed cancels and neither emits an extra summary.
     """
     episode = await _latch(halt_repo)
     now = datetime.now(UTC)
@@ -502,7 +499,7 @@ async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_e
     scanner = LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit, interval_seconds=0)
 
     await scanner.run_once(now + timedelta(seconds=10))
-    read_mock.assert_not_awaited()
+    read_mock.assert_awaited_once()
 
     monkeypatch.setattr(
         live_halt_paging,
@@ -510,7 +507,8 @@ async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_e
         AsyncMock(side_effect=RuntimeError("dedup lookup failed")),
     )
     await scanner.run_once(now + timedelta(seconds=20))
-    read_mock.assert_awaited_once()
+    assert read_mock.await_count == 2
+    assert not any(".protection" in call.args[0]["dedup_key"] for call in emit.await_args_list)
 
 
 async def test_failed_page_is_isolated_and_retried(
@@ -577,6 +575,90 @@ async def test_recipients_are_live_wallet_owners_and_reset_holders() -> None:
     assert await resolve_live_halt_recipients(repo, now) == _USERS
     repo.list_active_scope_grants_for_wallet.assert_awaited_once_with("live", now)
     repo.list_users_with_permission.assert_awaited_once_with("reset:live_halt")
+
+
+async def test_stop_and_drift_page_only_active_members_then_include_a_reactivated_member(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Treat user activity separately from membership when paging a wallet's owners.
+
+    Given: Two wallet owners, one of whom has a deactivated account.
+    When: STOP is scanned on each side of the second account's reactivation.
+    Then: STOP and drift page only active owners, and STOP pages the reactivated owner once.
+    """
+    episode = await _latch(halt_repo)
+    now = datetime.now(UTC)
+    reactivated_at = now + timedelta(seconds=1)
+    users = ("active-user", "inactive-user")
+    operator = "operator-a"
+    async with halt_repo.session() as session, session.begin():
+        session.add_all(
+            [
+                User(
+                    public_id=user,
+                    username=user,
+                    role="viewer",
+                    password_hash="unused",
+                    is_active=is_active,
+                    created_at=now,
+                    timestamp=start,
+                    known_to=end,
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                )
+                for user, is_active, start, end in (
+                    (users[0], True, now, KNOWN_TO_MAX),
+                    (users[1], False, now, reactivated_at),
+                    (users[1], True, reactivated_at, KNOWN_TO_MAX),
+                )
+            ]
+        )
+        session.add_all(
+            UserOperatorMembership(
+                user_public_id=user,
+                operator_public_id=operator,
+                timestamp=now,
+                session_id=str(uuid7()),
+                sequence_id=1,
+            )
+            for user in users
+        )
+    monkeypatch.setattr(
+        halt_repo,
+        "list_active_wallet_credentials",
+        AsyncMock(return_value=[{"wallet_public_id": HALT_WALLET, "exchange": "kraken"}]),
+    )
+    monkeypatch.setattr(
+        halt_repo,
+        "list_active_scope_grants_for_wallet",
+        AsyncMock(return_value=[{"operator_public_id": operator}]),
+    )
+    emit = AsyncMock()
+    with monkeypatch.context() as scanner_patches:
+        scanner = _scanner(halt_repo, scanner_patches, emit)
+    assert set(await halt_repo.list_users_with_operator_membership(operator, now)) == set(users)
+    drift = await build_open_portfolio_drift_alert_rows(
+        repo=halt_repo,
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        mode="live",
+        episode_public_id=str(uuid7()),
+        opened_at=now,
+        mismatch_count=3,
+        now=now,
+    )
+    assert [row["user_public_id"] for row in drift] == [users[0]]
+
+    await scanner.run_once(now)
+    emit.assert_awaited_once()
+    assert emit.await_args is not None and emit.await_args.args[0]["user_public_id"] == users[0]
+    await scanner.run_once(reactivated_at)
+    await scanner.run_once(reactivated_at + timedelta(seconds=1))
+    assert [
+        call.args[0]["user_public_id"]
+        for call in emit.await_args_list
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}"
+    ] == list(users)
 
 
 async def test_loop_survives_a_failed_scan(
@@ -1226,7 +1308,7 @@ async def test_released_halt_keeps_overlapping_and_episode_owned_evidence(
     followups = [
         call.args[0]
         for call in emit.await_args_list
-        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection"
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection_gap"
     ]
     assert [row["user_public_id"] for row in followups] == ["user-a", "user-b"]
     assert all(row["title"] == "Live halt protection update" for row in followups)
@@ -1589,7 +1671,7 @@ async def test_released_halt_keeps_resurrected_rejected_command(
     followups = [
         call.args[0]
         for call in emit.await_args_list
-        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection"
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection_gap"
     ]
     assert [row["user_public_id"] for row in followups] == ["user-a", "user-b"]
 

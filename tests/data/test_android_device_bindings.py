@@ -23,6 +23,7 @@ from snapper.data.models import NotificationDevice
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import read_snapshot
 
 _CONFIG = str(uuid4())
 _INSTALLATION = str(uuid4())
@@ -212,3 +213,31 @@ def test_projection_refuses_incomplete_identity() -> None:
         android_device_info(row)
     with pytest.raises(ValueError, match="APNs projection"):
         SQLAlchemyRepository._notification_device_row_from(row)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_answers_every_read_from_the_same_instant(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """A change between two reads of one decision is seen by both of them or by none.
+
+    Given: A registered device, and a snapshot that has answered one read.
+    When: Another connection retires the device while the snapshot is open.
+    Then: The snapshot still answers with the device. The repository itself keeps its own
+        connections, so it sees the change at once.
+    """
+    store = AndroidDeviceStore(repo)
+    await store.register(_body(), _write())
+
+    async with read_snapshot(repo) as snapshot:
+        pinned = AndroidDeviceStore(snapshot)
+        before = await pinned.list_owned(_OWNER_A)
+        async with repo.session() as session:
+            await session.execute(update(NotificationDevice).values(token_status="unregistered"))
+            await session.commit()
+        assert await pinned.list_owned(_OWNER_A) == before
+        assert await store.list_owned(_OWNER_A) == []
+
+    assert len(before) == 1
+    async with read_snapshot(repo) as snapshot:
+        assert await AndroidDeviceStore(snapshot).list_owned(_OWNER_A) == []

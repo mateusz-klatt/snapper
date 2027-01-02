@@ -9013,7 +9013,7 @@ class TraderCoordinator(RegisterableProcess):
         spec = await self.repository.get_instrument_spec(instrument_public_id, as_of=now)
         if spec is None or spec["funding_type"] is None:
             return
-        if self._requires_native_rollover(engine, spec["funding_type"]):
+        if self._requires_native_financing(engine, spec["funding_type"]):
             return
         accrual_type = _FUNDING_TYPE_TO_ACCRUAL_TYPE.get(spec["funding_type"])
         if accrual_type is None:
@@ -9051,19 +9051,16 @@ class TraderCoordinator(RegisterableProcess):
             )
 
     @staticmethod
-    def _requires_native_rollover(engine: TradingEngineService, funding_type: str | None) -> bool:
-        """Reserve actual live Kraken spot financing costs for native postings.
+    def _requires_native_financing(engine: TradingEngineService, funding_type: str | None) -> bool:
+        """Use exchange postings for actual Kraken rollover and Futures funding.
 
-        Margin intent and fill-derived exposure cannot prove remaining borrowing.
-        Schedule estimates must not enter the authoritative accrual ledger, even
-        for a nonzero residual or a position snapshot taken before a close.
-        Paper and backtest modelling retain their existing schedule path.
+        A model boundary cannot establish borrowing or the amount of funding
+        settled by the venue. Keep those estimates out of the live ledger.
         """
-        return (engine.exchange, engine.mode, funding_type) == (
-            "kraken",
-            "live",
-            "spot_margin_rollover",
-        )
+        return engine.mode == "live" and (engine.exchange, funding_type) in {
+            (ExchangeEnum.KRAKEN, "spot_margin_rollover"),
+            (ExchangeEnum.KRAKEN_FUTURES, "perpetual_funding"),
+        }
 
     async def _position_uses_margin(
         self, engine: TradingEngineService, opened_at: datetime
@@ -9107,7 +9104,7 @@ class TraderCoordinator(RegisterableProcess):
     ) -> None:
         """Apply a model boundary only when native postings are not required."""
         funding_type = spec["funding_type"]
-        if funding_type is None or self._requires_native_rollover(engine, funding_type):
+        if funding_type is None or self._requires_native_financing(engine, funding_type):
             return
         direction = "long" if position.position_qty > 0 else "short"
         rate_direction = "both" if funding_type == "perpetual_funding" else direction
