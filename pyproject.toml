@@ -30,11 +30,11 @@ sqlalchemy = {extras = ["asyncio"], version = "^2.1.10"}
 aiosqlite = "^0.22.1"
 pandas = "^3.1.2"
 numpy = "^2.6.0"
-typer = {extras = ["all"], version = "^0.31.1"}
+typer = {extras = ["all"], version = "^0.34.0"}
 python-dotenv = "^1.2.5"
 loguru = "^0.8.0"
 alembic = "^1.20.1"
-fastapi = "^0.170.4"
+fastapi = "^0.170.8"
 uvicorn = {extras = ["standard"], version = "^0.58.0"}
 pyzmq = "^27.3.0"
 pyjwt = "^2.15.1"
@@ -66,7 +66,7 @@ ruff = "^0.17.8"
 black = {extras = ["jupyter"], version = "^26.12.0"}
 isort = "^9.0.2"
 mypy = "^2.5.0"
-types-PyYAML = ">=6.0.12.20261229"
+types-PyYAML = ">=6.0.12.20261230"
 pytest = "^9.2.0"
 pytest-asyncio = "^1.5.0"
 pytest-timeout = "^2.4.0"
