@@ -839,6 +839,33 @@ async def test_previous_protection_read_failure_supplies_no_repeat_evidence(
         assert await scanner._sent_protection(episode, {str(uuid7()): None}) == {}
 
 
+async def test_protection_page_needed_falls_back_to_dedup_when_sent_evidence_is_absent(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check per-recipient dedup when the batch protection read supplied no evidence.
+
+    Given: Two recipients who already received the final protection page, with an
+        empty ``sent`` map as returned after a transient ``_sent_protection`` failure.
+    When: ``_protection_page_needed`` runs normally and then when dedup lookup fails.
+    Then: It returns False once all recipients are confirmed sent, and fails safe to
+        True when the fallback dedup lookup raises an error.
+    """
+    since = datetime.now(UTC)
+    await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        [episode] = await latched_episodes(session, since)
+    recipients: dict[str, str | None] = {str(uuid7()): None, str(uuid7()): None}
+    for user in recipients:
+        row = live_halt_paging.build_live_halt_alert_row(episode, user, None, _POSITION)
+        await _store_page(halt_repo, row, episode.latched_at)
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
+
+    assert await scanner._protection_page_needed(episode, recipients, {}) is False
+
+    monkeypatch.setattr(live_halt_paging, "check_dedup_since", AsyncMock(side_effect=TimeoutError))
+    assert await scanner._protection_page_needed(episode, recipients, {}) is True
+
+
 @pytest.mark.parametrize("native_id", [None, "venue-stop"], ids=["no-native-id", "native-id"])
 async def test_the_first_final_page_after_a_persisted_provisional_page_is_aggregate(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, native_id: str | None
