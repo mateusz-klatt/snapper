@@ -794,7 +794,16 @@ def test_inaccessible_shared_data_is_rejected(
     assert _PRIVATE not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("flag", "value"), (("--image", "-x"), ("--expected-revision", "")))
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    (
+        ("--image", ""),
+        ("--image", "-x"),
+        ("--image", "registry.example/snapper latest"),
+        ("--image", "registry.example/snapper;id"),
+        ("--expected-revision", ""),
+    ),
+)
 def test_missing_explicit_image_or_revision_refuses_all_docker_calls(
     docker: Docker, flag: str, value: str
 ) -> None:

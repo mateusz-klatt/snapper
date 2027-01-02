@@ -29,6 +29,10 @@ _STRATEGY_TARGETS: Final = {
     "snapper": PurePosixPath("/app/proprietary-strategies/src"),
     "snapper-strategies": PurePosixPath("/app/proprietary/src"),
 }
+_SEED_COMMANDS: Final = {
+    "db-seed": "db-seed",
+    "android-push-apply": "android-push-apply",
+}
 _SEED_OPTIONS: Final = {
     "db-seed": ("--profile", "--check"),
     "android-push-apply": ("--profile", "--expected-setting-id"),
@@ -354,6 +358,13 @@ def _check_cli(image: str, command: str, options: tuple[str, ...] = ()) -> None:
             raise PreflightError(failure)
 
 
+def _validated_image_reference(image: str) -> str:
+    """Require a strict OCI image reference so CLI input cannot inject flags."""
+    if not re.fullmatch(r"^[A-Za-z0-9][A-Za-z0-9._/:-]*(?:@sha256:[0-9a-fA-F]{64})?$", image):
+        raise ValueError("--image must be an explicit image reference")
+    return image
+
+
 def main(argv: list[str] | None = None) -> int:
     """Verify image identity, mount isolation, and the CLI needed by a release.
 
@@ -370,25 +381,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed-dir", type=Path)
     parser.add_argument("--seed-command", choices=tuple(_SEED_OPTIONS), default="db-seed")
     args = parser.parse_args(argv)
-    if not args.image or args.image.startswith("-") or any(c.isspace() for c in args.image):
-        parser.error("--image must be an explicit image reference")
+    try:
+        image = _validated_image_reference(args.image)
+    except ValueError as error:
+        parser.error(str(error))
     if not args.expected_revision.strip():
         parser.error("--expected-revision must specify the OCI revision")
     try:
-        metadata = _inspect_image(args.image, args.expected_revision)
-        mounts, data_volumes = _compose_mounts(args.image, args.strategies_dir)
+        metadata = _inspect_image(image, args.expected_revision)
+        mounts, data_volumes = _compose_mounts(image, args.strategies_dir)
         _check_seed_boundary(mounts, args.seed_dir)
-        _check_data_volumes(args.image, data_volumes)
-        _check_cli(args.image, "db-init")
+        _check_data_volumes(image, data_volumes)
+        _check_cli(image, "db-init")
         if args.seed_dir is not None:
-            _check_cli(args.image, args.seed_command, _SEED_OPTIONS[args.seed_command])
+            seed_command = _SEED_COMMANDS[args.seed_command]
+            _check_cli(image, seed_command, _SEED_OPTIONS[seed_command])
     except PreflightError as error:
         print(f"Release preflight failed: {error}", file=sys.stderr)
         return 1
     except OSError:
         print("Release preflight failed: a host mount path could not be checked.", file=sys.stderr)
         return 1
-    print(f"Release image {args.image}")
+    print(f"Release image {image}")
     print(f"Image ID {metadata.image_id}")
     print(f"Repository digests {', '.join(metadata.digests) or '(none)'}")
     print(f"OCI revision {metadata.revision}")
