@@ -1031,7 +1031,7 @@ not listed below off as well; Snapper needs none of them.
 
 The executor of a Kraken Futures wallet runs a small loop, the futures target
 keeper. It holds what a paper strategy decided, with at most one position in
-`BTC-USD-PERP` and one in `ETH-USD-PERP`. Four database settings steer it. The
+`BTC-USD-PERP` and one in `ETH-USD-PERP`. Database settings steer it. The
 loop reads them in every pass, so a change needs no restart.
 
 | Key | Default | Description |
@@ -1040,6 +1040,7 @@ loop reads them in every pass, so a change needs no restart.
 | `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
 | `futures_keeper_request` | not set | The last live `flat` (no-position) request of an operator as JSON. Live manual opening tests and durable keyed closes are stored in the `futures_keeper_requests` table (bound to the wallet and verified Kraken Futures account identity); any legacy live opening test left in `futures_keeper_request` is ignored. |
 | `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. As long as it is not set, a `dry_run` request that an older version stored in `futures_keeper_request` still counts. |
+| `futures_keeper_owner_web_enabled` | `false` | Opens new bounded manual positions from the owner web page only when set to JSON `true`. Existing positions can still close while it is off. |
 
 - **`off`:** nothing is opened. A position that is already open is still closed
     at its end.
@@ -1056,6 +1057,22 @@ opens more than 0.0008 BTC or 0.03 ETH.
 for every active Kraken Futures wallet. With two such wallets, also with one of
 them on Kraken's demo, each of them trades the same targets. So have only one
 before you set the switch to `on`.
+
+A durable close with `manual_dispatch_refused` is waiting for the
+executor to load a verified credential for the opening’s original native
+account and environment. The request remains visible. Restore that
+credential and restart the executor so the keeper can resume the close.
+
+Revision `0105` adds the browser origin and close verification status to
+durable keeper requests. Both columns have a default in the database, so the
+image before this revision can run on the new schema. It doesn't know which
+requests come from the browser. So before you go back, disable new browser
+openings, resolve queued and unsettled browser requests and close their open
+rounds with the original account. Then start the earlier image, but not its
+migration, because it doesn't know revision `0105`. A downgrade isn't needed
+for that. If you want to remove the two columns, downgrade to the parent
+revision with the newer image first. The receipts and the keeper journal
+remain in place.
 
 An example for `futures_keeper_targets`:
 

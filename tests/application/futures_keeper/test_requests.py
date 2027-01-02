@@ -844,7 +844,7 @@ async def test_other_wallet_loss_cannot_veto_a_healthy_active_rehearsal(
     assert office.tables.instructions.rehearsal == answer.document
 
 
-@pytest.mark.parametrize("obstacle", ["unreadable", "unknown", "outside"])
+@pytest.mark.parametrize("obstacle", ["unreadable", "unknown", "outside", "account_mismatch"])
 async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(
     office: Office, obstacle: str
 ) -> None:
@@ -857,6 +857,9 @@ async def test_unavailable_scoped_loss_evidence_refuses_test_precheck(
     if obstacle == "unreadable":
         office.tables.failures.add("read_loss_state")
         reason = "the wallet's loss guard could not be read"
+    elif obstacle == "account_mismatch":
+        office.tables.loss_account_mismatch.add((WALLET, "live"))
+        reason = "the wallet's loss guard belongs to a different account"
     elif obstacle == "outside":
         observed_at = office.clock()
         await office.tables.set_foreign_position(WALLET, observed_at, present=True)

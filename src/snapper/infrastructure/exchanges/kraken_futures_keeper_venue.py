@@ -61,10 +61,12 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper_venue import ID_IN_USE
+from snapper.core.futures_target_keeper_venue import MANUAL_DISPATCH_REFUSED
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
 from snapper.core.futures_target_keeper_venue import UNCLEAR_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperDispatchCheck
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
@@ -436,6 +438,12 @@ def _order_form(
     return form | {"reduceOnly": "true"}
 
 
+def _evidence_expired(now: datetime, evidence: OpeningEvidence) -> bool:
+    """Apply the strict browser deadline and the ordinary observation windows."""
+    manual = evidence.request_expires_at
+    return now > evidence.valid_until or (manual is not None and now >= manual)
+
+
 def _expired_opening(
     record: KeeperRecord, evidence: OpeningEvidence, now: datetime
 ) -> KeeperAnswer:
@@ -738,6 +746,50 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
                 contract is unknown, or it opens more than the contract allows. Or there is
                 no private egress identity.
         """
+        return await self._send(record, evidence, None)
+
+    async def send_guarded(
+        self,
+        record: KeeperRecord,
+        authorize: KeeperDispatchCheck,
+        *,
+        evidence: OpeningEvidence | None,
+    ) -> KeeperAnswer:
+        """Revalidate the guarded request on the event loop for every egress attempt.
+
+        Args:
+            record: The order already recorded by the keeper.
+            authorize: Async check run on the owning event loop before every transport attempt.
+            evidence: Opening-read evidence and deadlines, if applicable.
+
+        Returns:
+            The current state of the attempt, including an unknown outcome after a lost reply.
+        """
+        loop = asyncio.get_running_loop()
+
+        def validate() -> bool:
+            """Check async executable authority on the owning event loop from the route thread."""
+            check = authorize()
+            try:
+                future = asyncio.run_coroutine_threadsafe(check, loop)
+            except RuntimeError:
+                check.close()
+                return False
+            try:
+                return future.result(timeout=5.0)
+            except Exception:
+                future.cancel()
+                return False
+
+        return await self._send(record, evidence, validate)
+
+    async def _send(
+        self,
+        record: KeeperRecord,
+        evidence: OpeningEvidence | None,
+        validate: Callable[[], bool] | None,
+    ) -> KeeperAnswer:
+        """Keep the routed request and its per-attempt decision in the same worker."""
         symbol = _check_sendable(record)
         _check_identity()
         tries: list[datetime] = []
@@ -745,6 +797,16 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         def post(client: FuturesClient) -> Response | KeeperAnswer | None:
             """Count the try and send the order."""
             tries.append(self._clock())
+            if validate is not None and not validate():
+                refused = KeeperRecord(
+                    record.order,
+                    EXPIRED,
+                    record.side,
+                    _NOTHING,
+                    self._clock(),
+                    reason=MANUAL_DISPATCH_REFUSED,
+                )
+                return KeeperAnswer(refused, MANUAL_DISPATCH_REFUSED)
             return self._post_order(client, record, symbol, evidence)
 
         response = await self._call("sendorder", "private_mutation", post)
@@ -754,7 +816,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
                 response.cancelled_in_queue
                 and record.order.purpose == "open"
                 and evidence is not None
-                and now > evidence.valid_until
+                and _evidence_expired(now, evidence)
             ):
                 return _expired_opening(record, evidence, now)
             logger.warning("sendorder: no reply, {}", response.error)
@@ -792,7 +854,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         if record.order.purpose == "close":
             return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
         deadline = evidence.valid_until if evidence is not None else None
-        if evidence is not None and deadline is not None and now > deadline:
+        if evidence is not None and _evidence_expired(now, evidence):
             return _expired_opening(record, evidence, now)
         if now - record.happened_at > SEND_WINDOW:
             return None

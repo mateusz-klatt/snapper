@@ -8,6 +8,7 @@ writes the request, reads the records and says in words what they mean. Nothing 
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -26,7 +27,9 @@ from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_keeper_loss import FOREIGN_POSITION_CODE
 from snapper.core.futures_keeper_loss import FOREIGN_POSITION_REASON
+from snapper.core.futures_keeper_loss import KeeperLossObstacle
 from snapper.core.futures_keeper_loss import keeper_loss_limit
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
 from snapper.core.futures_keeper_requests import normalize_idempotency_key
@@ -42,6 +45,7 @@ from snapper.core.futures_target_keeper import total_result
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.futures_keeper_loss_store import KeeperLossResetRequest
+from snapper.data.futures_keeper_loss_store import KeeperLossState
 
 KEEPER_MODES: Final[tuple[KeeperMode, ...]] = ("live", "dry_run")
 POLL_SECONDS: Final[float] = 5.0
@@ -54,6 +58,14 @@ _ANY_WALLET: Final[str] = str(UUID(int=0))
 
 _LONGEST_TEST: Final[timedelta] = TEST_PATIENCE + TEST_DURATION + ALARM_AFTER
 """Time from the request for a test until nothing of it can be left."""
+
+_LOSS_OBSTACLES: Final[dict[KeeperLossObstacle, str]] = {
+    "loss_foreign_position": FOREIGN_POSITION_REASON,
+    "loss_account_mismatch": "the wallet's loss guard belongs to a different account",
+    "loss_limit_reached": "the loss limit is reached",
+    "loss_result_unknown": "the wallet's loss result is unknown",
+}
+"""What an operator reads about each obstacle of the stored loss guard."""
 
 
 class KeeperRequestError(Exception):
@@ -926,21 +938,61 @@ class KeeperDesk:
         try:
             loss = await self.tables.read_loss_state(wallet, mode)
             rate = await self.tables.read_loss_usd_rate(self.clock())
-            limits = _configured_keeper_limits(state.instructions, mode)
+            limits = configured_keeper_limits(state.instructions, mode)
         except Exception:
             return "the wallet's loss guard could not be read"
-        if loss.foreign_position_since is not None:
-            return FOREIGN_POSITION_REASON
-        result = state.result_usd(wallet, mode) - loss.baseline_usd
-        if loss.trip is not None or result <= -keeper_loss_limit(limits, rate):
-            return "the loss limit is reached"
-        if loss.unknown_since is not None:
-            return "the wallet's loss result is unknown"
-        return None
+        obstacle = keeper_realized_loss_obstacle(loss, state.result_usd(wallet, mode), limits, rate)
+        return None if obstacle is None else _LOSS_OBSTACLES[obstacle]
 
 
-def _configured_keeper_limits(instructions: KeeperInstructions, mode: KeeperMode) -> list[Decimal]:
-    """Collect every valid configured contract's loss limit for test admission."""
+def keeper_realized_loss_obstacle(
+    loss: KeeperLossState,
+    realized_usd: Decimal,
+    configured_limits: Sequence[Decimal],
+    usd_per_euro: Decimal | None,
+) -> KeeperLossObstacle | None:
+    """Apply the durable wallet loss guard to a settled result before the loop.
+
+    The live loop additionally checks fresh venue positions and marked exposure
+    before dispatch. These prechecks share what can be verified from durable
+    wallet state and the settled round history.
+
+    Args:
+        loss: Current durable risk state for the selected wallet and mode.
+        realized_usd: Cumulative result of the wallet's settled rounds.
+        configured_limits: Configured per-contract USD ceilings for the mode.
+        usd_per_euro: USD per EUR for the owner cap, or None for its fallback.
+
+    Returns:
+        A stable refusal code, or None when the settled precheck permits admission.
+    """
+    if loss.foreign_position_since is not None:
+        return FOREIGN_POSITION_CODE
+    if loss.account_mismatch:
+        return "loss_account_mismatch"
+    settled_result = realized_usd - loss.baseline_usd
+    if loss.trip is not None or settled_result <= -keeper_loss_limit(
+        configured_limits, usd_per_euro
+    ):
+        return "loss_limit_reached"
+    if loss.unknown_since is not None:
+        return "loss_result_unknown"
+    return None
+
+
+def configured_keeper_limits(instructions: KeeperInstructions, mode: KeeperMode) -> list[Decimal]:
+    """Collect the loss limit of every configured contract of a mode.
+
+    Args:
+        instructions: Current keeper settings.
+        mode: ``live`` or ``dry_run``.
+
+    Returns:
+        The configured USD limits, one per contract with a target.
+
+    Raises:
+        ValueError: A target isn't valid. Nothing may be opened then, whatever the contract.
+    """
     return [
         target.plan.loss_limit_usd
         for instrument in KEEPER_CONTRACTS

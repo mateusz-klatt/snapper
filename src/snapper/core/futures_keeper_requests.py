@@ -82,6 +82,8 @@ DEFAULT_OPEN_EXPIRY: Final[timedelta] = TEST_PATIENCE
 
 STRATEGY_CONFLICT_REASON: Final[str] = "strategy_conflict"
 REQUEST_IDEMPOTENCY_CONFLICT: Final[str] = "request_idempotency_conflict"
+REQUEST_NEVER_ACCEPTED: Final[str] = "request_never_accepted"
+"""No request has the key, and its confirmation is over, so none can get it any more."""
 REQUEST_ACCOUNT_ACTIVE: Final[str] = "request_account_active"
 REQUEST_CLOSE_ALREADY_ACTIVE: Final[str] = "request_close_already_active"
 REQUEST_CLOSE_TARGET_NOT_FOUND: Final[str] = "request_close_target_not_found"
@@ -569,6 +571,7 @@ class NewKeeperOpenRequest:
         reference_price: Positive USD reference price verifying the 25 USD cap.
         reference_price_at: Aware timestamp of ``reference_price``.
         idempotency_key: Caller idempotency key unique per actor.
+        browser_open: Whether an owner browser confirmation authorized the opening.
         valid_for: Opening patience window (``0 < valid_for <= TEST_PATIENCE``).
     """
 
@@ -582,6 +585,7 @@ class NewKeeperOpenRequest:
     reference_price_at: datetime
     idempotency_key: str
     valid_for: timedelta = DEFAULT_OPEN_EXPIRY
+    browser_open: bool = False
 
     def __post_init__(self) -> None:
         """Validate actor, mode, sizing, pricing, idempotency key, and expiry window."""

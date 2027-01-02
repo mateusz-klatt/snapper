@@ -2234,3 +2234,70 @@ async def test_public_mark_rejects_ticker_for_another_contract(scene: _Scene) ->
     ):
         await scene.venue.read_mark(_ETH)
     assert scene.kraken.paths == [_TICKER]
+
+
+@pytest.mark.parametrize("order", [_OPEN, _CLOSE])
+async def test_guarded_transport_rereads_before_native_fallback(
+    scene: _Scene,
+    vpn: _VpnRoute,
+    order: KeeperOrder,
+) -> None:
+    """Apply the guard after route selection, including the direct fallback.
+
+    Given: The first route fails before dispatch and authority changes while routing.
+    When: The keeper attempts a guarded opening or reduce-only close.
+    Then: The guard runs twice and the second route never reaches the transport.
+    """
+    scene.reply("sendorder", ConnectTimeout())
+    attempts = 0
+
+    async def authorize() -> bool:
+        """Permit the first route and reject the subsequent fallback."""
+        nonlocal attempts
+        attempts += 1
+        return attempts == 1
+
+    with _as_vpn_executor():
+        outcome = await scene.venue.send_guarded(_sent(order), authorize, evidence=None)
+
+    assert attempts == 2
+    assert scene.kraken.paths == ["sendorder"]
+    assert outcome == KeeperAnswer(None, NO_REPLY)
+    assert "released" in vpn.events
+
+
+@pytest.mark.parametrize("loop_closed", [True, False])
+async def test_guarded_transport_refuses_when_its_authority_check_cannot_run(
+    scene: _Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    loop_closed: bool,
+) -> None:
+    """Drop the guarded close before the transport when authorization is unavailable.
+
+    Given: An inability to schedule the check or a failure inside its coroutine.
+    When: The guarded venue evaluates the first route.
+    Then: The attempt is locally refused and never reaches Kraken's transport.
+    """
+    if loop_closed:
+
+        def reject_schedule(
+            check: Coroutine[None, None, bool],
+            loop: asyncio.AbstractEventLoop,
+        ) -> None:
+            """Simulate the event loop closing before the proof check can start."""
+            raise RuntimeError("event loop closed")
+
+        monkeypatch.setattr(module.asyncio, "run_coroutine_threadsafe", reject_schedule)
+
+    async def authorize() -> bool:
+        """Fail while reading the current synthetic credential authority."""
+        raise TimeoutError("authority unavailable")
+
+    with egress_identity(
+        exchange="kraken_futures", traffic_class="private", owner="test", operation="keeper"
+    ):
+        outcome = await scene.venue.send_guarded(_sent(_CLOSE), authorize, evidence=None)
+
+    assert outcome.record is not None and outcome.problem == "manual_dispatch_refused"
+    assert outcome.record.event == EXPIRED
+    assert not scene.kraken.paths

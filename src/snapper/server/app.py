@@ -266,6 +266,7 @@ from snapper.server.device_routes import router as device_router
 from snapper.server.egress_health_routes import router as egress_health_router
 from snapper.server.egress_snapshot_cache import EgressSnapshotCache
 from snapper.server.execution_plan_routes import router as execution_plan_router
+from snapper.server.futures_keeper_routes import router as futures_keeper_router
 from snapper.server.json_body import patch_openapi
 from snapper.server.live_halt_routes import router as live_halt_router
 from snapper.server.live_loss_routes import router as live_loss_router
@@ -1593,9 +1594,10 @@ def _prepare_request_context(request: Request) -> None:
 
 
 def _include_order_routers(app: FastAPI) -> None:
-    """Mount the orders and the proposals that become orders."""
+    """Mount the orders, proposals that become orders, and owner futures keeper routes."""
     app.include_router(order_router, prefix=API_PREFIX)
     app.include_router(order_proposal_router, prefix=API_PREFIX)
+    app.include_router(futures_keeper_router, prefix=API_PREFIX)
 
 
 def _include_device_routers(app: FastAPI) -> None:

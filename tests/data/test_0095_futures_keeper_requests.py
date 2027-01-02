@@ -36,6 +36,7 @@ from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUEST_CH
 from snapper.data.models import FuturesKeeperRequest
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0095_futures_keeper_requests")
+_BROWSER = import_module("snapper.data.migrations.versions.0105_futures_keeper_browser_open")
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _POSTGRESQL = pytest.param(
     "postgresql", marks=pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")
@@ -210,12 +211,13 @@ def test_upgrade_matches_the_model(dialect: str) -> None:
     """Create exactly the modelled table, constraints, and indexes.
 
     Given: An empty scratch database or PostgreSQL schema.
-    When: Revision 0095 runs twice idempotently.
+    When: Revision 0095 runs twice idempotently and the browser revision adds its fields.
     Then: Columns, nullability, PK, CHECKs, indexes, and uniqueness match the ORM model.
     """
     with _connection(dialect) as connection:
         _MIGRATION.upgrade()
         _MIGRATION.upgrade()
+        _BROWSER.upgrade()
         database = inspect(connection)
         table = _table()
         stored = {
@@ -237,6 +239,37 @@ def test_upgrade_matches_the_model(dialect: str) -> None:
         unique = {item["name"] for item in database.get_indexes(table.name) if item["unique"]}
         assert unique == {item.name for item in table.indexes if item.unique}
         assert _MIGRATION.down_revision == "0094"
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", _POSTGRESQL])
+def test_browser_columns_serve_an_older_writer_and_can_be_removed(dialect: str) -> None:
+    """Let an image that doesn't know the browser columns work on them, and take them away again.
+
+    Given: A durable request stored before the browser revision.
+    When: The revision is applied, a request is stored without naming its columns, and the
+        revision is rolled back.
+    Then: Both requests have false flags, and both receipts outlive the rollback.
+    """
+    stored = text(
+        "SELECT public_id, browser_open, close_blocked FROM futures_keeper_requests "
+        "ORDER BY public_id"
+    )
+    with _connection(dialect) as connection:
+        _MIGRATION.upgrade()
+        receipts = [_open_row(), _open_row()]
+        connection.execute(insert(_table()).values(**receipts[0]))
+        _BROWSER.upgrade()
+        connection.execute(insert(_table()).values(**receipts[1]))
+        expected = sorted(str(receipt["public_id"]) for receipt in receipts)
+        rows = connection.execute(stored).all()
+        assert [(str(row[0]), bool(row[1]), bool(row[2])) for row in rows] == [
+            (public_id, False, False) for public_id in expected
+        ]
+        _BROWSER.downgrade()
+        names = {column["name"] for column in inspect(connection).get_columns(_table().name)}
+        assert "browser_open" not in names and "close_blocked" not in names
+        kept = connection.scalars(text("SELECT public_id FROM futures_keeper_requests"))
+        assert sorted(str(public_id) for public_id in kept) == expected
 
 
 @pytest.mark.parametrize("source", ["migration", "model"])

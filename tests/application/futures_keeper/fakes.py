@@ -48,8 +48,10 @@ from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.futures_target_keeper_venue import MANUAL_DISPATCH_REFUSED
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperDispatchCheck
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.json_types import JsonObject
@@ -211,6 +213,12 @@ class FakeTables(KeeperTables):
         return self.instructions
 
     @override
+    async def manual_close_is_current(self, request: ManualKeeperRequest) -> bool:
+        """Treat the fake venue as the same account while the fake row is still active."""
+        self.answer("manual_close_is_current")
+        return request.public_id in self.manual_requests
+
+    @override
     async def active_keeper_wallets(self, now: datetime) -> tuple[str, ...]:
         """Return the configured wallet list unless its lookup fails."""
         self.answer("active_keeper_wallets")
@@ -275,6 +283,7 @@ class FakeTables(KeeperTables):
                 row,
                 status="claimed",
                 round_number=record.order.round_number,
+                trading_day=record.order.trading_day,
                 first_sent_client_order_id=record.order.client_order_id,
             )
         return await self.save([record]) == 1
@@ -473,6 +482,7 @@ class FakeTables(KeeperTables):
             asked_by=asked_by,
             expires_at=None,
             round_number=open_row.round_number,
+            trading_day=open_row.trading_day,
             first_sent_client_order_id=open_row.first_sent_client_order_id,
         )
         self.manual_requests[row.public_id] = row
@@ -756,6 +766,18 @@ class FakeKraken:
                 KeeperRecord(record.order, name, record.side, size, self.clock(), PRICE)
             )
         return KeeperAnswer(None, NO_REPLY)
+
+    async def send_guarded(
+        self,
+        record: KeeperRecord,
+        authorize: KeeperDispatchCheck,
+        *,
+        evidence: OpeningEvidence | None,
+    ) -> KeeperAnswer:
+        """Allow the simulated send only once the transport guard has accepted it."""
+        if not await authorize():
+            return KeeperAnswer(None, MANUAL_DISPATCH_REFUSED)
+        return await self.send(record, evidence=evidence)
 
     def _execute(self, record: KeeperRecord) -> Decimal:
         """Change the position and return by how much. Closing orders only reduce it."""
