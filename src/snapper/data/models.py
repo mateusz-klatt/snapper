@@ -95,6 +95,8 @@ from snapper.data.futures_product_read_schema import futures_product_read_outcom
 from snapper.data.futures_product_read_triggers import install_futures_product_read_triggers
 from snapper.data.fx_conversion_carry import MAX_CARRIED_MINUTES
 from snapper.data.fx_conversion_triggers import install_fx_conversion_immutability_triggers
+from snapper.data.kraken_spot_trade_group_triggers import KRAKEN_SPOT_TRADE_GROUP_EVIDENCE_TABLE
+from snapper.data.kraken_spot_trade_group_triggers import install_kraken_spot_trade_group_triggers
 from snapper.data.ledger_triggers import install_execution_annulment_immutability_triggers
 from snapper.data.ledger_triggers import (
     install_execution_annulment_visibility_immutability_triggers,
@@ -8102,6 +8104,40 @@ class VenueLedgerEntry(Base):
     balance_text: Mapped[str] = mapped_column(String(64), nullable=False)
     observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     observation_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+
+
+class KrakenSpotTradeGroupEvidence(Base):
+    """Immutable link between deconsolidated Kraken fills and one ledger trade.
+
+    The private reads belong to one wallet, native account and exact credential revision.
+    The proof keeps the provider IDs and decimal lexemes without modifying executions
+    or ledger entries.
+    """
+
+    __tablename__ = KRAKEN_SPOT_TRADE_GROUP_EVIDENCE_TABLE
+    __table_args__ = (
+        CheckConstraint(
+            "length(proof_json) BETWEEN 1 AND 65536",
+            name="ck_kraken_spot_trade_group_proof_size",
+        ),
+    )
+
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    account_scope: Mapped[str] = mapped_column(String(160), primary_key=True)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), primary_key=True)
+    aggregate_refid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    order_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    proof_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+@event.listens_for(KrakenSpotTradeGroupEvidence.__table__, "after_create")
+def _install_kraken_spot_trade_group_evidence_guards(
+    _target: object, connection: Connection, **_: object
+) -> None:
+    """Protect proof records created from model metadata."""
+    install_kraken_spot_trade_group_triggers(connection)
 
 
 class VenueLedgerWindowObservation(Base):

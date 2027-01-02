@@ -519,15 +519,18 @@ class FakeTables(KeeperTables):
         return await self._claim_opening(record, "dry_run")
 
     async def _claim_opening(self, record: KeeperRecord, mode: KeeperMode) -> bool:
-        """Model the opening claim across the same wallet and mode as the loss trip."""
+        """Model the opening claim behind the stop and the stored loss guard of its scope."""
         scope = record.order.scope
         if (scope.mode, record.order.purpose, record.event) != (mode, "open", SENT):
             raise ValueError(f"A {mode} opening claim needs its sent record")
-        if mode == "live" and self.stop_latched:
+        if mode == "live" and (
+            self.stop_latched or scope.wallet_public_id in self.foreign_positions
+        ):
             return False
-        return (scope.wallet_public_id, mode) not in self.loss_trips and await self.save(
-            [record]
-        ) == 1
+        key = scope.wallet_public_id, mode
+        if key in self.loss_trips or key in self.loss_unknown_since:
+            return False
+        return await self.save([record]) == 1
 
     @override
     async def read_loss_state(self, wallet_public_id: str, mode: KeeperMode) -> KeeperLossState:

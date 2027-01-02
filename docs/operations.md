@@ -2048,6 +2048,12 @@ is paged on the first notifier scan and again every five minutes while a
 position may still be open. The timed close, explicit close and flat requests,
 and strategy change of side follow their ordinary rules.
 
+Another executor of the same wallet can store an unknown loss result or an
+account mismatch while this one prepares an opening. The keeper then refuses
+to claim the order, or lets the claimed order expire unsent at its final check.
+A later pass opens only after its own fresh evidence has replaced what was
+stored. Closes never wait for the loss guard.
+
 An opening that already passed its final check can still leave for up to
 20 seconds after a STOP, switch-off or loss breach. The keeper checks the
 wallet position age when it decides to open. If the positions have aged during

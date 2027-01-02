@@ -9,6 +9,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid7
@@ -25,6 +26,7 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_halt_sweep import stop_live_trading
+from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
@@ -36,7 +38,9 @@ from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import OpeningEvidence
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_loss_store import KeeperLossState
 from snapper.data.futures_target_keeper_store import load_records
+from snapper.data.models import FuturesKeeperLossUnknown
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.futures_keeper.fakes import ACCOUNT_DIGEST
@@ -139,9 +143,8 @@ async def world(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator
         yield _World(first, second, settings, kraken)
     finally:
         async with repositories[0].session() as session:
-            await session.execute(
-                delete(FuturesKeeperRecord).where(FuturesKeeperRecord.wallet_public_id == wallet)
-            )
+            for model in (FuturesKeeperRecord, FuturesKeeperLossUnknown):
+                await session.execute(delete(model).where(model.wallet_public_id == wallet))
             await session.commit()
         for repository in repositories:
             await repository.engine.dispose()
@@ -232,6 +235,85 @@ async def test_stop_does_not_lose_dispatched_keeper_opening(
     assert world.kraken.sizes[ETH] == NOTHING
     async with repository.session() as session:
         assert (await live_halt_status(session)).state == report.state
+
+
+@pytest.mark.parametrize("account_mismatch", [False, True], ids=["unknown", "account"])
+async def test_loss_flag_of_another_loop_stops_a_claimed_opening(
+    world: _World, monkeypatch: pytest.MonkeyPatch, account_mismatch: bool
+) -> None:
+    """Hold a claimed opening back when another loop can't vouch for the loss any more.
+
+    Given: A loop with a healthy look that has just claimed its opening.
+    When: Another loop stores an unknown loss or a wrong account before the last check.
+    Then: The order never leaves, and nobody can claim the next one. A loop that starts later
+        clears the flag and opens once, but only after its own fresh look at the position.
+    """
+    wallet = world.kraken.scope.wallet_public_id
+    other = _Tables(world.kraken.repository, world.settings[1])
+    claim = _Tables.claim_live_opening
+
+    async def claim_before_the_flag(tables: _Tables, record: KeeperRecord) -> bool:
+        """Let the other loop store its flag right after this claim."""
+        claimed = await claim(tables, record)
+        await other.set_loss_unknown(
+            wallet, "live", world.kraken.clock(), account_mismatch=account_mismatch
+        )
+        return claimed
+
+    world.kraken.clock.move_to("9:03")
+    with monkeypatch.context() as patched:
+        patched.setattr(_Tables, "claim_live_opening", claim_before_the_flag)
+        await world.first.make_pass()
+    assert world.kraken.sent == []
+    sent, expired = (await other.load("live"))[world.kraken.scope]
+    assert (sent.event, expired.event) == (SENT, EXPIRED)
+    assert not await other.claim_live_opening(replace(sent, order=replace(sent.order, attempt=2)))
+
+    world.kraken.failures.add("read_position")
+    world.kraken.clock.move_to("9:04")
+    await world.second.make_pass()
+    assert world.kraken.sent == []
+    assert (await other.read_loss_state(wallet, "live")).blocks_openings
+
+    world.kraken.failures.clear()
+    world.kraken.clock.move_to("9:05")
+    await world.second.make_pass()
+    assert await other.read_loss_state(wallet, "live") == KeeperLossState(None)
+    assert len(world.openings()) == 1
+
+
+@pytest.mark.parametrize("account_mismatch", [False, True], ids=["unknown", "account"])
+async def test_close_leaves_while_a_stored_loss_flag_blocks_openings(
+    world: _World, monkeypatch: pytest.MonkeyPatch, account_mismatch: bool
+) -> None:
+    """Close on time although the stored loss guard refuses every opening.
+
+    Given: An open position, and an unknown loss or a wrong account that another loop has stored.
+    When: The time of the position is over.
+    Then: Kraken gets the close while that flag still stands.
+    """
+    wallet = world.kraken.scope.wallet_public_id
+    other = _Tables(world.kraken.repository, world.settings[1])
+    world.kraken.clock.move_to("9:03")
+    await world.first.make_pass()
+    assert world.kraken.sizes[ETH] > NOTHING
+    await other.set_loss_unknown(wallet, "live", at("14:59"), account_mismatch=account_mismatch)
+    send = world.kraken.send
+    blocked: list[bool] = []
+
+    async def send_and_look(
+        record: KeeperRecord, *, evidence: OpeningEvidence | None = None
+    ) -> KeeperAnswer:
+        """Note whether openings are blocked at the moment when the order leaves."""
+        blocked.append((await other.read_loss_state(wallet, "live")).blocks_openings)
+        return await send(record, evidence=evidence)
+
+    monkeypatch.setattr(world.kraken, "send", send_and_look)
+    world.kraken.clock.move_to("15:00")
+    await world.first.make_pass()
+    assert blocked == [True]
+    assert [record.order.purpose for record in world.kraken.sent] == ["open", "close"]
+    assert world.kraken.sizes[ETH] == NOTHING
 
 
 @pytest.mark.parametrize("attempt", range(5))
