@@ -2619,7 +2619,10 @@ and candle regeneration remain separate operations.
 When a known Futures keeper fill is missing from live wallet P&L,
 `get_wallet_overview` reports `futures_keeper_accounting_missing` and withholds
 the wallet-wide net total. The recorded components and observed Spot equity
-remain available. The chart continues to show the ordinary execution ledger
+remain available. The optional `futures_keeper_closed_trading` result covers
+closed Futures rounds with fully proven native fill times, prices and sizes.
+It reports the USD price result and fees before funding and identifies fees
+that are estimated. The chart continues to show the ordinary execution ledger
 until it includes the keeper journal (#1448).
 
 `snapper pnl-minimum-gate report` (and `check` / `inspect`) reads current

@@ -211,6 +211,8 @@ async def load_wallet_records(
     wallet_public_ids: Collection[str] | None,
     since: date,
     mode: KeeperMode | None = None,
+    *,
+    as_of: datetime | None = None,
 ) -> dict[KeeperScope, list[KeeperRecord]]:
     """Read the records of some wallets whose rounds began on or after a day, for display.
 
@@ -223,6 +225,7 @@ async def load_wallet_records(
             can't name a keeper wallet and is left out.
         since: First trading day to read.
         mode: ``live`` or ``dry_run``, or None for both.
+        as_of: Optional upper bound on when evidence occurred and was recorded.
 
     Returns:
         The records per wallet, mode and contract, oldest first.
@@ -235,6 +238,10 @@ async def load_wallet_records(
         query = query.where(FuturesKeeperRecord.wallet_public_id.in_(wanted))
     if mode is not None:
         query = query.where(FuturesKeeperRecord.mode == mode)
+    if as_of is not None:
+        query = query.where(
+            FuturesKeeperRecord.happened_at <= as_of, FuturesKeeperRecord.recorded_at <= as_of
+        )
     async with repository.session() as session:
         rows = (await session.scalars(query.order_by(FuturesKeeperRecord.happened_at))).all()
     return _by_scope(rows)

@@ -587,6 +587,10 @@ async def test_pnl_cannot_hide_omitted_keeper_fills(world: _World) -> None:
             "snapper.mcp.wallet_overview.first_keeper_pnl_gap",
             AsyncMock(return_value=sample["point_time"]),
         ),
+        patch(
+            "snapper.mcp.wallet_overview.read_closed_keeper_pnl",
+            AsyncMock(return_value={"currency": "USD", "realized_price": "0.03"}),
+        ),
     ):
         pnl = cast(JsonObject, (await _overview(world, world.live))["pnl"])
 
@@ -598,6 +602,7 @@ async def test_pnl_cannot_hide_omitted_keeper_fills(world: _World) -> None:
     assert pnl["funding_and_interest"] == -1.0
     assert pnl["unrealized"] == 5.0
     assert pnl["cash"] == 50.0
+    assert pnl["futures_keeper_closed_trading"] == {"currency": "USD", "realized_price": "0.03"}
 
 
 async def test_pnl_is_missing_until_the_first_sample(world: _World) -> None:

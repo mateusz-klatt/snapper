@@ -41,6 +41,7 @@ from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import first_keeper_pnl_gap
 from snapper.data.futures_target_keeper_store import load_records
+from snapper.data.futures_target_keeper_store import load_wallet_records
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.repository import SQLAlchemyRepository
@@ -167,6 +168,9 @@ async def test_keeper_pnl_gap_uses_effective_and_known_times(database: _Database
     assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, learned) is None
 
     await store_records(repo, [live_fill])
+    assert await load_wallet_records(repo, (wallet,), _DAY, "live", as_of=_OPENED) == {}
+    visible = await load_wallet_records(repo, (wallet,), _DAY, "live", as_of=learned)
+    assert visible == {database.scope: [sent, live_fill]}
     assert await first_keeper_pnl_gap(repo, wallet, _OPENED, _OPENED, learned) is None
     assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, _OPENED) is None
     assert await first_keeper_pnl_gap(repo, wallet, _OPENED, finished_at, learned) == filled_at
