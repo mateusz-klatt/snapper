@@ -22,6 +22,8 @@ from typing import Final
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent.parent
 _DOCKERFILE: Final[Path] = _REPO_ROOT / "Dockerfile"
 _DOCKERIGNORE: Final[Path] = _REPO_ROOT / ".dockerignore"
+_POETRY_LOCK: Final[Path] = _REPO_ROOT / "poetry.lock"
+_DEVELOPMENT_DOC: Final[Path] = _REPO_ROOT / "docs" / "development.md"
 _LEGACY_EGRESS_DOCKERFILE: Final[Path] = _REPO_ROOT / "docker" / "Dockerfile.egress"
 _DELEGATE_SOURCE: Final[Path] = (
     _REPO_ROOT / "integrations" / "snapper-delegate" / "src" / "snapper_delegate"
@@ -47,6 +49,26 @@ def _runtime_stage_lines() -> list[str]:
     next_from = text.find("\nFROM ", start + len(runtime_marker))
     runtime_block = text[start:next_from] if next_from != -1 else text[start:]
     return runtime_block.splitlines()
+
+
+def _py_build_stage_instructions() -> list[str]:
+    """Return each instruction of the ``py-build`` stage on one line.
+
+    The stage installs the locked dependencies and the project wheel into
+    ``/opt/appenv``. Comment lines are dropped, continuation lines are
+    joined and every run of whitespace becomes one space, so a test reads
+    what the build executes: prose that mentions a command cannot satisfy
+    it, and a different line break cannot fail it.
+    """
+    text = _DOCKERFILE.read_text(encoding="utf-8")
+    build_marker = "FROM python:3.14-slim AS py-build"
+    start = text.find(build_marker)
+    assert start != -1, f"Dockerfile must contain `{build_marker}` stage"
+    next_from = text.find("\nFROM ", start + len(build_marker))
+    build_block = text[start:next_from] if next_from != -1 else text[start:]
+    executed = [line for line in build_block.splitlines() if not line.lstrip().startswith("#")]
+    joined = "\n".join(executed).replace("\\\n", " ")
+    return [" ".join(line.split()) for line in joined.splitlines() if line.strip()]
 
 
 def test_dockerfile_exists() -> None:
@@ -335,3 +357,123 @@ def test_dockerfile_transfers_only_reviewed_build_inputs() -> None:
         "COPY src/snapper/data/migrations ./src/snapper/data/migrations",
         "COPY integrations/snapper-delegate/src ./integrations/snapper-delegate/src",
     ]
+
+
+def _orjson_step(instructions: list[str]) -> str:
+    """Return the one instruction of the build stage that names ``orjson``."""
+    named = [item for item in instructions if "orjson" in item]
+    assert len(named) == 1, "exactly one instruction of the build stage may name orjson"
+    return named[0]
+
+
+def _reviewed_kraken_sdk_version(step: str) -> str:
+    """Return the ``python-kraken-sdk`` version that the ``orjson`` step was reviewed for."""
+    versions: list[str] = re.findall(r"reviewed = '([^']*)'", step)
+    assert len(versions) == 1, "the orjson step must name one reviewed python-kraken-sdk version"
+    return versions[0]
+
+
+def _locked_kraken_sdk_version() -> str:
+    """Return the ``python-kraken-sdk`` version that ``poetry.lock`` pins."""
+    versions: list[str] = re.findall(
+        r'^\[\[package\]\]\nname = "python-kraken-sdk"\nversion = "([^"]+)"$',
+        _POETRY_LOCK.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert len(versions) == 1, "poetry.lock must pin python-kraken-sdk exactly once"
+    return versions[0]
+
+
+def test_py_build_stage_removes_orjson_and_proves_nothing_else_is_missing() -> None:
+    """Spec — the build stage removes ``orjson`` and proves that nothing else is missing.
+
+    ``orjson`` has open security advisories and no fixed release (issue #906),
+    and the image does not need it. Delete this test together with the build
+    step when the first fixed release is locked.
+
+    Given: The instructions of the ``py-build`` stage,
+    When: The one instruction that names ``orjson`` is inspected,
+    Then: It runs after the project install and before ``compileall``.
+        ``pip check`` has to pass before ``orjson`` is uninstalled, and one
+        interpreter then requires that ``orjson`` cannot be found, that the
+        exchange libraries and the Snapper command line still import, and
+        that the installed ``python-kraken-sdk`` is the reviewed version. A
+        second ``pip check`` has to end with status 1 and to print exactly
+        the one line about that version, on stdout and stderr together, so
+        another status fails the build even when that line was printed.
+        ``-I`` keeps ``PYTHONOPTIMIZE`` from switching those asserts off.
+        ``-B`` keeps the imports from leaving bytecode that ``compileall``
+        would skip instead of compiling it itself.
+    """
+    instructions = _py_build_stage_instructions()
+    step = _orjson_step(instructions)
+    position = instructions.index(step)
+    before, after = instructions[:position], instructions[position + 1 :]
+    installed_before = any("/opt/appenv/bin/pip install " in item for item in before)
+    assert installed_before, "orjson must be removed after the project is installed"
+    assert not any("compileall" in item for item in before), "compileall must not run earlier"
+    assert any("compileall" in item for item in after), "compileall must run after the removal"
+    shell, _, program = step.partition(' -c "')
+    assert shell == (
+        "RUN /opt/appenv/bin/pip check"
+        " && /opt/appenv/bin/pip uninstall --yes orjson"
+        " && /opt/appenv/bin/python -I -B"
+    )
+    reviewed = _reviewed_kraken_sdk_version(step)
+    assert program.removesuffix('"').split("; ") == [
+        "import importlib.metadata, importlib.util, subprocess",
+        "assert importlib.util.find_spec('orjson') is None, 'orjson is still in /opt/appenv'",
+        "import kraken.spot, kraken.futures, ccxt, ccxt.async_support, snapper.cli.app",
+        f"reviewed = '{reviewed}'",
+        "installed = importlib.metadata.version('python-kraken-sdk')",
+        (
+            "assert installed == reviewed, 'python-kraken-sdk ' + installed + ' is installed,"
+            " but the build' + ' without orjson was reviewed for ' + reviewed + '. Read how the"
+            " new version uses orjson,' + ' then change the version in this step (#906)'"
+        ),
+        "expected = 'python-kraken-sdk ' + reviewed + ' requires orjson, which is not installed.'",
+        (
+            "check = subprocess.run(['/opt/appenv/bin/pip', 'check'],"
+            " stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)"
+        ),
+        (
+            "assert check.returncode == 1, 'pip check must end with status 1, it ended with '"
+            " + str(check.returncode) + '. A clean check means that python-kraken-sdk no longer"
+            " requires' + ' orjson, so delete this step (#906). It reported: ' + check.stdout"
+        ),
+        (
+            "assert check.stdout.splitlines() == [expected],"
+            " 'pip check may report only: ' + expected + ' It reported: ' + check.stdout"
+        ),
+    ]
+
+
+def test_orjson_step_is_reviewed_for_the_locked_kraken_sdk_version() -> None:
+    """Spec — the build without ``orjson`` is reviewed for the locked Kraken SDK version.
+
+    The build step accepts one missing requirement of ``python-kraken-sdk``
+    because that version was read: it imports ``orjson`` only in its own
+    ``kraken`` command line tool (issue #906). A later version may use it
+    elsewhere, so the exception must not move to it unread. Delete this test
+    together with the build step.
+
+    Given: The version that ``poetry.lock`` pins, the version that the build
+        step names, and the note in ``docs/development.md``,
+    When: They are compared,
+    Then: The two versions are equal and the note quotes the line of
+        ``pip check`` for that version. After a lock update this fails
+        until somebody has read how the new version uses ``orjson`` and has
+        changed the version in the ``Dockerfile`` and in the note.
+    """
+    reviewed = _reviewed_kraken_sdk_version(_orjson_step(_py_build_stage_instructions()))
+    locked = _locked_kraken_sdk_version()
+    assert reviewed == locked, (
+        f"poetry.lock pins python-kraken-sdk {locked}, but the build without orjson was "
+        f"reviewed for {reviewed}. Read how {locked} uses orjson (only its own command line "
+        "tool may import it), then change the version in the Dockerfile and in "
+        "docs/development.md (#906)"
+    )
+    quoted = f"python-kraken-sdk {reviewed} requires orjson, which is not installed."
+    assert quoted in _DEVELOPMENT_DOC.read_text(
+        encoding="utf-8"
+    ), f"docs/development.md must quote the line of pip check for {reviewed}: {quoted}"

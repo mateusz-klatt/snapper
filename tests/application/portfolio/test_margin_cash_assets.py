@@ -22,6 +22,7 @@ from snapper.application.portfolio.margin_cash_certificate import certify_cash_c
 from snapper.application.portfolio.margin_cash_replay import CashAsset
 from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
+from snapper.application.portfolio.margin_cash_replay import CashTradeGroup
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
@@ -180,6 +181,7 @@ def _certify(
             liabilities_absent=True,
             account_scope_proven=True,
             posting_rules=evidence.posting_rules,
+            trade_groups=request.trade_groups,
         )
     )
 
@@ -198,6 +200,47 @@ _LOCAL = LocalCashExecutionRow(
     fee_asset="EUR",
     numeric_provenance="venue_raw",
 )
+
+
+@pytest.mark.parametrize(
+    ("posted_cost", "status"),
+    [("-2.2344", "incomplete"), ("-2.2345", "matched"), ("-2.2346", "mismatched")],
+)
+def test_consolidated_cash_preserves_report_rounding_uncertainty(
+    posted_cost: str, status: str
+) -> None:
+    """Distinguish a half-tie ambiguity from an exact match and a definite difference.
+
+    Given: Two original fills with costs of 1.23445 and 1 euro.
+    When: The combined debit is compared with the sum of the two rounded costs.
+    Then: 2.2344 is possible, 2.2345 matches half up, and 2.2346 is a mismatch.
+    """
+    fills = (
+        replace(_LOCAL, refid="part-a", counter_amount_decimal="1.23445", fee_decimal="0"),
+        replace(
+            _LOCAL, refid="part-b", scope_sequence=2, counter_amount_decimal="1", fee_decimal="0"
+        ),
+    )
+    closing = str(Decimal("100.0000") + Decimal(posted_cost))
+    postings = (
+        _posting("XXRP", "10.00000000", "0.00000000", "10.00000000"),
+        _posting("ZEUR", posted_cost, "0.0000", closing),
+    )
+    request = replace(
+        _REQUEST,
+        executions=fills,
+        postings=postings,
+        closing_balances=(CashBalance(_EUR, closing), CashBalance(_XRP, "10.00000000")),
+        trade_groups=(
+            CashTradeGroup(
+                "trade", ("part-a", "part-b"), tuple(p.venue_ledger_id for p in postings)
+            ),
+        ),
+    )
+    if status == "incomplete":
+        _assert_refused(request, "rounding_unproven")
+    else:
+        assert _certify(request, fills).status == status
 
 
 def test_recorded_trades_pass_the_certificate() -> None:

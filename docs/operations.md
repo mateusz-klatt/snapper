@@ -657,6 +657,10 @@ The Kraken Spot executor estimates this counter and waits before Kraken would
 refuse:
 
 - **Orders and cancels** never wait for the counter.
+- **The lookup after a cancel** follows it without a pause. It waits only while the
+    counter has no room. After eight seconds without a turn it is dropped, because an
+    exit can wait behind it, see
+    [Kraken Spot cancel outcomes](order-execution.md#kraken-spot-cancel-outcomes).
 - **The account reading before an order** is three reads. They follow each other
     without a pause. All other reads leave room for one such reading.
 - **All other reads** keep a pause of three seconds, and six before a page of the
@@ -2044,6 +2048,12 @@ is paged on the first notifier scan and again every five minutes while a
 position may still be open. The timed close, explicit close and flat requests,
 and strategy change of side follow their ordinary rules.
 
+Another executor of the same wallet can store an unknown loss result or an
+account mismatch while this one prepares an opening. The keeper then refuses
+to claim the order, or lets the claimed order expire unsent at its final check.
+A later pass opens only after its own fresh evidence has replaced what was
+stored. Closes never wait for the loss guard.
+
 An opening that already passed its final check can still leave for up to
 20 seconds after a STOP, switch-off or loss breach. The keeper checks the
 wallet position age when it decides to open. If the positions have aged during
@@ -3001,7 +3011,8 @@ configured database.
     latch stays.
 3. The trader repeats the sweep every five seconds while the latch is set. It
     retries a refused cancel after 30 seconds. Repeating the stop retries at
-    once.
+    once. An exit doesn't wait for all these cancels, see
+    [Order of waiting commands](order-execution.md#order-of-waiting-commands).
 4. Each live executor compares the venue's open orders with the latch in every
     reconciliation cycle (60 seconds). It cancels an open order that no working
     Snapper command explains. **This includes orders placed by hand at the

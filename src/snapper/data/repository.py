@@ -763,6 +763,7 @@ MARGIN_CASH_REOPEN_WITH_WINDOW: Final[frozenset[str]] = frozenset(
         "unsupported_posting",
         "flexline_posting_unsupported",
         "unattributed_trade_legs",
+        "invalid_consolidated_trade_evidence",
         "margin_conversion_rate_unproven",
         "margin_conversion_unproven",
         "margin_fill_order_unproven",
@@ -13155,6 +13156,10 @@ def _register_sqlite_fk_pragma(engine: Any, *, track: bool = True) -> None:
     Function name kept for backward compatibility with existing call
     sites + tests; the wider pragma surface is intentional.
 
+    A connection is remembered for :func:`dispose_repositories` only after its
+    PRAGMAs. If its opening is interrupted before, SQLAlchemy closes it and sends
+    no ``close`` event. A second close at the same time would never return.
+
     Args:
         engine: Sync or async-sync SQLAlchemy engine to register on.
         track: Whether :func:`dispose_repositories` closes the connections.
@@ -13164,17 +13169,17 @@ def _register_sqlite_fk_pragma(engine: Any, *, track: bool = True) -> None:
 
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
-        driver_connection = getattr(dbapi_connection, "driver_connection", None)
-        if track and driver_connection is not None and hasattr(driver_connection, "close"):
-            _live_aiosqlite_connections[id(driver_connection)] = cast(
-                _ClosableConnection, driver_connection
-            )
         cursor = dbapi_connection.cursor()
         try:
             for pragma in _SQLITE_CONNECT_PRAGMAS:
                 cursor.execute(pragma)
         finally:
             cursor.close()
+        driver_connection = getattr(dbapi_connection, "driver_connection", None)
+        if track and driver_connection is not None and hasattr(driver_connection, "close"):
+            _live_aiosqlite_connections[id(driver_connection)] = cast(
+                _ClosableConnection, driver_connection
+            )
 
     @event.listens_for(engine, "close")
     def _forget_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
@@ -50008,7 +50013,9 @@ class DatabaseRepository:
         ).scalar_one_or_none()
 
     @staticmethod
-    def acquire_symbol_updater_lock_sync(session: SyncSession) -> None:
+    def acquire_symbol_updater_lock_sync(
+        session: SyncSession, *, lock_timeout_ms: int | None = None
+    ) -> None:
         """Acquire the catalog-wide transaction-scoped lock for symbol updaters.
 
         All exchange symbol updaters serialize on the single shared catalog
@@ -50024,6 +50031,8 @@ class DatabaseRepository:
 
         Args:
             session: Caller-owned synchronous SQLAlchemy session.
+            lock_timeout_ms: Optional upper bound on PostgreSQL lock waits until the transaction
+                ends. A tighter existing timeout is preserved.
 
         Raises:
             TypeError: If a SQLite session does not expose a ``sqlite3.Connection``.
@@ -50032,6 +50041,16 @@ class DatabaseRepository:
         dialect = session.get_bind().dialect.name
         if dialect == "postgresql":
             _enter_pg_read_committed_sync(session)
+            if lock_timeout_ms is not None:
+                session.execute(
+                    text(
+                        "SELECT set_config('lock_timeout', CASE WHEN "
+                        "current_setting('lock_timeout')::interval = interval '0' OR "
+                        "current_setting('lock_timeout')::interval > CAST(:timeout AS interval) "
+                        "THEN CAST(:timeout AS text) ELSE current_setting('lock_timeout') END, true)"
+                    ),
+                    {"timeout": f"{lock_timeout_ms}ms"},
+                )
             session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext(:identity))"),
                 {"identity": SYMBOL_UPDATER_LOCK_IDENTITY},

@@ -26,6 +26,15 @@ KRAKEN_CANCEL_TIMEOUT_S: Final[int] = 5
 KRAKEN_CANCEL_TIMEOUT_MS: Final[int] = KRAKEN_CANCEL_TIMEOUT_S * 1000
 """CCXT millisecond timeout matching :data:`KRAKEN_CANCEL_TIMEOUT_S`."""
 
+KRAKEN_CANCEL_READ_BACK_S: Final[float] = 8.0
+"""Longest time in seconds for reading an order back after its cancel.
+
+It leaves room for a slow answer and for the usual wait for Kraken's call counter, which
+loses one point in three seconds at the lowest account level. The wait is longer after an
+order has read the account, after Kraken has refused a read because of too many calls, and
+behind other private requests. The read can then end without having been sent.
+"""
+
 _REFUSALS: Final = frozenset(
     {
         "EAPI:Bad request",
@@ -138,12 +147,15 @@ def _run_ccxt_cancel[ResultT](client: CcxtExchange, call: Callable[[], ResultT])
 
 
 @contextmanager
-def scoped_ccxt_cancel_timeout(client: object) -> Iterator[None]:
-    """Temporarily apply :data:`KRAKEN_CANCEL_TIMEOUT_MS` to a real CCXT client.
+def scoped_ccxt_cancel_limits(client: object) -> Iterator[None]:
+    """Temporarily apply :data:`KRAKEN_CANCEL_TIMEOUT_MS` to a real CCXT client, without pauses.
+
+    CCXT sleeps up to three seconds between two private reads, and it would do so while
+    the request holds the connection. Kraken's call counter already limits these reads.
 
     Callers execute inside ``route_kraken_rest_sync_call`` while holding the
     client's ``_rest_egress_proxy_lock``, keeping concurrent public reads on the
-    same CCXT instance isolated from the temporary timeout override.
+    same CCXT instance isolated from the temporary override.
 
     Args:
         client: CCXT exchange client or test double.
@@ -154,16 +166,16 @@ def scoped_ccxt_cancel_timeout(client: object) -> Iterator[None]:
     if not isinstance(client, CcxtExchange):
         yield
         return
-    previous = client.timeout
-    client.timeout = KRAKEN_CANCEL_TIMEOUT_MS
+    timeout, pauses = client.timeout, client.enableRateLimit
+    client.timeout, client.enableRateLimit = KRAKEN_CANCEL_TIMEOUT_MS, False
     try:
         yield
     finally:
-        client.timeout = previous
+        client.timeout, client.enableRateLimit = timeout, pauses
 
 
 def run_bounded_ccxt_call[ResultT](client: object, call: Callable[[], ResultT]) -> ResultT:
-    """Execute ``call`` with :data:`KRAKEN_CANCEL_TIMEOUT_MS` scoped on ``client``.
+    """Execute ``call`` with the limits of :func:`scoped_ccxt_cancel_limits` on ``client``.
 
     Args:
         client: CCXT exchange client or test double.
@@ -172,7 +184,7 @@ def run_bounded_ccxt_call[ResultT](client: object, call: Callable[[], ResultT]) 
     Returns:
         Result returned by ``call``.
     """
-    with scoped_ccxt_cancel_timeout(client):
+    with scoped_ccxt_cancel_limits(client):
         return call()
 
 
@@ -204,6 +216,25 @@ def bounded_ccxt_cancel_method(
     )
 
 
+@contextmanager
+def scoped_spot_sdk_cancel_timeout(client: SpotClient) -> Iterator[None]:
+    """Temporarily apply :data:`KRAKEN_CANCEL_TIMEOUT_S` to a native SDK client.
+
+    Args:
+        client: Native Spot client, used under the same lock as in
+            :func:`scoped_ccxt_cancel_limits`.
+
+    Yields:
+        None.
+    """
+    previous = client.TIMEOUT
+    client.TIMEOUT = KRAKEN_CANCEL_TIMEOUT_S
+    try:
+        yield
+    finally:
+        client.TIMEOUT = previous
+
+
 def run_bounded_spot_sdk_cancel[ResultT](client: object, call: Callable[[], ResultT]) -> ResultT:
     """Execute a native Spot SDK cancel call with :data:`KRAKEN_CANCEL_TIMEOUT_S` scoped.
 
@@ -216,12 +247,31 @@ def run_bounded_spot_sdk_cancel[ResultT](client: object, call: Callable[[], Resu
     """
     if not isinstance(client, SpotClient):
         return call()
-    previous = client.TIMEOUT
-    client.TIMEOUT = KRAKEN_CANCEL_TIMEOUT_S
-    try:
+    with scoped_spot_sdk_cancel_timeout(client):
         return _run_native_cancel(call)
-    finally:
-        client.TIMEOUT = previous
+
+
+def bounded_spot_sdk_read_back[ResultT](
+    client: object, method: Callable[[str], ResultT]
+) -> Callable[[str], ResultT]:
+    """Wrap a native Spot SDK order read with the socket limit of a cancel.
+
+    Args:
+        client: Native ``kraken.spot.User`` client or test double.
+        method: Its method that reads one order.
+
+    Returns:
+        Callable accepting the order id.
+    """
+    if not isinstance(client, SpotClient):
+        return method
+
+    def read(order_id: str) -> ResultT:
+        """Read one order with the short limit."""
+        with scoped_spot_sdk_cancel_timeout(client):
+            return method(order_id)
+
+    return read
 
 
 def _run_native_cancel[ResultT](call: Callable[[], ResultT]) -> ResultT:

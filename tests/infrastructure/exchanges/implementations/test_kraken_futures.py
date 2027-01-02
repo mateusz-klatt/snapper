@@ -4120,6 +4120,7 @@ class TestOrderMethods:
         assert auth_client._user_client is not None
         auth_client._user_client.get_open_orders = MagicMock(
             return_value={
+                "result": "success",
                 "openOrders": [
                     {
                         "order_id": "ord-1",
@@ -4139,7 +4140,7 @@ class TestOrderMethods:
                         "filledSize": 10.0,
                         "status": "filled",
                     },
-                ]
+                ],
             }
         )
         with patch(
@@ -4150,6 +4151,38 @@ class TestOrderMethods:
         assert len(result) == 2
         assert result[0].id == "ord-1"
         assert result[1].id == "ord-2"
+
+    @pytest.mark.asyncio
+    async def test_get_orders_accepts_explicitly_empty_inventory(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """A successful empty venue inventory returns an empty list."""
+        assert auth_client._user_client is not None
+        auth_client._user_client.get_open_orders = MagicMock(
+            return_value={"result": "success", "openOrders": []}
+        )
+        assert await auth_client.get_orders(status=ExchangeOrderStatusEnum.OPEN) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response",
+        [
+            [],
+            {"openOrders": []},
+            {"result": "error", "openOrders": []},
+            {"result": "success"},
+            {"result": "success", "openOrders": None},
+            {"result": "success", "openOrders": {}},
+        ],
+    )
+    async def test_get_orders_rejects_malformed_inventory(
+        self, auth_client: KrakenFuturesExchangeClient, response: object
+    ) -> None:
+        """An invalid inventory cannot be used as evidence of no open orders."""
+        assert auth_client._user_client is not None
+        auth_client._user_client.get_open_orders = MagicMock(return_value=response)
+        with pytest.raises(ValueError, match="malformed openOrders envelope"):
+            await auth_client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
 
     @pytest.mark.asyncio
     async def test_get_orders_filters_by_symbol(
@@ -4164,6 +4197,7 @@ class TestOrderMethods:
         assert auth_client._user_client is not None
         auth_client._user_client.get_open_orders = MagicMock(
             return_value={
+                "result": "success",
                 "openOrders": [
                     {
                         "order_id": "ord-1",
@@ -4181,7 +4215,7 @@ class TestOrderMethods:
                         "qty": 10.0,
                         "status": "placed",
                     },
-                ]
+                ],
             }
         )
         with patch(
@@ -5106,6 +5140,7 @@ class TestGetOrdersStatusAndLimit:
         assert auth_client._user_client is not None
         auth_client._user_client.get_open_orders = MagicMock(
             return_value={
+                "result": "success",
                 "openOrders": [
                     {
                         "order_id": "ord-1",
@@ -5124,7 +5159,7 @@ class TestGetOrdersStatusAndLimit:
                         "filledSize": 10.0,
                         "status": "filled",
                     },
-                ]
+                ],
             }
         )
         with patch(
@@ -5148,6 +5183,7 @@ class TestGetOrdersStatusAndLimit:
         assert auth_client._user_client is not None
         auth_client._user_client.get_open_orders = MagicMock(
             return_value={
+                "result": "success",
                 "openOrders": [
                     {
                         "order_id": f"ord-{i}",
@@ -5158,7 +5194,7 @@ class TestGetOrdersStatusAndLimit:
                         "status": "placed",
                     }
                     for i in range(3)
-                ]
+                ],
             }
         )
         with patch(
