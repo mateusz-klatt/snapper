@@ -291,8 +291,10 @@ def _contradicts(trade: _Trade, symbol: str) -> bool:
     """
     money, position = trade.money, trade.position
     return (
-        {money.kind, position.kind} != {_TRADE}
-        or not {money.contract, position.contract} <= {"", symbol}
+        money.kind != _TRADE
+        or position.kind != _TRADE
+        or money.contract not in {"", symbol}
+        or position.contract not in {"", symbol}
         or position.change != trade.execution.change
         or abs(trade.fee - trade.execution.fee) >= _STEP
         or bool(position.funding and position.funding != money.funding)
