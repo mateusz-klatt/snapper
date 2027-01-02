@@ -96,6 +96,7 @@ def test_loaded_metadata_preserves_raw_ids_and_ledger_scales(loaded: _Loaded) ->
     assert list(catalog.native_assets) == ["EURC", "XBT.M", "XETH", "XXBT", "ZEUR"]
     assert list(catalog.native_pairs) == ["BTC-EUR", "ETH-EUR"]
     assert catalog.native_pairs["BTC-EUR"] == {
+        "rest_id": "XXBTZEUR",
         "aclass_base": "currency",
         "base": "XXBT",
         "aclass_quote": "currency",

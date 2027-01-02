@@ -238,6 +238,8 @@ async def test_operator_sees_only_its_wallets_and_nothing_is_written(world: _Wor
         "closed",
         "0.0017",
     )
+    assert (rounds[0]["funding_usd"], rounds[0]["funding_status"]) == (None, "unknown")
+    assert rounds[0]["result_with_funding_usd"] is None
     async with world.repo.session() as session:
         assert await session.scalar(select(func.count()).select_from(FuturesKeeperRecord)) == before
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 0

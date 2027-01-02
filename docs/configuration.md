@@ -1063,13 +1063,13 @@ executor to load a verified credential for the opening’s original native
 account and environment. The request remains visible. Restore that
 credential and restart the executor so the keeper can resume the close.
 
-Revision `0103` adds the browser origin and close verification status to
+Revision `0105` adds the browser origin and close verification status to
 durable keeper requests. Both columns have a default in the database, so the
 image before this revision can run on the new schema. It doesn't know which
 requests come from the browser. So before you go back, disable new browser
 openings, resolve queued and unsettled browser requests and close their open
 rounds with the original account. Then start the earlier image, but not its
-migration, because it doesn't know revision `0103`. A downgrade isn't needed
+migration, because it doesn't know revision `0105`. A downgrade isn't needed
 for that. If you want to remove the two columns, downgrade to the parent
 revision with the newer image first. The receipts and the keeper journal
 remain in place.

@@ -36,7 +36,7 @@ from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUEST_CH
 from snapper.data.models import FuturesKeeperRequest
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0095_futures_keeper_requests")
-_BROWSER = import_module("snapper.data.migrations.versions.0103_futures_keeper_browser_open")
+_BROWSER = import_module("snapper.data.migrations.versions.0105_futures_keeper_browser_open")
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _POSTGRESQL = pytest.param(
     "postgresql", marks=pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")

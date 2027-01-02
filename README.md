@@ -792,24 +792,62 @@ make docker-migrate-dev
 docker compose up -d
 ```
 
+Make's Docker targets fall back to `IMAGE_NAME:IMAGE_TAG` for local work.
+
 ### Upgrading a Docker deployment
 
-1. Keep the existing data volume and runtime environment. For a schema-only
-   upgrade of an initialized database, run
-   `docker compose run --rm --no-deps snapper db-init` with the replacement image.
-2. Keep the read-only strategy mounts on both Compose services. The shipped
-   Compose file already sets `STRATEGY_EXTRA_PACKAGES=strategies` and points
-   `PYTHONPATH` at the mounted checkout's `src` directory. Custom Compose files
-   need the same settings on `snapper` (schema discovery, mount at
-   `/app/proprietary-strategies`) and `snapper-strategies` (execution, mount at
-   `/app/proprietary`). Recreate both services when deploying the replacement
-   image and confirm in their startup logs that the package was discovered.
-3. If you seed the database, put the complete profile in `data/seed/` before
-   running `make docker-migrate-prod`, or keep it in the checkout's
-   `proprietary/data/seed/` for the target to mount read-only. The container
-   user (UID 888 in production) needs directory traversal and file read
-   access. The target validates the profile before migrating. Use the same
-   profile access for one-shot seed readers such as `android-push-apply`.
+Keep the existing data volume and runtime environment. Export one full
+`SNAPPER_IMAGE` reference for the migration and all Snapper services. In
+production, prefer a `name@sha256:…` digest and record the prior digest for
+rollback. Preflight expects the image's `org.opencontainers.image.revision`
+label to match the checkout's build revision. Export `SNAPPER_EXPECTED_REVISION`
+with the release's revision label when the checkout differs from the image,
+including when local changes would add `-dirty` to the checkout revision.
+
+The API and strategy services each mount
+`${SNAPPER_STRATEGIES_DIR:-./proprietary}/src` read-only. Their `PYTHONPATH`
+entries are `/app/proprietary-strategies/src` for `snapper` (schema discovery)
+and `/app/proprietary/src` for `snapper-strategies` (execution). Custom Compose
+files need those mount targets and `STRATEGY_EXTRA_PACKAGES=strategies`. If an override
+mounts a separate strategies checkout at either parent path, export
+`SNAPPER_STRATEGIES_DIR` with the path to that checkout and remove the parent
+binds from the override. Keep the other override settings. Production preflight
+requires a readable, traversable `src` directory. For a deployment with only
+bundled strategies, point `SNAPPER_STRATEGIES_DIR` at a directory with an
+intentionally empty `src`.
+
+For an initialized database, run the schema-only upgrade with the selected
+image. Replace the digest placeholder with the release digest.
+
+```bash
+export SNAPPER_IMAGE='klattm/snapper@sha256:<release-digest>'
+docker pull "$SNAPPER_IMAGE"
+make docker-release-preflight
+make docker-upgrade-prod
+docker compose up -d --no-build --pull never
+```
+
+Preflight checks the resolved image, CLI and source-only mounts without writing
+to the database or deployment data. It rejects leftover parent strategy binds
+and seed profiles under the shared runtime data mount, where they could shadow
+the intended profile. Preflight inspects existing named data volumes read-only.
+The migration targets inherit the `snapper` service's database environment and
+data mounts, including Compose overrides.
+After startup, compare the Snapper service image IDs with the pulled image,
+check that the database reached the expected schema, and confirm strategy
+discovery in the API and strategy service logs. For rollback, select the prior
+digest and its expected revision, and use a database schema compatible with
+that image. Pull and verify that digest before recreating the services.
+
+For intentional bootstrap, set `SNAPPER_SEED_DIR` to the directory containing
+the complete `prod.toml`, outside the shared `./data` volume. The default is
+`./proprietary/data/seed`. Use
+`make docker-migrate-prod` in place of `make docker-upgrade-prod`. It runs
+`db-seed --profile prod --check`, `db-init`, and `db-seed --profile prod` on
+the same image. The profile directory is mounted read-only for the one-shot
+seed commands. The container user (UID 888 in production) needs directory
+traversal and file read access. Use the same image and profile for one-shot
+seed readers such as [`android-push-apply`](docs/android-push.md#activation-and-replacement).
 
 The image can run with bundled strategies alone. Startup logs report when
 extra strategy packages are unconfigured or unavailable.
@@ -817,11 +855,11 @@ extra strategy packages are unconfigured or unavailable.
 ### Compose topology
 
 The compose stack runs seven application services on the internal
-`snapper-internal` bridge network, all from a **single image**
-(`klattm/snapper:latest`) that bundles the python runtime + the Caddy
-binary. Each service overrides `entrypoint` / `command` to launch the
-right process. The optional `postgres` service is gated behind the
-`dev` compose profile. A separate runner-only delegate canary is gated
+`snapper-internal` bridge network, all from the **single image** selected by
+`SNAPPER_IMAGE` (`klattm/snapper:latest` by default). The image bundles the
+Python runtime and the Caddy binary. Each service overrides `entrypoint` /
+`command` to launch the right process. The optional `postgres` service is gated
+behind the `dev` compose profile. A separate runner-only delegate canary is gated
 behind the `delegate` profile and is not part of the default stack.
 
 - `snapper-broker` — dedicated ZeroMQ XPUB/XSUB broker container
@@ -841,9 +879,9 @@ behind the `delegate` profile and is not part of the default stack.
 - `snapper-strategies` — dedicated strategies container
   (`PROCESS_AUTOSTART_PROFILE=strategy`, `command: ["strategies-engine"]`).
   Runs role-STRATEGY processes THREAD-mode with the same boot scope
-  enforcement and watchdog they had in the backend. Both services mount
-  `./proprietary` read-only and import `STRATEGY_EXTRA_PACKAGES` so
-  out-of-tree strategies register. The backend sets
+  enforcement and watchdog they had in the backend. Both services mount the
+  configured strategies checkout's `src` directory read-only and import
+  `STRATEGY_EXTRA_PACKAGES` so out-of-tree strategies register. The backend sets
   `STRATEGIES_EMBEDDED=false` so the same strategy can never run twice.
 - `snapper-egress` — WireGuard + SOCKS5 sidecar for outbound publisher
   traffic. `command: ["egress"]`, `cap_add: NET_ADMIN`, kernel module bind.
@@ -885,9 +923,9 @@ via `docker compose stop` stay stopped.
 
 ### Targeted restarts (no tick-stream drop)
 
-Restart targets are now strictly recreate-only — they use whatever
-image tag exists locally. Rebuild explicitly first if you need new
-code baked in:
+Restart targets recreate containers from the selected local image. Keep
+`SNAPPER_IMAGE` exported for a pinned deployment. Rebuild explicitly first
+if you need new code baked in for a developer build.
 
 ```bash
 # Build (explicit, when you want new code in the image):

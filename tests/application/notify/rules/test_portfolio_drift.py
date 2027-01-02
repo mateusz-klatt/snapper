@@ -82,8 +82,11 @@ def _repo(
     repo = MagicMock()
     repo.list_active_scope_grants_for_wallet = AsyncMock(return_value=resolved_grants)
 
-    async def list_members(operator_public_id: str, as_of: datetime) -> list[str]:
+    async def list_members(
+        operator_public_id: str, as_of: datetime, *, active_users_only: bool = False
+    ) -> list[str]:
         """Return the configured active users for one operator."""
+        assert active_users_only
         return resolved_memberships.get(operator_public_id, [])
 
     repo.list_users_with_operator_membership = AsyncMock(side_effect=list_members)

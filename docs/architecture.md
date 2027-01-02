@@ -1421,6 +1421,43 @@ cost in the position model requires native rollover accrual ingestion. Live
 Kraken Futures also skips model accruals at both entry points. Actual Futures
 funding comes from the exchange account ledger.
 
+The P&L timeline charges a live Kraken spot position the rollover fees that
+Kraken itself posted. Nothing is stored for this: every accrual read projects
+the `rollover` rows of `venue_ledger_entries` into accrual rows
+(`native_rollover_accruals.py`), under these rules:
+
+- The cost of a posting is its fee minus its amount, in the posting's asset and
+    at the posting's own ledger time. `ZEUR` and `EURC` count as EUR one to one,
+    as in `margin_ledger_replay`. Any other asset takes its canonical ticker,
+    so `ZUSD` is USD and `XXBT` is BTC, and converts like every other accrual.
+    A `collateralconversion` posting beside a rollover moves cash between two
+    balances of the account and is not charged.
+- A posting counts for a knowledge horizon from its `observed_at` on, within
+    the same time bounds as an `accrual_ledger` row.
+- The posting's `refid` is Kraken's ID of the trade that opened the position.
+    The current execution of the same account that carries this ID in `exec_id`
+    names the instrument through its order. A posting that no such execution
+    explains, or that executions of more than one instrument explain, is
+    unassigned: it is charged to no instrument and enters no total.
+- For a live Kraken spot rollover only these postings count. A schedule
+    estimate that an earlier release stored in `accrual_ledger` for such a
+    position is never read by the timeline, at any knowledge horizon. Paper and
+    backtest, other venues and other accrual types read `accrual_ledger` as
+    before.
+- The accrual prefix fingerprint of an opening checkpoint covers the charged
+    postings. Each has an identity derived from its content and larger than
+    every 64-bit row ID, folded into the existing count, sum, maximum and latest
+    timestamp, so the stored certificate keeps its format. A posting or an
+    opening fill that becomes known late for a minute at or before the
+    checkpoint changes the fingerprint, so the checkpoint is not resumed and
+    the series is replayed from the anchor.
+
+Only an account whose reconciliation method is `margin_ledger_replay` stores
+ledger postings. Any other live Kraken spot account has none, so its timeline
+shows no rollover cost. The projection changes neither `realized_pnl` of the
+position model, nor reconciliation, nor the live loss guard, and it does not
+rewrite stored P&L samples.
+
 Live `margin_ledger_replay` adds a staking reward to the expected balance as a
 credit of its own, once its running balance fits. It never becomes a leg of a
 fill, so it cannot stand in for a missing one.
@@ -1441,6 +1478,13 @@ private `Ledgers` and `TradeBalance` evidence on the account observer's own
 cycle. The observer targets 200 seconds between starts for these accounts,
 including settlement time, with at least five seconds between attempts.
 Other methods retain the usual 240-second delay after each poll.
+
+If Kraken books several private taker fills under one ledger reference, the
+observer can compare both `QueryOrders` consolidation views and validate their
+members with `QueryTrades`. It stores the verified membership in
+`kraken_spot_trade_group_evidence` under the exact account and credential revision.
+The original balance cut and private execution records remain the source of the
+comparison. Later rollover charges still require their own ledger evidence.
 Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and

@@ -162,8 +162,35 @@ def test_delegate_service_builds_the_baked_runtime_image() -> None:
     Then: It selects the repository context and unified runtime target.
     """
     service = _delegate_service()
-    assert service["image"] == "klattm/snapper:latest"
     assert service["build"] == {"context": ".", "target": "runtime"}
+
+
+def test_snapper_services_share_one_runtime_image_reference() -> None:
+    """Apply one configurable reference to every service using the unified image.
+
+    Given: The Compose document with the runtime image extension.
+    When: YAML resolves the service images.
+    Then: All eight runtime services use the reference, with dedicated images for
+        the blackbox delegates and the development database.
+    """
+    document = _compose_document()
+    runtime_image = document["x-snapper-image"]
+    assert runtime_image == "${SNAPPER_IMAGE:-klattm/snapper:latest}"
+    services = document["services"]
+    assert isinstance(services, dict)
+    assert {name: definition["image"] for name, definition in services.items()} == {
+        "snapper-broker": runtime_image,
+        "snapper": runtime_image,
+        "snapper-feed": runtime_image,
+        "snapper-strategies": runtime_image,
+        "snapper-egress": runtime_image,
+        "snapper-notify": runtime_image,
+        "snapper-delegate": runtime_image,
+        "snapper-web": runtime_image,
+        "snapper-delegate-kimi": "snapper-delegate:blackbox",
+        "snapper-delegate-gemini": "snapper-delegate:blackbox",
+        "postgres": "postgres:16",
+    }
 
 
 def test_delegate_service_runs_new_runner_only_pid1() -> None:
@@ -498,7 +525,6 @@ def test_snapper_web_exposes_bridge_only_inside_control_networks() -> None:
     Then: The control bridge is exposed internally but never published to the host.
     """
     service = _service("snapper-web")
-    assert service["image"] == "klattm/snapper:latest"
     assert service["expose"] == ["8300"]
     assert service["ports"] == ["127.0.0.1:8000:8000"]
     assert service["networks"] == [

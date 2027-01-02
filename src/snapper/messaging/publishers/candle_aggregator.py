@@ -1309,7 +1309,12 @@ class CandleAggregator:
                 self._report_incomplete(bucket)
             elif self._grid_active():
                 self._report_empty_window(sym, tf, w, current_begin_ts - w <= tf_seconds, last_real)
-            elif last_close is not None and last_real is not None and w - last_real <= horizon:
+            elif (
+                last_close is not None
+                and last_real is not None
+                and w - last_real <= horizon
+                and self._allows_empty_window_fill(w)
+            ):
                 fill_author = _later(fill_at, last_author)
                 out.append((tf, self._flat_fill(sym, tf_seconds, w, last_close, fill_author)))
             self._closed_window[(sym, tf)] = w
@@ -1318,6 +1323,17 @@ class CandleAggregator:
                 self._last_close_author[(sym, tf)] = last_author
             w += tf_seconds
         return out
+
+    def _allows_empty_window_fill(self, begin_ts: int) -> bool:
+        """Return whether the feed can infer an empty window at this boundary.
+
+        Args:
+            begin_ts: UTC epoch seconds at the window's opening.
+
+        Returns:
+            Whether the regular continuous-feed carry-forward rule applies.
+        """
+        return True
 
     def _purge_buckets_below(self, sym: str, tf: str, begin_ts: int) -> None:
         """Drop ``(sym, tf)`` buckets that the overflow frontier jump skipped past.

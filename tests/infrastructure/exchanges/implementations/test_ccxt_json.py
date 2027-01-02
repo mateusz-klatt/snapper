@@ -1,10 +1,12 @@
 """Verify the codec used by Snapper's real CCXT clients without venue traffic."""
 
 import json
+from decimal import Decimal
 
 import ccxt
 import pytest
 
+from snapper.infrastructure.exchanges.implementations.kraken import _EXACT_TRADE_GROUP_READ
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
@@ -16,16 +18,19 @@ async def test_real_ccxt_clients_use_stdlib_json_per_instance() -> None:
     """Keep JSON parsing and compact encoding on the configured CCXT instances.
 
     Given: The default CCXT methods and real Spot, ledger, and Futures clients.
-    When: Those clients decode JSON responses and encode an ordinary object.
-    Then: They use stdlib semantics while the default CCXT methods stay intact.
+    When: The clients read ordinary JSON and the ledger client reads a native group proof.
+    Then: Only the scoped ledger proof preserves decimal precision, and defaults stay intact.
     """
     default_codecs = (ccxt.Exchange.on_json_response, ccxt.Exchange.json)
     spot = KrakenExchangeClient()
     futures = KrakenFuturesExchangeClient()
     try:
-        clients = (spot.get_ccxt_client(), spot._get_ledger_ccxt_client(), futures._ccxt_client)
-        for client in clients:
+        ordinary_clients = (spot.get_ccxt_client(), futures._ccxt_client)
+        ledger = spot._get_ledger_ccxt_client()
+        for client in ordinary_clients:
             assert client.on_json_response is json.loads
+        assert ledger.on_json_response is KrakenExchangeClient._decode_ledger_json
+        for client in (*ordinary_clients, ledger):
             assert client.parse_json('{"status":"open","amount":2}') == {
                 "status": "open",
                 "amount": 2,
@@ -34,6 +39,13 @@ async def test_real_ccxt_clients_use_stdlib_json_per_instance() -> None:
             assert client.json({"note": "caf\u00e9", "status": "open"}, params={}) == (
                 '{"note":"caf\\u00e9","status":"open"}'
             )
+        response = '{"time":1798833900.123456789}'
+        ordinary = json.loads(response)
+        with _EXACT_TRADE_GROUP_READ.set(True):
+            assert ledger.parse_json(response) == {"time": Decimal("1798833900.123456789")}
+            for client in ordinary_clients:
+                assert client.parse_json(response) == ordinary
+        assert ledger.parse_json(response) == ordinary
         assert (ccxt.Exchange.on_json_response, ccxt.Exchange.json) == default_codecs
     finally:
         await spot.disconnect()
