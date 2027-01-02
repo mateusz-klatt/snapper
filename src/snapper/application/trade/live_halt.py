@@ -53,6 +53,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
 from snapper.core.live_halt_risk import LiveHaltActorKind
 from snapper.core.live_halt_risk import LiveHaltTransport
+from snapper.data.live_halt_inventory import LIVE_HALT_INVENTORY_SCOPE
 from snapper.data.live_halt_store import LiveHaltState
 from snapper.data.live_halt_store import LiveHaltStateError
 from snapper.data.live_halt_store import latch_state_from_row
@@ -220,18 +221,16 @@ async def latch_live_halt(
         if previous is not None and previous.latched
         else await _write_state(session, LIVE_HALT_STATE_LATCHED, reason, str(uuid7()), write)
     )
-    audit_live_halt(
-        session,
-        "live-halt-latch",
-        {
-            "reason": reason,
-            "episode_id": state.episode_id,
-            "latched_at": iso_time(state.latched_at),
-            "already_latched": latched_before,
-            "repaired_state": previous is None,
-        },
-        write,
-    )
+    audit: JsonObject = {
+        "reason": reason,
+        "episode_id": state.episode_id,
+        "latched_at": iso_time(state.latched_at),
+        "already_latched": latched_before,
+        "repaired_state": previous is None,
+    }
+    if not latched_before:
+        audit["inventory_scope"] = LIVE_HALT_INVENTORY_SCOPE
+    audit_live_halt(session, "live-halt-latch", audit, write)
     return LiveHaltLatchResult(state=state, already_latched=latched_before)
 
 

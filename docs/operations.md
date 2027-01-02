@@ -779,6 +779,10 @@ interrupts comparison. Lasting refusals can require a new opening:
     its opening was fully consumed leaves the interval incomplete.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
     the pair to pay for the fee or a loss.
+- `rounding_unproven`: a leveraged fill group gave different posted fees when
+    rounded per part versus after summing, or a single fill's ledger posting
+    matched only under a rounding rule other than half-up within the reported
+    precision.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
@@ -2114,6 +2118,12 @@ live mode from `on` to `off` only if that trip and switch still match. The owner
 is paged on the first notifier scan and again every five minutes while a
 position may still be open. The timed close, explicit close and flat requests,
 and strategy change of side follow their ordinary rules.
+
+Another executor of the same wallet can store an unknown loss result or an
+account mismatch while this one prepares an opening. The keeper then refuses
+to claim the order, or lets the claimed order expire unsent at its final check.
+A later pass opens only after its own fresh evidence has replaced what was
+stored. Closes never wait for the loss guard.
 
 An opening that already passed its final check can still leave for up to
 20 seconds after a STOP, switch-off or loss breach. The keeper checks the

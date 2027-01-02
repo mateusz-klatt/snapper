@@ -864,7 +864,7 @@ class KeeperTables:
         manual_request_id: str | None = None,
         claim_clock: Callable[[], datetime] | None = None,
     ) -> bool:
-        """Serialize opening against a loss trip without fencing closes.
+        """Serialize opening against the stored loss guard without fencing closes.
 
         Args:
             record: The opening order's sent record.
@@ -887,7 +887,7 @@ class KeeperTables:
                 return False
             await lock_keeper_loss_scope(session, scope.wallet_public_id, mode)
             loss = await read_keeper_loss_state(session, scope.wallet_public_id, mode)
-            if loss.trip is not None or loss.foreign_position_since is not None:
+            if loss.blocks_openings:
                 return False
             if manual_request_id is not None:
                 claim_now = (claim_clock or _utc_now)()
