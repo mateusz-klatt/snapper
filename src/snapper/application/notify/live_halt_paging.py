@@ -680,27 +680,58 @@ class LiveHaltPagingScanner:
         recipients = await resolve_live_halt_recipients(self._repo, reference) if episodes else {}
         if episodes and not recipients:
             logger.critical("live_halt_paging: nobody to page for the latched live halt")
-        for episode in episodes:
-            for user, operator in sorted(recipients.items()):
-                await self._page(
-                    build_live_halt_alert_row(episode, user, operator),
-                    reference,
-                    episode.latched_at,
-                )
+        if recipients:
+            await self._page_initial(episodes, recipients, reference)
         await self._page_contradicted(reference)
         if recipients:
             await self._follow_up(episodes, recipients, reference)
+
+    async def _page_initial(
+        self, episodes: list[LatchedEpisode], recipients: dict[str, str | None], now: datetime
+    ) -> None:
+        """Read existing first pages in one query and deliver the missing ones."""
+        latched_at = {
+            _dedup_key(episode, follow_up=False): episode.latched_at for episode in episodes
+        }
+        statement = select(
+            AlertEvent.user_public_id, AlertEvent.dedup_key, AlertEvent.timestamp
+        ).where(
+            AlertEvent.user_public_id.in_(tuple(recipients)),
+            AlertEvent.dedup_key.in_(tuple(latched_at)),
+            AlertEvent.timestamp >= min(latched_at.values()),
+            where_current_revision(AlertEvent.known_to),
+        )
+        try:
+            async with self._repo.session() as session:
+                rows = (await session.execute(statement)).all()
+        except Exception as exc:
+            logger.warning(
+                "live_halt_paging: initial page lookup failed, retrying on the next tick: {}",
+                type(exc).__name__,
+            )
+            return
+        sent = {
+            (user, str(key)) for user, key, timestamp in rows if timestamp >= latched_at[str(key)]
+        }
+        ordered_recipients = sorted(recipients.items())
+        for episode in episodes:
+            key = _dedup_key(episode, follow_up=False)
+            page_at = max(now, episode.latched_at)
+            for user, operator in ordered_recipients:
+                if (user, key) not in sent:
+                    await self._page(
+                        build_live_halt_alert_row(episode, user, operator), page_at, None
+                    )
 
     async def _follow_up(
         self, episodes: list[LatchedEpisode], recipients: dict[str, str | None], now: datetime
     ) -> None:
         """Report what each stop has left, with one time budget for all detail reads.
 
-        The active stop always runs first, then released stops ordered longest
-        unread first so one slow released stop cannot starve newer ones across
-        scans. When the active stop uses up the main budget, released stops still
-        share a one-second reserve in the same scan. Only the reads count. A slow
-        look at the pages of one recipient must not keep the details from the others.
+        The active stop runs first, followed by released stops with a full read
+        due and then the remaining released stops. Each group rotates longest
+        unread first. When the active stop uses up the main budget, released stops
+        still share a one-second reserve in the same scan. Only the reads count.
         """
         live_ids = {ep.episode_id for ep in episodes}
         self._released_full_read_due.intersection_update(live_ids)
@@ -712,7 +743,11 @@ class LiveHaltPagingScanner:
         released_started = False
         for episode in sorted(
             episodes,
-            key=lambda ep: (not ep.active, self._last_detail_read_seq.get(ep.episode_id, 0)),
+            key=lambda ep: (
+                not ep.active,
+                ep.episode_id not in self._released_full_read_due,
+                self._last_detail_read_seq.get(ep.episode_id, 0),
+            ),
         ):
             if not episode.active and not released_started:
                 released_started = True
@@ -1038,29 +1073,30 @@ class LiveHaltPagingScanner:
         self,
         row: AlertEventInsertRow,
         now: datetime,
-        since: datetime,
+        since: datetime | None,
         *,
         during: LatchedEpisode | None = None,
         superseded_by: tuple[str, ...] = (),
     ) -> None:
         """Emit one page unless it exists, keeping other recipients independent.
 
+        When ``since`` is None, the first-page batch has already checked dedup. Otherwise,
         ``superseded_by`` holds the dedup keys of pages that say more. Nobody who has one of
-        them gets this page. If the lookup of a page fails, the recipient waits for the next
-        scan.
+        them gets this page. If the lookup of a page fails, the recipient waits for the next scan.
 
         ``during`` names a stop whose release makes the page wrong. Its latch is the last
         thing that is read before the page goes out.
         """
         try:
-            for dedup_key in (str(row["dedup_key"]), *superseded_by):
-                if await check_dedup_since(
-                    repo=self._repo,
-                    user_public_id=row["user_public_id"],
-                    dedup_key=dedup_key,
-                    since=since,
-                ):
-                    return
+            if since is not None:
+                for dedup_key in (str(row["dedup_key"]), *superseded_by):
+                    if await check_dedup_since(
+                        repo=self._repo,
+                        user_public_id=row["user_public_id"],
+                        dedup_key=dedup_key,
+                        since=since,
+                    ):
+                        return
             if during is None or await self._still_active(during):
                 await self._emit_alert_row(row, now)
         except Exception:

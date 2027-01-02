@@ -642,6 +642,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "futures_keeper_loss_unknown",
         "futures_keeper_records",
         "futures_keeper_requests",
+        "futures_keeper_round_funding",
         "futures_product_read_attempts",
         "futures_product_read_outcomes",
         "kraken_spot_trade_group_evidence",
@@ -736,6 +737,9 @@ never fabricate an owner manual open or close request for the futures target kee
 ``futures_keeper_loss_trips`` and
 ``futures_keeper_loss_unknown`` (migration 0098)
 record safety incidents observed by the keeper. The demo seed leaves both tables empty.
+
+``futures_keeper_round_funding`` (migration 0104) holds what Kraken booked for a live round.
+Seeded demo data must not invent such a booking.
 
 ``order_proposals`` (migration 0089) stays out as well. A seeded one would ask the owner to
 decide about an order that no assistant has proposed.

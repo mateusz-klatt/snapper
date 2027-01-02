@@ -38,6 +38,9 @@ class FuturesKeeperRound(StrictBody):
         fee_usd: Execution fees so far.
         fee_source: ``recorded``, ``estimated`` (assumed taker fee) or ``none``.
         result_usd: Profit after fees, without funding.
+        funding_usd: Funding that Kraken has booked so far, above zero when received.
+        funding_status: ``complete``, ``partial``, ``unassigned``, ``unknown`` or ``none``.
+        result_with_funding_usd: Profit after fees and funding, once both are final.
         outcome: ``in_progress``, ``closed``, ``unknown`` or ``not_opened``.
         opened_at: When the first opening order was sent.
         ends_at: When the position had to be closed at the latest.
@@ -78,6 +81,19 @@ class FuturesKeeperRound(StrictBody):
     )
     result_usd: str | None = Field(
         description="Profit after fees without funding, null while open or unknown"
+    )
+    funding_usd: str | None = Field(
+        description="Funding booked by Kraken so far, above zero when received, null if unknown"
+    )
+    funding_status: Literal["complete", "partial", "unassigned", "unknown", "none"] = Field(
+        description=(
+            "partial while the round is open or a booking can be missing, unassigned when "
+            "somebody else traded the contract, unknown before the first reading, none for a "
+            "rehearsal or a round that never opened"
+        )
+    )
+    result_with_funding_usd: str | None = Field(
+        description="Profit after fees and funding, null until the funding is complete"
     )
     outcome: Literal["in_progress", "closed", "unknown", "not_opened"]
     opened_at: datetime

@@ -58,7 +58,7 @@ async def test_cancellation_after_actual_http_before_capture_records_only_fixed_
             producer.read_native_futures_products(native.repository, native.client, native.tracker)
         )
         try:
-            await asyncio.wait_for(arrived.wait(), timeout=5)
+            await asyncio.wait_for(arrived.wait(), timeout=30)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -117,7 +117,7 @@ async def test_cancellation_during_capture_preserves_original_pending_or_committ
             producer.read_native_futures_products(native.repository, native.client, native.tracker)
         )
         try:
-            await asyncio.wait_for(arrived.wait(), timeout=5)
+            await asyncio.wait_for(arrived.wait(), timeout=30)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

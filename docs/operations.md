@@ -779,6 +779,10 @@ interrupts comparison. Lasting refusals can require a new opening:
     its opening was fully consumed leaves the interval incomplete.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
     the pair to pay for the fee or a loss.
+- `rounding_unproven`: a leveraged fill group gave different posted fees when
+    rounded per part versus after summing, or a single fill's ledger posting
+    matched only under a rounding rule other than half-up within the reported
+    precision.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
@@ -2009,24 +2013,91 @@ executor does. It uses the credential's demo or production environment and
 defaults to production for credentials that omit the environment.
 
 The JSON output shows `estimated_fee_usd` beside `real_fee_usd`. The estimate
-uses 0.05% of the executed value recorded by the keeper. A zero or negative real
-fee represents a verified zero charge or rebate. `null` means the real USD fee
-is unknown. `history_access_denied` means Kraken refused authentication or
-history access with the stored key. The command needs the round's saved account
-binding, complete execution quantities for each order, and corroborating USD
-currency evidence.
-It excludes funding and leaves unknown and non-USD currencies unconverted.
+uses 0.05% of the executed value recorded by the keeper. The real fee is what
+Kraken's account log booked for the round's executions. Kraken rounds each fee to
+0.0001 USD, so the two can differ a little. A zero or negative real fee is a
+verified zero charge or rebate. Funding isn't part of it.
+
+`null` means that the real fee isn't proven. `real_fee_status` says why:
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | Both histories name the same fee for every execution, apart from rounding, and the balance agrees with it. |
+| `unknown` | The keeper itself doesn't know how the round ended. |
+| `missing_account_binding` | The round has no saved Kraken account. |
+| `wallet_credential_unavailable` | The wallet has no usable Kraken Futures key. |
+| `history_access_denied` | Kraken refuses this key to read the account history. |
+| `history_unreadable` | Kraken didn't answer, or its answer contradicts itself. The warning in the output names the problem. |
+| `execution_missing`, `entry_missing`, `trade_unclear`, `other_currency` | The history doesn't prove the trades, see [the table below](#funding-of-the-live-rounds). |
 
 The lookup follows executor egress policy in the CLI process. It uses the private
 route by default, or tries the configured executor VPN path first when opted in.
 The history connection has no nonce and is separate from the keeper's clients.
-The lookup covers up to 48 hours around the round, up to four execution pages,
-and one account-log page. Rate limiting or a full account-log page leaves the
-real fee unknown.
-The lookup can delay other readers that use Kraken's [history request budget][kraken-history-budget].
+The lookup reads the executions and the account log from the full hour before the
+round until the one after it, with up to four and ten pages.
+It can delay other readers that use Kraken's [history request budget][kraken-history-budget].
 Keeper order requests and fill recovery use the separate derivatives budget.
 The fee comparison is read-only and serves operator review. Trading and loss
 accounting continue to use their existing journal evidence.
+
+#### Funding of the live rounds
+
+Kraken books funding at every full hour while a position is open. The Kraken
+Futures executor reads these bookings in a task of its own, apart from the
+keeper's loop. It sends no order, and no order waits for it. The task needs a
+key that may read the account history, like `round-fee`.
+
+- **When:** two minutes after every full hour, for each live round that was open.
+    The first full hour after the end of a round brings its last booking. If
+    Kraken's own time of the last trade is already past that hour, the next one
+    does. One pass per minute reads one round, which uses about 4 of the 100
+    tokens that Kraken grants for history requests in 10 minutes.
+- **What counts:** only funding in USD that Kraken's log names for the contract
+    while the round held the position. The position has to start and end at zero,
+    and nobody else may trade the contract in between. The booking of a full hour
+    is for the round that was open at that hour, also if Kraken writes it a minute
+    later, when another round may be open.
+- **When it is complete:** every execution has its entry in money and its entry for
+    the position. Profit, fee and funding explain each change of the balance, and
+    profit and fee are the ones of the execution. All of it is in one margin
+    account, and each entry there in USD begins with the balance that the one
+    before left. So no booking is missing. Otherwise the amount stays `partial` or
+    `unassigned`.
+- **Small positions:** Kraken rounds every amount to 0.0001 USD and books nothing
+    if that gives zero. So a small position can be open over a full hour and have
+    no funding at all. Its reading is complete with zero. The profit and the fee of
+    a trade are rounded one by one, so the checks can't see less than 0.0002 USD in
+    one trade.
+- **Where:** `futures_keeper_round_funding` holds one row per round with Kraken's
+    ID and time of every booking, the executions with their prices and booked
+    fees, and the part of the log that was read. A complete reading is final. A
+    failed one changes nothing. If the log contradicts the round, the earlier sum
+    goes, because it would only mislead.
+- **After a failure** the task waits 10 minutes, then twice as long each time, at
+    most 320 minutes. Rounds that ended within the last 14 days are caught up,
+    also after a restart.
+
+The rounds show the amount in `GET /api/orders/futures-keeper-rounds`, on the
+Orders page and in the MCP tool `list_futures_keeper_rounds`. The loss guard
+doesn't use the funding. The log line
+`Futures funding: round <ID> is <status> <reason>` names what is missing, without
+an amount:
+
+| Status | Reason | Meaning |
+| --- | --- | --- |
+| `partial` | `round_open` | The round still holds its position. |
+| `partial` | `hour_open` | The first full hour after Kraken's time of the last trade isn't over yet. |
+| `partial` | `balance_gap` | The balance in USD changed between two entries, so the log lacks one. Or the round's entries don't name one margin account, so a missing one wouldn't show. |
+| `partial` | `execution_missing` | Kraken's history lacks an execution of our orders. |
+| `partial` | `entry_missing` | The log lacks an entry of a trade. |
+| `partial` | `entry_unclear` | The log has an amount that is neither an hour nor a trade, a booking for an hour before the opening or without its balance, or a profit that the prices don't give. |
+| `unassigned` | `trade_unclear` | The entries of a trade contradict each other or the execution, for example its fee, or they name no fee. |
+| `unassigned` | `other_currency` | An amount isn't in USD, or its entry doesn't say so. |
+| `unassigned` | `contract_missing` | Funding names no contract. |
+| `unassigned` | `position_before` | There was a position before the round. |
+| `unassigned` | `foreign_trade` | Somebody else traded the contract during the round. |
+| `unassigned` | `position_left` | There is a position after the round. |
+| `unassigned` | `shared_hour` | The last booking can belong to another position, or to both. |
 
 [kraken-history-budget]: https://docs.kraken.com/exchange/guides/futures/ratelimits
 

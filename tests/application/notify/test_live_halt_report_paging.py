@@ -2,6 +2,9 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextlib import nullcontext
 from datetime import UTC
 from datetime import datetime
@@ -10,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import call
 from unittest.mock import patch
 from uuid import uuid7
 
@@ -455,6 +459,137 @@ async def _assert_idle_cancel_scan(
     assert sum("FROM trade_commands" in statement for statement in statements) == 1
 
 
+async def test_idle_scan_loads_initial_pages_once_for_all_recipients_and_stops(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the alert query count fixed when the recipient list grows.
+
+    Given: Two released stops already have an initial and a final page for every owner.
+    When: An idle scan runs with one recipient and again with twenty recipients.
+    Then: Each scan reads all initial pages once and each episode's protection pages once.
+    """
+    for _ in range(2):
+        await _release(halt_repo, await _latch(halt_repo))
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        episodes = await latched_episodes(session, now - timedelta(days=1))
+    recipients = dict.fromkeys(str(uuid7()) for _ in range(20))
+    for episode in episodes:
+        for user in recipients:
+            for protection in (None, _POSITION):
+                row = live_halt_paging.build_live_halt_alert_row(episode, user, None, protection)
+                await _store_page(halt_repo, row, now)
+
+    resolve = AsyncMock()
+    monkeypatch.setattr(live_halt_paging, "resolve_live_halt_recipients", resolve)
+    emit = AsyncMock()
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit)
+    statements: list[str] = []
+
+    def remember(_connection: object, _cursor: object, statement: str, *_: object) -> None:
+        """Record every alert-event read issued by the idle scanner."""
+        if "FROM alert_events" in statement:
+            statements.append(statement)
+
+    with event_scope(halt_repo, remember):
+        for users in (dict.fromkeys(tuple(recipients)[:1]), recipients):
+            statements.clear()
+            resolve.return_value = users
+            await scanner.run_once(now)
+            assert len(statements) == 3
+    emit.assert_not_awaited()
+
+
+@contextmanager
+def event_scope(repository: SQLAlchemyRepository, callback: Callable[..., None]) -> Iterator[None]:
+    """Install a SQL recorder only for the scans under test."""
+    engine = repository.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", callback)
+    try:
+        yield
+    finally:
+        event.remove(engine, "before_cursor_execute", callback)
+
+
+async def test_initial_page_lookup_failure_retries_without_repaging_existing_alerts(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry a failed batch lookup before sending any first pages.
+
+    Given: The first recipient already has the initial page and the second does not.
+    When: The alert query fails during one scan and then succeeds.
+    Then: Nothing is emitted during the failure, and only the missing page is sent on retry.
+    """
+    episode_id = await _latch(halt_repo)
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        (episode,) = await latched_episodes(session, now - timedelta(days=1))
+    first, second = str(uuid7()), str(uuid7())
+    await _store_page(
+        halt_repo, live_halt_paging.build_live_halt_alert_row(episode, first, None), now
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_live_halt_recipients",
+        AsyncMock(return_value={first: None, second: None}),
+    )
+    emit = AsyncMock(side_effect=partial(_store_page, halt_repo))
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit)
+    monkeypatch.setattr(scanner, "_follow_up", AsyncMock())
+    attempts: list[str] = []
+
+    def fail_once(_connection: object, _cursor: object, statement: str, *_: object) -> None:
+        """Fail the first alert selection, allowing subsequent database work."""
+        if "FROM alert_events" not in statement:
+            return
+        attempts.append(statement)
+        if len(attempts) == 1:
+            raise OSError("initial lookup failed")
+
+    with event_scope(halt_repo, fail_once):
+        await scanner.run_once(now)
+        emit.assert_not_awaited()
+        await scanner.run_once(now)
+        await scanner.run_once(now)
+    emit.assert_awaited_once()
+    assert emit.await_args is not None
+    assert emit.await_args.args[0]["user_public_id"] == second
+    assert emit.await_args.args[0]["dedup_key"] == f"live_halt.{episode_id}"
+
+
+async def test_initial_page_batch_checks_each_episodes_own_lower_bound(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Use each latch's inclusive timestamp within the shared query window.
+
+    Given: A page at its latch time, a page before its latch, and a stop committed mid-scan.
+    When: The scan reads all three stops using its original reference time.
+    Then: It finds the valid page, retries the early one, and writes the new page at its latch time.
+    """
+    start = datetime.now(UTC)
+    older = LatchedEpisode(str(uuid7()), "Reviewed", "operator", "owner", start, False)
+    newer = LatchedEpisode(
+        str(uuid7()), "Reviewed", "operator", "owner", start + timedelta(seconds=1), False
+    )
+    concurrent = LatchedEpisode(
+        str(uuid7()), "Operator stop", "operator", "owner", start + timedelta(seconds=2), True
+    )
+    user = str(uuid7())
+    for episode in (older, newer):
+        row = live_halt_paging.build_live_halt_alert_row(episode, user, None)
+        await _store_page(halt_repo, row, start)
+    emit = AsyncMock(side_effect=partial(_store_page, halt_repo))
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit)
+    await scanner._page_initial([older, newer, concurrent], {user: None}, newer.latched_at)
+    assert emit.await_args_list == [
+        call(live_halt_paging.build_live_halt_alert_row(episode, user, None), episode.latched_at)
+        for episode in (newer, concurrent)
+    ]
+    emit.reset_mock()
+    await scanner._page_initial([concurrent], {user: None}, concurrent.latched_at)
+    emit.assert_not_awaited()
+
+
 def _assert_late_cancel_payloads(
     late: list[AlertEvent], final: list[AlertEvent], wallet_public_id: str, source: str
 ) -> None:
@@ -525,6 +660,59 @@ async def test_slow_positive_probe_leaves_the_full_released_stop_reserve(
     read.assert_not_awaited()
     assert await scanner._read_follow_up(episode, {}, False, now, reserve) == (_POSITION, ())
     read.assert_awaited_once_with(episode, reserve)
+
+
+async def test_due_released_stop_full_read_precedes_other_released_probes(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read a confirmed pending follow-up before a slow idle stop uses the budget.
+
+    Given: A recently checked released stop with a confirmed change and a longer-unread stop.
+    When: Both stops share the next scan's read budget.
+    Then: The due full read gets the untouched budget before the other stop is probed.
+    """
+    now = datetime.now(UTC)
+    idle, ready = (
+        LatchedEpisode(str(uuid7()), "Reviewed", "operator", "owner", now, False) for _ in range(2)
+    )
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
+    recipients = {"owner": None}
+    monkeypatch.setattr(
+        scanner,
+        "_sent_protection",
+        AsyncMock(return_value={"owner": live_halt_paging._SentProtection(True, set())}),
+    )
+    monkeypatch.setattr(scanner, "_page_revoked_kept_orders", AsyncMock())
+    clock = [0.0]
+    trace: list[tuple[str, str]] = []
+    budget = live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+
+    async def probe(episode: LatchedEpisode, *_args: object) -> bool:
+        """Discover pending details or consume the remaining budget on an idle stop."""
+        trace.append(("probe", episode.episode_id))
+        if episode == ready:
+            return True
+        clock[0] += budget
+        return False
+
+    async def read(
+        episode: LatchedEpisode, timeout_seconds: float
+    ) -> tuple[HaltProtection, tuple[HaltKeptOrder, ...]]:
+        """Record the full read and require the complete shared budget."""
+        trace.append(("full", episode.episode_id))
+        assert timeout_seconds == budget
+        return _NOTHING, ()
+
+    monkeypatch.setattr(scanner, "_released_cancel_page_needed", probe)
+    monkeypatch.setattr(scanner, "_read_details", read)
+    await scanner._follow_up([ready], recipients, now)
+    await scanner._follow_up([idle, ready], recipients, now)
+    assert trace == [
+        ("probe", ready.episode_id),
+        ("full", ready.episode_id),
+        ("probe", idle.episode_id),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -649,6 +837,33 @@ async def test_previous_protection_read_failure_supplies_no_repeat_evidence(
     scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
     with patch.object(halt_repo, "session", side_effect=TimeoutError):
         assert await scanner._sent_protection(episode, {str(uuid7()): None}) == {}
+
+
+async def test_protection_page_needed_falls_back_to_dedup_when_sent_evidence_is_absent(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check per-recipient dedup when the batch protection read supplied no evidence.
+
+    Given: Two recipients who already received the final protection page, with an
+        empty ``sent`` map as returned after a transient ``_sent_protection`` failure.
+    When: ``_protection_page_needed`` runs normally and then when dedup lookup fails.
+    Then: It returns False once all recipients are confirmed sent, and fails safe to
+        True when the fallback dedup lookup raises an error.
+    """
+    since = datetime.now(UTC)
+    await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        [episode] = await latched_episodes(session, since)
+    recipients: dict[str, str | None] = {str(uuid7()): None, str(uuid7()): None}
+    for user in recipients:
+        row = live_halt_paging.build_live_halt_alert_row(episode, user, None, _POSITION)
+        await _store_page(halt_repo, row, episode.latched_at)
+    scanner = live_halt_paging.LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=AsyncMock())
+
+    assert await scanner._protection_page_needed(episode, recipients, {}) is False
+
+    monkeypatch.setattr(live_halt_paging, "check_dedup_since", AsyncMock(side_effect=TimeoutError))
+    assert await scanner._protection_page_needed(episode, recipients, {}) is True
 
 
 @pytest.mark.parametrize("native_id", [None, "venue-stop"], ids=["no-native-id", "native-id"])

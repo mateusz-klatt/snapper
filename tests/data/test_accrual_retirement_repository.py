@@ -115,14 +115,14 @@ async def test_candidates_are_the_current_rows_of_one_scope_in_economic_order(
 async def test_retirement_closes_the_previewed_versions_and_keeps_their_history(
     repository: SQLAlchemyRepository,
 ) -> None:
-    """Closed accruals stop counting from the closure and stay readable before it.
+    """Closed accruals stop counting from the closure and keep their stored history.
 
     Given: Two current accruals of one live shard and one of a paper sibling.
     When: The previewed live rows are retired at one instant.
     Then: Both versions close at that instant and none is deleted; recovery
         certification and the recovery proof no longer see them; the P&L
-        reader still returns them for a knowledge instant before the closure
-        and omits them from the closure onward; the sibling stays current.
+        reader, which charges a live Kraken Spot position only what the venue
+        posted, returns them at no knowledge instant; the sibling stays current.
     """
     paper = AccrualRetirementScope(**{**_SCOPE, "mode": "paper"})
     await _insert(repository, 1, -0.001)
@@ -142,9 +142,35 @@ async def test_retirement_closes_the_previewed_versions_and_keeps_their_history(
         _WALLET, "live", _RETIRED_AT - timedelta(microseconds=1)
     )
     after = await repository.get_accruals_for_pnl(_WALLET, "live", _RETIRED_AT)
-    assert [row["amount"] for row in before] == [-0.001, -0.002]
+    assert before == []
     assert after == []
     assert len(await repository.get_accrual_retirement_candidates(paper)) == 1
+
+
+async def test_pnl_read_returns_a_closed_paper_accrual_only_before_its_closure(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A closed accrual the P&L reader counts stays readable before its closure.
+
+    Given: Two current rollover accruals of one paper shard.
+    When: They are retired at one instant.
+    Then: The P&L reader still returns them for a knowledge instant before the
+        closure and omits them from the closure onward.
+    """
+    paper = AccrualRetirementScope(**{**_SCOPE, "mode": "paper"})
+    await _insert(repository, 1, -0.001, paper)
+    await _insert(repository, 2, -0.002, paper)
+    preview = await repository.get_accrual_retirement_candidates(paper)
+
+    closed = await repository.retire_accruals(paper, preview, _RETIRED_AT)
+
+    assert closed == 2
+    before = await repository.get_accruals_for_pnl(
+        _WALLET, "paper", _RETIRED_AT - timedelta(microseconds=1)
+    )
+    after = await repository.get_accruals_for_pnl(_WALLET, "paper", _RETIRED_AT)
+    assert [row["amount"] for row in before] == [-0.001, -0.002]
+    assert after == []
 
 
 async def test_retirement_refuses_a_current_row_the_preview_did_not_show(

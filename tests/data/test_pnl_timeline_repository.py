@@ -30,6 +30,7 @@ from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import ExecutionAnnulmentVisibility
 from snapper.data.models import Order
+from snapper.data.models import VenueLedgerEntry
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PnlTimelineAccrualRow
 
@@ -137,6 +138,7 @@ async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
     ExecutionAnnulment.__table__.create(schema_engine)
     ExecutionAnnulmentVisibility.__table__.create(schema_engine)
     AccrualLedger.__table__.create(schema_engine)
+    VenueLedgerEntry.__table__.create(schema_engine)
     schema_engine.dispose()
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{db_path}")
     async with repo.session() as s:
@@ -312,14 +314,26 @@ class TestGetAccrualsForPnl:
         """Keep the unbounded accrual SQL byte-identical when both bounds are ``None``.
 
         Given: ``get_accruals_for_pnl`` invoked with ``after_exclusive=None`` and
-            ``through=None`` under SQLite and PostgreSQL dialects.
+            ``through=None`` under SQLite and PostgreSQL dialects, for paper and for live.
         When: Each executed statement is intercepted and compiled for its dialect.
-        Then: The compiled SQL text matches the exact pre-bounds golden queries.
+        Then: A paper read issues only the exact pre-bounds golden query. A live read
+            issues that query with the one predicate that drops stored Kraken Spot
+            rollover estimates, followed by the read of the venue's rollover postings.
         """
-        statements: list[Executable] = []
+        paper: list[Executable] = []
+        live: list[Executable] = []
         repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
         try:
-            with patch.object(repo, "session", lambda: _CapturingAccrualSession(statements)):
+            with patch.object(repo, "session", lambda: _CapturingAccrualSession(paper)):
+                await repo.get_accruals_for_pnl(_WALLET, "paper", _NOW)
+                await repo.get_accruals_for_pnl(
+                    _WALLET,
+                    "paper",
+                    _NOW,
+                    after_exclusive=None,
+                    through=None,
+                )
+            with patch.object(repo, "session", lambda: _CapturingAccrualSession(live)):
                 await repo.get_accruals_for_pnl(_WALLET, "live", _NOW)
                 await repo.get_accruals_for_pnl(
                     _WALLET,
@@ -330,11 +344,24 @@ class TestGetAccrualsForPnl:
                 )
         finally:
             await repo.engine.dispose()
-        assert len(statements) == 2
-        for stmt in statements:
+        assert len(paper) == 2
+        for stmt in paper:
             assert isinstance(stmt, Select)
             assert str(stmt.compile(dialect=sqlite.dialect())) == _ACCRUAL_SQL_SQLITE
             assert str(stmt.compile(dialect=postgresql.dialect())) == _ACCRUAL_SQL_POSTGRESQL
+        live_sqlite = _ACCRUAL_SQL_SQLITE.replace(
+            " ORDER BY", f" AND {_NO_ESTIMATE_SQL_SQLITE} ORDER BY"
+        )
+        live_postgresql = _ACCRUAL_SQL_POSTGRESQL.replace(
+            " ORDER BY", f" AND {_NO_ESTIMATE_SQL_POSTGRESQL} ORDER BY"
+        )
+        assert len(live) == 4
+        for stmt in live[::2]:
+            assert isinstance(stmt, Select)
+            assert str(stmt.compile(dialect=sqlite.dialect())) == live_sqlite
+            assert str(stmt.compile(dialect=postgresql.dialect())) == live_postgresql
+        for stmt in live[1::2]:
+            assert str(stmt.compile(dialect=sqlite.dialect())).endswith(_LEDGER_WHERE_SQLITE)
 
     async def test_bounds_push_predicates_to_sql_and_match_python_filter(
         self, repository: SQLAlchemyRepository
@@ -439,6 +466,25 @@ _ACCRUAL_SQL_POSTGRESQL: Final[str] = (
 )
 """Golden PostgreSQL SQL for ``get_accruals_for_pnl`` when optional bounds are omitted."""
 
+_NO_ESTIMATE_SQL_SQLITE: Final[str] = (
+    "NOT (accrual_ledger.exchange = ? AND accrual_ledger.accrual_type = ?)"
+)
+"""The one SQLite predicate a live accrual read adds to the golden query."""
+
+_NO_ESTIMATE_SQL_POSTGRESQL: Final[str] = (
+    "NOT (accrual_ledger.exchange = %(exchange_1)s::VARCHAR "
+    "AND accrual_ledger.accrual_type = %(accrual_type_1)s::VARCHAR)"
+)
+"""The one PostgreSQL predicate a live accrual read adds to the golden query."""
+
+_LEDGER_WHERE_SQLITE: Final[str] = (
+    "FROM venue_ledger_entries \n"
+    "WHERE venue_ledger_entries.wallet_public_id = ? AND venue_ledger_entries.exchange = ? "
+    "AND venue_ledger_entries.mode = ? AND venue_ledger_entries.ledger_type = ? "
+    "AND venue_ledger_entries.observed_at <= ?"
+)
+"""Golden SQLite scope of the rollover posting read a live accrual read issues."""
+
 
 class _CapturingAccrualSession:
     """Async session stand-in recording compiled statements and yielding zero rows."""
@@ -479,3 +525,15 @@ class _CapturingAccrualSession:
         self._statements.append(statement)
         scalars = Mock(all=Mock(return_value=[]))
         return Mock(scalars=Mock(return_value=scalars))
+
+    async def scalars(self, statement: Executable) -> list[VenueLedgerEntry]:
+        """Record a scalar read and return no stored posting.
+
+        Args:
+            statement: SQLAlchemy statement sent by the rollover posting read.
+
+        Returns:
+            An empty row list.
+        """
+        self._statements.append(statement)
+        return []

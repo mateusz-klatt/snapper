@@ -73,6 +73,7 @@ import time
 import weakref
 from abc import ABC
 from abc import abstractmethod
+from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -426,6 +427,11 @@ from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.models import WalletUserReadGrant
 from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
+from snapper.data.native_rollover_accruals import NativeRolloverWindow
+from snapper.data.native_rollover_accruals import estimated_rollover_exclusion
+from snapper.data.native_rollover_accruals import holding_cost_fingerprint
+from snapper.data.native_rollover_accruals import load_native_rollover_accruals
+from snapper.data.native_rollover_accruals import merge_timeline_accruals
 from snapper.data.oauth_grant_revocation import revoke_oauth_grants_in_tx
 from snapper.data.order_locks import begin_order_transaction
 from snapper.data.order_locks import begin_serialised
@@ -771,6 +777,7 @@ MARGIN_CASH_REOPEN_WITH_WINDOW: Final[frozenset[str]] = frozenset(
         "margin_rollover_unproven",
         "margin_split_opening_unproven",
         "margin_third_asset_conversion_unproven",
+        "rounding_unproven",
     }
 )
 MARGIN_CASH_REOPEN_WITHOUT_WINDOW: Final[frozenset[str]] = frozenset(
@@ -6734,6 +6741,42 @@ class Repository(ABC):
         """
         ...
 
+    async def iter_candle_seed_rows(
+        self,
+        symbols: Sequence[str],
+        exchange: AllExchange,
+        start: datetime,
+        end_exclusive: datetime,
+        as_of: datetime,
+    ) -> AsyncGenerator[tuple[str, list[CandleRow]]]:
+        """Read visible 1m rows for a restart without hiding provisional rows.
+
+        The fallback keeps scalar repositories compatible. SQL repositories resolve
+        native symbols and read their candles in bounded, set-based queries.
+
+        Args:
+            symbols: Native symbols to seed. Repeated requests count once.
+            exchange: Venue whose active instruments own the candles.
+            start: Inclusive lower bound on candle opens.
+            end_exclusive: Exclusive upper bound on candle opens.
+            as_of: Knowledge horizon shared by the catalog and candle reads.
+
+        Yields:
+            One entry per symbol with candles, each in ascending opening order.
+
+        Raises:
+            RuntimeError: When the visible history contains a duplicate candle.
+        """
+        if start >= end_exclusive:
+            return
+        end = end_exclusive - timedelta(microseconds=1)
+        for symbol in dict.fromkeys(symbols):
+            rows = await self.get_candles(symbol, "1m", start, end, exchange, as_of)
+            if any(before["open_at"] == after["open_at"] for before, after in pairwise(rows)):
+                raise RuntimeError("candle seed contains duplicate visible minutes")
+            if rows:
+                yield symbol, rows
+
     @abstractmethod
     async def get_candle_window_for_active_symbol(
         self,
@@ -7805,7 +7848,13 @@ class Repository(ABC):
         bounded by ``after_exclusive < accrued_at <= through``. The native
         ``amount``/``amount_asset`` pass through unconverted — the caller
         resolves the valuation-currency amount before feeding the pure builder.
-        Live spot data carries no funding, so this read is normally empty.
+
+        A live Kraken Spot account is charged the rollover fees the venue
+        posted to its ledger: each at the posting's own ledger time, under the
+        same bounds, and only once the posting was observed by ``as_of``. A
+        schedule estimate stored for such a position is never returned beside
+        them. A posting that no local fill assigns to an instrument is not
+        returned.
 
         Args:
             wallet_public_id: Wallet scope to reconstruct.
@@ -8258,6 +8307,11 @@ class Repository(ABC):
         as_of: datetime,
     ) -> IdAggregate:
         """Return ``(count, id_sum, max_id, max_timestamp)`` for active prefix accruals.
+
+        With ``through`` at or before ``as_of`` this covers exactly the rows
+        :meth:`get_accruals_for_pnl` returns for the same bounds, including the
+        rollover charges a venue posted to a live account, so a charge that
+        becomes known late changes the result.
 
         Args:
             wallet_public_id: Wallet scope to fingerprint.
@@ -11916,9 +11970,9 @@ class Repository(ABC):
 
     @abstractmethod
     async def list_users_with_operator_membership(
-        self, operator_public_id: str, as_of: datetime
+        self, operator_public_id: str, as_of: datetime, *, active_users_only: bool = False
     ) -> list[str]:
-        """User public_ids with active membership in ``operator_public_id`` at ``as_of``."""
+        """List active memberships, optionally requiring an active user at the same time."""
         ...
 
     @abstractmethod
@@ -18228,6 +18282,125 @@ class SQLAlchemyRepository(Repository):
                 }
                 for r in rows
             ]
+
+    _CANDLE_SEED_SYMBOL_BATCH_SIZE: Final[int] = 128
+
+    @staticmethod
+    def _candle_seed_statement(
+        symbols: Sequence[str],
+        exchange: AllExchange,
+        start: datetime,
+        end_exclusive: datetime,
+        as_of: datetime,
+    ) -> Select[*tuple[Any, ...]]:
+        """Read a bounded batch of native instruments and candles in one snapshot."""
+        native_symbol = Symbol.native_symbol
+        targets = (
+            select(
+                native_symbol.label("native_symbol"),
+                Instrument.public_id.label("instrument_public_id"),
+                func.count().over(partition_by=native_symbol).label("candidate_count"),
+            )
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                native_symbol.in_(symbols),
+                Instrument.exchange == exchange,
+                *where_active(Symbol, as_of),
+                *where_active(Instrument, as_of),
+            )
+            .cte("candle_seed_targets")
+        )
+        return (
+            select(
+                targets.c.native_symbol,
+                targets.c.candidate_count,
+                Candle.open_at,
+                Candle.timeframe,
+                Candle.open,
+                Candle.high,
+                Candle.low,
+                Candle.close,
+                Candle.volume,
+                Candle.vwap,
+                Candle.trades,
+                Candle.source,
+                Candle.complete,
+                Candle.public_id,
+                Candle.timestamp,
+                Candle.session_id,
+                Candle.sequence_id,
+            )
+            .select_from(targets)
+            .outerjoin(
+                Candle,
+                and_(
+                    targets.c.candidate_count == 1,
+                    Candle.instrument_public_id == targets.c.instrument_public_id,
+                    Candle.timeframe == "1m",
+                    Candle.open_at >= start,
+                    Candle.open_at < end_exclusive,
+                    *where_active(Candle, as_of),
+                ),
+            )
+            .order_by(targets.c.native_symbol, Candle.open_at, Candle.id)
+            .execution_options(yield_per=_HIGH_CARDINALITY_STREAM_CHUNK_SIZE)
+        )
+
+    async def iter_candle_seed_rows(
+        self,
+        symbols: Sequence[str],
+        exchange: AllExchange,
+        start: datetime,
+        end_exclusive: datetime,
+        as_of: datetime,
+    ) -> AsyncGenerator[tuple[str, list[CandleRow]]]:
+        """Stream restart rows with one set-based query per bounded symbol batch.
+
+        Args:
+            symbols: Native symbols to seed. Repeated requests count once.
+            exchange: Venue whose active instruments own the candles.
+            start: Inclusive lower bound on candle opens.
+            end_exclusive: Exclusive upper bound on candle opens.
+            as_of: Knowledge horizon shared by the catalog and candle reads.
+
+        Yields:
+            One entry per symbol with candles, each in ascending opening order.
+
+        Raises:
+            RuntimeError: When a symbol has ambiguous ownership or candle rows.
+            ValueError: When a bound is missing its timezone.
+        """
+        start, end_exclusive, as_of = map(
+            self._aware_missing_candle_time, (start, end_exclusive, as_of)
+        )
+        if start >= end_exclusive:
+            return
+        unique_symbols = tuple(dict.fromkeys(symbols))
+        for batch in batched(unique_symbols, self._CANDLE_SEED_SYMBOL_BATCH_SIZE, strict=False):
+            statement = self._candle_seed_statement(batch, exchange, start, end_exclusive, as_of)
+            async with self.session() as session:
+                stream = await session.stream(statement)
+                try:
+                    symbol = ""
+                    candles: list[CandleRow] = []
+                    async for row in stream:
+                        if row.candidate_count != 1:
+                            raise RuntimeError(
+                                "candle seed target identity is temporally ambiguous"
+                            )
+                        if row.open_at is None:
+                            continue
+                        if row.native_symbol != symbol:
+                            if candles:
+                                yield symbol, candles
+                            symbol, candles = row.native_symbol, []
+                        if candles and row.open_at == candles[-1]["open_at"]:
+                            raise RuntimeError("candle seed contains duplicate visible minutes")
+                        candles.append(_candle_row_from_result(row))
+                    if candles:
+                        yield symbol, candles
+                finally:
+                    await stream.close()
 
     async def get_candle_window_for_active_symbol(
         self,
@@ -28038,7 +28211,10 @@ class SQLAlchemyRepository(Repository):
         """Retrieve a scope's funding accruals for the P&L timeline.
 
         See the abstract declaration for the ordering and conversion contract.
-        The native ``amount``/``amount_asset`` pass through unconverted.
+        The native ``amount``/``amount_asset`` pass through unconverted. The
+        rollover charges Kraken posted to a live Spot account are merged from
+        :mod:`snapper.data.native_rollover_accruals`, which also excludes the
+        stored schedule estimates they replace.
 
         Args:
             wallet_public_id: Wallet scope to reconstruct.
@@ -28060,10 +28236,12 @@ class SQLAlchemyRepository(Repository):
         if through is not None:
             filters.append(AccrualLedger.accrued_at <= through)
         filters.extend(where_active(AccrualLedger, as_of))
+        filters.extend(estimated_rollover_exclusion(mode))
+        window = NativeRolloverWindow(wallet_public_id, mode, as_of, after_exclusive, through)
         async with self.session() as s:
             stmt = select(AccrualLedger).where(*filters).order_by(AccrualLedger.accrued_at.asc())
             result = await s.execute(stmt)
-            return [
+            stored: list[PnlTimelineAccrualRow] = [
                 {
                     "instrument_public_id": al.instrument_public_id,
                     "exchange": al.exchange,
@@ -28075,6 +28253,8 @@ class SQLAlchemyRepository(Repository):
                 }
                 for al in result.scalars().all()
             ]
+            native = await load_native_rollover_accruals(s, window)
+        return merge_timeline_accruals(stored, native.assigned)
 
     @staticmethod
     def _id_aggregate_from_row(
@@ -28121,6 +28301,13 @@ class SQLAlchemyRepository(Repository):
         an integer-overflow ``OperationalError`` beyond ``2**63 - 1`` so overflows
         fail closed; PostgreSQL ``SUM(bigint)`` returns ``numeric`` and remains exact.
 
+        With ``through`` at or before ``as_of`` the rows are exactly those
+        :meth:`get_accruals_for_pnl` returns for the same bounds. The rollover
+        charges Kraken posted to a live Spot account have no ``accrual_ledger``
+        row, so their aggregate is derived from their content and folded into
+        the same four fields; a posting that arrives late for a minute at or
+        before ``through`` therefore changes the result.
+
         Args:
             wallet_public_id: Wallet scope to fingerprint.
             mode: Trading mode scope (``live`` or ``paper``).
@@ -28142,10 +28329,16 @@ class SQLAlchemyRepository(Repository):
             AccrualLedger.accrued_at > after_exclusive,
             AccrualLedger.accrued_at <= through,
             *where_active(AccrualLedger, as_of),
+            *estimated_rollover_exclusion(mode),
         )
+        window = NativeRolloverWindow(wallet_public_id, mode, as_of, after_exclusive, through)
         async with self.session() as s:
             count, id_sum, max_id, max_ts = (await s.execute(stmt)).one()
-        return self._id_aggregate_from_row(count, id_sum, max_id, max_ts)
+            native = await load_native_rollover_accruals(s, window)
+        return _combine_id_aggregates(
+            self._id_aggregate_from_row(count, id_sum, max_id, max_ts),
+            holding_cost_fingerprint(native.assigned),
+        )
 
     async def get_pnl_event_fx_candle_fingerprint(
         self,
@@ -46590,18 +46783,23 @@ class SQLAlchemyRepository(Repository):
         return committed_count is not None
 
     async def list_users_with_operator_membership(
-        self, operator_public_id: str, as_of: datetime
+        self, operator_public_id: str, as_of: datetime, *, active_users_only: bool = False
     ) -> list[str]:
-        """User public_ids with an active membership in ``operator_public_id``."""
-        async with self.session() as s:
-            result = await s.execute(
-                select(UserOperatorMembership.user_public_id)
-                .where(
-                    UserOperatorMembership.operator_public_id == operator_public_id,
-                    *where_active(UserOperatorMembership, as_of),
-                )
-                .distinct()
+        """List active memberships, optionally requiring an active user at the same time."""
+        statement = (
+            select(UserOperatorMembership.user_public_id)
+            .where(
+                UserOperatorMembership.operator_public_id == operator_public_id,
+                *where_active(UserOperatorMembership, as_of),
             )
+            .distinct()
+        )
+        if active_users_only:
+            statement = statement.join(
+                User, User.public_id == UserOperatorMembership.user_public_id
+            ).where(*where_active(User, as_of), User.is_active.is_(True))
+        async with self.session() as s:
+            result = await s.execute(statement)
             return list(result.scalars().all())
 
     async def is_scope_grant_active(
