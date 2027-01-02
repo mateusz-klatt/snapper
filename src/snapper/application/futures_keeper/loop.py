@@ -34,11 +34,14 @@ from loguru import logger
 from snapper.application.futures_keeper.database import KeeperLossTrip
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.rehearsal import RehearsalVenue
+from snapper.application.futures_keeper.settings import OWNER_REFERENCE_MAX_AGE
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.futures_keeper.settings import choose_wish
+from snapper.application.futures_keeper.settings import is_strategy_window_active
+from snapper.application.futures_keeper.settings import next_strategy_reservation_start
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_loss import FOREIGN_POSITION_CODE
@@ -48,6 +51,8 @@ from snapper.core.futures_keeper_loss import keeper_foreign_position
 from snapper.core.futures_keeper_loss import keeper_loss_limit
 from snapper.core.futures_keeper_loss import keeper_open_losses
 from snapper.core.futures_keeper_loss import marked_keeper_result
+from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
+from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import BLIND_LOOKS
 from snapper.core.futures_target_keeper import EXPIRED
@@ -58,6 +63,7 @@ from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import NEWS_TIME
 from snapper.core.futures_target_keeper import OPENING_EVIDENCE_EXPIRED
 from snapper.core.futures_target_keeper import OPENING_JOURNAL_CHANGED
+from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import UNREAD
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperLook
@@ -76,9 +82,12 @@ from snapper.core.futures_target_keeper import find_troubles
 from snapper.core.futures_target_keeper import fresh_keeper_timestamp
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper import total_result
+from snapper.core.futures_target_keeper_venue import MANUAL_DISPATCH_REFUSED
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperDispatchCheck
+from snapper.core.futures_target_keeper_venue import KeeperGuardedVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenue
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.futures_target_keeper_venue import KeeperWalletPositionReader
@@ -139,6 +148,7 @@ STEP_FAILED: Final[str] = "step_failed"
 """The loop met an error that it doesn't know."""
 
 _NOTHING: Final[Decimal] = Decimal(0)
+_BROWSER_OPEN_REASON: Final[str] = "owner browser manual opening"
 _OPENING_NOT_SENT: Final[str] = "the order did not leave"
 _LOSS_TRIP_REASON: Final[str] = "the futures loss guard has tripped"
 _NO_INSTRUCTIONS: Final[KeeperInstructions] = KeeperInstructions("off", None, None, None)
@@ -362,7 +372,9 @@ async def _ask[T](
         return None
 
 
-def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
+def _read_brief(
+    instructions: KeeperInstructions, scope: KeeperScope, close: ManualKeeperRequest | None
+) -> _Brief:
     """Read the settings of one contract. A wrong one counts as missing.
 
     No error may leave this function, whatever is written in the settings. Otherwise an open
@@ -379,6 +391,8 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
         )
         is_wrong = True
     manual = instructions.active_manual_request(scope)
+    if manual is not None and manual.action == "close":
+        manual = close
     manual_req = None if manual is None else manual.to_keeper_request()
     setting_req: KeeperRequest | None = None
     try:
@@ -425,6 +439,66 @@ def _wish_for(
     ):
         return None
     return wish
+
+
+def _durable_close(instructions: KeeperInstructions, book: _Book) -> ManualKeeperRequest | None:
+    """Choose the durable row that owns the next close of the first unfinished round.
+
+    The active close child goes before the browser opening it belongs to, because the owner
+    polls the child, and its row has to show a refused account. Without a child the browser
+    opening owns the automatic close.
+    """
+    if book.scope.mode != "live":
+        return None
+    for opening in (item.first for item in book.rounds if not item.is_over):
+        rows = [
+            row
+            for row in instructions.manual_requests
+            if (row.wallet_public_id, row.instrument, row.first_sent_client_order_id)
+            == (book.scope.wallet_public_id, book.scope.instrument, opening.client_order_id)
+        ]
+        parent = next(
+            (row for row in rows if row.action == "open" and row.status in ACTIVE_OPEN_STATUSES),
+            None,
+        )
+        close = next((row for row in rows if _closes_round(row, parent, opening)), None)
+        if close is not None:
+            return close
+        if parent is not None and parent.browser_open:
+            return parent
+    return None
+
+
+def _closes_round(
+    row: ManualKeeperRequest, parent: ManualKeeperRequest | None, opening: KeeperOrder
+) -> bool:
+    """Accept only an active close of this exact round and of its opening's own account.
+
+    The row of the opening is missing when it is damaged. Its close still counts then, because
+    it carries the round and the account that it got from the opening when it was accepted.
+    """
+    exact = (opening.trading_day, opening.round_number)
+    if row.action != "close" or row.status not in ACTIVE_CLOSE_STATUSES:
+        return False
+    if (row.trading_day, row.round_number) != exact:
+        return False
+    return parent is None or (
+        (parent.trading_day, parent.round_number) == exact
+        and (row.parent_open_public_id, row.native_account_id, row.environment)
+        == (parent.public_id, parent.native_account_id, parent.environment)
+    )
+
+
+def _mark_browser_open(step: KeeperRecord, instructions: KeeperInstructions) -> KeeperRecord:
+    """Retain the browser origin in the journal when request reads may become unavailable."""
+    if step.order.round_number == 0:
+        return step
+    manual = instructions.active_manual_request(step.order.scope)
+    return (
+        replace(step, reason=_BROWSER_OPEN_REASON)
+        if manual is not None and manual.browser_open
+        else step
+    )
 
 
 def _manual_open_is_current(manual: ManualKeeperRequest | None, now: datetime) -> bool:
@@ -904,7 +978,10 @@ class FuturesTargetKeeper:
     ) -> _ObservedBook | KeeperStatus:
         """Read the contract and carry out any ordinary closing or completion step."""
         try:
-            brief = _read_brief(instructions, book.scope)
+            close = _durable_close(instructions, book)
+            brief = _read_brief(instructions, book.scope, close)
+            if not await self._close_observation_allowed(book, close):
+                return self._close_account_unavailable(desk, book)
             rounds, look = await self._look(desk, book, instructions, brief, positions)
             records = frozenset((*book.stored, *book.unsaved))
             step = decide(brief.plan, rounds, look)
@@ -914,11 +991,44 @@ class FuturesTargetKeeper:
                 else:
                     await self._store(book, [step])
                     if step.event != FINISHED:
-                        await self._send(desk, book, step)
+                        await self._send_close(desk, book, step, close)
             return _ObservedBook(book, brief, rounds, records, look, step)
         except Exception:
             desk.opening_paused = True
             return self._failed_step(desk, book)
+
+    async def _close_observation_allowed(
+        self, book: _Book, close: ManualKeeperRequest | None
+    ) -> bool:
+        """Keep durable rounds visible when the account or request cannot be verified."""
+        if close is not None:
+            return await self._tables.manual_close_is_current(close)
+        if book.scope.mode != "live":
+            return True
+        first = {item.first for item in book.rounds if not item.is_over}
+        return not any(
+            row.order in first and row.event == SENT and row.reason == _BROWSER_OPEN_REASON
+            for row in (*book.stored, *book.unsaved)
+        )
+
+    def _close_account_unavailable(self, desk: _Desk, book: _Book) -> KeeperStatus:
+        """Keep the durable round intact until the original account is available again."""
+        desk.opening_paused = True
+        return KeeperStatus(
+            book.scope,
+            self._clock(),
+            "restore a verified credential for the opening's original account and environment",
+            (MANUAL_DISPATCH_REFUSED,),
+            book.held,
+            desk.marked_result,
+        )
+
+    async def _send_close(
+        self, desk: _Desk, book: _Book, step: KeeperRecord, close: ManualKeeperRequest | None
+    ) -> None:
+        """Reverify the durable opening's account before every transport attempt."""
+        authorize = None if close is None else partial(self._tables.manual_close_is_current, close)
+        await self._send(desk, book, step, authorize=authorize)
 
     async def _marked_book(self, desk: _Desk, observed: _ObservedBook) -> _ObservedBook:
         """Fill in a missing mark for loss accounting after the ordinary closes have run."""
@@ -1155,11 +1265,61 @@ class FuturesTargetKeeper:
         if isinstance(step, KeeperRecord):
             if desk.is_stopped:
                 return KeeperWait("the keeper has stopped, because Kraken ignored reduce-only")
+            step = _mark_browser_open(step, instructions)
             if await self._may_open(desk, book, step, instructions, evidence):
-                await self._send(
-                    desk, book, step, evidence=evidence if desk.mode == "live" else None
-                )
+                await self._send_open(desk, observed, step, instructions, evidence)
         return step
+
+    async def _send_open(
+        self,
+        desk: _Desk,
+        observed: _ObservedBook,
+        step: KeeperRecord,
+        instructions: KeeperInstructions,
+        evidence: OpeningEvidence,
+    ) -> None:
+        """Carry the request deadline and final owner gate through the egress fallback."""
+        book = observed.book
+        manual = (
+            instructions.active_manual_request(book.scope) if step.order.round_number > 0 else None
+        )
+        authorize = None
+        if manual is not None and manual.browser_open:
+            authorize = partial(self._browser_open_at_dispatch, desk, step, instructions, manual)
+            target = observed.brief.target
+            assert target is not None and manual.reference_price_at is not None
+            reservation = next_strategy_reservation_start(target, self._clock())
+            evidence = replace(
+                evidence,
+                request_expires_at=min(
+                    reservation,
+                    manual.expires_at or reservation,
+                    manual.reference_price_at + OWNER_REFERENCE_MAX_AGE,
+                ),
+            )
+        await self._send(
+            desk,
+            book,
+            step,
+            evidence=evidence if desk.mode == "live" else None,
+            authorize=authorize,
+        )
+
+    async def _browser_open_at_dispatch(
+        self,
+        desk: _Desk,
+        step: KeeperRecord,
+        instructions: KeeperInstructions,
+        manual: ManualKeeperRequest,
+    ) -> bool:
+        """Repeat readiness, journal, loss and account checks immediately before egress."""
+        target = read_target(instructions.targets, step.order.scope)
+        return (
+            target is not None
+            and not is_strategy_window_active(target, self._clock())
+            and await self._opening_refusal(desk, step, instructions, manual) is None
+            and await self._tables.browser_open_is_current(manual, step)
+        )
 
     async def _read_opening_look(
         self, desk: _Desk, observed: _ObservedBook, account: KeeperAccount
@@ -1285,11 +1445,10 @@ class FuturesTargetKeeper:
         step: KeeperRecord,
         *,
         evidence: OpeningEvidence | None = None,
+        authorize: KeeperDispatchCheck | None = None,
     ) -> None:
         """Send the ordinary order and invalidate opening evidence when it may have changed."""
-        sending = (
-            desk.venue.send(step) if evidence is None else desk.venue.send(step, evidence=evidence)
-        )
+        sending = self._venue_send(desk.venue, step, evidence, authorize)
         answer = await _ask("sending an order", sending)
         if answer is None:
             answer = KeeperAnswer(None, NO_REPLY)
@@ -1304,6 +1463,28 @@ class FuturesTargetKeeper:
         if answer.problem == REDUCE_ONLY_IGNORED:
             desk.is_stopped = True
             await self._turn_off()
+
+    async def _venue_send(
+        self,
+        venue: KeeperVenue,
+        step: KeeperRecord,
+        evidence: OpeningEvidence | None,
+        authorize: KeeperDispatchCheck | None,
+    ) -> KeeperAnswer:
+        """Select guarded transport for durable authority and preserve ordinary venue calls."""
+        if authorize is not None:
+            if isinstance(venue, KeeperGuardedVenue):
+                return await venue.send_guarded(step, authorize, evidence=evidence)
+            refused = KeeperRecord(
+                step.order,
+                EXPIRED,
+                step.side,
+                _NOTHING,
+                self._clock(),
+                reason=MANUAL_DISPATCH_REFUSED,
+            )
+            return KeeperAnswer(refused, MANUAL_DISPATCH_REFUSED)
+        return await (venue.send(step) if evidence is None else venue.send(step, evidence=evidence))
 
     @staticmethod
     def _position_age_expired(desk: _Desk, now: datetime) -> bool:

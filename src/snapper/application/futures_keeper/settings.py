@@ -22,8 +22,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from datetime import UTC
+from datetime import date
 from datetime import datetime
 from datetime import time
+from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 from typing import Literal
@@ -37,7 +40,12 @@ from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import model_validator
 
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperRequestValidationError
+from snapper.core.futures_keeper_requests import KeeperRoundBinding
+from snapper.core.futures_target_keeper import ALARM_AFTER
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import TEST_DURATION
 from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperPlan
@@ -55,6 +63,10 @@ FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
 FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
 FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
 FUTURES_KEEPER_REHEARSAL: Final[str] = "futures_keeper_rehearsal"
+
+OWNER_REFERENCE_MAX_AGE: Final[timedelta] = timedelta(minutes=5)
+FUTURES_KEEPER_OWNER_WEB_ENABLED: Final[str] = "futures_keeper_owner_web_enabled"
+LONGEST_MANUAL_TEST: Final[timedelta] = TEST_PATIENCE + TEST_DURATION + ALARM_AFTER
 
 _STRICT: Final[ConfigDict] = ConfigDict(
     extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
@@ -168,6 +180,16 @@ class KeeperRequest(BaseModel):
         return f"{self.asked_by} asked for {'no position' if self.side is None else 'a test'}"
 
 
+class BoundKeeperCloseRequest(KeeperRequest):
+    """Internal projection of a durable close against its exact parent opening.
+
+    Attributes:
+        binding: The parent round identity persisted before its first opening send.
+    """
+
+    binding: KeeperRoundBinding = Field(exclude=True)
+
+
 @dataclass(frozen=True, slots=True)
 class ManualKeeperRequest:
     """Durable manual live request row from ``futures_keeper_requests``."""
@@ -186,6 +208,12 @@ class ManualKeeperRequest:
     round_number: int | None
     first_sent_client_order_id: str | None
     refusal_code: str | None = None
+    trading_day: date | None = None
+    native_account_id: str | None = None
+    environment: KeeperRequestEnvironment | None = None
+    browser_open: bool = False
+    close_blocked: bool = False
+    reference_price_at: datetime | None = None
 
     def to_keeper_request(self) -> KeeperRequest | None:
         """Project an actionable durable row to a :class:`KeeperRequest` for ``choose_wish``.
@@ -195,9 +223,19 @@ class ManualKeeperRequest:
             an open has already bound a ``SENT`` order or entered ``open``/``closing``.
         """
         if self.action == "close":
-            if self.round_number is None:
+            if (
+                self.round_number is None
+                or self.trading_day is None
+                or self.first_sent_client_order_id is None
+            ):
                 return None
-            return KeeperRequest(
+            try:
+                binding = KeeperRoundBinding(
+                    self.trading_day, self.round_number, self.first_sent_client_order_id
+                )
+            except KeeperRequestValidationError:
+                return None
+            return BoundKeeperCloseRequest(
                 instrument=self.instrument,
                 mode="live",
                 side=None,
@@ -205,6 +243,7 @@ class ManualKeeperRequest:
                 asked_at=self.asked_at,
                 asked_by=self.asked_by,
                 ends_round=self.round_number,
+                binding=binding,
             )
         if self.first_sent_client_order_id is not None or self.status not in ("queued", "claimed"):
             return None
@@ -313,7 +352,13 @@ class KeeperInstructions:
         """
         if mode == "live":
             stable = tuple(
-                replace(row, status="active", round_number=None, first_sent_client_order_id=None)
+                replace(
+                    row,
+                    status="active",
+                    round_number=None,
+                    trading_day=None,
+                    first_sent_client_order_id=None,
+                )
                 for row in self.manual_requests
             )
             return replace(self, rehearsal=None, manual_requests=stable)
@@ -352,6 +397,18 @@ class KeeperInstructions:
         if self.input_unreadable:
             return "the keeper instructions could not be read in full"
         return self.obstacle if mode == "live" else None
+
+
+def is_owner_web_enabled(raw: JsonValue) -> bool:
+    """Return whether the owner browser mutation flag is explicitly enabled.
+
+    Args:
+        raw: Fresh setting value for the owner browser mutation flag.
+
+    Returns:
+        True only for the literal boolean True.
+    """
+    return raw is True
 
 
 def read_switch(raw: JsonValue) -> KeeperSwitch:
@@ -433,12 +490,71 @@ def is_ending(rounds: Iterable[KeeperRound], request: KeeperRequest) -> bool:
         True as long as that round isn't over. A round that began after the request is
         another one, even with the same number.
     """
-    return any(
-        item.first.round_number == request.ends_round
-        and item.openings[0].sent_at <= request.asked_at
-        for item in rounds
-        if not item.is_over
+    return _closing_round(rounds, request) is not None
+
+
+def _closing_round(rounds: Iterable[KeeperRound], request: KeeperRequest) -> KeeperRound | None:
+    """Select the unfinished round targeted by an exact close or a legacy numbered close."""
+    eligible = (
+        item for item in rounds if not item.is_over and item.openings[0].sent_at <= request.asked_at
     )
+    if isinstance(request, BoundKeeperCloseRequest):
+        binding = request.binding
+        return next(
+            (
+                item
+                for item in eligible
+                if item.first.trading_day == binding.trading_day
+                and item.first.round_number == binding.round_number
+                and item.first.client_order_id == binding.first_sent_client_order_id
+            ),
+            None,
+        )
+    return next((item for item in eligible if item.first.round_number == request.ends_round), None)
+
+
+def is_strategy_window_active(target: KeeperTarget, now: datetime) -> bool:
+    """Report whether a manual test now could overlap a strategy opening.
+
+    Compare times in UTC so daylight saving does not shorten the buffer. The
+    reservation includes its start and ends at the strategy opening cutoff.
+
+    Args:
+        target: Contract strategy plan.
+        now: Current aware timestamp.
+
+    Returns:
+        True when now falls inside the reservation through the opening cutoff.
+    """
+    plan = target.plan
+    now_utc = now.astimezone(UTC)
+    today = now_utc.astimezone(plan.zone).date()
+    for day in (today, today + timedelta(days=1)):
+        starts_at = plan.moment(day, plan.open_from).astimezone(UTC)
+        ends_at = plan.moment(day, plan.open_until).astimezone(UTC)
+        if starts_at - LONGEST_MANUAL_TEST <= now_utc < ends_at:
+            return True
+    return False
+
+
+def next_strategy_reservation_start(target: KeeperTarget, now: datetime) -> datetime:
+    """Return the earliest UTC strategy reservation that starts after now.
+
+    Args:
+        target: Contract strategy plan.
+        now: Current aware timestamp.
+
+    Returns:
+        Earliest strategy reservation start strictly after now.
+    """
+    plan = target.plan
+    now_utc = now.astimezone(UTC)
+    day = now_utc.astimezone(plan.zone).date()
+    boundary = plan.moment(day, plan.open_from).astimezone(UTC) - LONGEST_MANUAL_TEST
+    while boundary <= now_utc:
+        day += timedelta(days=1)
+        boundary = plan.moment(day, plan.open_from).astimezone(UTC) - LONGEST_MANUAL_TEST
+    return boundary
 
 
 def choose_wish(
@@ -465,8 +581,12 @@ def choose_wish(
         The wish that counts, or None if nobody wants to change anything.
     """
     if request is not None and request.ends_round is not None:
-        if is_ending(rounds, request):
-            return KeeperWish(None, request.asked_at, request.reason, request.ends_round)
+        closing = _closing_round(rounds, request)
+        if closing is not None:
+            opening = closing.first if isinstance(request, BoundKeeperCloseRequest) else None
+            return KeeperWish(
+                None, request.asked_at, request.reason, request.ends_round, close_opening=opening
+            )
         request = None
     if request is not None and request.side is None:
         is_older = strategy is not None and strategy.decided_at <= request.asked_at

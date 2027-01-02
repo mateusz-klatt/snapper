@@ -21,6 +21,7 @@ from mcp.types import ToolAnnotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.futures_keeper.closed_pnl import read_closed_keeper_pnl
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.application.trade.live_halt import LiveHaltStateError
@@ -149,7 +150,14 @@ async def _pnl(scope: _Scope) -> JsonObject | None:
     if keeper_pnl_missing:
         reasons.append("futures_keeper_accounting_missing")
     unrealized = sample["unrealized_pnl"]
-    return {
+    keeper_closed = (
+        await read_closed_keeper_pnl(
+            scope.repo, scope.wallet_id, anchor["point_time"], sample["point_time"], scope.now
+        )
+        if keeper_pnl_missing
+        else None
+    )
+    result: JsonObject = {
         "currency": _VALUATION_CURRENCY,
         "since": _time(anchor["point_time"]),
         "measured_at": _time(sample["point_time"]),
@@ -166,6 +174,9 @@ async def _pnl(scope: _Scope) -> JsonObject | None:
         "position_value": sample["position_value_usd"],
         "drawdown": sample["drawdown"],
     }
+    if keeper_closed is not None:
+        result["futures_keeper_closed_trading"] = keeper_closed
+    return result
 
 
 def _position(row: PositionRow) -> JsonObject:
@@ -410,6 +421,10 @@ def register_wallet_overview_tool(
             With status ``incomplete``, ``net`` is unavailable and
             ``incomplete_because`` says why. If Futures keeper accounting is
             missing, the components still show the recorded partial result.
+            ``futures_keeper_closed_trading`` separately sums the fully
+            evidenced closed rounds in this epoch, with USD amounts as decimal
+            text. It gives the price result and fees before funding and says if
+            fees are estimated. It can cover only part of the keeper history.
             ``positions``: open positions from Snapper's own fills. P&L is in
             the currency of each instrument, so don't add them up.
             ``realized_pnl`` is cumulative for each ``(instrument, mode,

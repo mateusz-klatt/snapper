@@ -16,6 +16,7 @@ from snapper.api.schemas.settings import SettingRead
 from snapper.api.schemas.settings import SettingUpdate
 from snapper.api.schemas.settings import SettingUpdateBody
 from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.application.process_manager.strategy_visibility import STRATEGIES_SHOW_BUILTIN_KEY
 from snapper.auth.domain.roles import UserRole
@@ -28,6 +29,7 @@ from snapper.config.settings_routes import get_setting_categories
 from snapper.config.settings_routes import remove_setting
 from snapper.config.settings_routes import set_push_beta_users
 from snapper.config.settings_routes import set_setting
+from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LiveRiskSettingError
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -198,6 +200,7 @@ class TestSettingsRoutes:
         "key",
         [
             CREDENTIALS_KEY,
+            FUTURES_KEEPER_OWNER_WEB_ENABLED,
             "process_strategy",
             "oneshot-cash-wallet",
             "oneshot-buy-probe",
@@ -208,7 +211,7 @@ class TestSettingsRoutes:
     async def test_generic_mutations_refuse_reserved_settings(
         self, mutation: str, key: str
     ) -> None:
-        """Generic mutations refuse credentials, process configuration and one-shot evidence.
+        """Generic mutations refuse settings reserved for their dedicated writers.
 
         Given: A key reserved for a dedicated writer.
         When: Setting or removing it.
@@ -526,6 +529,24 @@ class TestSettingsRoutes:
                 _csrf=None,
             )
         assert exc_info.value.status_code == 404
+
+    async def test_removal_requires_the_dedicated_financial_owner_policy_flow(self) -> None:
+        """Protect the financial owner policy at the generic settings boundary.
+
+        Given: An administrator using the generic remove endpoint.
+        When: The requested key controls financial owner assignments.
+        Then: The endpoint requires an explicit empty replacement policy.
+        """
+        with pytest.raises(HTTPException) as error:
+            await remove_setting(
+                self._make_rest_request(),
+                FINANCIAL_OWNER_SETTING_KEY,
+                self._make_user(),
+                None,
+                MagicMock(),
+            )
+        assert error.value.status_code == 409
+        assert "explicit empty financial owner policy" in str(error.value.detail)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("existed", [True, False])

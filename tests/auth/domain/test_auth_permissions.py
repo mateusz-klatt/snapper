@@ -2217,19 +2217,21 @@ class TestCapabilityPermissionSets:
             Permission.INITIALIZE_PNL_ANCHORS,
             Permission.STOP_LIVE_TRADING,
             Permission.RESET_LIVE_HALT,
+            Permission.OPERATE_FUTURES_KEEPER_LIVE,
         }
         if role == UserRole.OPERATOR:
             version_three_additions.add(Permission.CONFIGURE_STRATEGIES)
         return ROLE_PERMISSIONS[role] - version_three_additions
 
     def test_owner_permissions_never_reach_an_ai_or_service_grant(self) -> None:
-        """Only a human owner role can reset the live halt.
+        """Reserve live halt reset and manual Futures operation for human owners.
 
         Given: Every role, every OAuth scope and forged claims of any version.
         When: The owner-only permissions are looked up.
         Then: Administrators alone hold them.
         """
         assert Permission.RESET_LIVE_HALT in HUMAN_OWNER_PERMISSIONS
+        assert Permission.OPERATE_FUTURES_KEEPER_LIVE in HUMAN_OWNER_PERMISSIONS
         for role in UserRole:
             holds = bool(HUMAN_OWNER_PERMISSIONS & ROLE_PERMISSIONS[role])
             assert holds is (role == UserRole.ADMIN)

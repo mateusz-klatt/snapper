@@ -21,6 +21,7 @@ from snapper.application.futures_keeper.database import KeeperLossState
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
@@ -38,6 +39,7 @@ from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWait
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import decide
+from snapper.core.futures_target_keeper_venue import MANUAL_DISPATCH_REFUSED
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
 from snapper.core.json_types import JsonValue
@@ -233,6 +235,162 @@ async def test_patience_for_the_first_pass_has_an_end(world: _World) -> None:
     Then: The waiting ends without an error.
     """
     assert await _seconds_until_released(world, 0.02) >= 0.02
+
+
+def _browser_close(world: _World) -> tuple[ManualKeeperRequest, ManualKeeperRequest]:
+    """Set up an open browser round and its later durable close request."""
+    records = _opened(number=1)
+    opening = records[0].order
+    records[0] = replace(records[0], reason=loop._BROWSER_OPEN_REASON)
+    world.tables.records.extend(records)
+    world.kraken.sizes[ETH] = LOT
+    parent = ManualKeeperRequest(
+        public_id="browser-open",
+        parent_open_public_id=None,
+        wallet_public_id=opening.scope.wallet_public_id,
+        instrument=opening.scope.instrument,
+        action="open",
+        status="open",
+        side=BUY,
+        size=LOT,
+        asked_at=at("09:02"),
+        asked_by="owner",
+        expires_at=None,
+        round_number=opening.round_number,
+        first_sent_client_order_id=opening.client_order_id,
+        trading_day=opening.trading_day,
+        native_account_id="original-futures-account",
+        environment="production",
+        browser_open=True,
+    )
+    child = replace(
+        parent,
+        public_id="browser-close",
+        parent_open_public_id=parent.public_id,
+        action="close",
+        status="queued",
+        side=None,
+        size=None,
+        asked_at=at("10:00"),
+        browser_open=False,
+    )
+    return parent, child
+
+
+async def test_active_close_child_owns_binding_refusal_and_guarded_retry(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the original close request as the owner of the guarded retry.
+
+    Given: The older browser opening and the active close child share an exact round.
+    When: Account verification is first unavailable and then restored.
+    Then: Only the child is marked blocked, and its own guard allows the eventual close.
+    """
+    parent, child = _browser_close(world)
+    world.tables.manual_requests.update({parent.public_id: parent, child.public_id: child})
+    checked: list[str] = []
+    current = False
+
+    async def verify(request: ManualKeeperRequest) -> bool:
+        """Record the checked row and simulate its recoverable binding status."""
+        checked.append(request.public_id)
+        row = world.tables.manual_requests[request.public_id]
+        world.tables.manual_requests[request.public_id] = replace(row, close_blocked=not current)
+        return current
+
+    monkeypatch.setattr(world.tables, "manual_close_is_current", verify)
+    await world.passes("10:00")
+
+    assert checked == [child.public_id]
+    assert world.tables.manual_requests[child.public_id].close_blocked
+    assert not world.tables.manual_requests[parent.public_id].close_blocked
+    assert MANUAL_DISPATCH_REFUSED in world.troubles()
+    assert world.kraken.sent == []
+
+    current = True
+    await world.passes("10:01")
+
+    assert checked == [child.public_id, child.public_id, child.public_id]
+    assert not world.tables.manual_requests[child.public_id].close_blocked
+    assert [row.order.purpose for row in world.kraken.sent] == ["close"]
+
+
+@pytest.mark.parametrize(
+    "change_child",
+    [
+        pytest.param(lambda row: replace(row, parent_open_public_id="another-open"), id="parent"),
+        pytest.param(lambda row: replace(row, wallet_public_id="another-wallet"), id="wallet"),
+        pytest.param(lambda row: replace(row, instrument=BTC), id="contract"),
+        pytest.param(
+            lambda row: replace(row, native_account_id="another-account"), id="native-account"
+        ),
+        pytest.param(lambda row: replace(row, environment="demo"), id="environment"),
+        pytest.param(
+            lambda row: replace(row, trading_day=at("10:00").date().replace(day=15)), id="day"
+        ),
+        pytest.param(lambda row: replace(row, round_number=2), id="round"),
+        pytest.param(
+            lambda row: replace(row, first_sent_client_order_id="another-opening"), id="opening"
+        ),
+        pytest.param(lambda row: replace(row, status="refused"), id="terminal"),
+    ],
+)
+async def test_invalid_close_child_leaves_the_automatic_browser_close_intact(
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    change_child: Callable[[ManualKeeperRequest], ManualKeeperRequest],
+) -> None:
+    """Keep automatic close authority with the browser opening.
+
+    Given: A close child is terminal or differs from its opening's scope or identity.
+    When: The keeper first looks before the normal close, then reaches the close time.
+    Then: The child cannot cause a close, and the original parent guards the timed close.
+    """
+    parent, child = _browser_close(world)
+    world.tables.instructions = replace(
+        world.tables.instructions, manual_requests=(parent, change_child(child))
+    )
+    verify = AsyncMock(return_value=True)
+    monkeypatch.setattr(world.tables, "manual_close_is_current", verify)
+    await world.passes("10:00")
+    assert world.kraken.sent == []
+    verify.assert_awaited_once_with(parent)
+
+    await world.passes("15:00")
+
+    assert [row.order.purpose for row in world.kraken.sent] == ["close"]
+    assert [call.args[0] for call in verify.await_args_list] == [parent, parent, parent]
+
+
+def test_close_child_cannot_supersede_a_different_rounds_authority(world: _World) -> None:
+    """Keep the original account priority when choosing a child's close authority.
+
+    Given: Two unfinished browser rounds on one book but different native accounts.
+    When: Only the later opening has an active close child.
+    Then: The later child cannot take over verification of the older round.
+    """
+    parent, child = _browser_close(world)
+    later_records = _opened(number=2, sent_at=at("09:05"))
+    opening = later_records[0].order
+    later = replace(
+        parent,
+        public_id="second-browser-open",
+        asked_at=at("09:04"),
+        native_account_id="second-futures-account",
+        round_number=opening.round_number,
+        first_sent_client_order_id=opening.client_order_id,
+    )
+    later_close = replace(
+        child,
+        parent_open_public_id=later.public_id,
+        native_account_id=later.native_account_id,
+        round_number=later.round_number,
+        first_sent_client_order_id=later.first_sent_client_order_id,
+    )
+    book = loop._Book(scope_of(), stored=[*world.tables.records, *later_records])
+    instructions = replace(world.tables.instructions, manual_requests=(parent, later, later_close))
+
+    assert loop._durable_close(instructions, book) == parent
 
 
 async def test_day_with_one_position(world: _World) -> None:

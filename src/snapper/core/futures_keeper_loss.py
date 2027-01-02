@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import Literal
 
 from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import STEADY_LOOKS
@@ -18,6 +19,14 @@ from snapper.core.futures_target_keeper import fresh_keeper_timestamp
 from snapper.core.futures_target_keeper import keeper_position_in_range
 from snapper.core.futures_target_keeper import steady_keeper_size
 from snapper.core.types import TradeSideEnum
+
+type KeeperLossObstacle = Literal[
+    "loss_foreign_position",
+    "loss_account_mismatch",
+    "loss_limit_reached",
+    "loss_result_unknown",
+]
+"""Codes for what the stored loss guard of a wallet can hold against a new opening."""
 
 FOREIGN_POSITION_CODE: Final = "loss_foreign_position"
 FOREIGN_POSITION_REASON: Final = "a futures position was opened outside the keeper"

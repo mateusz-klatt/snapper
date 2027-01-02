@@ -898,6 +898,27 @@ def generate_swift_struct(
     return lines
 
 
+def _swift_enum_case_name(value: str) -> str:
+    """Convert a JSON Schema string enum value into a valid Swift case identifier.
+
+    Treats ``_``, ``:``, and ``-`` as word separators so scope strings
+    (``read:market_data``) and hyphenated instrument literals
+    (``BTC-USD-PERP``) produce valid lowerCamelCase Swift identifiers while
+    preserving the exact wire string as the raw value.
+
+    Args:
+        value: Raw wire string from the schema enum.
+
+    Returns:
+        Valid Swift identifier, renamed via ``SWIFT_KEYWORD_RENAMES`` when needed.
+    """
+    normalized = value.replace(":", "_").replace("-", "_")
+    if normalized.isupper():
+        normalized = normalized.lower()
+    swift_case = to_camel_case(normalized)
+    return SWIFT_KEYWORD_RENAMES.get(swift_case, swift_case)
+
+
 def _generate_swift_user_role(values: list[str]) -> list[str]:
     """Generate an open role value that preserves additive backend identities.
 
@@ -907,11 +928,7 @@ def _generate_swift_user_role(values: list[str]) -> list[str]:
     Returns:
         Swift code preserving unknown strings without recognizing new roles.
     """
-    case_names = [
-        SWIFT_KEYWORD_RENAMES.get(case_name, case_name)
-        for value in values
-        for case_name in [to_camel_case(value.replace(":", "_"))]
-    ]
+    case_names = [_swift_enum_case_name(value) for value in values]
     constants = [
         f'    static let {case_name} = UserRole(rawValue: "{value}")'
         for case_name, value in zip(case_names, values, strict=True)
@@ -954,11 +971,10 @@ def generate_swift_enum(name: str, values: list[str]) -> list[str]:
     invalidate otherwise valid authentication responses. Recognition remains
     explicit through its generated ``isKnown`` property.
 
-    Both ``_`` and ``:`` are treated as word separators when deriving the Swift
-    case identifier, because scope-style enum values such as ``read:market_data``
-    contain a colon that is not a valid Swift identifier character. The colon is
-    normalised to an underscore before camel-casing so the identifier becomes
-    ``readMarketData`` while the raw value keeps the original ``read:market_data``.
+    ``_``, ``:``, and ``-`` are treated as word separators when deriving the
+    Swift case identifier so scope-style values (``read:market_data``) and
+    hyphenated contract literals (``BTC-USD-PERP``) become valid camelCase
+    identifiers while their raw values keep the exact wire strings.
 
     Args:
         name: Name of the enum to generate.
@@ -972,11 +988,8 @@ def generate_swift_enum(name: str, values: list[str]) -> list[str]:
     lines: list[str] = []
     lines.append(f"enum {name}: String, Codable, Sendable {{")
     for value in values:
-        swift_case = to_camel_case(value.replace(":", "_"))
-        renamed = SWIFT_KEYWORD_RENAMES.get(swift_case)
-        if renamed:
-            lines.append(f'    case {renamed} = "{value}"')
-        elif swift_case != value:
+        swift_case = _swift_enum_case_name(value)
+        if swift_case != value:
             lines.append(f'    case {swift_case} = "{value}"')
         else:
             lines.append(f"    case {swift_case}")

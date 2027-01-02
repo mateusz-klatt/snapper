@@ -2033,7 +2033,9 @@ The heartbeat of the executor turns to `WARNING` when the loop needs somebody.
 Each reason begins with `futures keeper`. `last pass … ago` means that the loop
 has stood still for five minutes or more. `the database doesn't answer` means
 that it can't read its settings or records. It then opens nothing, and it closes
-from memory. All other reasons name the contract, the mode and one of these codes:
+strategy and CLI positions from memory; a position opened from the browser waits
+until the database answers again so its account check can complete. All other
+reasons name the contract, the mode and one of these codes:
 
 | Code | Meaning |
 | ---- | ------- |
@@ -2057,6 +2059,7 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `bad_settings` | The target or the last request isn't valid, so nothing is opened. |
 | `records_unsaved` | The database doesn't have all records yet. The loop tries again in every pass. |
 | `records_unread` | The newest records couldn't be read. The loop goes on with those that it remembers. |
+| `manual_dispatch_refused` | A durable close for a browser-opened round is waiting for the executor to load a verified credential matching the opening's original native account and environment. Restore that credential and restart the executor to resume the close. |
 | `step_failed` | The loop met an unknown error. The log has the details. |
 
 `snapper futures-keeper status` shows the settings, open positions and results, see
@@ -2680,7 +2683,10 @@ and candle regeneration remain separate operations.
 When a known Futures keeper fill is missing from live wallet P&L,
 `get_wallet_overview` reports `futures_keeper_accounting_missing` and withholds
 the wallet-wide net total. The recorded components and observed Spot equity
-remain available. The chart continues to show the ordinary execution ledger
+remain available. The optional `futures_keeper_closed_trading` result covers
+closed Futures rounds with fully proven native fill times, prices and sizes.
+It reports the USD price result and fees before funding and identifies fees
+that are estimated. The chart continues to show the ordinary execution ledger
 until it includes the keeper journal (#1448).
 
 `snapper pnl-minimum-gate report` (and `check` / `inspect`) reads current

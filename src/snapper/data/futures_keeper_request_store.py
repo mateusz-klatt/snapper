@@ -11,12 +11,19 @@ Every write operation serializes under a fixed global lock order:
    the exact same lock.
 3. Canonical wallet advisory lock on PostgreSQL:
    ``pg_advisory_xact_lock(hashtext('futures_keeper_wallet'), hashtext(wallet))``.
+4. Key advisory lock on PostgreSQL, for a new request only:
+   ``pg_advisory_xact_lock(hashtext('futures_keeper_request_key'), hashtext(key))``.
+   An insert holds it from its last expiry check to its commit.
+   :func:`idempotency_key_is_unused` takes only this one, so it needs neither the account
+   nor the wallet, and can't form a cycle with the others.
 
 Callers own the outer transaction and commit after the store flushes. Unknown
 and in-flight requests retain their slot across restarts until explicitly
 resolved; only overdue ``queued`` open requests auto-expire.
 """
 
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
@@ -68,6 +75,9 @@ _ACCOUNT_LOCK_SQL = text(
 _WALLET_LOCK_SQL = text(
     "SELECT pg_advisory_xact_lock(hashtext('futures_keeper_wallet'), hashtext(:wallet_id))"
 )
+_KEY_LOCK_SQL = text(
+    "SELECT pg_advisory_xact_lock(hashtext('futures_keeper_request_key'), hashtext(:key))"
+)
 
 
 def _is_uuid(value: str) -> bool:
@@ -114,6 +124,12 @@ async def _lock_account_and_wallet(
     """Acquire the fixed global lock order: native account slot first, wallet second."""
     await _lock_account(session, slot)
     await _lock_wallet(session, wallet_public_id)
+
+
+async def _lock_key(session: AsyncSession, idempotency_key: str) -> None:
+    """Acquire the advisory lock of one idempotency key on PostgreSQL as the last lock."""
+    if session.get_bind().dialect.name == "postgresql":
+        await session.execute(_KEY_LOCK_SQL, {"key": idempotency_key})
 
 
 def _slot_of(row: FuturesKeeperRequest) -> KeeperAccountSlot:
@@ -178,6 +194,7 @@ def _matches_open_payload(row: FuturesKeeperRequest, request: NewKeeperOpenReque
     """Return True when ``row`` matches the actor-chosen open terms (ignoring refreshed quote/proof)."""
     if (
         row.action != "open"
+        or row.browser_open != request.browser_open
         or not _same_stable_scope(row, request)
         or row.instrument != request.instrument
         or row.side != request.side.value
@@ -221,6 +238,31 @@ async def find_request_by_idempotency_key(
     return await _find_by_idempotency_key(session, str(UUID(actor_user_public_id)), cleaned)
 
 
+async def idempotency_key_is_unused(session: AsyncSession, idempotency_key: str) -> bool:
+    """Tell for good whether no request has an idempotency key, whoever asked for it.
+
+    An insert holds the lock of its key from its last expiry check to its commit. So this
+    read waits for an insert that is under way and sees its row. An insert that gets the lock
+    later checks the expiry later. Once the confirmation of a key is over, True therefore
+    means that no request with this key was accepted and that none can be. Nothing is written.
+
+    Args:
+        session: Caller-owned database session without an open transaction.
+        idempotency_key: Exact key of the submission.
+
+    Returns:
+        True when no request of any owner, wallet or mode has the key.
+    """
+    await _ensure_write_transaction(session)
+    await _lock_key(session, idempotency_key)
+    holder = await session.scalar(
+        select(FuturesKeeperRequest.public_id)
+        .where(FuturesKeeperRequest.idempotency_key == idempotency_key)
+        .limit(1)
+    )
+    return holder is None
+
+
 def _resolve_open_replay(
     existing: FuturesKeeperRequest, request: NewKeeperOpenRequest
 ) -> FuturesKeeperRequest:
@@ -250,6 +292,7 @@ async def enqueue_open_request(
     request: NewKeeperOpenRequest,
     *,
     now: datetime | None = None,
+    verify_new: Callable[[], Awaitable[None]] | None = None,
 ) -> FuturesKeeperRequest:
     """Atomically store one manual open request or return its idempotent replay.
 
@@ -257,6 +300,7 @@ async def enqueue_open_request(
         session: Caller-owned transaction session.
         request: Validated manual open request.
         now: Optional explicit aware UTC timestamp for deterministic testing.
+        verify_new: Validate an unused confirmation under the account, wallet and key locks.
 
     Returns:
         Newly stored ``queued`` row, or the original row on exact idempotent replay.
@@ -268,6 +312,7 @@ async def enqueue_open_request(
     """
     slot = request.binding.account_slot(request.mode)
     await _lock_account_and_wallet(session, slot, request.binding.wallet_public_id)
+    await _lock_key(session, request.idempotency_key)
     current = await _clock(session, now)
     await _expire_stale_queued_opens(session, slot, current)
 
@@ -276,6 +321,8 @@ async def enqueue_open_request(
     )
     if existing is not None:
         return _resolve_open_replay(existing, request)
+    if verify_new is not None:
+        await verify_new()
 
     active_open = await session.scalar(
         select(FuturesKeeperRequest.public_id)
@@ -298,6 +345,7 @@ async def enqueue_open_request(
     row = FuturesKeeperRequest(
         public_id=str(uuid7()),
         parent_open_public_id=None,
+        browser_open=request.browser_open,
         wallet_public_id=binding.wallet_public_id,
         native_account_id=binding.native_account_id,
         environment=binding.environment,
@@ -381,6 +429,7 @@ async def enqueue_close_request(
     request: NewKeeperCloseRequest,
     *,
     now: datetime | None = None,
+    verify_new: Callable[[], Awaitable[None]] | None = None,
 ) -> FuturesKeeperRequest:
     """Atomically store one child close request bound to its originating open round.
 
@@ -388,6 +437,7 @@ async def enqueue_close_request(
         session: Caller-owned transaction session.
         request: Validated close request carrying the opaque originating open UUID.
         now: Optional explicit aware UTC timestamp for deterministic testing.
+        verify_new: Validate an unused confirmation under the account, wallet and key locks.
 
     Returns:
         Newly stored ``queued`` close child row, or the original row on exact replay.
@@ -399,6 +449,7 @@ async def enqueue_close_request(
     """
     slot = request.binding.account_slot(request.mode)
     await _lock_account_and_wallet(session, slot, request.binding.wallet_public_id)
+    await _lock_key(session, request.idempotency_key)
     current = await _clock(session, now)
     await _expire_stale_queued_opens(session, slot, current)
 
@@ -407,6 +458,8 @@ async def enqueue_close_request(
     )
     if existing is not None:
         return _resolve_close_replay(existing, request)
+    if verify_new is not None:
+        await verify_new()
 
     parent_row = await session.scalar(
         select(FuturesKeeperRequest)
@@ -564,6 +617,7 @@ async def bind_open_round(
     round_binding: KeeperRoundBinding,
     *,
     now: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> FuturesKeeperRequest:
     """Attach the exact manual round and first ``SENT`` client ID onto a claimed open request.
 
@@ -576,14 +630,16 @@ async def bind_open_round(
         public_id: UUID of the claimed ``open`` request.
         round_binding: Exact trading day, positive round number, and first ``SENT`` UUID.
         now: Optional explicit aware UTC timestamp for expiry recheck.
+        clock: Optional fresh send-admission clock read after taking the locks. When provided,
+            it takes precedence over ``now`` and checks expiry even for an existing binding.
 
     Returns:
         Updated ``FuturesKeeperRequest`` row.
 
     Raises:
         KeeperRequestConflictError: When not an ``open`` request in ``claimed`` or
-            ``venue_unknown`` state, when already bound to another round, or when
-            the opening expiry deadline has passed before first binding.
+            ``venue_unknown`` state, when already bound to another round, or when expiry has
+            passed before first binding or the requested fresh admission check.
     """
     row = await _load_locked_request(session, public_id)
     if row.action != "open" or row.status not in ("claimed", "venue_unknown"):
@@ -591,8 +647,8 @@ async def bind_open_round(
             REQUEST_INVALID_STATE_TRANSITION,
             "round binding requires an open request in claimed or venue_unknown status",
         )
-    if row.first_sent_client_order_id is None and row.expires_at is not None:
-        current = await _clock(session, now)
+    if row.expires_at is not None and (clock is not None or row.first_sent_client_order_id is None):
+        current = await _clock(session, clock() if clock is not None else now)
         if current >= row.expires_at.astimezone(UTC):
             raise KeeperRequestConflictError(
                 REQUEST_EXPIRED,
@@ -818,6 +874,17 @@ async def mark_request_closed(
         )
     await session.flush()
     return row
+
+
+async def record_close_binding_status(
+    session: AsyncSession, request_id: str, *, blocked: bool
+) -> None:
+    """Expose a recoverable account refusal without changing the open round or close request."""
+    row = await _load_locked_request(session, request_id)
+    active = ACTIVE_OPEN_STATUSES if row.action == "open" else ACTIVE_CLOSE_STATUSES
+    if row.status in active:
+        row.close_blocked = blocked
+        await session.flush()
 
 
 async def mark_request_refused(
