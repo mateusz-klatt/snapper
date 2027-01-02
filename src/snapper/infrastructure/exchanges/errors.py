@@ -17,6 +17,7 @@ non-terminal UNKNOWN order event and venue verification instead of the
 REJECTED path.
 """
 
+from dataclasses import dataclass
 from typing import Final
 
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
@@ -169,3 +170,73 @@ class CircuitBreakerOpenError(RuntimeError):
     re-published by the outbox while a breaker-open one must wait for
     the engine to decide anew after its intent is released.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateReadFailure:
+    """What a failed private read may tell about its failure.
+
+    The original error can hold signed headers, so it never leaves the read. These are
+    only fixed words, numbers and flags.
+
+    Attributes:
+        outage: Why the venue didn't answer, for example ``timeout`` or ``HTTP 503``.
+            Empty if it refused the read, or if the cause isn't clear.
+        retry_after_s: Seconds that the venue asked to wait, if it named a time.
+        vpn_setup_failed: Whether no connection came about, by the rule that lets an
+            executor change from its VPN route to the direct one.
+        never_sent: The same by the narrower rule for the other private reads.
+    """
+
+    outage: str = ""
+    retry_after_s: float | None = None
+    vpn_setup_failed: bool = False
+    never_sent: bool = False
+
+
+UNEXPLAINED_READ_FAILURE: Final = PrivateReadFailure()
+"""A refusal, or a failure of unclear cause. Nobody waits for it or changes the route."""
+
+
+class PrivateReadError(ValueError):
+    """A guarded private read failed.
+
+    Attributes:
+        failure: Facts that are safe to log and to show.
+    """
+
+    def __init__(
+        self, message: str, failure: PrivateReadFailure = UNEXPLAINED_READ_FAILURE
+    ) -> None:
+        """Keep a fixed text and safe facts instead of the original error.
+
+        Args:
+            message: Stable name of the failure.
+            failure: What the caller may know about it.
+        """
+        super().__init__(message)
+        self.failure = failure
+
+
+class VenueUnavailableError(Exception):
+    """The venue is away or busy, so the same step can work again soon.
+
+    The start of an executor waits for it. Every other error ends the start, because
+    somebody may have to change something first.
+
+    Attributes:
+        outage: Short public reason, for example ``timeout`` or ``HTTP 503``.
+        retry_after_s: Seconds that the venue asked to wait, if it named a time.
+    """
+
+    def __init__(self, message: str, outage: str, retry_after_s: float | None = None) -> None:
+        """Name what couldn't be done, and why.
+
+        Args:
+            message: Stable name of the step that failed.
+            outage: Short public reason.
+            retry_after_s: Seconds that the venue asked to wait.
+        """
+        super().__init__(message)
+        self.outage = outage
+        self.retry_after_s = retry_after_s

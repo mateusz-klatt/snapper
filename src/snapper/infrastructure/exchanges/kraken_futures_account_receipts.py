@@ -28,12 +28,15 @@ from requests import PreparedRequest
 from requests import Request
 from requests import Response
 from requests import Session
+from requests.exceptions import RequestException
 
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_unit_snapshot import EvidenceInstant
 from snapper.core.execution_unit_snapshot import EvidenceUUID
 from snapper.infrastructure.exchanges.contracts import ExecutionObservationContext
 from snapper.infrastructure.exchanges.contracts import PrivateExecutionObservation
+from snapper.infrastructure.exchanges.errors import PrivateReadError
+from snapper.infrastructure.exchanges.errors import PrivateReadFailure
 from snapper.infrastructure.exchanges.futures_native_state_privacy import (
     NativeAccountsBodyPrivacyError,
 )
@@ -42,6 +45,10 @@ from snapper.infrastructure.exchanges.futures_native_state_privacy import (
 )
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyProofReference
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyToken
+from snapper.infrastructure.exchanges.private_read_failure import TIMEOUT_OUTAGE
+from snapper.infrastructure.exchanges.private_read_failure import describe_read_error
+from snapper.infrastructure.exchanges.private_read_failure import describe_refused_body
+from snapper.infrastructure.exchanges.private_read_failure import describe_refused_response
 from snapper.infrastructure.network.egress_context import current_egress_identity
 
 FUTURES_NATIVE_ACCOUNTS_CHANNEL = "kraken_futures.rest.accounts.v1"
@@ -49,13 +56,14 @@ FUTURES_PREPARED_ACCOUNTS_CHANNEL = "kraken_futures.rest.accounts.prepared-key.v
 _ACCOUNTS_PATH = "/derivatives/api/v3/accounts"
 _MAX_ENTITY_BYTES = 8 * 1024 * 1024
 _READ_SECONDS = 30
+_READ_DEADLINE = PrivateReadFailure(outage=TIMEOUT_OUTAGE)
 _ORIGINS = {
     "production": "https://futures.kraken.com",
     "demo": "https://demo-futures.kraken.com",
 }
 
 
-class NativeAccountsTransportError(ValueError):
+class NativeAccountsTransportError(PrivateReadError):
     """A transport cannot establish the selected native account response's public provenance."""
 
 
@@ -166,12 +174,16 @@ def _entity_bytes(response: Response, deadline: float) -> bytes:
     body = bytearray()
     for chunk in response.iter_content(chunk_size=64 * 1024):
         if monotonic() > deadline:
-            raise NativeAccountsTransportError("native_accounts_transport_read_deadline")
+            raise NativeAccountsTransportError(
+                "native_accounts_transport_read_deadline", _READ_DEADLINE
+            )
         if len(body) + len(chunk) > _MAX_ENTITY_BYTES:
             raise NativeAccountsTransportError("native_accounts_transport_entity_too_large")
         body.extend(chunk)
     if monotonic() > deadline:
-        raise NativeAccountsTransportError("native_accounts_transport_read_deadline")
+        raise NativeAccountsTransportError(
+            "native_accounts_transport_read_deadline", _READ_DEADLINE
+        )
     return bytes(body)
 
 
@@ -321,8 +333,20 @@ def _request_guarded_original_response[GuardResultT](
         return response, proof, actual_send_at
     except NativeAccountsTransportError:
         raise
-    except Exception:
-        raise NativeAccountsTransportError("prepared_futures_transport_failed") from None
+    except Exception as error:
+        raise NativeAccountsTransportError(
+            "prepared_futures_transport_failed", describe_read_error(error)
+        ) from None
+
+
+def _guarded_entity_bytes(response: Response, deadline: float) -> bytes:
+    """Read the body, and keep only safe facts if the connection breaks off meanwhile."""
+    try:
+        return _entity_bytes(response, deadline)
+    except RequestException as error:
+        raise NativeAccountsTransportError(
+            "prepared_futures_transport_failed", describe_read_error(error)
+        ) from None
 
 
 class GuardedFuturesAccountsWireReceipt:
@@ -422,8 +446,8 @@ def read_futures_prepared_accounts_wire(
         if response.url != expected_url or response.history:
             raise NativeAccountsTransportError("native_accounts_http_response_route_mismatch")
         if response.status_code != 200:
-            raise NativeAccountsBodyPrivacyError("http_error")
-        entity = _entity_bytes(response, deadline)
+            raise NativeAccountsBodyPrivacyError("http_error", describe_refused_response(response))
+        entity = _guarded_entity_bytes(response, deadline)
         known_auth = tuple(
             value
             for value in (
@@ -434,7 +458,7 @@ def read_futures_prepared_accounts_wire(
             if isinstance(value, str) and value
         )
         if not native_accounts_body_is_classified(entity, known_auth):
-            raise NativeAccountsBodyPrivacyError("source_invalid")
+            raise NativeAccountsBodyPrivacyError("source_invalid", describe_refused_body(entity))
         observed_at = datetime.now(UTC)
         if _routed_session(client, selected) is not session:
             raise NativeAccountsTransportError("native_accounts_transport_changed_during_read")

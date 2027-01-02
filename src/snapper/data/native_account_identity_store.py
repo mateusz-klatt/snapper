@@ -26,6 +26,7 @@ from snapper.core.native_account_identity import native_account_identity_digest
 from snapper.core.native_account_read import native_account_read_attempt_digest
 from snapper.core.native_account_read import native_account_read_family_digest
 from snapper.data.contract_accounting_store import AccountingRepository
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import NativeAccountIdentityProof
 from snapper.data.native_account_read_store import get_bound_native_account_read_attempt
@@ -333,9 +334,26 @@ async def retain_native_account_identity(
 
     Returns:
         The committed public proof, with conflicts visible and exact retries retaining original clocks.
+
+    Raises:
+        DatabaseUnavailableError: The database was lost. The caller works with the venue
+            too, and couldn't tell the two apart otherwise.
     """
     proven = NativeAccountPublicIdentity.model_validate(observation)
     reference = ExecutionEvidenceIdentity.model_validate(identity)
+    with database_outage_boundary():
+        return await _commit_native_account_identity(
+            repository, attempt_public_id, proven, reference
+        )
+
+
+async def _commit_native_account_identity(
+    repository: AccountingRepository,
+    attempt_public_id: str,
+    proven: NativeAccountPublicIdentity,
+    reference: ExecutionEvidenceIdentity,
+) -> BoundNativeAccountIdentityProof:
+    """Store the proof under the wallet's execution fence."""
     async with repository.session() as session:
         await repository._begin_execution_insert_transaction(session)
         await repository._acquire_execution_fence_lock(

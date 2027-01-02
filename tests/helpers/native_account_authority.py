@@ -10,9 +10,14 @@ import sqlite3
 import threading
 from collections.abc import AsyncIterator
 from collections.abc import Callable
+from collections.abc import Iterator
+from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from contextlib import asynccontextmanager
 from contextlib import closing
+from contextlib import contextmanager
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -27,6 +32,7 @@ from requests import Response
 from requests import Session
 from requests.adapters import BaseAdapter
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from urllib3.response import HTTPResponse
 
 import snapper.application.trade.current_futures_inventory as inventory_reader
@@ -120,6 +126,19 @@ class NativeAuthorityClock:
         return self.current
 
 
+@dataclass(frozen=True, slots=True)
+class VenueAnswer:
+    """What a venue sends instead of the expected answer."""
+
+    status: int
+    body: bytes = b""
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+def _no_trouble(_request_url: str) -> None:
+    """Let the venue answer every request as expected."""
+
+
 class NativeAuthorityHttpAdapter(BaseAdapter):
     """Return original local HTTP bytes while observing actual committed attempts and key proofs."""
 
@@ -145,6 +164,7 @@ class NativeAuthorityHttpAdapter(BaseAdapter):
         self.server_offset = timedelta(0)
         self.general_access: NativeKeyAccess = "READ_ONLY"
         self.fail_accounts = False
+        self.trouble: Callable[[str], Exception | VenueAnswer | None] = _no_trouble
         self.block_accounts = False
         self.accounts_entered = threading.Event()
         self.accounts_release = threading.Event()
@@ -201,6 +221,11 @@ class NativeAuthorityHttpAdapter(BaseAdapter):
         key_check = (request.url or "").endswith(_KEY_PATH)
         attempts, proofs = self._observe_committed()
         assert attempts >= 1
+        trouble = self.trouble(request.url or "")
+        if isinstance(trouble, Exception):
+            raise trouble
+        if trouble is not None:
+            return self._answer(request, trouble)
         if key_check:
             body = json.dumps(
                 {
@@ -240,11 +265,18 @@ class NativeAuthorityHttpAdapter(BaseAdapter):
                 + self.profiles
                 + b"}"
             )
+        return self._answer(request, VenueAnswer(200, body))
+
+    def _answer(self, request: PreparedRequest, answer: VenueAnswer) -> Response:
+        """Return an answer as the HTTP library would, with a body that is still unread."""
         response = Response()
-        response.status_code = 200
+        response.status_code = answer.status
+        response.headers.update(answer.headers)
         response.url = request.url or ""
         response.request = request
-        response.raw = HTTPResponse(body=BytesIO(body), status=200, preload_content=False)
+        response.raw = HTTPResponse(
+            body=BytesIO(answer.body), status=answer.status, preload_content=False
+        )
         self.responses.append(response)
         return response
 
@@ -300,6 +332,37 @@ def _new_native_client(
     assert isinstance(session, Session)
     session.mount("https://", adapter)
     return client, selection, session
+
+
+@contextmanager
+def database_lost_after_the_key_check(
+    scenario: NativeAuthorityScenario, monkeypatch: pytest.MonkeyPatch, *, for_good: bool
+) -> Iterator[None]:
+    """Refuse the connection to the database from the moment the venue has checked the key.
+
+    Args:
+        scenario: Owner of the database and of the closed transport.
+        monkeypatch: Puts the connection back afterwards.
+        for_good: Whether the database stays away, or refuses only one connection.
+
+    Yields:
+        Control while the database can be lost.
+    """
+    connect = scenario.repository.session
+    refused = 0
+
+    def connect_or_refuse() -> AbstractAsyncContextManager[AsyncSession]:
+        """Open a session, unless the database is away."""
+        nonlocal refused
+        if scenario.adapter.calls and (for_good or not refused):
+            refused += 1
+            raise ConnectionRefusedError("down")
+        return connect()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scenario.repository, "session", connect_or_refuse)
+        yield
+    assert refused
 
 
 @asynccontextmanager

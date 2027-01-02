@@ -5608,32 +5608,33 @@ class ProcessLauncherService:
         return await self._run_recorder.get_recent_runs(limit=limit, name=name)
 
     async def get_core_health(self) -> HealthStatus:
-        """Report the worse of the CORE process state and the trader's own state.
+        """Report the worse of the CORE process state and what the processes say themselves.
 
         Returns:
             HealthStatus string. "error" also means that a running trader refuses
-            every order until a restart, and "warning" that it refuses single markets.
+            every order until a restart, or that an executor has been starting for
+            more than a minute. "warning" means that the trader refuses single markets.
         """
         processes = await self._get_core_process_health()
-        return max(processes, self._get_trader_health(), key=_HEALTH_FROM_BEST_TO_WORST.index)
+        return max(processes, self._get_reported_health(), key=_HEALTH_FROM_BEST_TO_WORST.index)
 
-    def _get_trader_health(self) -> HealthStatus:
-        """Ask the trader for its own state if it runs in this process.
+    def _get_reported_health(self) -> HealthStatus:
+        """Ask every process that runs here for its own state.
 
-        This only looks at memory, so it isn't cached. Without a trader here, or
-        when the look fails, the state of the processes decides alone.
+        This only looks at memory, so it isn't cached. A process that can't say
+        anything useful is left out.
 
         Returns:
-            The trader's HealthStatus, or "healthy" when there is nothing to add.
+            The worst state that a process reports, or "healthy".
         """
-        trader = self.started_processes.get(TRADER_COORDINATOR_PROCESS)
-        if trader is None:
-            return HealthStatusEnum.HEALTHY
-        try:
-            return trader.get_health()
-        except Exception as exc:
-            logger.warning("Could not read the trader's health: {}", type(exc).__name__)
-            return HealthStatusEnum.HEALTHY
+        worst: HealthStatus = HealthStatusEnum.HEALTHY
+        for name, process in tuple(self.started_processes.items()):
+            try:
+                reported = process.get_health()
+                worst = max(worst, reported, key=_HEALTH_FROM_BEST_TO_WORST.index)
+            except Exception as exc:
+                logger.warning("Could not read the health of '{}': {}", name, type(exc).__name__)
+        return worst
 
     def get_trader_order_refusal(
         self,

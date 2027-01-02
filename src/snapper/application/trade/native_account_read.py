@@ -41,6 +41,7 @@ from snapper.data.contract_accounting_store import _capture_under_fence
 from snapper.data.contract_accounting_store import _insert_receipt
 from snapper.data.contract_accounting_store import _ObservationInsert
 from snapper.data.contract_accounting_store import _same_receipt
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.models import AccountingRawReceipt
 from snapper.data.native_account_identity_store import BoundNativeAccountIdentityProof
 from snapper.data.native_account_identity_store import find_native_account_identity
@@ -50,6 +51,8 @@ from snapper.data.native_account_read_store import NativeAccountReadBindingError
 from snapper.data.native_account_read_store import append_native_account_read_outcome
 from snapper.data.native_account_read_store import begin_native_account_read
 from snapper.data.native_account_read_store import native_account_response_public_id
+from snapper.infrastructure.exchanges.errors import UNEXPLAINED_READ_FAILURE
+from snapper.infrastructure.exchanges.errors import PrivateReadFailure
 from snapper.infrastructure.exchanges.futures_native_state_privacy import (
     NativeAccountsBodyPrivacyError,
 )
@@ -75,6 +78,7 @@ from snapper.infrastructure.exchanges.kraken_futures_account_receipts import (
     require_guarded_accounts_wire,
 )
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyProofReference
+from snapper.infrastructure.exchanges.private_read_failure import read_failure_of
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 
@@ -86,6 +90,15 @@ class _ReadOperation:
     outcome_identity: ExecutionEvidenceIdentity
     raw_identity: ExecutionEvidenceIdentity
     key_identity: ExecutionEvidenceIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class _AccountsRead[OwnerT: NativeAccountReadOwner]:
+    """The stored outcome of a read, with its open owner or with the facts of its failure."""
+
+    outcome: BoundNativeAccountReadOutcome
+    owner: OwnerT | None = None
+    failure: PrivateReadFailure = UNEXPLAINED_READ_FAILURE
 
 
 def _identity(
@@ -283,7 +296,7 @@ async def _read_native_accounts_with_preparation[OwnerT: NativeAccountReadOwner]
     client: KrakenFuturesExchangeClient,
     tracker: SequenceTracker,
     prepare: NativeAccountOwnerPreparation[OwnerT],
-) -> tuple[BoundNativeAccountReadOutcome, OwnerT | None]:
+) -> _AccountsRead[OwnerT]:
     """Share one actual key/account read; callers either close or explicitly transfer its owner token."""
     selection = client.execution_client_selection()
     user = client._user_client
@@ -298,10 +311,7 @@ async def _read_native_accounts_with_preparation[OwnerT: NativeAccountReadOwner]
                 repository, client, operation.attempt, operation.key_identity, user
             )
             if not owner.proof.payload.matches_owner:
-                return (
-                    await _record_failure(repository, operation, "source_invalid"),
-                    None,
-                )
+                return _AccountsRead(await _record_failure(repository, operation, "source_invalid"))
             require_actual_native_user(client, selection, user)
             client._record_rest_call()
             token = owner.require_token()
@@ -316,15 +326,21 @@ async def _read_native_accounts_with_preparation[OwnerT: NativeAccountReadOwner]
             with suppress(Exception):
                 await _record_failure(repository, operation, "cancelled")
             raise
+        except DatabaseUnavailableError:
+            with suppress(Exception):
+                await _record_failure(repository, operation, "transport_error")
+            raise
         except NativeAccountsBodyPrivacyError as refused:
-            return await _record_failure(repository, operation, refused.privacy_reason), None
-        except Exception:
-            return await _record_failure(repository, operation, "transport_error"), None
+            stored = await _record_failure(repository, operation, refused.privacy_reason)
+            return _AccountsRead(stored, failure=refused.failure)
+        except Exception as error:
+            stored = await _record_failure(repository, operation, "transport_error")
+            return _AccountsRead(stored, failure=read_failure_of(error))
         outcome = await _capture_response(repository, operation, receipt)
         if outcome.payload.result.kind != "captured":
-            return outcome, None
+            return _AccountsRead(outcome)
         handed_off = True
-        return outcome, owner
+        return _AccountsRead(outcome, owner)
     finally:
         if not handed_off and owner is not None:
             owner.close()
@@ -334,7 +350,7 @@ async def _read_native_futures_accounts_with_owner(
     repository: AccountingRepository,
     client: KrakenFuturesExchangeClient,
     tracker: SequenceTracker,
-) -> tuple[BoundNativeAccountReadOutcome, PreparedNativeAccountOwner | None]:
+) -> _AccountsRead[PreparedNativeAccountOwner]:
     """Preserve the existing native-v1 owner preparation and runtime token handoff unchanged."""
     return await _read_native_accounts_with_preparation(
         repository, client, tracker, prove_native_account_owner
@@ -356,9 +372,9 @@ async def read_native_futures_accounts(
     Returns:
         Actual captured or failed read outcome; every unhanded transient key token is closed.
     """
-    outcome, owner = await _read_native_futures_accounts_with_owner(repository, client, tracker)
+    read = await _read_native_futures_accounts_with_owner(repository, client, tracker)
     try:
-        return outcome
+        return read.outcome
     finally:
-        if owner is not None:
-            owner.close()
+        if read.owner is not None:
+            read.owner.close()

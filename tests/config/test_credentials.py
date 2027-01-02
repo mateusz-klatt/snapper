@@ -16,6 +16,8 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +25,7 @@ import pytest
 from snapper.config.credentials import CredentialNotFoundError
 from snapper.config.credentials import CredentialResolver
 from snapper.config.credentials import CredentialVersion
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
@@ -260,6 +263,31 @@ class TestCredentialResolverErrors:
                 exchange="kraken",
                 wallet_public_id="not-a-wallet-uuid",
             )
+
+    async def test_only_a_lost_database_is_named_as_one(
+        self,
+        repo: SQLAlchemyRepository,
+        encryption: SettingsEncryptionService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Let the launcher wait for a database, but not for a missing key file.
+
+        Given: A seeded credential, and a decryption that misses its key file.
+        When: The credential is read, first with a reachable database and then without.
+        Then: The first error stays as it is. The second one is named a database outage.
+        """
+        wallet = "00000000-0000-7000-8000-0000000000a6"
+        await _seed_credential(
+            repo, encryption, wallet_public_id=wallet, exchange="kraken", payload={"api_key": "k"}
+        )
+        resolver = CredentialResolver(repo, encryption_service=encryption)
+        monkeypatch.setattr(encryption, "decrypt", MagicMock(side_effect=FileNotFoundError("key")))
+        with pytest.raises(FileNotFoundError):
+            await resolver.get_credentials(exchange="kraken", wallet_public_id=wallet)
+        refused = AsyncMock(side_effect=ConnectionRefusedError("down"))
+        monkeypatch.setattr(repo, "get_active_credential", refused)
+        with pytest.raises(DatabaseUnavailableError):
+            await resolver.get_credentials(exchange="kraken", wallet_public_id=wallet)
 
     @pytest.mark.asyncio
     async def test_default_encryption_service_falls_back_to_singleton(

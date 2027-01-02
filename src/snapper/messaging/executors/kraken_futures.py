@@ -47,6 +47,8 @@ from typing import Final
 from typing import Literal
 from typing import cast
 
+from loguru import logger
+
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.funding import KeeperFundingReader
 from snapper.application.futures_keeper.funding import KrakenFundingSource
@@ -60,6 +62,7 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
+from snapper.infrastructure.exchanges.errors import VenueUnavailableError
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -68,6 +71,14 @@ from snapper.infrastructure.exchanges.kraken_futures_keeper_history import Krake
 from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
+
+_FIRST_PASS_PATIENCE_S: Final = 10.0
+"""Longest time that commands wait for the first pass of the futures loop.
+
+A command may leave only within seconds of its signal, so this can't be much longer."""
+
+_STOP_POLL_S: Final = 0.1
+"""Pause in which a handler that must not begin looks whether the executor is down."""
 
 _KEEPER_PASS_LIMIT: Final[timedelta] = timedelta(minutes=5)
 """Age of the futures loop's last pass from which the heartbeat warns.
@@ -124,11 +135,14 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         Inherits all attributes from ExchangeExecutorService.
         LATE_ACCEPTANCE_S: Kraken accepts an order until the deadline sent with it.
             The rest covers a difference between Kraken's clock and ours, as on spot.
+        UNFINISHED_START_RISK: Without this executor the futures loop can't close a
+            position at its time.
     """
 
     LATE_ACCEPTANCE_S: ClassVar[float] = (
         ORDER_DEADLINE + timedelta(seconds=MIN_SETTLEMENT_DELAY_SECONDS)
     ).total_seconds()
+    UNFINISHED_START_RISK: ClassVar[str] = ". A timed close can be overdue"
 
     def _late_acceptance_s(self, order: OrderRequestData) -> float:
         """Return how long Kraken may still accept an order whose answer got lost.
@@ -144,6 +158,7 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         return 0.0 if order.reduce_only else self.LATE_ACCEPTANCE_S
 
     _futures_keeper: FuturesTargetKeeper | None = None
+    _commands_overtook_loop = False
     _futures_funding: KeeperFundingReader | None = None
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
@@ -177,9 +192,14 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         return tasks
 
     async def _prepare_connected_execution_source(self, exchange_name: OrderExchange) -> None:
-        """Page for a changed account even when the existing native startup guard refuses it."""
+        """Page for a changed account even when the existing native startup guard refuses it.
+
+        A venue that is away says nothing about the account, so the start only waits for it.
+        """
         try:
             await super()._prepare_connected_execution_source(exchange_name)
+        except VenueUnavailableError:
+            raise
         except Exception:
             repository, settings, client = (
                 self.repository,
@@ -197,6 +217,30 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
                     )
                     await tables.note_startup_account_mismatch(_our_clock())
             raise
+
+    async def _order_handler(self) -> None:
+        """Let the futures loop make its first pass before any command, if it is quick.
+
+        While the executor was away, the loop couldn't close a position at its time. That
+        close goes before new orders. A pass that couldn't read a position doesn't count.
+        This is best effort: a loop that gets no answer doesn't hold up the commands for
+        long, because one of them can be an exit. Then new orders go before the close too.
+
+        A stop ends the wait, and no command is carried out after it. The handler only
+        waits for the end of the executor then, so that nobody starts it again.
+        """
+        keeper = self._futures_keeper
+        if keeper is not None and not await keeper.wait_for_first_pass(_FIRST_PASS_PATIENCE_S):
+            while self.running:
+                await asyncio.sleep(_STOP_POLL_S)
+            return
+        self._commands_overtook_loop = keeper is not None and not keeper.has_made_a_pass
+        if self._commands_overtook_loop:
+            logger.warning(
+                f"[kraken_futures] After {_FIRST_PASS_PATIENCE_S:g}s the futures loop has not made a "
+                "complete pass yet. Commands go on now, also before an overdue close"
+            )
+        await super()._order_handler()
 
     async def stop(self) -> None:
         """End the futures loop first, then the executor.
@@ -240,6 +284,8 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         age = _our_clock() - keeper.passed_at
         if age >= _KEEPER_PASS_LIMIT:
             reasons.append(f"futures keeper: last pass {age.total_seconds():.0f}s ago")
+        if self._commands_overtook_loop and not keeper.has_made_a_pass:
+            reasons.append("futures keeper: no complete pass yet, commands don't wait for it")
         reasons.extend(f"futures keeper: {problem}" for problem in keeper.problems)
         return reasons
 

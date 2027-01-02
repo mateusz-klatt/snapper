@@ -60,6 +60,9 @@ DEGRADED_REVIEWS_UNANSWERED: Final[str] = "reviews_unanswered"
 DEGRADED_SIGNAL_WRITE_HUNG: Final[str] = "signal_write_hung"
 """The database didn't answer in time while a strategy stored a signal."""
 
+DEGRADED_START_UNFINISHED: Final[str] = "start_unfinished"
+"""An executor has been starting for more than a minute and carries out no command yet."""
+
 DEGRADED_TICK_PERSISTENCE_LOSS: Final[str] = "tick_persistence_loss"
 """The tick persistence writer dropped quote rows due to queue overflow or flush failure."""
 

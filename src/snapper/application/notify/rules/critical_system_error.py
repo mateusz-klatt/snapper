@@ -22,6 +22,7 @@ from snapper.core.degraded_codes import DEGRADED_NO_MARKET_VIEW
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.degraded_codes import DEGRADED_REVIEWER_OFFLINE
 from snapper.core.degraded_codes import DEGRADED_REVIEWS_UNANSWERED
+from snapper.core.degraded_codes import DEGRADED_START_UNFINISHED
 from snapper.core.degraded_codes import RECOVERED_CODE_META_KEY
 from snapper.core.degraded_codes import RECOVERED_REASON_META_KEY
 from snapper.core.degraded_codes import RECOVERY_REPORTED_CODES
@@ -78,6 +79,7 @@ _CODES_WITH_REASON: Final[frozenset[str]] = frozenset(
         DEGRADED_NO_MARKET_VIEW,
         DEGRADED_REVIEWER_OFFLINE,
         DEGRADED_REVIEWS_UNANSWERED,
+        DEGRADED_START_UNFINISHED,
     }
 )
 """Codes whose alert text also shows the reported reason."""

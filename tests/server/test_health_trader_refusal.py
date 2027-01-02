@@ -1,8 +1,9 @@
-"""Show on the health endpoint that the trader refuses orders until a restart."""
+"""Show on the health endpoint what the trader and the executors say about themselves."""
 
 import asyncio
 from datetime import UTC
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -20,6 +21,8 @@ from snapper.application.process_manager.models import RegisterableProcess
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository_types import TradeProjectionCheckpointRow
+from snapper.messaging.executors import patient_start
+from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
 from snapper.server.app import create_app
 from tests.application.notify.test_recovery_refusal_paging import _LIVE_SHARD
 from tests.application.notify.test_recovery_refusal_paging import _PAPER_SHARD
@@ -116,6 +119,30 @@ async def test_refusal_shows_while_the_trader_trades(
     server.run_trader(await _trading(monkeypatch, _checkpoint(_PAPER_SHARD)))
     answers.append(await server.status())
     assert answers == ["healthy", expected, "healthy"]
+
+
+async def test_an_executor_that_is_still_starting_after_a_minute_is_an_error(
+    server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Show that an executor waits for its venue, and that the waiting is over.
+
+    Given: An executor whose start isn't finished, and a process that fails when it is asked.
+    When: The endpoint is asked after 59 seconds, after 60, and when the start has ended.
+    Then: Only the second answer is an error, and the failing process breaks nothing.
+    """
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(patient_start, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    executor = KrakenFuturesOrderExecutor()
+    executor._patient_start.begin()
+    silent = MagicMock(get_health=MagicMock(side_effect=RuntimeError))
+    server.launcher.started_processes.update({"silent": silent, "executor": executor})
+    answers = []
+    for clock.now in (59.0, 60.0):
+        answers.append(await server.status())
+    executor._patient_start.end()
+    answers.append(await server.status())
+    assert answers == ["healthy", "error", "healthy"]
+    assert silent.get_health.call_count == 3
 
 
 @pytest.mark.parametrize("broker_runs", [True, False])
