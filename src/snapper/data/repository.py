@@ -18274,7 +18274,7 @@ class SQLAlchemyRepository(Repository):
         start: datetime,
         end_exclusive: datetime,
         as_of: datetime,
-    ) -> Select[Any]:
+    ) -> Select[*tuple[Any, ...]]:
         """Read a bounded batch of native instruments and candles in one snapshot."""
         native_symbol = Symbol.native_symbol
         targets = (

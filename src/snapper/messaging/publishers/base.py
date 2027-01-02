@@ -1010,8 +1010,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_consumer_tasks: list[asyncio.Task[None]] = []
         self._initialize_completion_state()
         self._candle_flush_loop_task: asyncio.Task[None] | None = None
-        self._candle_seed_task: asyncio.Task[None] | None = None
-        self._candle_seed_as_of: datetime | None = None
         self._candle_repair_loop_task: asyncio.Task[None] | None = None
         self._pending_candle_repairs, self._unprotected_candle_repairs = (
             collections.OrderedDict(),
@@ -1048,6 +1046,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
 
     def _initialize_candle_write_tracking(self) -> None:
         """Initialize exact candle write identities, repair acknowledgements, retry timing and loss counts."""
+        self._candle_seed_task: asyncio.Task[None] | None = None
+        self._candle_seed_as_of: datetime | None = None
+        self._deferred_seed_minute_writes: dict[_LateCandleDropKey, int] = {}
         self._candle_writer_backoff_s: float = _WRITER_RECONNECT_INITIAL_BACKOFF_S
         self._next_candle_write_sequence: int = 0
         self._candle_write_sequence_by_row_id: dict[int, _TrackedCandleWrite] = {}
@@ -2119,6 +2120,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         await self._await_shutdown_task(self._candle_seed_task)
         self._candle_seed_task = None
         self._candle_seed_as_of = None
+        self._clear_deferred_seed_minute_writes()
         if self._candle_flush_loop_task is not None:
             self._candle_flush_loop_task.cancel()
         await self._await_shutdown_task(self._candle_flush_loop_task)
@@ -3926,6 +3928,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         sequence = self._pop_candle_write_sequence(row)
         if sequence is not None:
+            self._forget_deferred_seed_minute_write(sequence)
             self._resolve_candle_repair_output(sequence, committed=False)
             self._drop_uncommitted_candle_write_dependents(sequence)
         return sequence
@@ -4393,6 +4396,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     f"minute={dropped.minute.isoformat()}"
                 )
             self._set_pending_late_candle_drop(key, _PendingLateCandleDrop())
+            self._bind_deferred_seed_late_drop(key)
 
     def _record_seeded_incomplete_window_repairs(
         self, windows: list[SeededIncompleteWindow]
@@ -4420,12 +4424,56 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if row["timeframe"] != "1m" or not row["complete"]:
                 continue
             late_key = _LateCandleDropKey(item.native_symbol, row["open_at"])
+            self._record_deferred_seed_minute_write(late_key, item.sequence)
             pending = self._pending_late_candle_drops.get(late_key)
             if pending is None:
                 continue
             self._replace_candle_write_sequence_reference(pending.write_sequence, item.sequence)
             pending.write_sequence = item.sequence
             self._schedule_late_candle_repairs(late_key, item.sequence)
+
+    def _record_deferred_seed_minute_write(
+        self, late_key: _LateCandleDropKey, sequence: int
+    ) -> None:
+        """Retain complete 1m write sequences arriving while startup replay is pending."""
+        aggregator = self._candle_aggregator
+        if not (
+            isinstance(aggregator, DeferredCandleAggregator) and aggregator.seed_replay_pending
+        ):
+            return
+        previous = self._deferred_seed_minute_writes.get(late_key)
+        self._replace_candle_write_sequence_reference(previous, sequence)
+        self._deferred_seed_minute_writes[late_key] = sequence
+
+    def _bind_deferred_seed_late_drop(self, late_key: _LateCandleDropKey) -> None:
+        """Bind a replayed late drop to a 1m correction enqueued or committed during seed."""
+        sequence = self._deferred_seed_minute_writes.get(late_key)
+        if sequence is None:
+            return
+        pending = self._pending_late_candle_drops[late_key]
+        self._replace_candle_write_sequence_reference(pending.write_sequence, sequence)
+        pending.write_sequence = sequence
+        self._schedule_late_candle_repairs(late_key, sequence)
+
+    def _forget_deferred_seed_minute_write(self, sequence: int) -> None:
+        """Drop deferred seed write bindings whose 1m row left the queue uncommitted."""
+        expired = [
+            key
+            for key, tracked_seq in self._deferred_seed_minute_writes.items()
+            if tracked_seq == sequence
+        ]
+        for key in expired:
+            del self._deferred_seed_minute_writes[key]
+            self._replace_candle_write_sequence_reference(sequence, None)
+
+    def _clear_deferred_seed_minute_writes(self) -> None:
+        """Release all deferred seed 1m write references once startup replay finishes."""
+        if not self._deferred_seed_minute_writes:
+            return
+        sequences = list(self._deferred_seed_minute_writes.values())
+        self._deferred_seed_minute_writes.clear()
+        for sequence in sequences:
+            self._replace_candle_write_sequence_reference(sequence, None)
 
     def _schedule_late_candle_repairs(
         self, late_key: _LateCandleDropKey, required_sequence: int
@@ -6578,6 +6626,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 type(exc).__name__,
             )
             return
+        finally:
+            self._clear_deferred_seed_minute_writes()
         logger.info(
             "{}: higher candle seed finished with {} symbols and {} rows in {:.2f}s",
             self._get_exchange_name(),
@@ -6604,8 +6654,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             candles, voided = effects
             self._recover_voided_candle_windows([_CandleRepairKey(*key) for key in voided])
             self._drain_aggregator_repair_signals()
-            for timeframe, candle in candles:
+            for index, (timeframe, candle) in enumerate(candles):
                 if aggregator.seed_replay_invalidated:
+                    self._recover_voided_candle_windows(
+                        [
+                            _CandleRepairKey(pending.symbol, pending_tf, pending.interval_begin)
+                            for pending_tf, pending in candles[index:]
+                        ]
+                    )
                     raise RuntimeError("higher candle seed input buffer lost continuity")
                 await self._publish_synthesized_candle(candle, exchange, timeframe)
             replayed += 1

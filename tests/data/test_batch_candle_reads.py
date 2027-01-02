@@ -30,8 +30,11 @@ from snapper.application.services.market_cache import MarketCacheService
 from snapper.application.services.market_persist_policy import MarketPersistPolicy
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Candle
+from snapper.data.models import Instrument
 from snapper.data.models import Symbol
+from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import CandleUpsertRow
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 from snapper.messaging.schemas.data import CandleData
 
@@ -80,7 +83,7 @@ def _candle_rows(
     *,
     timeframe: str = "1m",
     first_open_at: datetime = _BASE_TS,
-) -> list[dict[str, object]]:
+) -> list[CandleUpsertRow]:
     """Build ``count`` consecutive one-minute candle rows for upsert.
 
     Args:
@@ -498,6 +501,108 @@ async def test_seed_rejects_duplicate_visible_minute(tmp_path: Path) -> None:
                 await anext(reader)
     finally:
         await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_seed_reads_handle_empty_range_ambiguous_identity_and_scalar_fallback(
+    tmp_path: Path,
+) -> None:
+    """Cover empty windows, temporally ambiguous instruments, and base Repository fallback.
+
+    Given: A SQLite repository and a scalar Repository stub implementing ``get_candles``.
+    When: ``iter_candle_seed_rows`` runs with inverted bounds, overlapping active instruments,
+        normal scalar results, and duplicate scalar minutes.
+    Then: Inverted bounds yield nothing, ambiguous instruments raise, and the base fallback
+        yields non-empty symbols while rejecting duplicates.
+    """
+    repo = await _repo(tmp_path)
+    try:
+        as_of = datetime.now(UTC)
+        empty = [
+            item
+            async for item in repo.iter_candle_seed_rows(
+                ["BTC-USD"], "kraken", _BASE_TS, _BASE_TS, as_of
+            )
+        ]
+        assert empty == []
+
+        symbol_pid = await resolve_symbol_public_id(repo, "BTC-USD", as_of=as_of)
+        if symbol_pid is None:
+            await _instrument(repo, "BTC-USD")
+            symbol_pid = await resolve_symbol_public_id(repo, "BTC-USD", as_of=datetime.now(UTC))
+        assert symbol_pid is not None
+        as_of = datetime.now(UTC)
+        async with repo.session() as session, session.begin():
+            session.add(
+                Instrument(
+                    public_id="00000000-0000-7000-8000-000000000099",
+                    symbol_public_id=symbol_pid,
+                    exchange="kraken",
+                    timestamp=as_of - timedelta(seconds=5),
+                    known_to=as_of + timedelta(seconds=10),
+                    session_id="test-session",
+                    sequence_id=99,
+                )
+            )
+        async with aclosing(
+            repo.iter_candle_seed_rows(
+                ["BTC-USD"], "kraken", _BASE_TS, _BASE_TS + timedelta(minutes=1), as_of
+            )
+        ) as reader:
+            with pytest.raises(RuntimeError, match="temporally ambiguous"):
+                await anext(reader)
+    finally:
+        await repo.engine.dispose()
+
+    row_a = _candle_rows("inst-a", 1)[0]
+
+    class _ScalarRepo:
+        """Minimal repository double exercising Repository.iter_candle_seed_rows."""
+
+        def __init__(self, rows_by_symbol: dict[str, list[CandleUpsertRow]]) -> None:
+            """Store canned candle lists keyed by native symbol."""
+            self._rows = rows_by_symbol
+
+        async def get_candles(
+            self,
+            symbol: str,
+            _timeframe: str,
+            _start: datetime,
+            _end: datetime,
+            _exchange: object,
+            _as_of: datetime,
+        ) -> list[CandleUpsertRow]:
+            """Return canned candle rows for the requested symbol."""
+            return self._rows.get(symbol, [])
+
+    scalar: Any = _ScalarRepo({"BTC-USD": [row_a], "EMPTY-USD": []})
+    as_of = datetime.now(UTC)
+    assert [
+        item
+        async for item in Repository.iter_candle_seed_rows(
+            scalar, ["BTC-USD"], "kraken", _BASE_TS, _BASE_TS, as_of
+        )
+    ] == []
+    assert [
+        item
+        async for item in Repository.iter_candle_seed_rows(
+            scalar,
+            ["BTC-USD", "EMPTY-USD", "BTC-USD"],
+            "kraken",
+            _BASE_TS,
+            _BASE_TS + timedelta(minutes=1),
+            as_of,
+        )
+    ] == [("BTC-USD", [row_a])]
+
+    dup_scalar: Any = _ScalarRepo({"BTC-USD": [row_a, row_a]})
+    async with aclosing(
+        Repository.iter_candle_seed_rows(
+            dup_scalar, ["BTC-USD"], "kraken", _BASE_TS, _BASE_TS + timedelta(minutes=1), as_of
+        )
+    ) as dup_reader:
+        with pytest.raises(RuntimeError, match="duplicate visible minutes"):
+            await anext(dup_reader)
 
 
 @pytest.mark.asyncio
