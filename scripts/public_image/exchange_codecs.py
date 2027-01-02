@@ -29,13 +29,25 @@ _FUTURES_FILL: dict[str, object] = {
 
 
 def require(condition: bool, message: str) -> None:
-    """Keep the smoke assertions active even under Python optimization."""
+    """Keep the smoke assertions active even under Python optimization.
+
+    Args:
+        condition: Boolean invariant that must hold.
+        message: Error message raised when the invariant fails.
+    """
     if not condition:
         raise RuntimeError(message)
 
 
 def response(payload: dict[str, object]) -> requests.Response:
-    """Build a real Response with an in-memory JSON body."""
+    """Build a real Response with an in-memory JSON body.
+
+    Args:
+        payload: JSON-serializable response body dictionary.
+
+    Returns:
+        HTTP 200 response carrying the encoded payload.
+    """
     reply = requests.Response()
     reply.status_code = 200
     reply.encoding = "utf-8"
@@ -81,7 +93,13 @@ async def check_websocket(
     transport: str,
     frame: dict[str, object],
 ) -> None:
-    """Replace only the dial and socket I/O, then wait for the real SDK's decoded callback."""
+    """Replace only the dial and socket I/O, then wait for the real SDK's decoded callback.
+
+    Args:
+        client_type: Kraken Spot or Futures WebSocket client class to test.
+        transport: Dotted patch target for the WebSocket connector function.
+        frame: Synthetic JSON message frame offered to the client.
+    """
     received = asyncio.get_running_loop().create_future()
     closing = asyncio.Event()
     offered = False
@@ -141,7 +159,11 @@ async def check_websockets() -> None:
 
 
 def main() -> int:
-    """Run all offline REST and WebSocket codec checks."""
+    """Run all offline REST and WebSocket codec checks.
+
+    Returns:
+        Zero exit status once every codec check succeeds.
+    """
     check_rest()
     asyncio.run(check_websockets())
     return 0
