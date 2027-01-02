@@ -2315,10 +2315,11 @@ snapper futures-keeper round-fee --wallet WALLET_ID --instrument ETH-USD-PERP --
 ```
 
 - **`round-fee`** compares the estimated fee of one finished live round with
-    its verified Kraken fee. Use the keeper plan's trading date and add
-    `--round-number N` for a manual round. It uses the wallet's stored Kraken
-    Futures credential and that credential's environment. The JSON reports
-    `history_access_denied` and a `null` real fee if Kraken refuses access.
+    the fee that Kraken's account log has booked. Use the keeper plan's trading
+    date and add `--round-number N` for a manual round. It uses the wallet's stored
+    Kraken Futures credential and that credential's environment. `real_fee_status`
+    says why the real fee is `null`, for example `history_access_denied` if Kraken
+    refuses access.
     If the keeper finished a round with an unknown result, the command skips
     credential and history lookups. It returns `unknown` and a `null` real fee.
     The estimate covers only the executions recorded in the journal.
