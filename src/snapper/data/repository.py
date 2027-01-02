@@ -73,6 +73,7 @@ import time
 import weakref
 from abc import ABC
 from abc import abstractmethod
+from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -6739,6 +6740,42 @@ class Repository(ABC):
             List of matching candle rows ordered by ``open_at``.
         """
         ...
+
+    async def iter_candle_seed_rows(
+        self,
+        symbols: Sequence[str],
+        exchange: AllExchange,
+        start: datetime,
+        end_exclusive: datetime,
+        as_of: datetime,
+    ) -> AsyncGenerator[tuple[str, list[CandleRow]]]:
+        """Read visible 1m rows for a restart without hiding provisional rows.
+
+        The fallback keeps scalar repositories compatible. SQL repositories resolve
+        native symbols and read their candles in bounded, set-based queries.
+
+        Args:
+            symbols: Native symbols to seed. Repeated requests count once.
+            exchange: Venue whose active instruments own the candles.
+            start: Inclusive lower bound on candle opens.
+            end_exclusive: Exclusive upper bound on candle opens.
+            as_of: Knowledge horizon shared by the catalog and candle reads.
+
+        Yields:
+            One entry per symbol with candles, each in ascending opening order.
+
+        Raises:
+            RuntimeError: When the visible history contains a duplicate candle.
+        """
+        if start >= end_exclusive:
+            return
+        end = end_exclusive - timedelta(microseconds=1)
+        for symbol in dict.fromkeys(symbols):
+            rows = await self.get_candles(symbol, "1m", start, end, exchange, as_of)
+            if any(before["open_at"] == after["open_at"] for before, after in pairwise(rows)):
+                raise RuntimeError("candle seed contains duplicate visible minutes")
+            if rows:
+                yield symbol, rows
 
     @abstractmethod
     async def get_candle_window_for_active_symbol(
@@ -18245,6 +18282,125 @@ class SQLAlchemyRepository(Repository):
                 }
                 for r in rows
             ]
+
+    _CANDLE_SEED_SYMBOL_BATCH_SIZE: Final[int] = 128
+
+    @staticmethod
+    def _candle_seed_statement(
+        symbols: Sequence[str],
+        exchange: AllExchange,
+        start: datetime,
+        end_exclusive: datetime,
+        as_of: datetime,
+    ) -> Select[*tuple[Any, ...]]:
+        """Read a bounded batch of native instruments and candles in one snapshot."""
+        native_symbol = Symbol.native_symbol
+        targets = (
+            select(
+                native_symbol.label("native_symbol"),
+                Instrument.public_id.label("instrument_public_id"),
+                func.count().over(partition_by=native_symbol).label("candidate_count"),
+            )
+            .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+            .where(
+                native_symbol.in_(symbols),
+                Instrument.exchange == exchange,
+                *where_active(Symbol, as_of),
+                *where_active(Instrument, as_of),
+            )
+            .cte("candle_seed_targets")
+        )
+        return (
+            select(
+                targets.c.native_symbol,
+                targets.c.candidate_count,
+                Candle.open_at,
+                Candle.timeframe,
+                Candle.open,
+                Candle.high,
+                Candle.low,
+                Candle.close,
+                Candle.volume,
+                Candle.vwap,
+                Candle.trades,
+                Candle.source,
+                Candle.complete,
+                Candle.public_id,
+                Candle.timestamp,
+                Candle.session_id,
+                Candle.sequence_id,
+            )
+            .select_from(targets)
+            .outerjoin(
+                Candle,
+                and_(
+                    targets.c.candidate_count == 1,
+                    Candle.instrument_public_id == targets.c.instrument_public_id,
+                    Candle.timeframe == "1m",
+                    Candle.open_at >= start,
+                    Candle.open_at < end_exclusive,
+                    *where_active(Candle, as_of),
+                ),
+            )
+            .order_by(targets.c.native_symbol, Candle.open_at, Candle.id)
+            .execution_options(yield_per=_HIGH_CARDINALITY_STREAM_CHUNK_SIZE)
+        )
+
+    async def iter_candle_seed_rows(
+        self,
+        symbols: Sequence[str],
+        exchange: AllExchange,
+        start: datetime,
+        end_exclusive: datetime,
+        as_of: datetime,
+    ) -> AsyncGenerator[tuple[str, list[CandleRow]]]:
+        """Stream restart rows with one set-based query per bounded symbol batch.
+
+        Args:
+            symbols: Native symbols to seed. Repeated requests count once.
+            exchange: Venue whose active instruments own the candles.
+            start: Inclusive lower bound on candle opens.
+            end_exclusive: Exclusive upper bound on candle opens.
+            as_of: Knowledge horizon shared by the catalog and candle reads.
+
+        Yields:
+            One entry per symbol with candles, each in ascending opening order.
+
+        Raises:
+            RuntimeError: When a symbol has ambiguous ownership or candle rows.
+            ValueError: When a bound is missing its timezone.
+        """
+        start, end_exclusive, as_of = map(
+            self._aware_missing_candle_time, (start, end_exclusive, as_of)
+        )
+        if start >= end_exclusive:
+            return
+        unique_symbols = tuple(dict.fromkeys(symbols))
+        for batch in batched(unique_symbols, self._CANDLE_SEED_SYMBOL_BATCH_SIZE, strict=False):
+            statement = self._candle_seed_statement(batch, exchange, start, end_exclusive, as_of)
+            async with self.session() as session:
+                stream = await session.stream(statement)
+                try:
+                    symbol = ""
+                    candles: list[CandleRow] = []
+                    async for row in stream:
+                        if row.candidate_count != 1:
+                            raise RuntimeError(
+                                "candle seed target identity is temporally ambiguous"
+                            )
+                        if row.open_at is None:
+                            continue
+                        if row.native_symbol != symbol:
+                            if candles:
+                                yield symbol, candles
+                            symbol, candles = row.native_symbol, []
+                        if candles and row.open_at == candles[-1]["open_at"]:
+                            raise RuntimeError("candle seed contains duplicate visible minutes")
+                        candles.append(_candle_row_from_result(row))
+                    if candles:
+                        yield symbol, candles
+                finally:
+                    await stream.close()
 
     async def get_candle_window_for_active_symbol(
         self,
