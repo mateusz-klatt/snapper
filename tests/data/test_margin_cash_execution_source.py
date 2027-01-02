@@ -160,13 +160,22 @@ async def test_exact_interval_preserves_raw_trade_evidence_and_historical_levera
 
     Given: Two in-range Kraken Spot fills and copies in foreign scopes.
     When: Accessing an interval at the known order version before a later revision.
-    Then: The receipt preserves private execution refids, amount spellings and leverage.
+    Then: The receipt preserves refids, amount spellings, historical leverage and native
+        trade identities, including missing native fields on the older fill.
     """
     order, instrument, symbol = _lineage()
     order.known_to = _NEXT
     order.leverage = 2
+    order.exchange_order_id = "OABCDE-12345-678901"
     newer = _order()
     newer.timestamp = _NEXT
+    newer.exchange_order_id = "OABCDE-12345-678902"
+    legacy_order = _order(_UNRELATED_ID, leverage=2)
+    legacy = _execution(2)
+    legacy.order_public_id = legacy_order.public_id
+    legacy.trade_id = None
+    native = _execution(3)
+    native.executed_at = _START - timedelta(seconds=1)
     foreign = _execution(2)
     foreign.wallet_public_id = str(uuid7())
     foreign.order_public_id = str(uuid7())
@@ -183,9 +192,10 @@ async def test_exact_interval_preserves_raw_trade_evidence_and_historical_levera
                 instrument,
                 symbol,
                 newer,
-                _execution(3),
+                legacy_order,
+                native,
                 _execution(1),
-                _execution(2),
+                legacy,
                 _execution(4),
                 foreign,
                 paper,
@@ -210,8 +220,14 @@ async def test_exact_interval_preserves_raw_trade_evidence_and_historical_levera
             fee_asset="EUR",
             numeric_provenance="venue_raw",
             leverage=2,
+            venue_order_id=expected_order_id,
+            trade_id=expected_trade_id,
+            executed_at=expected_executed_at,
         )
-        for sequence in (2, 3)
+        for sequence, expected_order_id, expected_trade_id, expected_executed_at in (
+            (2, None, None, None),
+            (3, "OABCDE-12345-678901", "108590200", _START - timedelta(seconds=1)),
+        )
     )
 
 
