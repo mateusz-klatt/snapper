@@ -5,14 +5,16 @@ import hashlib
 import json
 import re
 import tarfile
+import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from audit import blob_path
-from audit import member
-from audit import read_json
-from audit import write_json
+from scripts.public_image.audit import _safe_workspace_path
+from scripts.public_image.audit import blob_path
+from scripts.public_image.audit import member
+from scripts.public_image.audit import read_json
+from scripts.public_image.audit import write_json
 
 _INDEX = "application/vnd.oci.image.index.v1+json"
 _MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -28,11 +30,22 @@ _IN_TOTO = "application/vnd.in-toto+json"
 _PROVENANCE = "https://slsa.dev/provenance/v0.2"
 _SPDX = "https://spdx.dev/Document"
 _BLOB_NAME = re.compile(r"blobs/sha256/[0-9a-f]{64}")
+_OCI_LAYOUT_FILE = "oci-layout"
+_INDEX_FILE = "index.json"
+_ARCHITECTURE = "architecture"
+_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+_VERSION_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 _LAYOUT = {"imageLayoutVersion": "1.0.0"}
 
 
 def _check_archive_paths(archive: tarfile.TarFile) -> None:
-    """Allow only unique regular OCI files and the two standard directories."""
+    """Allow only unique regular OCI files and the two standard directories.
+
+    Args:
+        archive: Open OCI tar archive to inspect.
+    """
     seen: set[str] = set()
     for entry in archive:
         name = entry.name
@@ -43,14 +56,23 @@ def _check_archive_paths(archive: tarfile.TarFile) -> None:
             continue
         if not (entry.isfile() and entry.sparse is None):
             raise ValueError(f"Unexpected OCI archive entry type at {name!r}")
-        if name not in {"oci-layout", "index.json"} and not _BLOB_NAME.fullmatch(name):
+        if name not in {_OCI_LAYOUT_FILE, _INDEX_FILE} and not _BLOB_NAME.fullmatch(name):
             raise ValueError(f"Unexpected OCI archive path {name!r}")
 
 
 def _verify_blob(
     archive: tarfile.TarFile, descriptor: dict[str, Any], output: Path | None = None
 ) -> str:
-    """Verify a local descriptor and copy its bytes when included in the release graph."""
+    """Verify a local descriptor and copy its bytes when included in the release graph.
+
+    Args:
+        archive: Open OCI tar archive containing the blob.
+        descriptor: OCI content descriptor to validate.
+        output: Optional destination OCI layout directory for writing verified blobs.
+
+    Returns:
+        Relative blob path inside the OCI layout.
+    """
     name = blob_path(descriptor["digest"])
     size = descriptor["size"]
     if "urls" in descriptor or "data" in descriptor:
@@ -71,7 +93,14 @@ def _verify_blob(
 
 
 def _index_manifests(index: dict[str, Any]) -> list[dict[str, Any]]:
-    """Read one standard OCI index without an external subject or artifact."""
+    """Read one standard OCI index without an external subject or artifact.
+
+    Args:
+        index: Parsed OCI image index dictionary.
+
+    Returns:
+        Non-empty list of manifest descriptors from the index.
+    """
     if index.get("mediaType", _INDEX) != _INDEX or index.get("schemaVersion") != 2:
         raise ValueError("Expected a version 2 OCI index")
     if "subject" in index or "artifactType" in index:
@@ -83,10 +112,20 @@ def _index_manifests(index: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _platform_manifests(archive: tarfile.TarFile) -> list[dict[str, Any]]:
-    """Resolve the single exporter wrapper when present."""
-    if read_json(archive, "oci-layout").get("imageLayoutVersion") != _LAYOUT["imageLayoutVersion"]:
+    """Resolve the single exporter wrapper when present.
+
+    Args:
+        archive: Open OCI tar archive to read.
+
+    Returns:
+        List of manifest descriptors describing the native image and attestations.
+    """
+    if (
+        read_json(archive, _OCI_LAYOUT_FILE).get("imageLayoutVersion")
+        != _LAYOUT["imageLayoutVersion"]
+    ):
         raise ValueError("Expected OCI image layout version 1.0.0")
-    entries = _index_manifests(read_json(archive, "index.json"))
+    entries = _index_manifests(read_json(archive, _INDEX_FILE))
     if len(entries) == 1 and entries[0]["mediaType"] == _INDEX:
         inner = _verify_blob(archive, entries[0])
         return _index_manifests(read_json(archive, inner))
@@ -96,7 +135,16 @@ def _platform_manifests(archive: tarfile.TarFile) -> list[dict[str, Any]]:
 def _manifest(
     archive: tarfile.TarFile, descriptor: dict[str, Any], output: Path
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Check a legacy OCI image manifest and its local image configuration."""
+    """Check a legacy OCI image manifest and its local image configuration.
+
+    Args:
+        archive: Open OCI tar archive containing the manifest and config blobs.
+        descriptor: OCI manifest descriptor to verify and copy.
+        output: Destination OCI layout directory.
+
+    Returns:
+        Tuple of parsed image configuration dictionary and non-empty layer descriptors.
+    """
     if descriptor["mediaType"] != _MANIFEST:
         raise ValueError("Expected an OCI image manifest descriptor")
     name = _verify_blob(archive, descriptor, output)
@@ -116,8 +164,15 @@ def _manifest(
 
 
 def _platform(document: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Return the operating system and CPU declared in a descriptor or image config."""
-    return document.get("os"), document.get("architecture")
+    """Return the operating system and CPU declared in a descriptor or image config.
+
+    Args:
+        document: OCI descriptor platform mapping or image config mapping.
+
+    Returns:
+        Two-tuple of ``(os, architecture)`` values.
+    """
+    return document.get("os"), document.get(_ARCHITECTURE)
 
 
 def _native_manifest(
@@ -126,9 +181,16 @@ def _native_manifest(
     expected: dict[str, str],
     output: Path,
 ) -> None:
-    """Verify platform and release labels, and copy every native filesystem layer."""
+    """Verify platform and release labels, and copy every native filesystem layer.
+
+    Args:
+        archive: Open OCI tar archive containing the native image.
+        descriptor: Native image manifest descriptor.
+        expected: Expected architecture, revision, and version metadata.
+        output: Destination OCI layout directory.
+    """
     config, layers = _manifest(archive, descriptor, output)
-    if _platform(config) != ("linux", expected["architecture"]):
+    if _platform(config) != ("linux", expected[_ARCHITECTURE]):
         raise ValueError("Native OCI config does not match the requested platform")
     labels = config["config"]["Labels"]
     if any(
@@ -145,7 +207,17 @@ def _native_manifest(
 def _attestation_manifest(
     archive: tarfile.TarFile, descriptor: dict[str, Any], native: str, output: Path
 ) -> list[str]:
-    """Verify BuildKit's platform binding and every in-toto subject before retaining it."""
+    """Verify BuildKit's platform binding and every in-toto subject before retaining it.
+
+    Args:
+        archive: Open OCI tar archive containing the attestation manifest.
+        descriptor: Attestation manifest descriptor.
+        native: Digest of the native image manifest that attestations must reference.
+        output: Destination OCI layout directory.
+
+    Returns:
+        Verified in-toto predicate type URIs found in the attestation manifest.
+    """
     annotations = descriptor.get("annotations", {})
     if (
         _platform(descriptor.get("platform", {})) != ("unknown", "unknown")
@@ -179,11 +251,20 @@ def _attestation_manifest(
 def _input_manifests(
     path: Path, expected: dict[str, str], output: Path
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Bind the smoke-test evidence to its tar and verify the full platform graph."""
+    """Bind the smoke-test evidence to its tar and verify the full platform graph.
+
+    Args:
+        path: Path to the native OCI tar archive.
+        expected: Expected architecture, revision, and version metadata.
+        output: Destination OCI layout directory.
+
+    Returns:
+        Tuple of the verified native manifest descriptor and its attestation descriptors.
+    """
     evidence_path = path.with_name("release-evidence.json")
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
     if any(evidence.get(key) != value for key, value in expected.items()):
-        raise ValueError(f"Unexpected release evidence for linux/{expected['architecture']}")
+        raise ValueError(f"Unexpected release evidence for linux/{expected[_ARCHITECTURE]}")
     with path.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != evidence["archive_sha256"]:
             raise ValueError(f"OCI archive checksum differs from {evidence_path.name}")
@@ -196,12 +277,22 @@ def _input_manifests(
 def _verify_platform(
     archive: tarfile.TarFile, manifest: str, expected: dict[str, str], output: Path
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Keep the one validated native manifest and its compatible attestation descriptors."""
+    """Keep the one validated native manifest and its compatible attestation descriptors.
+
+    Args:
+        archive: Open OCI tar archive for a single platform.
+        manifest: Expected native manifest digest recorded in release evidence.
+        expected: Expected architecture, revision, and version metadata.
+        output: Destination OCI layout directory.
+
+    Returns:
+        Tuple of the native manifest descriptor and its attestation manifest descriptors.
+    """
     entries = _platform_manifests(archive)
     (native,) = [
         item
         for item in entries
-        if _platform(item.get("platform", {})) == ("linux", expected["architecture"])
+        if _platform(item.get("platform", {})) == ("linux", expected[_ARCHITECTURE])
     ]
     if native["digest"] != manifest:
         raise ValueError("Native OCI manifest differs from the release evidence")
@@ -218,13 +309,23 @@ def _verify_platform(
 
 
 def assemble(archives: dict[str, Path], revision: str, version: str, output: Path) -> str:
-    """Write the two-platform index and name its OCI layout reference 'release'."""
+    """Write the two-platform index and name its OCI layout reference 'release'.
+
+    Args:
+        archives: Mapping from ``amd64`` and ``arm64`` to validated OCI tar archives.
+        revision: Expected 40-character lowercase Git commit SHA.
+        version: Expected semantic release version label.
+        output: Non-existent destination directory for the assembled OCI layout.
+
+    Returns:
+        Content digest (``sha256:<hex>``) of the combined OCI image index.
+    """
     output.mkdir()
     (output / "blobs/sha256").mkdir(parents=True)
     native_manifests: list[dict[str, Any]] = []
     attestations: list[dict[str, Any]] = []
     for architecture in ("amd64", "arm64"):
-        expected = {"architecture": architecture, "revision": revision, "version": version}
+        expected = {_ARCHITECTURE: architecture, "revision": revision, "version": version}
         native, refs = _input_manifests(archives[architecture], expected, output)
         native_manifests.append(native)
         attestations.extend(refs)
@@ -237,33 +338,47 @@ def assemble(archives: dict[str, Path], revision: str, version: str, output: Pat
     digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
     with (output / blob_path(digest)).open("xb") as stream:
         stream.write(data)
-    write_json(output / "oci-layout", _LAYOUT)
+    write_json(output / _OCI_LAYOUT_FILE, _LAYOUT)
     release = {
         "mediaType": _INDEX,
         "digest": digest,
         "size": len(data),
         "annotations": {"org.opencontainers.image.ref.name": "release"},
     }
-    write_json(output / "index.json", {**index, "manifests": [release]})
+    write_json(output / _INDEX_FILE, {**index, "manifests": [release]})
     return digest
 
 
-def main() -> None:
-    """Read both native artifacts and emit the combined digest for the publishing workflow."""
+def main(argv: list[str] | None = None) -> int:
+    """Read both native artifacts and emit the combined digest for the publishing workflow.
+
+    Args:
+        argv: Optional CLI argument list; uses ``sys.argv`` when omitted.
+
+    Returns:
+        Zero exit status after writing the combined OCI layout and printing its digest.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--amd64", type=Path, required=True)
     parser.add_argument("--arm64", type=Path, required=True)
-    args = parser.parse_args()
-    if not re.fullmatch(r"[0-9a-f]{40}", args.revision) or not args.version:
-        parser.error("Expected a 40-character lowercase revision and a nonempty version")
-    index = assemble(
-        {"amd64": args.amd64, "arm64": args.arm64}, args.revision, args.version, args.output
-    )
+    args = parser.parse_args(argv)
+    if (
+        not _REVISION_RE.fullmatch(args.revision)
+        or len(args.version) > 128
+        or not _VERSION_RE.fullmatch(args.version)
+    ):
+        raise ValueError("Expected a 40-character lowercase revision and a valid release version")
+    work_root = Path(tempfile.gettempdir()).resolve()
+    output = _safe_workspace_path(args.output, work_root)
+    amd64 = _safe_workspace_path(args.amd64, work_root)
+    arm64 = _safe_workspace_path(args.arm64, work_root)
+    index = assemble({"amd64": amd64, "arm64": arm64}, args.revision, args.version, output)
     print(json.dumps({"index": index}))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
