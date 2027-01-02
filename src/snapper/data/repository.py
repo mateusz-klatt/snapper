@@ -771,6 +771,7 @@ MARGIN_CASH_REOPEN_WITH_WINDOW: Final[frozenset[str]] = frozenset(
         "margin_rollover_unproven",
         "margin_split_opening_unproven",
         "margin_third_asset_conversion_unproven",
+        "rounding_unproven",
     }
 )
 MARGIN_CASH_REOPEN_WITHOUT_WINDOW: Final[frozenset[str]] = frozenset(

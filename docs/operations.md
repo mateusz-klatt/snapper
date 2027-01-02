@@ -779,6 +779,10 @@ interrupts comparison. Lasting refusals can require a new opening:
     its opening was fully consumed leaves the interval incomplete.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
     the pair to pay for the fee or a loss.
+- `rounding_unproven`: a leveraged fill group gave different posted fees when
+    rounded per part versus after summing, or a single fill's ledger posting
+    matched only under a rounding rule other than half-up within the reported
+    precision.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
