@@ -1,4 +1,5 @@
 ARG CADDY_TAG=2-alpine
+ARG BUILDKIT_SBOM_SCAN_STAGE=false
 FROM caddy:${CADDY_TAG} AS caddy-source
 
 FROM node:26-alpine AS ui-build
